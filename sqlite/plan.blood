@@ -138,6 +138,8 @@ priv struct IndexInfo {
     size: i64
     primary: bool
     cover: bool
+    /// ANALYZE の結果がある
+    measured: bool
 }
 
 priv struct Src {
@@ -916,6 +918,13 @@ priv fn extend_index(q: Ast, mut w: Where, mut l: Loop, ix: u32, in_mul: i64) {
         if (t.ops & OP_IN) != 0 {
             n_in = if t.list == NONE { 46 } else { log_est(q.lists[t.list.to_u64()].len()) }
             l.flags = l.flags | F_IN
+            if ix != NONE && w.srcs[s].indexes[ix.to_u64()].measured && depth >= 10 {
+                // 絞り込みの弱い IN は、索引で引かずに読みながら確かめる。
+                let m = w.srcs[s].indexes[ix.to_u64()].est[j]
+                if m + log_depth(n_in) + 10 - (n_in + depth) < 0 && in_mul >= 2 {
+                    continue
+                }
+            }
         } else if (t.ops & (OP_EQ | OP_IS)) != 0 {
             l.flags = l.flags | F_EQ
             let col = if ix == NONE { ROWID_COL } else { w.srcs[s].indexes[ix.to_u64()].cols[j] }
@@ -1503,6 +1512,16 @@ priv fn implies_not_null(q: Ast, p: u32, x: u32, seen: bool) -> bool {
     }
 }
 
+/// 表の行数の見積もり。一部の索引にしか統計がなければ、小さすぎる値は使わない。
+priv fn row_estimate(t: Table) -> i64 {
+    for ix in t.indexes {
+        if ix.est.is_empty() {
+            return std.num.max(t.est, 99)
+        }
+    }
+    t.est
+}
+
 pub fn Comp.index_infos(mut c: Comp, db: Db, cur: u32, table: u32, used: u64) -> Vec<IndexInfo> fails { Error } {
     let t = table.to_u64()
     let out: Vec<IndexInfo> = []
@@ -1521,13 +1540,14 @@ pub fn Comp.index_infos(mut c: Comp, db: Db, cur: u32, table: u32, used: u64) ->
             order.push(k)
         }
     }
+    let rows = row_estimate(c.q.tables[t])
     for k in order {
         let ix = c.q.tables[t].indexes[k].clone()
         let without = c.q.tables[t].without_rowid
         let primary = without && ix.origin is .Primary
         let x = IndexInfo {
             id: k.to_u32(), cols: [], colls: [], descs: [], exprs: [], keys: ix.keys.len(), est: [], unique: ix.unique, solid: ix.unique, partial: !ix.where_.is_empty(), usable: true,
-            size: 0, primary, cover: true,
+            size: 0, primary, cover: true, measured: false,
         }
         let size: i64 = 0
         for key in ix.keys {
@@ -1572,12 +1592,19 @@ pub fn Comp.index_infos(mut c: Comp, db: Db, cur: u32, table: u32, used: u64) ->
         }
         x.size = log_est((size * 4).to_u64())
         let defaults: [i64; 5] = [33, 32, 30, 28, 26]
-        x.est.push(if x.partial { 190 } else { 200 })
+        x.est.push(if x.partial { rows - 10 } else { rows })
         for j in 0..x.keys {
             x.est.push(if j < 5 { defaults[j] } else { 23 })
         }
         if ix.unique {
             x.est[x.keys] = 0
+        }
+        for j in 0..ix.est.len() {
+            x.est[j] = ix.est[j]
+        }
+        x.measured = !ix.est.is_empty()
+        if ix.entry >= 0 {
+            x.size = ix.entry
         }
         while x.est.len() < x.cols.len() + 1 {
             x.est.push(0)
@@ -1741,6 +1768,7 @@ pub fn Comp.plan_core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool, 
             not_indexed: c.q.cores[k].from[i].not_indexed, without_rowid: false, ipk: NONE,
         }
         if table != NONE {
+            s.rows = row_estimate(c.q.tables[table.to_u64()])
             s.indexes = c.index_infos(db, cur, table, s.used)?
             s.size = table_width(c.q.tables[table.to_u64()])
             s.without_rowid = c.q.tables[table.to_u64()].without_rowid

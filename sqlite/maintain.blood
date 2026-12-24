@@ -1,0 +1,531 @@
+namespace playground.sqlite
+
+// データベース全体を扱う文: ATTACH, DETACH, VACUUM, REINDEX, ANALYZE
+
+// ---- ATTACH / DETACH ----
+
+/// ファイル名やデータベース名の式。裸の名前は文字列として扱う。
+pub fn Db.name_value(d: Db, mut c: Comp, e: u32, params: [Value]) -> Value fails { Error } {
+    if c.q.expr(e) is .Name(n) {
+        let x = c.q.names[n.to_u64()]
+        if x.tab.is_empty() {
+            return text_value(x.col)
+        }
+    }
+    c.expr(d, e)?
+    c.plan_all(d)?
+    let x = Exec.new(c.q, d, params.to_vec())
+    eval(c.q, d, mut x, e)?
+}
+
+pub fn Db.attach(mut d: Db, mut c: Comp, file: u32, name: u32, params: [Value]) needs { std.sys.Fs } fails { Error } {
+    let path = lossy(value_text(d.name_value(mut c, file, params)?))
+    let title = lossy(value_text(d.name_value(mut c, name, params)?))
+    if d.files.len() >= 12 {
+        fail sql_error("too many attached databases - max 10")
+    }
+    if d.schema_index(title) != NONE {
+        fail sql_error("database $title is already in use")
+    }
+    let f = if path.is_empty() || path == ":memory:" { memory_file(title) } else { open_file(title, path)? }
+    // トランザクションの途中でも、取り消しの段数を他のファイルと揃える。
+    for j in d.files[0].pager.journals {
+        f.pager.begin(j.name, j.statement)
+    }
+    d.files.push(move f)
+    let i = d.files.len() - 1
+    if (try d.reload(i.to_u32())) is .Err(e) {
+        d.files.truncate(i)
+        fail if e.code == NOTADB || !e.message.starts_with("malformed") && e.code != CORRUPT { e.clone() } else { Error { code: e.code, message: "unable to open database: $path" } }
+    }
+}
+
+pub fn Db.detach(mut d: Db, mut c: Comp, name: u32, params: [Value]) fails { Error } {
+    let title = lossy(value_text(d.name_value(mut c, name, params)?))
+    let i = d.schema_index(title)
+    if i == NONE || (i == 1 && d.temp_unused()) {
+        fail sql_error("no such database: $title")
+    }
+    if i < 2 {
+        fail sql_error("cannot detach database $title")
+    }
+    let k = i.to_u64()
+    if d.explicit && (d.files[k].used || !d.files[k].pager.dirty.is_empty()) {
+        fail sql_error("database $title is locked")
+    }
+    let _ = d.files.try_remove(k)
+    for j in 0..d.files.len() {
+        for t in 0..d.files[j].schema.tables.len() {
+            d.files[j].schema.tables[t].db = j.to_u32()
+        }
+    }
+    d.generation += 1
+}
+
+/// 一時データベースにまだ何も作っていないか
+pub fn Db.temp_unused(d: Db) -> bool {
+    d.files[1].pager.pages.len() == 1 && d.files[1].pager.header(40) == 0
+}
+
+// ---- VACUUM ----
+
+pub fn Db.vacuum(mut d: Db, mut c: Comp, db: str, into: u32, params: [Value]) needs { std.sys.Fs } fails { Error } {
+    let i: u32 = 0
+    if !db.is_empty() {
+        i = d.schema_index(db)
+        if i == NONE {
+            fail sql_error("unknown database $db")
+        }
+    }
+    if i == 1 && into == NONE {
+        return
+    }
+    let target: Value = .Null
+    if into != NONE {
+        c.expr(d, into)?
+        c.plan_all(d)?
+        let x = Exec.new(c.q, d, params.to_vec())
+        target = eval(c.q, d, mut x, into)?
+    }
+    if d.explicit {
+        fail sql_error("cannot VACUUM from within a transaction")
+    }
+    if into != NONE && !(target is .Text(_)) {
+        fail sql_error("non-text filename")
+    }
+    if d.query_only {
+        fail Error { code: READONLY, message: "attempt to write a readonly database" }
+    }
+    let k = i.to_u64()
+    if into != NONE {
+        let path = lossy(value_text(target))
+        if path.is_empty() || path == ":memory:" {
+            return
+        }
+        let f = open_file("into", path)?
+        if f.stamp.size > 0 {
+            fail sql_error("output file already exists")
+        }
+        f.pager = d.files[k].compact(true, 0)
+        f.flush(1)?
+        return
+    }
+    if !d.files[k].pager.frozen.is_empty() {
+        fail Error { code: READONLY, message: d.files[k].pager.frozen.clone() }
+    }
+    let size = if d.files[k].path.is_empty() { 0 } else { d.setting("page_size", 0, 0).to_u64() }
+    let made = d.files[k].compact(false, size)
+    let old = std.mem.replace(mut d.files[k].pager, move made)
+    if (try d.files[k].flush((d.random & 0xffffffff).to_u32())) is .Err(e) {
+        d.files[k].pager = move old
+        fail e.clone()
+    }
+    d.reload(i)?
+}
+
+/// 中身を詰め直したデータベースを作る。表と索引を定義の順に並べる。
+pub fn File.compact(f: File, into: bool, page_size: u64) -> Pager {
+    let from = f.pager
+    let size = if page_size > 0 { page_size } else { from.page_size }
+    let p = Pager.new(size)
+    p.usable = size - (from.page_size - from.usable)
+    p.set_header(20, (p.header(20) & 0x00ffffff) | ((from.page_size - from.usable).to_u32() << 24))
+    p.limit = from.limit
+    for at in [24u64, 48, 60, 68] {
+        p.set_header(at, from.header(at))
+    }
+    let cookie = from.header(40)
+    p.set_header(40, if cookie == 0xffffffff { 0 } else { cookie + 1 })
+    let rows = schema_rows(from)
+    let done: Vec<(u32, u32)> = []
+    let id: i64 = 0
+    let sequence = false
+    for r in rows {
+        if r.kind != "table" || r.root == 0 || r.name == "sqlite_sequence" {
+            continue
+        }
+        let at = f.schema.table_at(r.name)
+        if at == NONE {
+            continue
+        }
+        let t = f.schema.tables[at.to_u64()]
+        id += 1
+        p.copy_object(id, r, t.without_rowid, mut done)
+        for x in rows {
+            if x.kind == "index" && !x.has_sql && same_name(x.table, r.name) && x.root != 0 {
+                id += 1
+                p.copy_object(id, x, true, mut done)
+            }
+        }
+        if t.autoincrement && !sequence {
+            sequence = true
+            for x in rows {
+                if x.kind == "table" && x.name == "sqlite_sequence" {
+                    id += 1
+                    p.copy_object(id, x, false, mut done)
+                }
+            }
+        }
+    }
+    for r in rows {
+        if r.kind == "index" && r.has_sql {
+            id += 1
+            p.copy_object(id, r, true, mut done)
+        }
+    }
+    // 残り (ビュー、トリガー) は定義だけを写す。
+    for r in rows {
+        if r.kind == "view" || r.kind == "trigger" {
+            id += 1
+            p.insert_row(1, id, schema_record(r, 0))
+        }
+    }
+    for t in f.schema.tables {
+        let specs: Vec<(u32, Vec<KeySpec>)> = [(ix.root, index_spec(ix)) for ix in t.indexes]
+        if !t.without_rowid {
+            let to = moved_root(done, t.root)
+            // 主キーも索引もない表は、rowid を 1 から振り直す。
+            p.copy_rows(from, t.root, to, t.ipk == NONE && t.indexes.is_empty() && !into)
+        }
+        for s in specs {
+            p.copy_entries(from, s.0, moved_root(done, s.0), s.1)
+        }
+    }
+    p
+}
+
+priv fn schema_record(r: SchemaRow, root: u32) -> Vec<u8> {
+    encode_record([text_value(r.kind), text_value(r.name), text_value(r.table), .Int(root.to_i64()), if r.has_sql { text_value(r.sql) } else { .Null }])
+}
+
+priv fn moved_root(done: [(u32, u32)], old: u32) -> u32 {
+    for x in done {
+        if x.0 == old {
+            return x.1
+        }
+    }
+    NONE
+}
+
+pub fn Pager.copy_object(mut p: Pager, id: i64, r: SchemaRow, index: bool, mut done: Vec<(u32, u32)>) {
+    let root = p.create_tree(index)
+    done.push((r.root, root))
+    p.insert_row(1, id, schema_record(r, root))
+}
+
+pub fn Pager.copy_rows(mut p: Pager, from: Pager, old: u32, new: u32, renumber: bool) {
+    let c = Cursor.new()
+    let buf: Vec<u8> = []
+    let n: i64 = 0
+    from.first(mut c, old)
+    while c.valid {
+        from.read(c, mut buf)
+        n += 1
+        p.insert_row(new, if renumber { n } else { from.rowid(c) }, buf)
+        from.next(mut c)
+    }
+}
+
+pub fn Pager.copy_entries(mut p: Pager, from: Pager, old: u32, new: u32, spec: [KeySpec]) {
+    let c = Cursor.new()
+    let buf: Vec<u8> = []
+    from.first(mut c, old)
+    while c.valid {
+        from.read(c, mut buf)
+        p.insert_key(new, decode_record(buf), spec, buf)
+        from.next(mut c)
+    }
+}
+
+// ---- REINDEX ----
+
+pub fn Db.reindex(mut d: Db, db: str, name: str) needs { std.sys.Fs } fails { Error } {
+    let only: u32 = NONE
+    if !db.is_empty() {
+        only = d.schema_index(db)
+        if only == NONE {
+            fail sql_error("unknown database $db")
+        }
+    }
+    let coll = db.is_empty() && (same_name(name, "binary") || same_name(name, "nocase") || same_name(name, "rtrim"))
+    let exprs = db.is_empty() && same_name(name, "expressions")
+    let table: Option<(u32, u32)> = .None
+    let index: Option<(u32, u32, u32)> = .None
+    if !name.is_empty() && !coll {
+        for i in search_order(d, db, NONE) {
+            let t = d.files[i.to_u64()].schema.table_at(name)
+            if table is .None && t != NONE {
+                table = .Some((i, t))
+            }
+        }
+        index = d.find_index(db, name)
+        if table is .None && index is .None && !exprs {
+            fail sql_error("unable to identify the object to be reindexed")
+        }
+    }
+    let m = d.open_statement()
+    let done = try {
+        for i in 0..d.files.len() {
+            if only != NONE && only != i.to_u32() {
+                continue
+            }
+            for t in d.table_listing(i.to_u32()) {
+                for k in index_order(d.files[i].schema.tables[t.to_u64()]) {
+                    let ix = d.files[i].schema.tables[t.to_u64()].indexes[k]
+                    let hit = name.is_empty() || (exprs && ix.has_expression()) || (coll && ix.uses_collation(name))
+                    if table is .Some(x) && x.0 == i.to_u32() && x.1 == t {
+                        hit = true
+                    }
+                    if index is .Some(x) && x.0 == i.to_u32() && x.1 == t && x.2 == k.to_u32() {
+                        hit = true
+                    }
+                    // WITHOUT ROWID 表の主キーは表の本体なので、作り直すものがない。
+                    if !hit || (d.files[i].schema.tables[t.to_u64()].without_rowid && ix.origin is .Primary) {
+                        continue
+                    }
+                    if d.query_only {
+                        fail Error { code: READONLY, message: "attempt to write a readonly database" }
+                    }
+                    let (root, title) = (ix.root, ix.name.clone())
+                    d.files[i].pager.clear_tree(root)
+                    d.fill_index(i.to_u32(), title)?
+                }
+            }
+        }
+    }
+    if done.err() is .Some(e) {
+        d.fail_statement(m, .Abort)?
+        fail e.clone()
+    }
+    d.close_statement(m)?
+}
+
+pub fn Index.has_expression(ix: Index) -> bool {
+    for k in ix.keys {
+        if k.col == NONE {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Index.uses_collation(ix: Index, name: str) -> bool {
+    for k in ix.keys {
+        if k.col < ROWID_COL && same_name(k.coll_name, name) {
+            return true
+        }
+    }
+    for k in ix.rest {
+        if k.col < ROWID_COL && same_name(k.coll_name, name) {
+            return true
+        }
+    }
+    false
+}
+
+/// 表だけを本家のハッシュ表の順に並べる。
+pub fn Db.table_listing(d: Db, i: u32) -> Vec<u32> {
+    let n = d.files[i.to_u64()].schema.tables.len().to_u32()
+    [t for t in d.listing(i) if t != NONE && t < n]
+}
+
+// ---- ANALYZE ----
+
+pub fn Db.analyze(mut d: Db, db: str, name: str) needs { std.sys.Fs } fails { Error } {
+    if !db.is_empty() && d.schema_index(db) == NONE {
+        fail sql_error("unknown database $db")
+    }
+    let whole: Vec<u32> = []
+    let table: (u32, u32) = (NONE, NONE)
+    let index: u32 = NONE
+    if name.is_empty() {
+        whole = [i.to_u32() for i in 0..d.files.len() if i != 1]
+    } else if db.is_empty() && d.schema_index(name) != NONE {
+        whole = [d.schema_index(name)]
+    } else if d.find_index(db, name) is .Some(x) {
+        table = (x.0, x.1)
+        index = x.2
+    } else {
+        match d.find(db, name, NONE) {
+            .Table { db: i, at } => table = (i, at)
+            .Master(i) => table = (i, NONE)
+            .View { db: i, .. } => table = (i, NONE)
+            .Nothing => fail sql_error("no such table: ${if db.is_empty() { name.clone() } else { "$db.$name" }}")
+        }
+    }
+    if d.query_only {
+        fail Error { code: READONLY, message: "attempt to write a readonly database" }
+    }
+    let m = d.open_statement()
+    let done = try {
+        for i in whole {
+            let list = d.table_listing(i)
+            d.stat_table(i, "", "")?
+            for t in list {
+                d.measure(i, t, NONE)
+            }
+            d.reload(i)?
+        }
+        if whole.is_empty() {
+            let i = table.0
+            let stat_tbl = index == NONE
+            d.stat_table(i, if stat_tbl { "tbl" } else { "idx" }, if stat_tbl { name } else { d.files[i.to_u64()].schema.tables[table.1.to_u64()].indexes[index.to_u64()].name.clone() })?
+            if table.1 != NONE {
+                d.measure(i, table.1, index)
+            }
+            d.reload(i)?
+        }
+    }
+    if done.err() is .Some(e) {
+        d.fail_statement(m, .Abort)?
+        fail e.clone()
+    }
+    d.close_statement(m)?
+}
+
+/// sqlite_stat1 を用意し、これから測る分の古い行を消す。
+pub fn Db.stat_table(mut d: Db, i: u32, col: str, name: str) fails { Error } {
+    let f = i.to_u64()
+    for stat in ["sqlite_stat1", "sqlite_stat4", "sqlite_stat3"] {
+        let at = d.files[f].schema.table_at(stat)
+        if at == NONE {
+            if stat == "sqlite_stat1" {
+                let root = d.files[f].pager.create_tree(false)
+                d.schema_insert(i, "table", stat, stat, root, "CREATE TABLE sqlite_stat1(tbl,idx,stat)", true)
+                d.bump(i)
+                d.reload(i)?
+            }
+            continue
+        }
+        let root = d.files[f].schema.tables[at.to_u64()].root
+        if col.is_empty() {
+            d.files[f].pager.clear_tree(root)
+        } else {
+            d.delete_named(i, stat, if col == "tbl" { 0 } else { 1 }, name)
+        }
+    }
+}
+
+/// 索引ごとに「行数と、先頭 n 列が同じ行の平均数」を数えて記録する。
+pub fn Db.measure(mut d: Db, i: u32, at: u32, only: u32) {
+    let f = i.to_u64()
+    let t = d.table_copy(i, at)
+    if t.name.len() >= 7 && same_name(t.name[0..7], "sqlite_") {
+        return
+    }
+    let whole = false
+    for k in index_order(t) {
+        let ix = t.indexes[k]
+        if only != NONE && only != k.to_u32() {
+            continue
+        }
+        if ix.where_.is_empty() {
+            whole = true
+        }
+        let n = ix.keys.len()
+        let spec = index_spec(ix)
+        let distinct: Vec<u64> = std.Vec.filled(n, 1u64)
+        let rows: u64 = 0
+        let last: Vec<Value> = []
+        let c = Cursor.new()
+        let buf: Vec<u8> = []
+        d.files[f].pager.first(mut c, ix.root)
+        while c.valid {
+            d.files[f].pager.read(c, mut buf)
+            let now = decode_record(buf)
+            if rows > 0 {
+                let same: u64 = 0
+                while same < n && compare_values(last[same], now[same], spec[same].coll) is .Equal {
+                    same += 1
+                }
+                for j in same..n {
+                    distinct[j] += 1
+                }
+            }
+            rows += 1
+            last = move now
+            d.files[f].pager.next(mut c)
+        }
+        if rows == 0 && ix.where_.is_empty() {
+            continue
+        }
+        let text = "$rows"
+        for x in distinct {
+            let v = (rows + x - 1) / x
+            if v == 2 && rows * 10 <= x * 11 {
+                v = 1
+            }
+            text.push(" $v")
+        }
+        d.record_stat(i, t.name, text_value(if t.without_rowid && ix.origin is .Primary { t.name } else { ix.name }), text)
+    }
+    if only == NONE && !whole {
+        let rows = d.files[f].pager.count_entries(t.root)
+        if rows > 0 {
+            d.record_stat(i, t.name, .Null, "$rows")
+        }
+    }
+}
+
+pub fn Db.record_stat(mut d: Db, i: u32, table: str, move index: Value, text: str) {
+    let f = i.to_u64()
+    let at = d.files[f].schema.table_at("sqlite_stat1")
+    let root = d.files[f].schema.tables[at.to_u64()].root
+    let (max, _) = d.files[f].pager.max_rowid(root)
+    d.files[f].pager.insert_row(root, max + 1, encode_record([text_value(table), move index, text_value(text)]))
+}
+
+/// sqlite_stat1 の値を、計画に使う見積もりとして表と索引へ写す。
+priv fn load_statistics(mut s: Schema, p: Pager) {
+    let at = s.table_at("sqlite_stat1")
+    if at == NONE {
+        return
+    }
+    let c = Cursor.new()
+    let buf: Vec<u8> = []
+    p.first(mut c, s.tables[at.to_u64()].root)
+    while c.valid {
+        p.read(c, mut buf)
+        let v = decode_record(buf)
+        p.next(mut c)
+        if v.len() < 3 || v[0].is_null() || v[2].is_null() {
+            continue
+        }
+        let t = s.table_at(lossy(value_text(v[0])))
+        if t == NONE {
+            continue
+        }
+        let k = t.to_u64()
+        let est: Vec<i64> = []
+        let entry: i64 = -1
+        for word in lossy(value_text(v[2])).split(" ") {
+            let b = std.bytes.of_str(word)
+            if b.len() > 0 && is_digit(b[0]) {
+                est.push(log_est(std.num.max(scan_int(b).value, 0).to_u64()))
+            } else if word.starts_with("sz=") {
+                entry = log_est(std.num.max(scan_int(b[3..b.len()]).value, 2).to_u64())
+            }
+        }
+        if est.is_empty() {
+            continue
+        }
+        if v[1].is_null() {
+            s.tables[k].est = est[0]
+            continue
+        }
+        let name = lossy(value_text(v[1]))
+        for j in 0..s.tables[k].indexes.len() {
+            let ix = s.tables[k].indexes[j]
+            let mine = if s.tables[k].without_rowid && ix.origin is .Primary { same_name(name, s.tables[k].name) } else { same_name(name, ix.name) }
+            if !mine {
+                continue
+            }
+            if ix.where_.is_empty() {
+                s.tables[k].est = est[0]
+            }
+            est.truncate(ix.keys.len() + 1)
+            s.tables[k].indexes[j].entry = entry
+            s.tables[k].indexes[j].est = est.clone()
+        }
+    }
+}

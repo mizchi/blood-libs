@@ -88,10 +88,14 @@ priv fn push_text_json_list(mut out: Vec<u8>, names: [str]) {
     out.push(']')
 }
 
-priv fn answer_line(mut d: Db, line: str) -> str fails { std.json.Bad } {
+priv fn answer_line(mut d: Db, line: str) -> str needs { std.sys.Fs } fails { std.json.Bad } {
     let c = std.json.Cursor.new(std.bytes.of_str(line))
     if c.bool_or("new", false)? {
-        d = Db.new()
+        let made = try Db.open(c.str_or("path", "")?)
+        match move made {
+            .Ok(x) => d = move x
+            .Err(e) => return "{\"error\":${std.json.encode(e.message)},\"code\":${e.code}}\n"
+        }
         return "{}\n"
     }
     let sql = c.str_or("sql", "")?
@@ -134,7 +138,7 @@ priv fn answer_line(mut d: Db, line: str) -> str fails { std.json.Bad } {
     std.text.from_utf8_lossy(out)
 }
 
-priv fn serve() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn serve() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let d = Db.new()
     let r = std.io.StdinLineReader.new(std.io.Options.bounded(1 << 26))
     loop {
@@ -157,11 +161,90 @@ priv fn serve() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let args = std.os.args()
-    if args.len() == 1 && args[0] == "--lines" {
-        return serve()?
+/// 一行を | 区切りで書く。NULL は空、BLOB は中身をそのまま出す。
+priv fn push_row(mut out: Vec<u8>, row: [Value]) {
+    for i in 0..row.len() {
+        if i > 0 {
+            out.push('|')
+        }
+        out.push_bytes(value_text(row[i]))
     }
-    std.sys.Stdio.eprintln("just sqlite [DB] SQL")
-    2
+    out.push('\n')
+}
+
+/// SQL を一文ずつ実行し、結果を順に書き出す。失敗した文で止まる。
+priv fn run_script(path: str, sql: str, header: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let opened = try Db.open(path)
+    let d = match move opened {
+        .Ok(x) => move x
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Error: ${e.message}")
+            return 1
+        }
+    }
+    if (try std.sys.Random.bytes(8)).ok() is .Some(b) {
+        for x in b {
+            d.random = (d.random << 8) ^ x.to_u64()
+        }
+        d.random = d.random | 1
+    }
+    let p = Parser.new(sql)
+    loop {
+        d.now = std.sys.Clock.wall().ns / 1000000
+        match try d.step(mut p, [], sql) {
+            .Ok(.None) => break
+            .Ok(.Some(a)) => {
+                let out: Vec<u8> = []
+                if header && a.rows.len() > 0 {
+                    push_row(mut out, [text_value(n) for n in a.names])
+                }
+                for row in a.rows {
+                    push_row(mut out, row)
+                }
+                std.sys.Stdio.write_out(out)?
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("Error: ${e.message}")
+                return 1
+            }
+        }
+        continue()
+    }
+    0
+}
+
+priv const USAGE: str = "just sqlite [--header] [DB [SQL]]\n  DB を省くか :memory: とするとメモリー上で動く。SQL を省くと標準入力から読む。\njust sqlite --lines\n  1 行 1 要求の JSON を読み、1 行ずつ JSON で答える。"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let header = false
+    let rest: Vec<str> = []
+    for a in args {
+        if a == "--lines" && args.len() == 1 {
+            return serve()?
+        }
+        if a == "--help" {
+            std.sys.Stdio.write_out("$USAGE\n")?
+            return 0
+        }
+        if a == "--header" {
+            header = true
+        } else {
+            rest.push(a.clone())
+        }
+    }
+    if rest.len() > 2 || (rest.len() > 0 && rest[0].starts_with("--")) {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let sql = if rest.len() == 2 {
+        rest[1].clone()
+    } else {
+        let b = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut b)? > 0 {
+        }
+        lossy(b.view_of())
+    }
+    run_script(if rest.len() > 0 { rest[0] } else { ":memory:" }, sql, header)?
 }

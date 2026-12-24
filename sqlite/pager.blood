@@ -22,16 +22,14 @@ pub struct Pager {
     journals: Vec<Journal>
     /// ディスクへ未反映のページ
     dirty: Set<u32>
-    /// 反映済みのページ数
-    synced: u64
-    /// pointer map を保守しないため書き込めない (auto_vacuum)
-    read_only: bool
+    /// 書き込めない理由。書き込めるなら空
+    frozen: str
     /// PRAGMA max_page_count
     limit: u64
 }
 
 pub fn Pager.new(page_size: u64) -> Pager {
-    let p = Pager { pages: [], page_size, usable: page_size, journals: [], dirty: Set.new(), synced: 0, read_only: false, limit: 4294967294 }
+    let p = Pager { pages: [], page_size, usable: page_size, journals: [], dirty: Set.new(), frozen: "", limit: 4294967294 }
     p.format()
     p
 }
@@ -115,9 +113,14 @@ pub fn Pager.undo(mut p: Pager, keep: bool) {
     let inner = p.journals.pop() ?? return
     let Journal { name, pages, count, statement } = move inner
     p.pages.truncate(count)
+    let outermost = p.journals.is_empty()
     for (pg, image) in move pages.into_entries() {
         let _ = p.dirty.insert(pg)
         p.pages[pg.to_u64() - 1] = move image
+    }
+    if outermost {
+        // ファイルと同じ内容に戻った。
+        p.dirty.clear()
     }
     if keep {
         p.begin(name, statement)
@@ -128,6 +131,11 @@ pub fn Pager.undo(mut p: Pager, keep: bool) {
 pub fn Pager.allocate(mut p: Pager, near: u32) -> u32 {
     let trunk = p.header(32)
     if trunk == 0 {
+        if p.pages.len() + 1 == LOCK_AT / p.page_size + 1 {
+            // ロックに使う範囲を含むページには何も置かない。
+            p.pages.push(zeroed(p.page_size))
+            let _ = p.dirty.insert(p.pages.len().to_u32())
+        }
         p.pages.push(zeroed(p.page_size))
         let pg = p.pages.len().to_u32()
         let _ = p.dirty.insert(pg)

@@ -810,6 +810,8 @@ priv fn run_insert(q: Ast, ps: Programs, mut d: Db, mut x: Exec, mut r: Run, p: 
     }
     let t = q.tables[g.table.to_u64()]
     let order = check_order(t, true, on, p.upserts)
+    // 一行だけの INSERT は、外部キー違反を行を書く前に報告する。
+    let single = r.active.is_empty() && g.before.is_empty() && g.after.is_empty() && !(on is .Replace) && !any_replace(t) && one_row(q, p.sel)
     for row in rows {
         let vals: Vec<Value> = Vec.with_capacity(p.map.len())
         for i in 0..p.map.len() {
@@ -856,7 +858,11 @@ priv fn run_insert(q: Ast, ps: Programs, mut d: Db, mut x: Exec, mut r: Run, p: 
             }
             .Write => {}
         }
+        let violations = r.immediate
         check_foreign(q, ps, mut d, mut r, g, im, 1, false)?
+        if single && r.immediate > violations {
+            fail foreign_error()
+        }
         store_row(mut d, t, im, entries)
         r.changes += 1
         if !t.without_rowid {
@@ -865,6 +871,15 @@ priv fn run_insert(q: Ast, ps: Programs, mut d: Db, mut x: Exec, mut r: Run, p: 
         emit_returning(q, d, mut x, mut r, g.returning, im)?
         let _ = fire_all(ps, mut d, mut x, mut r, g.after, no_image(), im, on)?
     }
+}
+
+/// VALUES の一行か DEFAULT VALUES か
+priv fn one_row(q: Ast, sel: u32) -> bool {
+    if sel == NONE {
+        return true
+    }
+    let s = q.selects[sel.to_u64()]
+    s.cores.len() == 1 && q.cores[s.cores[0].to_u64()].values.len() == 1
 }
 
 priv const MAX_ROWID: i64 = 9223372036854775807

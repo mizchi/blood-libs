@@ -11,20 +11,36 @@ pub struct Answer {
 priv fn no_rows() -> Answer { Answer { names: [], rows: [] } }
 
 /// SQL を実行し、最後の文の結果を返す。
-pub fn Db.execute(mut d: Db, sql: str, params: [Value]) -> Answer fails { Error } {
+pub fn Db.execute(mut d: Db, sql: str, params: [Value]) -> Answer needs { std.sys.Fs } fails { Error } {
     let p = Parser.new(sql)
     let last = no_rows()
     loop {
-        let next = p.statement()?
-        let .Some(s) = next else { break }
-        let c = Comp.new(std.mem.replace(mut p.q, Ast.new()))
-        last = d.statement(mut c, move s, params, sql)?
+        let .Some(a) = d.step(mut p, params, sql)? else { break }
+        last = move a
         continue()
     }
     last
 }
 
-pub fn Db.statement(mut d: Db, mut c: Comp, move s: Stmt, params: [Value], sql: str) -> Answer fails { Error } {
+/// 次の一文を実行する。文が残っていなければ None。
+pub fn Db.step(mut d: Db, mut p: Parser, params: [Value], sql: str) -> Option<Answer> needs { std.sys.Fs } fails { Error } {
+    let .Some(s) = p.statement()? else { return .None }
+    let c = Comp.new(std.mem.replace(mut p.q, Ast.new()))
+    .Some(d.statement(mut c, move s, params, sql)?)
+}
+
+pub fn Db.statement(mut d: Db, mut c: Comp, move s: Stmt, params: [Value], sql: str) -> Answer needs { std.sys.Fs } fails { Error } {
+    d.refresh()?
+    let done = d.dispatch(mut c, move s, params, sql)?
+    if d.explicit {
+        for t in c.q.tables {
+            d.files[t.db.to_u64()].used = true
+        }
+    }
+    done
+}
+
+pub fn Db.dispatch(mut d: Db, mut c: Comp, move s: Stmt, params: [Value], sql: str) -> Answer needs { std.sys.Fs } fails { Error } {
     match s {
         .Select(sel) => {
             c.select(d, sel)?
@@ -63,6 +79,26 @@ pub fn Db.statement(mut d: Db, mut c: Comp, move s: Stmt, params: [Value], sql: 
         .CreateTable(_) | .CreateIndex(_) | .CreateView(_) | .CreateTrigger(_) | .CreateVirtual { .. } | .Drop { .. } | .RenameTable { .. } | .RenameColumn { .. }
         | .AddColumn(_) | .DropColumn { .. } | .AddCheck { .. } | .DropCheck { .. } | .SetNotNull { .. } => d.define(mut c, s, params, sql)?
         .Pragma { db, name, arg, has_arg } => d.pragma(db, name, arg, has_arg)?
-        _ => fail sql_error("unsupported statement")
+        .Attach { file, name } => {
+            d.attach(mut c, file, name, params)?
+            no_rows()
+        }
+        .Detach(name) => {
+            d.detach(mut c, name, params)?
+            no_rows()
+        }
+        .Vacuum { db, into } => {
+            d.vacuum(mut c, db, into, params)?
+            no_rows()
+        }
+        .Reindex { db, name } => {
+            d.reindex(db, name)?
+            no_rows()
+        }
+        .Analyze { db, name } => {
+            d.analyze(db, name)?
+            no_rows()
+        }
+        .Explain { .. } => fail sql_error("unsupported statement: EXPLAIN")
     }
 }

@@ -13,7 +13,7 @@ pub fn Db.open_statement(mut d: Db) -> Mark {
 }
 
 /// 文が正常に終わったときの後始末。自動コミットなら遅延制約も確かめる。
-pub fn Db.close_statement(mut d: Db, m: Mark) fails { Error } {
+pub fn Db.close_statement(mut d: Db, m: Mark) needs { std.sys.Fs } fails { Error } {
     if !d.explicit && d.deferred + d.deferred_now > 0 {
         d.undo_statement(m)
         fail foreign_error()
@@ -24,11 +24,16 @@ pub fn Db.close_statement(mut d: Db, m: Mark) fails { Error } {
             fail Error { code: FULL, message: "database or disk is full" }
         }
     }
+    if !d.explicit {
+        if (try d.flush()) is .Err(e) {
+            d.undo_statement(m)
+            fail e.clone()
+        }
+        d.end_transaction()
+        return
+    }
     for i in 0..d.files.len() {
         d.files[i].pager.release()
-    }
-    if !d.explicit {
-        d.end_transaction()
     }
 }
 
@@ -50,14 +55,10 @@ pub fn Db.undo_files(mut d: Db, keep: bool) {
 }
 
 /// 失敗した文の動作 (ON CONFLICT / RAISE) に従って変更を戻す。
-pub fn Db.fail_statement(mut d: Db, m: Mark, act: Conflict) {
+pub fn Db.fail_statement(mut d: Db, m: Mark, act: Conflict) needs { std.sys.Fs } fails { Error } {
     if act is .Fail {
-        for i in 0..d.files.len() {
-            d.files[i].pager.release()
-        }
-        if !d.explicit {
-            d.end_transaction()
-        }
+        // それまでに書いた行は残る。
+        d.close_statement(m)?
         return
     }
     d.undo_statement(m)
@@ -73,6 +74,9 @@ pub fn Db.end_transaction(mut d: Db) {
     d.deferred = 0
     d.deferred_now = 0
     d.defer_foreign = false
+    for i in 0..d.files.len() {
+        d.files[i].used = false
+    }
 }
 
 pub fn Db.rollback_all(mut d: Db) {
@@ -92,18 +96,14 @@ pub fn Db.begin_transaction(mut d: Db) fails { Error } {
     }
 }
 
-pub fn Db.commit_transaction(mut d: Db) fails { Error } {
+pub fn Db.commit_transaction(mut d: Db) needs { std.sys.Fs } fails { Error } {
     if !d.explicit {
         fail sql_error("cannot commit - no transaction is active")
     }
     if d.deferred + d.deferred_now > 0 {
         fail foreign_error()
     }
-    for i in 0..d.files.len() {
-        while d.files[i].pager.journals.len() > 0 {
-            d.files[i].pager.release()
-        }
-    }
+    d.flush()?
     d.end_transaction()
 }
 
@@ -135,7 +135,7 @@ pub fn Db.find_savepoint(d: Db, name: str) -> u64 fails { Error } {
     fail sql_error("no such savepoint: $name")
 }
 
-pub fn Db.release_savepoint(mut d: Db, name: str) fails { Error } {
+pub fn Db.release_savepoint(mut d: Db, name: str) needs { std.sys.Fs } fails { Error } {
     let at = d.find_savepoint(name)?
     if at == 0 && d.by_savepoint {
         d.commit_transaction()?
@@ -161,11 +161,12 @@ pub fn Db.rollback_to(mut d: Db, name: str) fails { Error } {
 }
 
 /// INSERT / UPDATE / DELETE を一つの文として実行する。
-pub fn Db.modify(mut d: Db, mut c: Comp, move s: Stmt, params: [Value]) -> Answer fails { Error } {
+pub fn Db.modify(mut d: Db, mut c: Comp, move s: Stmt, params: [Value]) -> Answer needs { std.sys.Fs } fails { Error } {
     let ps = Programs.new()
     let work = c.step(d, mut ps, move s)?
     c.plan_all(d)?
     if d.query_only {
+        d.changes = 0
         fail Error { code: READONLY, message: "attempt to write a readonly database" }
     }
     let returning = match work {
@@ -188,7 +189,7 @@ pub fn Db.modify(mut d: Db, mut c: Comp, move s: Stmt, params: [Value]) -> Answe
         failure = .Some(foreign_error())
     }
     if failure is .Some(e) {
-        d.fail_statement(m, act)
+        d.fail_statement(m, act)?
         d.changes = if act is .Fail { r.changes } else { 0 }
         d.total += d.changes
         fail e.clone()
