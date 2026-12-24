@@ -139,6 +139,10 @@ pub fn run(c: &Case) -> Option<String> {
             text_or(if done { String::from_utf8(out) } else { return Some("error".into()) })
         }
         "json_canonical" => text_or(serde_json::from_str::<Tree>(&c.a).and_then(|t| serde_json_canonicalizer::to_string(&t))),
+        "jsonpath" => {
+            let data: serde_json::Value = serde_json::from_str(&c.b).unwrap();
+            text_or(jsonpath_rust::query::js_path(&c.a, &data).map(|all| all.into_iter().map(|n| format!("{}={}\n", n.path, n.val)).collect::<String>()))
+        }
         "data_url" => match data_url::DataUrl::process(&c.a).ok().and_then(|u| u.decode_to_vec().ok().map(|(d, f)| (u, d, f))) {
             Some((u, data, fragment)) => {
                 let fragment = fragment.map_or("-".into(), |f| text(&f.to_percent_encoded()));

@@ -108,6 +108,91 @@ def json_canonical():
         yield {"op": "json_canonical", "a": f"[{x!r}]"}
 
 
+PATH_KEYS = ["a", "b", "c", "price", "é", "a b", "it's", "x\ny", "0"]
+PATTERNS = ["a", "a.*", ".", "[ab]+", "b$", "^a", "é|x", "(", "a{1,2}", "[.]", "\\\\.", ".b", ""]
+
+
+def _document(depth=4):
+    kind = rng.randrange(10 if depth else 5)
+    if kind < 2:
+        return rng.choice((0, 1, 2, 2.5, -1, 10, None, True, False))
+    if kind < 5:
+        return rng.choice(("", "a", "b", "ab", "é", "1", "x\ny", "a\rb"))
+    if kind < 7:
+        return [_document(depth - 1) for _ in range(rng.randrange(5))]
+    return {k: _document(depth - 1) for k in sorted({*rng.sample("abc", 2), *rng.sample(PATH_KEYS, rng.randrange(3))})}
+
+
+def _blank():
+    return rng.choice(("", "", "", "", "", " ", "\n\t"))
+
+
+def _name():
+    name = rng.choice(PATH_KEYS + ["a", "b", "c"] * 3)
+    if rng.random() < .7:
+        return "'" + name.replace("'", "\\'").replace("\n", "\\n") + "'"
+    return '"' + "".join(f"\\u{ord(c):04x}" if c == "\n" or rng.random() < .1 else c for c in name) + '"'
+
+
+def _segments(depth, single=False):
+    out = ""
+    for _ in range(rng.choice((0, 1, 1, 1, 2, 2, 3) if single else (0, 1, 1, 2, 2, 3))):
+        head = "" if single else rng.choice(("", "", "", ".."))
+        if rng.random() < .5:
+            out += (head or ".") + rng.choice(("a", "b", "c", "a", "b", "price", "é", "a" if single else "*", "b" if single else "*"))
+        elif single:
+            out += "[" + rng.choice((_name(), rng.choice(("0", "1", "-1", "3")))) + "]"
+        else:
+            out += f"{head}[{_blank()}" + f"{_blank()},{_blank()}".join(_selector(depth) for _ in range(rng.choice((1, 1, 1, 2, 3)))) + f"{_blank()}]"
+        out += _blank() if rng.random() < .1 else ""
+    return out.rstrip()
+
+
+def _selector(depth):
+    kind = rng.randrange(8 if depth else 5)
+    if kind < 2:
+        return _name()
+    if kind == 2:
+        return rng.choice(("*", "0", "1", "-1", "-2", "7", "9007199254740991"))
+    if kind < 5:
+        low, high = (rng.choice(("", "0", "1", "2", "-1", "-2", "-9", "9")) for _ in range(2))
+        return f"{low}{_blank()}:{_blank()}{high}" + rng.choice(("", "", ":", ":1", ":2", ":-1", ": -2", ":0"))
+    return "?" + _blank() + _condition(depth - 1)
+
+
+def _condition(depth):
+    kind = rng.randrange(10)
+    if kind == 0:
+        return rng.choice((" || ", "&&", " && ")).join(_condition(depth) for _ in range(rng.choice((2, 3))))
+    if kind == 1:
+        return rng.choice(("", "!")) + f"({_blank()}{_condition(depth)}{_blank()})"
+    if kind < 4:
+        return rng.choice(("", "", "!")) + rng.choice("@@@$") + _segments(depth)
+    if kind == 4:
+        return rng.choice(("", "!")) + rng.choice(("match", "search")) + f"({_operand(depth)}{_blank()},{_blank()}{json.dumps(rng.choice(PATTERNS), ensure_ascii=False)})"
+    return _operand(depth) + _blank() + rng.choice(("==", "==", "!=", "<", "<=", ">", ">=")) + _blank() + _operand(depth)
+
+
+def _operand(depth):
+    kind = rng.randrange(8)
+    if kind < 4:
+        return rng.choice("@@@$") + _segments(depth, single=True)
+    if kind < 6:
+        return rng.choice(("1", "0", "-0", "2.5", "1e0", "10E-1", "'a'", '"b"', "'x\\ny'", "true", "false", "null", "-1", "100"))
+    if kind == 6:
+        return f"length({_operand(depth)})" if rng.random() < .7 else f"value({rng.choice('@@$')}{_segments(depth)})"
+    return f"count({rng.choice('@@$')}{_segments(depth)})"
+
+
+def jsonpath():
+    for _ in range(6000):
+        data = json.dumps([_document(3), _document(3)] if rng.random() < .3 else {k: _document(3) for k in "abc"}, ensure_ascii=False)
+        s = "$" + _segments(2)
+        yield {"op": "jsonpath", "a": s, "b": data}
+        # 本物は、名前や数の途中の空白も読み飛ばす。
+        yield {"op": "jsonpath", "a": mutated(re.sub(r"\s", "", s), "$@.[]()'\"*?:,!=<>&|\\u01-ab"), "b": data}
+
+
 def data_url():
     types = ["", "text/plain", "TEXT/Html", "image/svg+xml", "text", "/", "a/b c", "text/x-é", "*/*", " text/plain ", "a/b?c d"]
     params = [";charset=utf-8", "; Charset=UTF-8", ";CHARSET=x", ";a=b", ";A=c", ';q="a\\"b;c"', ';q="open', ";x", ";=y", ";n=", ';n=""', ';n="v" junk', ";é=1", ";b=é", ";\t k = v ", ";base64=1"]
@@ -581,4 +666,12 @@ def _merged(c, rust, blood):
     return tree == other and len(data) < len(more)
 
 
-SAME = {"json_comments": _no_lone_comma, "http_auth": _wider_challenges, "ini": _loose_keys, "ini.print": _blank_lines, "nested_query": _wider_queries, "bson": _merged}
+def _picked(case, rust, blood):
+    """段の中の選び方が複数あるとき、本物は値ごとではなく選び方ごとに並べる。空の count を 0 とせず、条件の中の @[?…] は @ 自身を調べ、引数の種類を見ない。"""
+    path = case["a"]
+    if blood == "error":
+        return re.search(r"(length|match|search)\(", path)
+    return "," in path and sorted(rust.split("\n")) == sorted(blood.split("\n")) or "count(" in path or re.search(r"@\s*(\.\.)?\[[^\]]*\?", path)
+
+
+SAME = {"json_comments": _no_lone_comma, "http_auth": _wider_challenges, "ini": _loose_keys, "ini.print": _blank_lines, "nested_query": _wider_queries, "bson": _merged, "jsonpath": _picked}
