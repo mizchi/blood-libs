@@ -185,6 +185,12 @@ def difference(native, blood, unordered=False):
     return None
 
 
+def plan_text(outcome):
+    """実行計画は説明文だけを比べる。番号は仮想機械の命令位置なので意味がなく、ブルームフィルタは実装していない。"""
+    details = [row[3:] for row in outcome.get("rows", [])]
+    outcome["rows"] = [d for d in details if not d[0]["t"].startswith("BLOOM FILTER")]
+
+
 def show(outcome):
     if "error" in outcome:
         text = "エラー: " + outcome["error"]
@@ -220,6 +226,9 @@ def run_case(native, blood, id, steps, observe=(), fresh=True, unordered=False):
                 sql, params = (op, []) if isinstance(op, str) else (op[0], [bind(c) for c in op[1:]])
                 a = native.run(sql, params)
                 b = blood.run(sql, params)
+                if sql.lower().startswith("explain query plan"):
+                    plan_text(a)
+                    plan_text(b)
                 result.checks += 1
                 if "error" in a:
                     result.native_error = a["error"]

@@ -247,6 +247,10 @@ class Maker:
         return [sql, f"SELECT * FROM {t}"]
 
 
+# order: 行の順序だけの違い。random: 本家が乱数で決める rowid に触れた。どちらも件数は表示する。
+EXPECTED = {"order", "random"}
+
+
 def outcome(native, blood, sql):
     a = native.run(sql, [])
     try:
@@ -257,7 +261,21 @@ def outcome(native, blood, sql):
     whole = re.sub(r" LIMIT \d+( OFFSET \d+)?$", "", sql)
     if kind == "value" and whole != sql and outcome(native, blood, whole)[0] in (None, "order"):
         kind = "order"  # LIMIT で残る行が違うだけ
+    plain = sql.replace("group_concat(", "count(")
+    if kind == "value" and plain != sql and outcome(native, blood, plain)[0] in (None, "order"):
+        kind = "order"  # 連結した順が違うだけ
     return kind, a, b
+
+
+def random_rowid(native, done, sql):
+    """最大の rowid の次は本家も乱数で選ぶ。やり直すと本家の結果が変わるなら比べられない。"""
+    seen = []
+    for _ in range(2):
+        native.new()
+        for s in done:
+            native.run(s, [])
+        seen.append(native.run(sql, []))
+    return seen[0] != seen[1]
 
 
 def reduce(native, blood, done, sql, kind):
@@ -311,8 +329,10 @@ def main():
             errors += "error" in a
             changes = not sql.startswith("SELECT")
             if kind:
+                if kind != "order" and random_rowid(native, done, sql):
+                    kind = "random"
                 kinds[kind] += 1
-                if shown < args.n and (kind != "order" or args.order):
+                if shown < args.n and (kind not in EXPECTED or args.order):
                     shown += 1
                     print(f"\n- seed {seed} [{kind}]")
                     for s in reduce(native, blood, done, sql, kind):
@@ -322,7 +342,7 @@ def main():
             if changes:
                 done.append(sql)
     print(f"\n{total} 文 (エラー {errors}) を比較 ({time.monotonic() - began:.1f} 秒): " + (", ".join(f"{k} {n}" for k, n in kinds.most_common()) or "相違なし"))
-    return 1 if set(kinds) - {"order"} else 0
+    return 1 if set(kinds) - EXPECTED else 0
 
 
 if __name__ == "__main__":

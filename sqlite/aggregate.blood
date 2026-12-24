@@ -104,7 +104,11 @@ pub fn AggState.sum_inverse(mut a: AggState, v: Value) {
     let n = numeric_arg(v) ?? v.clone()
     a.count -= 1
     if !a.approx {
-        if n is .Int(i) && (try a.isum.checked_sub(i)).ok() is .Some(x) {
+        let less: Option<i64> = match n {
+            .Int(i) => (try a.isum.checked_sub(i)).ok()
+            _ => .None
+        }
+        if less is .Some(x) {
             a.isum = x
             return
         }
@@ -320,13 +324,14 @@ priv fn agg_args(q: Ast, db: Db, mut x: Exec, id: u32) -> Option<Held> fails { E
 }
 
 /// 引数を集約へ加える。min / max が行を選ばなかったら偽を返す。
-priv fn feed(q: Ast, mut a: AggState, id: u32, move h: Held) -> bool fails { Error } {
+priv fn feed(q: Ast, mut a: AggState, id: u32, move h: Held, mut skipped: bool) -> bool fails { Error } {
     let c = q.calls[id.to_u64()]
     if c.distinct {
         let key: Vec<u8> = []
         push_key(mut key, h.args[0], c.coll)
         if !a.seen.insert(move key) {
-            return !(c.agg is .Min | .Max)
+            skipped = true
+            return false
         }
     }
     if c.order.len() > 0 {
@@ -354,7 +359,7 @@ priv fn new_group(c: Core, move key: Vec<Value>, move shot: Shot) -> Group {
     for a in c.aggs {
         states.push(AggState.new())
     }
-    Group { key: move key, states: move states, shot: move shot, any: false }
+    Group { key: move key, states: move states, shot: move shot, any: false, took: true }
 }
 
 priv fn add_to_group(q: Ast, db: Db, mut x: Exec, mut out: Sink) -> bool fails { Error } {
@@ -380,20 +385,31 @@ priv fn add_to_group(q: Ast, db: Db, mut x: Exec, mut out: Sink) -> bool fails {
     }
     // 最後の min / max が選んだ行が、集約されない列の値を決める。
     let extreme = false
-    let take = false
+    let plain = false
+    for id in c.aggs {
+        let a = q.calls[id.to_u64()]
+        if a.agg is .Min | .Max && a.order.is_empty() {
+            extreme = true
+            plain = plain || a.filter == NONE
+        }
+    }
+    // DISTINCT で飛ばした行では、本家は直前の行での判定をそのまま使う。
+    let take = out.groups[at].took
     for i in 0..c.aggs.len() {
         let id = c.aggs[i]
-        let picks = q.calls[id.to_u64()].agg is .Min | .Max
-        if picks {
-            extreme = true
+        let picks = q.calls[id.to_u64()].agg is .Min | .Max && q.calls[id.to_u64()].order.is_empty()
+        if picks && q.calls[id.to_u64()].filter != NONE && (c.group.len() > 0 || !plain) {
+            take = false
         }
         if agg_args(q, db, mut x, id)? is .Some(h) {
-            let hit = feed(q, mut out.groups[at].states[i], id, move h)?
-            if picks {
+            let skipped = false
+            let hit = feed(q, mut out.groups[at].states[i], id, move h, mut skipped)?
+            if picks && !skipped {
                 take = hit
             }
         }
     }
+    out.groups[at].took = take
     if extreme && take && out.groups[at].any {
         out.groups[at].shot = take_shot(x, c)
     }
