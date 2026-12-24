@@ -373,6 +373,66 @@ priv fn signs(c: Case, mut out: str) {
     for x in found { put_row(mut out, [flag(x > 0.0), flag(x < 0.0), x.to_bits()]) }
 }
 
+priv fn special(c: Case, mut out: str) {
+    for k in 0..c.fs.len() / 4 {
+        let (a, b, x, p) = (c.fs[4 * k], c.fs[4 * k + 1], c.fs[4 * k + 2], c.fs[4 * k + 3])
+        let found = [
+            playground.stats.ln_gamma(a), playground.stats.gamma(x), playground.stats.gamma(-a), playground.stats.digamma(a), playground.stats.digamma(-x)
+            playground.stats.ln_beta(a, b), playground.stats.beta(a, b), playground.stats.gamma_p(a, x), playground.stats.gamma_q(a, x), playground.stats.beta_reg(a, b, p)
+            playground.stats.erf_inv(p), playground.stats.erfc_inv(2.0 * p), playground.stats.erf_inv(-p), playground.stats.erfc_inv(p)
+            playground.stats.gamma_p_inv(a, p), playground.stats.gamma_q_inv(a, p), playground.stats.beta_reg_inv(a, b, p)
+        ]
+        put_row(mut out, [v.to_bits() for v in found])
+    }
+}
+
+priv fn distribution(n: u64, a: f64, b: f64, c: f64) -> playground.stats.Distribution {
+    match n {
+        0 => .Normal { mean: a, deviation: b }
+        1 => .LogNormal { mean: a, deviation: b }
+        2 => .Uniform { min: a, max: b }
+        3 => .Triangular { min: a, max: b, mode: c }
+        4 => .Exponential { rate: a }
+        5 => .Gamma { shape: a, scale: b }
+        6 => .InverseGamma { shape: a, scale: b }
+        7 => .ChiSquared { freedom: a }
+        8 => .StudentT { location: a, scale: b, freedom: c }
+        9 => .FisherF { m: a, n: b }
+        10 => .Beta { alpha: a, beta: b }
+        11 => .Cauchy { median: a, scale: b }
+        12 => .Laplace { location: a, scale: b }
+        13 => .Gumbel { location: a, scale: b }
+        14 => .Weibull { scale: a, shape: b }
+        15 => .Pareto { scale: a, shape: b }
+        16 => .Levy { location: a, scale: b }
+        17 => .Poisson { mean: a }
+        18 => .Binomial { n: a.to_u64(), p: b }
+        19 => .Geometric { p: b }
+        20 => .NegativeBinomial { successes: a, p: b }
+        _ => .Hypergeometric { population: a.to_u64(), marked: b.to_u64(), draws: c.to_u64() }
+    }
+}
+
+// q のすぐ下では p 以下、すぐ上では p 以上になる。
+priv fn playground.stats.Distribution.reaches(d: playground.stats.Distribution, q: f64, p: f64) -> bool {
+    let (a, b) = (q.min(std.f64.MAX), q.max(-std.f64.MAX))
+    let slack = 0.0000000001
+    d.cdf(a - a.abs() * 0.000000000001) <= p * (1.0 + slack) && d.cdf(b + b.abs() * 0.000000000001 + std.f64.MIN_POSITIVE) >= p * (1.0 - slack)
+}
+
+priv fn stats(c: Case, mut out: str) {
+    let d = distribution(c.n, c.fs[0], c.fs[1], c.fs[2])
+    // 解を探して求める分位数は Rust 版の誤差が大きい(1 割を超えることもある)ので、cdf に戻して確かめる。
+    let found = c.n >= 5 && c.n <= 10
+    // 発散する平均は、Rust 版では値がないことになる。
+    put_row(mut out, [(if x.is_finite() { x } else { std.f64.NAN }).to_bits() for x in [d.mean(), d.variance()]])
+    for k in 0..(c.fs.len() - 3) / 2 {
+        let (x, p) = (c.fs[2 * k + 3], c.fs[2 * k + 4])
+        let q = d.quantile(p)
+        put_row(mut out, [d.density(x).to_bits(), d.ln_density(x).to_bits(), d.cdf(x).to_bits(), d.survival(x).to_bits(), if found && !q.is_nan() { flag(d.reaches(q, p)) } else { q.to_bits() }])
+    }
+}
+
 priv fn data(c: Case, mut out: str) -> bool {
     match c.op {
         "primes" => primes(c, mut out)
@@ -391,6 +451,8 @@ priv fn data(c: Case, mut out: str) -> bool {
         "cassowary" | "cassowary.fixed" => layout(c, mut out)
         "bm25" => ranked(c, mut out)
         "robust" => signs(c, mut out)
+        "special" => special(c, mut out)
+        "stats" => stats(c, mut out)
         "rtree.2" => trees<[f64; 2]>(c, mut out)
         "rtree.3" => trees<[f64; 3]>(c, mut out)
         _ => return false

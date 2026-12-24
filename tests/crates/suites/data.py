@@ -213,6 +213,51 @@ def robust():
         yield {"op": "robust", "n": n, "xs": [_bits(v) for p in points for v in p]}
 
 
+def _shape():
+    return rng.choice((1.0, 2.0, .5, rng.uniform(.01, 1), rng.uniform(.3, 20), float(rng.randrange(1, 40)), rng.uniform(1, 300)))
+
+
+def _share():
+    return rng.choice((rng.random(), rng.random(), rng.random(), .5, 10 ** rng.uniform(-9, 0)))
+
+
+def special():
+    yield {"op": "special", "fs": [1.0, 0.0, 0.0, 0.0, 1.0, -1.0, 2.0, 1.0, 1.0, 1.0, 3.0, 1.5]}
+    for _ in range(1000):
+        fs = []
+        for _ in range(3):
+            a = _shape()
+            fs += [a, _shape(), rng.choice((a * rng.uniform(.2, 2), rng.uniform(.01, 30))), _share()]
+        yield {"op": "special", "fs": fs}
+
+
+def stats():
+    for n in range(4400):
+        kind = n % 22
+        whole = kind > 16
+        place, a, b = rng.choice((0.0, rng.uniform(-9, 9))), _shape(), _shape()
+        size = rng.choice((1.0, rng.uniform(.1, 9)))
+        # 位置の要る分布、範囲を持つ分布、確率の要る分布。
+        first = {2: [place, place + size, 0.0], 3: [place, place + size, place + size * rng.choice((0.0, 1.0, rng.random()))], 8: [place, size, a], 21: [90.0, 30.0, 20.0]}.get(kind)
+        if kind == 21:
+            all_ = rng.randrange(2, rng.choice((10, 200)))
+            first = [float(all_), float(rng.randrange(all_ + 1)), float(rng.randrange(all_ + 1))]
+        elif first is None:
+            first = [place, size, 0.0] if kind in (0, 1, 11, 12, 13, 16) else [float(rng.randrange(1, 80)) if kind == 18 else a, rng.uniform(.01, 1) if whole else b if kind in (9, 10) else size if kind != 15 else b, 0.0]
+        if rng.random() < .05 and kind < 18:
+            first[rng.randrange(1 if kind in (4, 7, 17) else 2)] = rng.choice((-1.0, 0.0)) if kind not in (0, 1, 2, 3, 8, 11, 12, 13, 16) else 1e99
+        middle = {5: a * size, 7: a, 17: a, 18: first[0] / 2, 20: a, 21: first[2] / 2}.get(kind, 1.0)
+        fs = []
+        for _ in range(4):
+            x = place + size * rng.gauss(0, 2) if kind in (0, 2, 3, 8, 11, 12, 13, 16) else rng.random() if kind == 10 else middle * rng.expovariate(1)
+            if rng.random() < .1:
+                x = rng.choice((-1.0, 0.0, 1.0, x * 5))
+            p = _share()
+            # 左右対称な超幾何分布の中央では、Rust 版の cdf が丸めで 1/2 に届かないことがある。
+            fs += [float(round(x)) if whole and rng.random() < .9 else x, .49 if kind == 21 and p == .5 else p]
+        yield {"op": "stats", "n": kind, "fs": first + fs}
+
+
 def _parts(out):
     """[…] の並びを、括弧の外の文字と、数の表に分ける。"""
     return re.sub(r"\[[^][]*\]", "[]", out), [[int(x) for x in row.split(",") if x] for row in re.findall(r"\[([^][]*)\]", out)]
@@ -242,6 +287,40 @@ def _layout_same(case, rust, blood):
     return _near(1e-6, 1e-3)(case, totals(rust), totals(blood))
 
 
+def _unless(skip, near):
+    """near で比べる。ただし skip(case, 列, Rust 版の値, こちらの値) が真の所は、Rust 版の誤りとして除く。"""
+    def same(case, rust, blood):
+        (words, a), (others, b) = _parts(rust), _parts(blood)
+        if words != others or [*map(len, a)] != [*map(len, b)]:
+            return False
+        for r, s in zip(a, b):
+            for i, (x, y) in enumerate(zip(r, s)):
+                if skip(case, len(r) > 2 and i, *(struct.unpack("d", struct.pack("Q", v))[0] for v in (x, y))):
+                    r[i] = y
+        return near(case, repr(a), repr(b))
+    return same
+
+
+def _vanished(x, y):
+    """どちらも、桁の残らない非正規化数か 0。"""
+    return max(abs(x), abs(y)) < 1e-300
+
+
+def _stats_skip(case, i, x, y):
+    if i < 4 and _vanished(x, y):
+        return True
+    # 途中の値があふれて、密度が NaN や無限大になる。F 分布では 0 になることもある。
+    if i in (0, 1):
+        return not math.isfinite(x) and not math.isnan(y) or case["n"] == 9 and x == 0
+    # 端の分位数は、1 からの引き算で桁が落ちる。
+    return i == 4 and abs(x - y) < 1e-7 * abs(y)
+
+
+_stats_same = _unless(_stats_skip, _near(1e-9, 1e-12))
+# ガンマ関数は 170 の手前であふれる。逆関数は、ガンマ分布では 2^-30、ベータ分布では 1e-7 ほどの誤差が残る。
+_special_same = _unless(lambda case, i, x, y: _vanished(x, y) or i == 1 and math.isinf(x) and y > 1e300 or i in (14, 15) and abs(x - y) < 2e-9 + 1e-7 * abs(y) or i == 16 and abs(x - y) < 1e-6 or i in (10, 11, 12) and math.isinf(x) and math.isnan(y), _near(1e-9, 1e-12))
+
+
 def _hdr_decode_same(case, rust, blood):
     if rust == blood or rust == "error":
         return rust == blood
@@ -263,6 +342,8 @@ SAME = {
     "bm25": _near(1e-5),
     # 符号は別の列で正確に比べる。大きさは、決めた所での丸めの誤差に近いので、桁が合えばよい。
     "robust": _near(.5),
+    "special": _special_same,
+    "stats": _stats_same,
     "cassowary": _layout_same,
     "cassowary.fixed": _near(1e-6, 1e-3),
 }

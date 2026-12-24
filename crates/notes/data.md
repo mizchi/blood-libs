@@ -177,3 +177,19 @@ assert playground.robust.in_circle([1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -0
 ```
 
 違い: 段階を「速い見積もり」と「誤差のない計算」の 2 つに減らした。符号は同じ。大きさはどちらもおよその値で、一致しないことがある。
+
+### statrs
+
+`playground.stats` · #1679 · 正規・ガンマ・ベータ・t・F・二項・ポアソンなど 22 の分布の密度、累積、分位数、平均、分散と、ガンマ・ベータ・誤差関数とその逆関数。
+
+```blood
+let height = playground.stats.Distribution.Normal { mean: 170.0, deviation: 8.0 }
+assert (height.survival(186.0) - 0.0227501319481792).abs() < 0.000000000000001
+let coins = playground.stats.Distribution.Binomial { n: 10, p: 0.5 }
+coins.quantile(0.5) // => 5.0
+playground.stats.gamma(5.0) // => 24.0
+```
+
+違い: 分布は 1 つの enum。合わない引数には、失敗ではなく NaN を返す。大きな形の値での密度(Rust 版は無限大や NaN になる)と、
+探して求める分位数(Rust 版は 1 割以上ずれることがある)は、こちらの方が正確。幾何分布は最初の成功までの失敗の数で、Rust 版より 1 小さい。
+ガンマ分布は率ではなく尺度で表す。乱数は `playground.distr`。多変量の分布、経験分布、カーネル密度推定はない。
