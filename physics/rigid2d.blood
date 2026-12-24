@@ -1,0 +1,1002 @@
+// 2D 剛体エンジン。形状は角を丸めた箱 1 種類で、箱・円・カプセルをすべて表す。
+// 接触は「同じ物体を 2 度触らない」色ごとに 8 個ずつ束ね、衝突判定から求解まで 8 個同時に進める。
+namespace playground.rigid
+
+@derive(Copy)
+pub struct Body2 {
+    pub x: f32
+    pub y: f32
+    pub angle: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    pub spin: f32 = 0.0
+    // 半径 radius で丸める前の箱の半分の大きさ。円は両方 0、カプセルは片方 0。
+    pub hx: f32
+    pub hy: f32
+    pub radius: f32 = 0.0
+    // 0 なら力を受けない。速度を与えれば一定速度で動く床になる。
+    pub density: f32 = 1.0
+    pub friction: f32 = 0.6
+    pub restitution: f32 = 0.0
+}
+
+pub fn Body2.box(x: f32, y: f32, hx: f32, hy: f32) -> Body2 { Body2 { x, y, hx, hy } }
+pub fn Body2.circle(x: f32, y: f32, radius: f32) -> Body2 { Body2 { x, y, hx: 0.0, hy: 0.0, radius } }
+pub fn Body2.fixed(x: f32, y: f32, hx: f32, hy: f32) -> Body2 { Body2 { x, y, hx, hy, density: 0.0 } }
+
+pub struct World2 {
+    pub gravity_x: f32
+    pub gravity_y: f32
+    pub substeps: u64
+    // 以下は物体ごとに 4 要素。0 番は何にも触れない番兵で、長さは常に 8 物体の倍数。
+    // 速度: vx, vy, 角速度 × 回転半径, 質量の逆数。
+    priv vel: Vec<simd<f32, 4>>
+    // step 開始からの移動量: dx, dy, dθ × 回転半径, 0。
+    priv shift: Vec<simd<f32, 4>>
+    // 力積を加える前の速度。
+    priv base: Vec<simd<f32, 4>>
+    // 姿勢: x, y, cos, sin。
+    priv pose: Vec<simd<f32, 4>>
+    // 形状: hx, hy, 丸め半径, 回転半径の逆数。
+    priv shape: Vec<simd<f32, 4>>
+    // 余白つき AABB: 最小 x, 最小 y, 最大 x, 最大 y。
+    priv fat: Vec<simd<f32, 4>>
+    priv friction: Vec<f32>
+    priv restitution: Vec<f32>
+    // 物体が使っている色のビット集合。
+    priv used: Vec<u64>
+    priv count: u64
+    priv colors: Vec<Color>
+    priv pairs: Pairs
+    priv moved: Vec<u32>
+    priv dead: Vec<u64>
+    priv hits: Vec<u32>
+    priv grid: Grid2
+    priv pins: Vec<Pin2>
+    priv bouncy: bool
+}
+
+// 2 物体の 1 点を重ねて留める関節。
+@derive(Copy)
+priv struct Pin2 {
+    a: u32
+    b: u32
+    // 物体座標での留め位置。
+    ax: f32
+    ay: f32
+    bx: f32
+    by: f32
+    // 以下は 1 step の間だけ有効。腕、開始時のずれ、有効質量の逆行列、力積。
+    rax: f32 = 0.0
+    ray: f32 = 0.0
+    rbx: f32 = 0.0
+    rby: f32 = 0.0
+    cx: f32 = 0.0
+    cy: f32 = 0.0
+    k11: f32 = 0.0
+    k12: f32 = 0.0
+    k22: f32 = 0.0
+    px: f32 = 0.0
+    py: f32 = 0.0
+}
+
+// 接触の行。法線は A から B を向く。腕の長さは回転半径で割ってあり、質量の逆数 1 つで並進も回転も扱える。
+// 2 点の摩擦は同じ直線上の力なので、1 行にまとめても結果は変わらない。
+// N?? = 法線方向の腕、T? = 接線方向の腕、M? = 有効質量、K?? = 片方の力積がもう片方の相対速度に与える変化、
+// L? = 力積、S? = 今の隙間、Z? = step 開始時の隙間。
+priv const NX: u64 = 0
+priv const NY: u64 = 1
+priv const NA1: u64 = 2
+priv const NB1: u64 = 3
+priv const NA2: u64 = 4
+priv const NB2: u64 = 5
+priv const M1: u64 = 6
+priv const M2: u64 = 7
+priv const K12: u64 = 8
+priv const L1: u64 = 9
+priv const L2: u64 = 10
+priv const S1: u64 = 11
+priv const S2: u64 = 12
+priv const TA: u64 = 13
+priv const TB: u64 = 14
+priv const MT: u64 = 15
+priv const K1T: u64 = 16
+priv const K2T: u64 = 17
+priv const LT: u64 = 18
+priv const FRICTION: u64 = 19
+priv const Z1: u64 = 20
+priv const Z2: u64 = 21
+priv const ROWS2: u64 = 22
+
+// 跳ね返り用の行。反発係数、衝突前の相対速度、力積の最大値。
+priv const BOUNCE: u64 = 0
+priv const V1: u64 = 1
+priv const V2: u64 = 2
+priv const PEAK1: u64 = 3
+priv const PEAK2: u64 = 4
+priv const EXTRA2: u64 = 5
+
+priv const SLOP: f32 = 0.005
+priv const MAX_PUSH: f32 = 3.0
+priv const BOUNCE_SPEED: f32 = 1.0
+
+// めり込みを押し戻しながら法線方向だけを解く。隙間は直前の settle2 が求めたものを使うので、速度だけ読めばよい。
+// 2 点目の相対速度は 1 点目と並行して求め、1 点目の影響は K12 で後から足す。依存の鎖が短いほど CPU が先へ進める。
+@inline(always)
+priv fn push2(mut r: [f32], ids: [u32], mut vel: [simd<f32, 4>], soft: Soft, inv_h: f32) {
+    let zero = splat(0.0)
+    let one = splat(1.0)
+    let scale = splat(soft.scale)
+    let bias = splat(soft.bias)
+    let rate = splat(inv_h)
+    let limit = splat(-MAX_PUSH)
+    let ia = eight(ids, 0)
+    let ib = eight(ids, 8)
+    let a = gather(vel, ia)
+    let b = gather(vel, ib)
+    let nx = row(r, NX)
+    let ny = row(r, NY)
+    let na1 = row(r, NA1)
+    let nb1 = row(r, NB1)
+    let na2 = row(r, NA2)
+    let nb2 = row(r, NB2)
+    let m1 = row(r, M1)
+    let m2 = row(r, M2)
+    let l1 = row(r, L1)
+    let l2 = row(r, L2)
+    let s1 = row(r, S1)
+    let s2 = row(r, S2)
+    let open1 = s1 > zero
+    let open2 = s2 > zero
+    let c1 = pick(open1, s1 * rate, max(s1 * bias, limit))
+    let c2 = pick(open2, s2 * rate, max(s2 * bias, limit))
+    let k1 = pick(open1, one, scale)
+    let k2 = pick(open2, one, scale)
+
+    let dn = fma(b.x - a.x, nx, (b.y - a.y) * ny)
+    let v1 = fnma(a.z, na1, fma(b.z, nb1, dn))
+    let v2 = fnma(a.z, na2, fma(b.z, nb2, dn))
+    let p1 = max(fnma(m1 * k1, v1, fnma(m1, c1, k1 * l1)), zero)
+    let d1 = p1 - l1
+    let p2 = max(fnma(m2 * k2, fma(d1, row(r, K12), v2), fnma(m2, c2, k2 * l2)), zero)
+    let d2 = p2 - l2
+    put(mut r, L1, p1)
+    put(mut r, L2, p2)
+    let d = d1 + d2
+    let px = d * nx
+    let py = d * ny
+    scatter(Lanes { x: fnma(a.w, px, a.x), y: fnma(a.w, py, a.y), z: fnma(a.w, fma(d1, na1, d2 * na2), a.z), w: a.w }, mut vel, ia)
+    scatter(Lanes { x: fma(b.w, px, b.x), y: fma(b.w, py, b.y), z: fma(b.w, fma(d1, nb1, d2 * nb2), b.z), w: b.w }, mut vel, ib)
+}
+
+// 押し戻しで付いた余計な速度を取り除き、摩擦も解く。動いた後の隙間を求め、次の push2 のために残す。
+@inline(always)
+priv fn settle2(mut r: [f32], ids: [u32], mut vel: [simd<f32, 4>], shift: [simd<f32, 4>], inv_h: f32) {
+    let zero = splat(0.0)
+    let rate = splat(inv_h)
+    let ia = eight(ids, 0)
+    let ib = eight(ids, 8)
+    let a = gather(vel, ia)
+    let b = gather(vel, ib)
+    let sa = gather(shift, ia)
+    let sb = gather(shift, ib)
+    let nx = row(r, NX)
+    let ny = row(r, NY)
+    let na1 = row(r, NA1)
+    let nb1 = row(r, NB1)
+    let na2 = row(r, NA2)
+    let nb2 = row(r, NB2)
+    let ta = row(r, TA)
+    let tb = row(r, TB)
+    let m1 = row(r, M1)
+    let m2 = row(r, M2)
+    let l1 = row(r, L1)
+    let l2 = row(r, L2)
+    let lt = row(r, LT)
+
+    let sn = fma(sb.x - sa.x, nx, (sb.y - sa.y) * ny)
+    let s1 = fnma(sa.z, na1, fma(sb.z, nb1, row(r, Z1) + sn))
+    let s2 = fnma(sa.z, na2, fma(sb.z, nb2, row(r, Z2) + sn))
+    put(mut r, S1, s1)
+    put(mut r, S2, s2)
+
+    let vx = b.x - a.x
+    let vy = b.y - a.y
+    let dn = fma(vx, nx, vy * ny)
+    let v1 = fnma(a.z, na1, fma(b.z, nb1, dn))
+    let v2 = fnma(a.z, na2, fma(b.z, nb2, dn))
+    let vt = fnma(a.z, ta, fma(b.z, tb, fnma(vy, nx, vx * ny)))
+    let p1 = max(fnma(m1, v1, fnma(m1, max(s1, zero) * rate, l1)), zero)
+    let d1 = p1 - l1
+    let p2 = max(fnma(m2, fma(d1, row(r, K12), v2), fnma(m2, max(s2, zero) * rate, l2)), zero)
+    let d2 = p2 - l2
+    let cone = row(r, FRICTION) * (p1 + p2)
+    let slide = fma(d2, row(r, K2T), fma(d1, row(r, K1T), vt))
+    let pt = max(min(fnma(row(r, MT), slide, lt), cone), zero - cone)
+    let dt = pt - lt
+    put(mut r, L1, p1)
+    put(mut r, L2, p2)
+    put(mut r, LT, pt)
+    let d = d1 + d2
+    let px = fma(d, nx, dt * ny)
+    let py = fnma(dt, nx, d * ny)
+    let turn_a = fma(dt, ta, fma(d1, na1, d2 * na2))
+    let turn_b = fma(dt, tb, fma(d1, nb1, d2 * nb2))
+    scatter(Lanes { x: fnma(a.w, px, a.x), y: fnma(a.w, py, a.y), z: fnma(a.w, turn_a, a.z), w: a.w }, mut vel, ia)
+    scatter(Lanes { x: fma(b.w, px, b.x), y: fma(b.w, py, b.y), z: fma(b.w, turn_b, b.z), w: b.w }, mut vel, ib)
+}
+
+// 衝突前に近づいていた速さ × 反発係数で跳ね返す。
+@inline(always)
+priv fn bounce2(mut r: [f32], e: [f32], ids: [u32], mut vel: [simd<f32, 4>]) {
+    let zero = splat(0.0)
+    let threshold = splat(-BOUNCE_SPEED)
+    let k = row(e, BOUNCE)
+    let on1 = (k > zero) & (row(e, V1) < threshold) & (row(e, PEAK1) > zero)
+    let on2 = (k > zero) & (row(e, V2) < threshold) & (row(e, PEAK2) > zero)
+    if (on1 | on2).bitmask() == 0 { return }
+    let ia = eight(ids, 0)
+    let ib = eight(ids, 8)
+    let a = gather(vel, ia)
+    let b = gather(vel, ib)
+    let nx = row(r, NX)
+    let ny = row(r, NY)
+    let na1 = row(r, NA1)
+    let nb1 = row(r, NB1)
+    let na2 = row(r, NA2)
+    let nb2 = row(r, NB2)
+    let l1 = row(r, L1)
+    let l2 = row(r, L2)
+    let dn = fma(b.x - a.x, nx, (b.y - a.y) * ny)
+    let v1 = fnma(a.z, na1, fma(b.z, nb1, dn))
+    let v2 = fnma(a.z, na2, fma(b.z, nb2, dn))
+    let p1 = pick(on1, max(fnma(row(r, M1), fma(k, row(e, V1), v1), l1), zero), l1)
+    let d1 = p1 - l1
+    let p2 = pick(on2, max(fnma(row(r, M2), fma(k, row(e, V2), fma(d1, row(r, K12), v2)), l2), zero), l2)
+    let d2 = p2 - l2
+    put(mut r, L1, p1)
+    put(mut r, L2, p2)
+    let px = (d1 + d2) * nx
+    let py = (d1 + d2) * ny
+    scatter(Lanes { x: fnma(a.w, px, a.x), y: fnma(a.w, py, a.y), z: fnma(a.w, fma(d1, na1, d2 * na2), a.z), w: a.w }, mut vel, ia)
+    scatter(Lanes { x: fma(b.w, px, b.x), y: fma(b.w, py, b.y), z: fma(b.w, fma(d1, nb1, d2 * nb2), b.z), w: b.w }, mut vel, ib)
+}
+
+// 8 組の丸めた箱を同時に判定し、接触の行を書き直して前回の力積を速度に加える。
+// check が立っていれば、余白つき AABB まで離れた接触を dead に集める。
+// 接触点が 1 つでもあれば true。
+@inline(always)
+priv fn collide2(
+    mut r: [f32], mut e: [f32], ids: [u32], mut vel: [simd<f32, 4>], base: [simd<f32, 4>], pose: [simd<f32, 4>], shape: [simd<f32, 4>], fat: [simd<f32, 4>],
+    dt: f32, bouncy: bool, check: bool, tag: u64, mut dead: Vec<u64>
+) -> bool {
+    let zero = splat(0.0)
+    let one = splat(1.0)
+    let half = splat(0.5)
+    let slop = splat(SLOP)
+    let ia = eight(ids, 0)
+    let ib = eight(ids, 8)
+    let a = gather(pose, ia)
+    let b = gather(pose, ib)
+    let ha = gather(shape, ia)
+    let hb = gather(shape, ib)
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    // 中心のずれを A と B それぞれの座標で見る。
+    let ax = fma(a.z, dx, a.w * dy)
+    let ay = a.z * dy - a.w * dx
+    let bx = fma(b.z, dx, b.w * dy)
+    let by = b.z * dy - b.w * dx
+    let c = fma(a.z, b.z, a.w * b.w)
+    let s = a.z * b.w - a.w * b.z
+    let ac = abs(c)
+    let bs = abs(s)
+    let gap_ax = abs(ax) - ha.x - fma(ac, hb.x, bs * hb.y)
+    let gap_ay = abs(ay) - ha.y - fma(bs, hb.x, ac * hb.y)
+    let gap_bx = abs(bx) - hb.x - fma(ac, ha.x, bs * ha.y)
+    let gap_by = abs(by) - hb.y - fma(bs, ha.x, ac * ha.y)
+    let a_y = gap_ay > gap_ax
+    let b_y = gap_by > gap_bx
+    let gap_a = max(gap_ax, gap_ay)
+    let gap_b = max(gap_bx, gap_by)
+    // 面を選ぶ側が毎回入れ替わらないよう、A を少しだけ優先する。
+    let flip = gap_b > gap_a + slop * splat(0.1)
+
+    // 基準の面の外向き法線 (fx, fy) と、面の法線方向・接線方向の大きさ。
+    let axis_x = pick(flip, b.z, a.z)
+    let axis_y = pick(flip, b.w, a.w)
+    let use_y = pick(flip, pick(b_y, one, zero), pick(a_y, one, zero)) > half
+    let toward = pick(flip, zero - pick(b_y, by, bx), pick(a_y, ay, ax))
+    let dir = sign(toward)
+    let fx = dir * pick(use_y, zero - axis_y, axis_x)
+    let fy = dir * pick(use_y, axis_x, axis_y)
+    let rx = pick(flip, hb.x, ha.x)
+    let ry = pick(flip, hb.y, ha.y)
+    let hn = pick(use_y, ry, rx)
+    let ht = pick(use_y, rx, ry)
+    let ref_r = pick(flip, hb.z, ha.z)
+    let inc_r = pick(flip, ha.z, hb.z)
+    // 相手の箱を (法線, 接線) 座標で表す。接線は (-fy, fx)。
+    let side = pick(flip, zero - one, one)
+    let dn = side * fma(dx, fx, dy * fy)
+    let dt_ = side * (dy * fx - dx * fy)
+    let ic = pick(flip, a.z, b.z)
+    let is = pick(flip, a.w, b.w)
+    let p = fma(ic, fx, is * fy)
+    let q = ic * fy - is * fx
+    let ix = pick(flip, ha.x, hb.x)
+    let iy = pick(flip, ha.y, hb.y)
+    // 相手の軸は x 軸 = (p, -q)、y 軸 = (q, p)。基準の面に最も正対する面の辺を取る。
+    let face_x = abs(p) >= abs(q)
+    let sp = sign(p)
+    let sq = sign(q)
+    let en = pick(face_x, dn - sp * ix * p, dn - sq * iy * q)
+    let et = pick(face_x, fma(sp * ix, q, dt_), dt_ - sq * iy * p)
+    let un = pick(face_x, q, p)
+    let ut = pick(face_x, p, zero - q)
+    let len = pick(face_x, iy, ix)
+    let up = sign(ut)
+    let un = un * up
+    let ut = ut * up
+    // 辺を基準の面の幅で切り取る。|ut| は cos45° 以上なので割れる。
+    let inv = one / ut
+    let lo = max(zero - len, (zero - ht - et) * inv)
+    let hi = min(len, (ht - et) * inv)
+    let apart = lo > hi
+    let single = (hi - lo) < slop
+    let mid = (lo + hi) * half
+    let lo = pick(single, mid, lo)
+    let hi = pick(single, mid, hi)
+    let q1n = fma(lo, un, en)
+    let q1t = fma(lo, ut, et)
+    let q2n = fma(hi, un, en)
+    let q2t = fma(hi, ut, et)
+    // 幅の外にあるなら角どうしが最も近い。法線は角から角へ向ける。
+    let above = et > zero
+    let corner_t = pick(above, ht, zero - ht)
+    let end = pick(above, zero - len, len)
+    let cn = fma(end, un, en) - hn
+    let ct = fma(end, ut, et) - corner_t
+    let dist = sqrt(max(fma(cn, cn, ct * ct), splat(1e-12)))
+    let vn = pick(apart, cn / dist, one)
+    let vt = pick(apart, ct / dist, zero)
+    let radii = ref_r + inc_r
+    let z1 = pick(apart, dist, q1n - hn) - radii
+    let z2 = q2n - hn - radii
+    // 接触点は 2 つの表面の中間に置く。(法線, 接線) 座標、基準の中心から。
+    let m1n = pick(apart, hn + vn * fma(dist + ref_r - inc_r, half, zero), (hn + ref_r + q1n - inc_r) * half)
+    let m1t = pick(apart, corner_t + vt * fma(dist + ref_r - inc_r, half, zero), q1t)
+    let m2n = (hn + ref_r + q2n - inc_r) * half
+    let m2t = q2t
+
+    // 法線を A から B の向きに揃える。
+    let wx = side * (vn * fx - vt * fy)
+    let wy = side * fma(vn, fy, vt * fx)
+    // 速度で届く距離まで先に接触点を作り、すり抜けを防ぐ。
+    let va = gather(base, ia)
+    let vb = gather(base, ib)
+    let closing = zero - fma(vb.x - va.x, wx, (vb.y - va.y) * wy)
+    let reach = fma(max(closing, zero), splat(dt), slop * splat(4.0))
+    // 空きレーンは番兵どうしなので、どちらも動かない。
+    let real = va.w + vb.w > zero
+    let on1 = (z1 < reach) & real
+    let on2 = (z2 < reach) & real & !(apart | single)
+    let any = (on1 | on2).bitmask()
+    if check {
+        let far = any ^ 255
+        while far != 0 {
+            let lane = far.trailing_zeros().to_u64()
+            far = far & (far - 1)
+            let ib = ids[lane + 8].to_u64()
+            if ib == 0 { continue }
+            let fa = fat[ids[lane].to_u64()]
+            let fb = fat[ib]
+            // (最小, 最大) の片方ずつを入れ替えて比べる。
+            if !(front4(fa, fb) <= quad(fb.lane(2), fb.lane(3), fa.lane(2), fa.lane(3))).all() { dead.push(tag + lane) }
+        }
+    }
+    if any == 0 {
+        put(mut r, L1, zero)
+        put(mut r, L2, zero)
+        put(mut r, LT, zero)
+        return false
+    }
+    // 1 と 2 の並びを法線から見て一定にし、面を選ぶ側が替わっても力積を引き継げるようにする。
+    let swap = flip & !(apart | single)
+    let g1n = pick(swap, m2n, m1n)
+    let g1t = pick(swap, m2t, m1t)
+    let g2n = pick(swap, m1n, m2n)
+    let g2t = pick(swap, m1t, m2t)
+    let z1s = pick(swap, z2, z1)
+    let z2s = pick(swap, z1, z2)
+    let one1 = pick(on1, one, zero)
+    let one2 = pick(on2, one, zero)
+    let e1 = pick(swap, one2, one1)
+    let e2 = pick(swap, one1, one2)
+    // 腕と法線・接線の外積。(法線, 接線) 座標で計算する。接線は法線を右に 90° 回した向き。
+    let near1 = side * (g1n * vt - g1t * vn)
+    let near2 = side * (g2n * vt - g2t * vn)
+    let far1 = side * ((g1n - dn) * vt - (g1t - dt_) * vn)
+    let far2 = side * ((g2n - dn) * vt - (g2t - dt_) * vn)
+    let both = e1 + e2
+    let gn = fma(g1n, e1, g2n * e2) / both
+    let gt = fma(g1t, e1, g2t * e2) / both
+    let near_t = zero - side * fma(gn, vn, gt * vt)
+    let far_t = zero - side * fma(gn - dn, vn, (gt - dt_) * vt)
+    let na1 = pick(flip, far1, near1) * ha.w
+    let nb1 = pick(flip, near1, far1) * hb.w
+    let na2 = pick(flip, far2, near2) * ha.w
+    let nb2 = pick(flip, near2, far2) * hb.w
+    let live_t = both > zero
+    let ta = pick(live_t, pick(flip, far_t, near_t) * ha.w, zero)
+    let tb = pick(live_t, pick(flip, near_t, far_t) * hb.w, zero)
+    let v = gather(vel, ia)
+    let w = gather(vel, ib)
+    let k1 = fma(v.w, fma(na1, na1, one), w.w * fma(nb1, nb1, one))
+    let k2 = fma(v.w, fma(na2, na2, one), w.w * fma(nb2, nb2, one))
+    let kt = fma(v.w, fma(ta, ta, one), w.w * fma(tb, tb, one))
+    put(mut r, K12, fma(v.w, fma(na1, na2, one), w.w * fma(nb1, nb2, one)))
+    put(mut r, K1T, fma(v.w, na1 * ta, w.w * (nb1 * tb)))
+    put(mut r, K2T, fma(v.w, na2 * ta, w.w * (nb2 * tb)))
+
+    // 法線が大きく変わっていなければ前回の力積から始める。
+    let same = fma(row(r, NX), wx, row(r, NY) * wy) > splat(0.9)
+    let keep = pick(same, one, zero)
+    let old1 = row(r, L1)
+    let old2 = row(r, L2)
+    let l1 = keep * e1 * pick(e2 > zero, old1, old1 + old2)
+    let l2 = keep * e2 * old2
+    let lt = keep * row(r, LT)
+    put(mut r, NX, wx)
+    put(mut r, NY, wy)
+    put(mut r, NA1, na1)
+    put(mut r, NB1, nb1)
+    put(mut r, NA2, na2)
+    put(mut r, NB2, nb2)
+    put(mut r, TA, ta)
+    put(mut r, TB, tb)
+    put(mut r, M1, pick(e1 > zero, one / k1, zero))
+    put(mut r, M2, pick(e2 > zero, one / k2, zero))
+    put(mut r, MT, pick(live_t, one / kt, zero))
+    put(mut r, L1, l1)
+    put(mut r, L2, l2)
+    put(mut r, LT, lt)
+    put(mut r, S1, z1s)
+    put(mut r, S2, z2s)
+    put(mut r, Z1, z1s)
+    put(mut r, Z2, z2s)
+    if bouncy {
+        let vn = fma(vb.x - va.x, wx, (vb.y - va.y) * wy)
+        put(mut e, V1, fnma(va.z, na1, fma(vb.z, nb1, vn)))
+        put(mut e, V2, fnma(va.z, na2, fma(vb.z, nb2, vn)))
+        put(mut e, PEAK1, zero)
+        put(mut e, PEAK2, zero)
+    }
+    let l = l1 + l2
+    let px = fma(l, wx, lt * wy)
+    let py = l * wy - lt * wx
+    let turn_a = fma(l1, na1, fma(l2, na2, lt * ta))
+    let turn_b = fma(l1, nb1, fma(l2, nb2, lt * tb))
+    scatter(Lanes { x: v.x - v.w * px, y: v.y - v.w * py, z: v.z - v.w * turn_a, w: v.w }, mut vel, ia)
+    scatter(Lanes { x: w.x + w.w * px, y: w.y + w.w * py, z: w.z + w.w * turn_b, w: w.w }, mut vel, ib)
+    true
+}
+
+// 以下は物体を 2 個ずつ処理する。
+@inline(always)
+priv fn pair_at(t: [simd<f32, 4>], i: u64) -> simd<f32, 8> { join(t[i * 2], t[i * 2 + 1]) }
+@inline(always)
+priv fn pull(v: simd<f32, 8>, gravity: simd<f32, 8>) -> simd<f32, 8> {
+    let im = std.simd.f32x8.from_array([v.lane(3), v.lane(3), v.lane(3), v.lane(3), v.lane(7), v.lane(7), v.lane(7), v.lane(7)])
+    v + pick(im > splat(0.0), gravity, splat(0.0))
+}
+
+// 重力を加え、力積を加える前の速度を base に残す。
+priv fn begin(mut vel: [simd<f32, 4>], mut base: [simd<f32, 4>], mut shift: [simd<f32, 4>], gravity: simd<f32, 4>) {
+    let g = join(gravity, gravity)
+    for i in 0..vel.len() / 2 {
+        let v = pull(pair_at(vel, i), g)
+        store_two(v, mut vel, i * 2, i * 2 + 1)
+        store_two(v, mut base, i * 2, i * 2 + 1)
+        store_two(splat(0.0), mut shift, i * 2, i * 2 + 1)
+    }
+}
+
+// 腕は step の間固定なので、直前の substep で積み上がった力積の効果は「今の速度 - 加える前の速度」に等しい。
+// これを足せば、接触を 1 つずつ巡らずに物体ごとの足し算だけで前回の力積を引き継げる。
+priv fn carry(mut vel: [simd<f32, 4>], mut base: [simd<f32, 4>], gravity: simd<f32, 4>) {
+    let g = join(gravity, gravity)
+    for i in 0..vel.len() / 2 {
+        let v = pair_at(vel, i)
+        let n = pull(v, g)
+        let gained = v - pair_at(base, i)
+        store_two(n, mut base, i * 2, i * 2 + 1)
+        store_two(n + gained, mut vel, i * 2, i * 2 + 1)
+    }
+}
+
+priv fn drift(vel: [simd<f32, 4>], mut shift: [simd<f32, 4>], h: f32) {
+    let step = std.simd.f32x8.from_array([h, h, h, 0.0, h, h, h, 0.0])
+    for i in 0..vel.len() / 2 { store_two(fma(pair_at(vel, i), step, pair_at(shift, i)), mut shift, i * 2, i * 2 + 1) }
+}
+
+// 移動量を姿勢に反映し、次の step で通る範囲まで含めた AABB を返す。
+@inline(always)
+priv fn advance2(mut pose: [simd<f32, 4>], shape: [simd<f32, 4>], shift: [simd<f32, 4>], vel: [simd<f32, 4>], dt: f32, at: u64) -> Lanes {
+    let p = load_run(pose, at)
+    let h = load_run(shape, at)
+    let d = load_run(shift, at)
+    let one = splat(1.0)
+    let turn = d.z * h.w
+    let sq = turn * turn
+    let s = turn * (one - sq * splat(0.16666667))
+    let c = fma(sq, fma(sq, splat(0.041666667), splat(-0.5)), one)
+    let nc = p.z * c - p.w * s
+    let ns = fma(p.w, c, p.z * s)
+    let len = sqrt(fma(nc, nc, ns * ns))
+    let nc = nc / len
+    let ns = ns / len
+    let x = p.x + d.x
+    let y = p.y + d.y
+    store_run(Lanes { x, y, z: nc, w: ns }, mut pose, at)
+    let ex = fma(abs(nc), h.x, fma(abs(ns), h.y, h.z))
+    let ey = fma(abs(ns), h.x, fma(abs(nc), h.y, h.z))
+    let v = load_run(vel, at)
+    let zero = splat(0.0)
+    let sx = v.x * splat(dt)
+    let sy = v.y * splat(dt)
+    Lanes { x: x - ex + min(sx, zero), y: y - ey + min(sy, zero), z: x + ex + max(sx, zero), w: y + ey + max(sy, zero) }
+}
+
+// 余白から出た物体を moved に集める。
+priv fn finish2(
+    mut pose: [simd<f32, 4>], shape: [simd<f32, 4>], shift: [simd<f32, 4>], vel: [simd<f32, 4>], fat: [simd<f32, 4>], dt: f32, mut moved: Vec<u32>
+) {
+    for i in 0..pose.len() / 8 {
+        let box = advance2(mut pose, shape, shift, vel, dt, i * 8)
+        let f = load_run(fat, i * 8)
+        let out = ((box.x < f.x) | (box.y < f.y) | (box.z > f.z) | (box.w > f.w)).bitmask()
+        while out != 0 {
+            moved.push((i * 8).to_u32() + out.trailing_zeros())
+            out = out & (out - 1)
+        }
+    }
+}
+
+// 余白つき AABB をマスごとに並べた表。マスの座標は 2 の冪で折り返すので、世界の広さに制限はない。
+// マスより大きい物体は最後の区画にまとめ、総当たりで調べる。
+priv struct Grid2 {
+    inv: f32
+    // 横のマス数。縦も同じ。
+    side: u64
+    // マスごとの開始位置。
+    start: Vec<u32>
+    cell: Vec<u32>
+    // 最小 x, 最小 y, 最大 x, 最大 y の列を、それぞれ span 個ずつ続けて置く。
+    boxes: Vec<f32>
+    span: u64
+    id: Vec<u32>
+}
+
+priv const NOWHERE: u32 = 0xffffffff
+
+@inline(always)
+priv fn cell_of(at: f32, inv: f32, side: u64) -> u64 { std.f32.floor(at * inv).to_i32().to_u32().to_u64() & (side - 1) }
+
+priv fn rebuild2(mut g: Grid2, fat: [simd<f32, 4>]) {
+    let n = fat.len()
+    // 平均の大きさからマスの大きさを決める。少数の巨大な床に引きずられないよう平方根で平均する。
+    let sum: f32 = 0.0
+    let total: u64 = 0
+    for i in 1..n {
+        let f = fat[i]
+        let reach = std.num.max(f.lane(2) - f.lane(0), f.lane(3) - f.lane(1))
+        // 使っていない番号は NaN なのでここで落ちる。
+        if reach > 0.0 {
+            sum += reach.sqrt()
+            total += 1
+        }
+    }
+    let mean = sum / std.num.max(total, 1).to_f32()
+    let size = std.num.max(mean * mean * 1.75, 1.0e-3)
+    g.inv = 1.0 / size
+    let side: u64 = 8
+    while side * side < n * 2 { side *= 2 }
+    g.side = side
+    let cells = side * side
+    g.start.truncate(0)
+    for _ in 0..cells + 3 { g.start.push(0) }
+    g.cell.truncate(0)
+    g.cell.push(NOWHERE)
+    for i in 1..n {
+        let f = fat[i]
+        let x0 = f.lane(0)
+        let y0 = f.lane(1)
+        let x1 = f.lane(2)
+        let y1 = f.lane(3)
+        let c = NOWHERE
+        if x1 - x0 > size || y1 - y0 > size { c = cells.to_u32() } else if x1 > x0 {
+            c = (cell_of((y0 + y1) * 0.5, g.inv, side) * side + cell_of((x0 + x1) * 0.5, g.inv, side)).to_u32()
+        }
+        g.cell.push(c)
+        if c != NOWHERE { g.start[c.to_u64() + 2] += 1 }
+    }
+    for c in 2..cells + 3 { g.start[c] += g.start[c - 1] }
+    // 8 個まとめて読めるよう、末尾に何とも重ならない要素を足す。
+    let span = (total + 15) / 8 * 8
+    if g.span != span {
+        g.span = span
+        g.boxes.truncate(0)
+        g.id.truncate(0)
+        for _ in 0..span * 4 { g.boxes.push(std.f32.NAN) }
+        for _ in 0..span { g.id.push(0) }
+    }
+    for i in 1..n {
+        let c = g.cell[i]
+        if c == NOWHERE { continue }
+        let k = g.start[c.to_u64() + 1].to_u64()
+        g.start[c.to_u64() + 1] += 1
+        g.id[k] = i.to_u32()
+        let f = fat[i]
+        g.boxes[k] = f.lane(0)
+        g.boxes[span + k] = f.lane(1)
+        g.boxes[span * 2 + k] = f.lane(2)
+        g.boxes[span * 3 + k] = f.lane(3)
+    }
+}
+
+// from..to 番目のうち box と重なる物体を hits に足す。端数のレーンは隣のマスを見るが、重なり判定は正しいので害はない。
+@inline(always)
+priv fn scan2(g: Grid2, from: u64, to: u64, f: simd<f32, 4>, mut hits: Vec<u32>) {
+    let k = from
+    while k < to {
+        let hit = (std.simd.f32x8.load_slice(g.boxes, k) <= splat(f.lane(2))) & (std.simd.f32x8.load_slice(g.boxes, g.span + k) <= splat(f.lane(3)))
+            & (std.simd.f32x8.load_slice(g.boxes, g.span * 2 + k) >= splat(f.lane(0))) & (std.simd.f32x8.load_slice(g.boxes, g.span * 3 + k) >= splat(f.lane(1)))
+        let bits = hit.bitmask()
+        while bits != 0 {
+            hits.push(g.id[k + bits.trailing_zeros().to_u64()])
+            bits = bits & (bits - 1)
+        }
+        k += 8
+    }
+}
+
+priv fn query2(g: Grid2, own_cell: u32, f: simd<f32, 4>, mut hits: Vec<u32>) {
+    let side = g.side
+    let cells = side * side
+    let large = g.start[cells].to_u64()
+    let end = g.start[cells + 1].to_u64()
+    if own_cell.to_u64() >= cells {
+        scan2(g, 0, end, f, mut hits)
+        return
+    }
+    scan2(g, large, end, f, mut hits)
+    let cx = own_cell.to_u64() & (side - 1)
+    let cy = own_cell.to_u64() / side
+    for dy in [side - 1, 0, 1] {
+        let base = ((cy + dy) & (side - 1)) * side
+        if cx > 0 && cx + 1 < side {
+            scan2(g, g.start[base + cx - 1].to_u64(), g.start[base + cx + 2].to_u64(), f, mut hits)
+            continue
+        }
+        for dx in [side - 1, 0, 1] {
+            let c = base + ((cx + dx) & (side - 1))
+            scan2(g, g.start[c].to_u64(), g.start[c + 1].to_u64(), f, mut hits)
+        }
+    }
+}
+
+pub fn World2.new(gravity_x: f32, gravity_y: f32) -> World2 {
+    let zero = std.simd.f32x4.splat(0.0)
+    World2 {
+        gravity_x, gravity_y, substeps: 4
+        vel: std.Vec.filled<simd<f32, 4>>(8, zero), shift: std.Vec.filled<simd<f32, 4>>(8, zero), base: std.Vec.filled<simd<f32, 4>>(8, zero)
+        pose: std.Vec.filled<simd<f32, 4>>(8, quad(0.0, 0.0, 1.0, 0.0)), shape: std.Vec.filled<simd<f32, 4>>(8, zero), fat: std.Vec.filled<simd<f32, 4>>(8, std.simd.f32x4.splat(std.f32.NAN))
+        friction: std.Vec.filled<f32>(8, 0.0), restitution: std.Vec.filled<f32>(8, 0.0), used: std.Vec.filled<u64>(8, 0)
+        count: 1, colors: color_list(ROWS2, EXTRA2), pairs: Pairs { slots: [], len: 0 }, moved: [], dead: [], hits: []
+        grid: Grid2 { inv: 1.0, side: 8, start: [], cell: [], boxes: [], span: 0, id: [] }
+        pins: [], bouncy: false
+    }
+}
+
+// 追加した物体の番号を返す。
+pub fn World2.add(mut w: World2, b: Body2) -> u64 {
+    let i = w.count
+    w.count += 1
+    if i >= w.vel.len() {
+        let zero = std.simd.f32x4.splat(0.0)
+        for _ in 0..8 {
+            w.vel.push(zero)
+            w.shift.push(zero)
+            w.base.push(zero)
+            w.pose.push(quad(0.0, 0.0, 1.0, 0.0))
+            w.shape.push(zero)
+            w.fat.push(std.simd.f32x4.splat(std.f32.NAN))
+            w.friction.push(0.0)
+            w.restitution.push(0.0)
+            w.used.push(0)
+        }
+    }
+    // 角を丸めた箱を、箱・4 辺の帯・4 隅の円に分けて質量と慣性を足す。
+    let r = b.radius
+    let core = 4.0 * b.hx * b.hy
+    let corner = 3.1415927 * r * r
+    let area = core + 4.0 * r * (b.hx + b.hy) + corner
+    let inertia = core * (b.hx * b.hx + b.hy * b.hy) / 3.0
+        + 4.0 * b.hx * r * ((b.hx * b.hx) / 3.0 + r * r / 12.0 + (b.hy + r * 0.5) * (b.hy + r * 0.5))
+        + 4.0 * b.hy * r * ((b.hy * b.hy) / 3.0 + r * r / 12.0 + (b.hx + r * 0.5) * (b.hx + r * 0.5))
+        + corner * (r * r * 0.5 + b.hx * b.hx + b.hy * b.hy + 0.84882636 * r * (b.hx + b.hy))
+    let moves = b.density > 0.0 && area > 0.0
+    let gyration: f32 = if moves { (inertia / area).sqrt() } else { 1.0 }
+    w.vel[i] = quad(b.vx, b.vy, b.spin * gyration, if moves { 1.0 / (area * b.density) } else { 0.0 })
+    w.pose[i] = quad(b.x, b.y, std.f32.cos(b.angle), std.f32.sin(b.angle))
+    w.shape[i] = quad(b.hx, b.hy, r, 1.0 / gyration)
+    // 最初の step で必ず組を探すよう、点だけの AABB にしておく。
+    w.fat[i] = quad(b.x, b.y, b.x, b.y)
+    w.moved.push(i.to_u32())
+    w.friction[i] = b.friction
+    w.restitution[i] = b.restitution
+    if b.restitution > 0.0 { w.bouncy = true }
+    i
+}
+
+// 余白つき AABB を取り直す。進む向きには 4 step 分だけ伸ばし、毎回作り直さずに済ませる。
+priv fn World2.refit(mut w: World2, i: u64, dt: f32) {
+    let p = w.pose[i]
+    let h = w.shape[i]
+    let c = p.lane(2).abs()
+    let s = p.lane(3).abs()
+    let margin = std.num.min(0.1, 0.25 * std.num.max(h.lane(0), h.lane(1)) + 0.25 * h.lane(2))
+    let ex = c * h.lane(0) + s * h.lane(1) + h.lane(2) + margin
+    let ey = s * h.lane(0) + c * h.lane(1) + h.lane(2) + margin
+    let sx = w.vel[i].lane(0) * dt * 4.0
+    let sy = w.vel[i].lane(1) * dt * 4.0
+    w.fat[i] = quad(
+        p.lane(0) - ex + std.num.min(sx, 0.0), p.lane(1) - ey + std.num.min(sy, 0.0)
+        p.lane(0) + ex + std.num.max(sx, 0.0), p.lane(1) + ey + std.num.max(sy, 0.0)
+    )
+}
+
+priv fn World2.moves(w: World2, i: u64) -> bool { w.vel[i].lane(3) > 0.0 }
+
+// 動いた物体の周りから新しい組を探し、接触を作る。
+priv fn World2.find_pairs(mut w: World2, dt: f32) {
+    for k in 0..w.moved.len() { w.refit(w.moved[k].to_u64(), dt) }
+    rebuild2(mut w.grid, w.fat)
+    for k in 0..w.moved.len() {
+        let i = w.moved[k]
+        w.hits.truncate(0)
+        query2(w.grid, w.grid.cell[i.to_u64()], w.fat[i.to_u64()], mut w.hits)
+        for h in 0..w.hits.len() {
+            let j = w.hits[h]
+            let fixed = !w.moves(i.to_u64()) && !w.moves(j.to_u64())
+            if i != j && !fixed && insert_pair(mut w.pairs, pair_key(i, j)) { w.link(std.num.min(i, j), std.num.max(i, j)) }
+        }
+    }
+}
+
+priv fn World2.link(mut w: World2, ia: u32, ib: u32) {
+    let a = ia.to_u64()
+    let b = ib.to_u64()
+    let a_moves = w.moves(a)
+    let b_moves = w.moves(b)
+    let color = choose_color(w.used[a], w.used[b], a_moves, b_moves)
+    if color < SPILL {
+        if a_moves { w.used[a] = w.used[a] | (1u64 << color) }
+        if b_moves { w.used[b] = w.used[b] | (1u64 << color) }
+    }
+    let at = open_lane(mut w.colors[color], ia, ib)
+    w.colors[color].rows[(at / 8 * ROWS2 + FRICTION) * 8 + at % 8] = (w.friction[a] * w.friction[b]).sqrt()
+    w.colors[color].extra[(at / 8 * EXTRA2 + BOUNCE) * 8 + at % 8] = std.num.max(w.restitution[a], w.restitution[b])
+}
+
+priv fn World2.unlink(mut w: World2, color: u64, at: u64) {
+    let slot = at / 8 * 16 + at % 8
+    let a = w.colors[color].ids[slot]
+    let b = w.colors[color].ids[slot + 8]
+    if color < SPILL {
+        let bit = (1u64 << color) ^ std.u64.MAX
+        w.used[a.to_u64()] = w.used[a.to_u64()] & bit
+        w.used[b.to_u64()] = w.used[b.to_u64()] & bit
+    }
+    remove_pair(mut w.pairs, pair_key(a, b))
+    close_lane(mut w.colors[color], at)
+}
+
+pub fn World2.step(mut w: World2, dt: f32) requires dt > 0.0 {
+    let refitted = w.moved.len() > 0
+    if refitted { w.find_pairs(dt) }
+    w.moved.truncate(0)
+    let h = dt / w.substeps.to_f32()
+    let inv_h = 1.0 / h
+    let hertz = std.num.min(30.0, 0.125 * inv_h)
+    let soft = soften(hertz, 10.0, h)
+    let firm = soften(hertz * 2.0, 10.0, h)
+    let gravity = quad(w.gravity_x * h, w.gravity_y * h, 0.0, 0.0)
+
+    begin(mut w.vel.view_of_mut(), mut w.base.view_of_mut(), mut w.shift.view_of_mut(), gravity)
+    w.dead.truncate(0)
+    for c in 0..SPILL + 1 {
+        collide_color2(mut w.colors[c], mut w.vel.view_of_mut(), w.base, w.pose, w.shape, w.fat, dt, w.bouncy, refitted, c << 32, mut w.dead)
+    }
+    // 番号の大きい順に外すので、穴埋めに使う末尾の接触は必ず生きている。
+    for k in 0..w.dead.len() {
+        let d = w.dead[w.dead.len() - 1 - k]
+        w.unlink(d >> 32, d & 0xffffffff)
+    }
+    w.prepare_pins()
+    for k in 0..w.substeps {
+        if k > 0 { carry(mut w.vel.view_of_mut(), mut w.base.view_of_mut(), gravity) }
+        for p in mut w.pins { p.solve(mut w.vel.view_of_mut(), w.shape, w.shift, soften(60.0, 2.0, h)) }
+        for c in 0..SPILL + 1 { push_color2(mut w.colors[c], mut w.vel.view_of_mut(), if c < MOVING_COLORS { soft } else { firm }, inv_h) }
+        drift(w.vel, mut w.shift.view_of_mut(), h)
+        for p in mut w.pins { p.solve(mut w.vel.view_of_mut(), w.shape, w.shift, Soft { bias: 0.0, scale: 1.0 }) }
+        for c in 0..SPILL + 1 { settle_color2(mut w.colors[c], mut w.vel.view_of_mut(), w.shift, inv_h, w.bouncy) }
+    }
+    if w.bouncy {
+        for c in 0..SPILL + 1 { bounce_color2(mut w.colors[c], mut w.vel.view_of_mut()) }
+    }
+    finish2(mut w.pose.view_of_mut(), w.shape, w.shift, w.vel, w.fat, dt, mut w.moved)
+}
+
+priv fn collide_color2(
+    mut c: Color, mut vel: [simd<f32, 4>], base: [simd<f32, 4>], pose: [simd<f32, 4>], shape: [simd<f32, 4>], fat: [simd<f32, 4>],
+    dt: f32, bouncy: bool, check: bool, tag: u64, mut dead: Vec<u64>
+) {
+    for i in 0..c.live.len() {
+        let hit = collide2(
+            mut c.rows.slice_mut(i * ROWS2 * 8, (i + 1) * ROWS2 * 8), mut c.extra.slice_mut(i * EXTRA2 * 8, (i + 1) * EXTRA2 * 8)
+            c.ids[i * 16..i * 16 + 16], mut vel, base, pose, shape, fat, dt, bouncy, check, tag + i * 8, mut dead
+        )
+        c.live[i] = if hit { 1 } else { 0 }
+    }
+}
+priv fn push_color2(mut c: Color, mut vel: [simd<f32, 4>], soft: Soft, inv_h: f32) {
+    for i in 0..c.live.len() {
+        if c.live[i] == 0 { continue }
+        push2(mut c.rows.slice_mut(i * ROWS2 * 8, (i + 1) * ROWS2 * 8), c.ids[i * 16..i * 16 + 16], mut vel, soft, inv_h)
+    }
+}
+priv fn settle_color2(mut c: Color, mut vel: [simd<f32, 4>], shift: [simd<f32, 4>], inv_h: f32, bouncy: bool) {
+    for i in 0..c.live.len() {
+        if c.live[i] == 0 { continue }
+        settle2(mut c.rows.slice_mut(i * ROWS2 * 8, (i + 1) * ROWS2 * 8), c.ids[i * 16..i * 16 + 16], mut vel, shift, inv_h)
+        if bouncy {
+            let r = c.rows[i * ROWS2 * 8..(i + 1) * ROWS2 * 8]
+            let e = c.extra[i * EXTRA2 * 8..(i + 1) * EXTRA2 * 8]
+            let peak1 = max(row(e, PEAK1), row(r, L1))
+            let peak2 = max(row(e, PEAK2), row(r, L2))
+            put(mut c.extra.slice_mut(i * EXTRA2 * 8, (i + 1) * EXTRA2 * 8), PEAK1, peak1)
+            put(mut c.extra.slice_mut(i * EXTRA2 * 8, (i + 1) * EXTRA2 * 8), PEAK2, peak2)
+        }
+    }
+}
+priv fn bounce_color2(mut c: Color, mut vel: [simd<f32, 4>]) {
+    for i in 0..c.live.len() {
+        if c.live[i] == 0 { continue }
+        bounce2(
+            mut c.rows.slice_mut(i * ROWS2 * 8, (i + 1) * ROWS2 * 8), c.extra[i * EXTRA2 * 8..(i + 1) * EXTRA2 * 8]
+            c.ids[i * 16..i * 16 + 16], mut vel
+        )
+    }
+}
+
+// a と b を世界座標 (x, y) で留める。留めた 2 物体は互いに衝突しない。
+pub fn World2.pin(mut w: World2, a: u64, b: u64, x: f32, y: f32) {
+    let pa = w.to_local(a, x, y)
+    let pb = w.to_local(b, x, y)
+    w.pins.push(Pin2 { a: a.to_u32(), b: b.to_u32(), ax: pa.0, ay: pa.1, bx: pb.0, by: pb.1 })
+    let _ = insert_pair(mut w.pairs, pair_key(a.to_u32(), b.to_u32()))
+}
+
+priv fn World2.to_local(w: World2, i: u64, x: f32, y: f32) -> (f32, f32) {
+    let p = w.pose[i]
+    let dx = x - p.lane(0)
+    let dy = y - p.lane(1)
+    (p.lane(2) * dx + p.lane(3) * dy, p.lane(2) * dy - p.lane(3) * dx)
+}
+
+// 腕と有効質量を求め、前回の力積を加える。
+priv fn World2.prepare_pins(mut w: World2) {
+    for i in 0..w.pins.len() {
+        let p = w.pins[i]
+        let a = p.a.to_u64()
+        let b = p.b.to_u64()
+        let qa = w.pose[a]
+        let qb = w.pose[b]
+        p.rax = qa.lane(2) * p.ax - qa.lane(3) * p.ay
+        p.ray = qa.lane(3) * p.ax + qa.lane(2) * p.ay
+        p.rbx = qb.lane(2) * p.bx - qb.lane(3) * p.by
+        p.rby = qb.lane(3) * p.bx + qb.lane(2) * p.by
+        p.cx = qb.lane(0) + p.rbx - qa.lane(0) - p.rax
+        p.cy = qb.lane(1) + p.rby - qa.lane(1) - p.ray
+        let ma = w.vel[a].lane(3)
+        let mb = w.vel[b].lane(3)
+        let ia = ma * w.shape[a].lane(3) * w.shape[a].lane(3)
+        let ib = mb * w.shape[b].lane(3) * w.shape[b].lane(3)
+        let k11 = ma + mb + ia * p.ray * p.ray + ib * p.rby * p.rby
+        let k12 = 0.0 - ia * p.rax * p.ray - ib * p.rbx * p.rby
+        let k22 = ma + mb + ia * p.rax * p.rax + ib * p.rbx * p.rbx
+        let det = k11 * k22 - k12 * k12
+        let inv = if det > 0.0 { 1.0 / det } else { 0.0 }
+        p.k11 = k22 * inv
+        p.k12 = 0.0 - k12 * inv
+        p.k22 = k11 * inv
+        p.kick(mut w.vel.view_of_mut(), w.shape, p.px, p.py)
+        w.pins[i] = p
+    }
+}
+
+priv fn Pin2.kick(p: Pin2, mut vel: [simd<f32, 4>], shape: [simd<f32, 4>], x: f32, y: f32) {
+    let a = p.a.to_u64()
+    let b = p.b.to_u64()
+    let ma = std.simd.f32x4.splat(vel[a].lane(3))
+    let mb = std.simd.f32x4.splat(vel[b].lane(3))
+    vel[a] = vel[a] - ma * quad(x, y, shape[a].lane(3) * (p.rax * y - p.ray * x), 0.0)
+    vel[b] = vel[b] + mb * quad(x, y, shape[b].lane(3) * (p.rbx * y - p.rby * x), 0.0)
+}
+
+priv fn Pin2.solve(mut p: Pin2, mut vel: [simd<f32, 4>], shape: [simd<f32, 4>], shift: [simd<f32, 4>], soft: Soft) {
+    let a = p.a.to_u64()
+    let b = p.b.to_u64()
+    let v = vel[b] - vel[a]
+    let s = shift[b] - shift[a]
+    let ka = shape[a].lane(3)
+    let kb = shape[b].lane(3)
+    let wa = vel[a].lane(2) * ka
+    let wb = vel[b].lane(2) * kb
+    let ta = shift[a].lane(2) * ka
+    let tb = shift[b].lane(2) * kb
+    let ex = soft.scale * (v.lane(0) - wb * p.rby + wa * p.ray) + soft.bias * (p.cx + s.lane(0) - tb * p.rby + ta * p.ray)
+    let ey = soft.scale * (v.lane(1) + wb * p.rbx - wa * p.rax) + soft.bias * (p.cy + s.lane(1) + tb * p.rbx - ta * p.rax)
+    let keep = 1.0 - soft.scale
+    let jx = 0.0 - (p.k11 * ex + p.k12 * ey) - keep * p.px
+    let jy = 0.0 - (p.k12 * ex + p.k22 * ey) - keep * p.py
+    p.px += jx
+    p.py += jy
+    p.kick(mut vel, shape, jx, jy)
+}
+
+// 番兵を含まない物体数。
+pub fn World2.len(w: World2) -> u64 { w.count - 1 }
+pub fn World2.position(w: World2, i: u64) -> (f32, f32) { (w.pose[i].lane(0), w.pose[i].lane(1)) }
+pub fn World2.angle(w: World2, i: u64) -> f32 { std.f32.atan2(w.pose[i].lane(3), w.pose[i].lane(2)) }
+// vx, vy, 角速度。
+pub fn World2.velocity(w: World2, i: u64) -> (f32, f32, f32) { (w.vel[i].lane(0), w.vel[i].lane(1), w.vel[i].lane(2) * w.shape[i].lane(3)) }
+pub fn World2.set_velocity(mut w: World2, i: u64, vx: f32, vy: f32, spin: f32) {
+    w.vel[i] = quad(vx, vy, spin / w.shape[i].lane(3), w.vel[i].lane(3))
+}
+
+@derive(Copy)
+pub struct Stats {
+    // 余白つき AABB が重なっている組の数。
+    pub pairs: u64
+    // 実際に触れている接触点の数。
+    pub points: u64
+    // 最も深いめり込み (m)。
+    pub depth: f32
+    // 使っている色の数と、解いている束の数。
+    pub colors: u64
+    pub batches: u64
+}
+pub fn World2.stats(w: World2) -> Stats {
+    let s = Stats { pairs: 0, points: 0, depth: 0.0, colors: 0, batches: 0 }
+    for c in w.colors {
+        s.pairs += if c.live.len() == 0 { 0 } else { c.count }
+        if c.live.len() > 0 { s.colors += 1 }
+        for i in 0..c.live.len() {
+            if c.live[i] == 0 { continue }
+            s.batches += 1
+            for lane in 0..8 {
+                for p in [(M1, S1), (M2, S2)] {
+                    let gap = c.rows[i * ROWS2 * 8 + p.1 * 8 + lane]
+                    if c.rows[i * ROWS2 * 8 + p.0 * 8 + lane] > 0.0 && gap <= SLOP {
+                        s.points += 1
+                        s.depth = std.num.max(s.depth, 0.0 - gap)
+                    }
+                }
+            }
+        }
+    }
+    s
+}
