@@ -49,7 +49,7 @@ pub struct World2 {
     priv colors: Vec<Color>
     priv pairs: Pairs
     priv moved: Vec<u32>
-    priv dead: Vec<u64>
+    priv events: Vec<u64>
     priv hits: Vec<u32>
     priv grid: Grid2
     priv pins: Vec<Pin2>
@@ -263,13 +263,12 @@ priv fn bounce2(mut r: [f32], e: [f32], ids: [u32], mut vel: [simd<f32, 4>]) {
 }
 
 // 8 組の丸めた箱を同時に判定し、接触の行を書き直して前回の力積を速度に加える。
-// check が立っていれば、余白つき AABB まで離れた接触を dead に集める。
-// 接触点が 1 つでもあれば true。
+// 触れているレーンのビット集合を返す。scout なら判定だけで、何も書き換えない。
 @inline(always)
 priv fn collide2(
-    mut r: [f32], mut e: [f32], ids: [u32], mut vel: [simd<f32, 4>], base: [simd<f32, 4>], pose: [simd<f32, 4>], shape: [simd<f32, 4>], fat: [simd<f32, 4>],
-    dt: f32, bouncy: bool, check: bool, tag: u64, mut dead: Vec<u64>
-) -> bool {
+    mut r: [f32], mut e: [f32], ids: [u32], mut vel: [simd<f32, 4>], base: [simd<f32, 4>], pose: [simd<f32, 4>], shape: [simd<f32, 4>],
+    dt: f32, bouncy: bool, scout: bool
+) -> u64 {
     let zero = splat(0.0)
     let one = splat(1.0)
     let half = splat(0.5)
@@ -382,24 +381,12 @@ priv fn collide2(
     let on1 = (z1 < reach) & real
     let on2 = (z2 < reach) & real & !(apart | single)
     let any = (on1 | on2).bitmask()
-    if check {
-        let far = any ^ 255
-        while far != 0 {
-            let lane = far.trailing_zeros().to_u64()
-            far = far & (far - 1)
-            let ib = ids[lane + 8].to_u64()
-            if ib == 0 { continue }
-            let fa = fat[ids[lane].to_u64()]
-            let fb = fat[ib]
-            // (最小, 最大) の片方ずつを入れ替えて比べる。
-            if !(front4(fa, fb) <= quad(fb.lane(2), fb.lane(3), fa.lane(2), fa.lane(3))).all() { dead.push(tag + lane) }
-        }
-    }
+    if scout { return any.to_u64() }
     if any == 0 {
         put(mut r, L1, zero)
         put(mut r, L2, zero)
         put(mut r, LT, zero)
-        return false
+        return 0
     }
     // 1 と 2 の並びを法線から見て一定にし、面を選ぶ側が替わっても力積を引き継げるようにする。
     let swap = flip & !(apart | single)
@@ -479,7 +466,15 @@ priv fn collide2(
     let turn_b = fma(l1, nb1, fma(l2, nb2, lt * tb))
     scatter(Lanes { x: v.x - v.w * px, y: v.y - v.w * py, z: v.z - v.w * turn_a, w: v.w }, mut vel, ia)
     scatter(Lanes { x: w.x + w.w * px, y: w.y + w.w * py, z: w.z + w.w * turn_b, w: w.w }, mut vel, ib)
-    true
+    any.to_u64()
+}
+
+@inline(always)
+priv fn overlap2(fat: [simd<f32, 4>], a: u32, b: u32) -> bool {
+    let fa = fat[a.to_u64()]
+    let fb = fat[b.to_u64()]
+    // (最小, 最大) の片方ずつを入れ替えて比べる。
+    (front4(fa, fb) <= quad(fb.lane(2), fb.lane(3), fa.lane(2), fa.lane(3))).all()
 }
 
 // 以下は物体を 2 個ずつ処理する。
@@ -693,7 +688,7 @@ pub fn World2.new(gravity_x: f32, gravity_y: f32) -> World2 {
         vel: std.Vec.filled<simd<f32, 4>>(8, zero), shift: std.Vec.filled<simd<f32, 4>>(8, zero), base: std.Vec.filled<simd<f32, 4>>(8, zero)
         pose: std.Vec.filled<simd<f32, 4>>(8, quad(0.0, 0.0, 1.0, 0.0)), shape: std.Vec.filled<simd<f32, 4>>(8, zero), fat: std.Vec.filled<simd<f32, 4>>(8, std.simd.f32x4.splat(std.f32.NAN))
         friction: std.Vec.filled<f32>(8, 0.0), restitution: std.Vec.filled<f32>(8, 0.0), used: std.Vec.filled<u64>(8, 0)
-        count: 1, colors: color_list(ROWS2, EXTRA2, 1), pairs: Pairs { slots: [], len: 0 }, moved: [], dead: [], hits: []
+        count: 1, colors: color_list(ROWS2, EXTRA2, 1), pairs: Pairs { slots: [], len: 0 }, moved: [], events: [], hits: []
         grid: Grid2 { inv: 1.0, side: 8, start: [], cell: [], boxes: [], span: 0, id: [] }
         pins: [], bouncy: false
     }
@@ -775,7 +770,11 @@ priv fn World2.find_pairs(mut w: World2, dt: f32) {
     }
 }
 
-priv fn World2.link(mut w: World2, ia: u32, ib: u32) {
+// 新しい組は待ち行列に入れる。
+priv fn World2.link(mut w: World2, ia: u32, ib: u32) { let _ = open_lane(mut w.colors[WAITING], ia, ib) }
+
+// 近づいた組に色を割り当て、解く対象にする。
+priv fn World2.attach(mut w: World2, ia: u32, ib: u32) {
     let a = ia.to_u64()
     let b = ib.to_u64()
     let a_moves = w.moves(a)
@@ -790,17 +789,23 @@ priv fn World2.link(mut w: World2, ia: u32, ib: u32) {
     w.colors[color].extra[(at / 8 * EXTRA2 + BOUNCE) * 8 + at % 8] = std.num.max(w.restitution[a], w.restitution[b])
 }
 
-priv fn World2.unlink(mut w: World2, color: u64, at: u64) {
-    let slot = at / 8 * 16 + at % 8
-    let a = w.colors[color].ids[slot]
-    let b = w.colors[color].ids[slot + 8]
-    if color < SPILL {
-        let bit = (1u64 << color) ^ std.u64.MAX
-        w.used[a.to_u64()] = w.used[a.to_u64()] & bit
-        w.used[b.to_u64()] = w.used[b.to_u64()] & bit
+// 溜めた出来事を番号の大きい順に片付ける。この順なら、穴埋めに使う末尾の接触は必ず残るものになる。
+priv fn World2.settle_events(mut w: World2) {
+    for k in 0..w.events.len() {
+        let e = w.events[w.events.len() - 1 - k]
+        let color = e >> 40
+        let at = (e >> 1) & 0x7fffffffff
+        let a = w.colors[color].ids[at / 8 * 16 + at % 8]
+        let b = w.colors[color].ids[at / 8 * 16 + at % 8 + 8]
+        if color < SPILL {
+            let bit = (1u64 << color) ^ std.u64.MAX
+            w.used[a.to_u64()] = w.used[a.to_u64()] & bit
+            w.used[b.to_u64()] = w.used[b.to_u64()] & bit
+        }
+        close_lane(mut w.colors[color], at)
+        if e & 1 == LEAVE { remove_pair(mut w.pairs, pair_key(a, b)) } else if color == WAITING { w.attach(a, b) } else { w.link(a, b) }
     }
-    remove_pair(mut w.pairs, pair_key(a, b))
-    close_lane(mut w.colors[color], at)
+    w.events.truncate(0)
 }
 
 pub fn World2.step(mut w: World2, dt: f32) requires dt > 0.0 {
@@ -815,15 +820,10 @@ pub fn World2.step(mut w: World2, dt: f32) requires dt > 0.0 {
     let gravity = quad(w.gravity_x * h, w.gravity_y * h, 0.0, 0.0)
 
     begin(mut w.vel.view_of_mut(), mut w.base.view_of_mut(), mut w.shift.view_of_mut(), gravity)
-    w.dead.truncate(0)
-    for c in 0..SPILL + 1 {
-        collide_color2(mut w.colors[c], mut w.vel.view_of_mut(), w.base, w.pose, w.shape, w.fat, dt, w.bouncy, refitted, c << 32, mut w.dead)
-    }
-    // 番号の大きい順に外すので、穴埋めに使う末尾の接触は必ず生きている。
-    for k in 0..w.dead.len() {
-        let d = w.dead[w.dead.len() - 1 - k]
-        w.unlink(d >> 32, d & 0xffffffff)
-    }
+    wake2(w.colors[WAITING], w.base, w.pose, w.shape, w.fat, dt, refitted, mut w.events)
+    w.settle_events()
+    for c in 0..SPILL + 1 { collide_color2(mut w.colors[c], c, mut w.vel.view_of_mut(), w.base, w.pose, w.shape, w.fat, dt, w.bouncy, refitted, mut w.events) }
+    w.settle_events()
     w.prepare_pins()
     for k in 0..w.substeps {
         if k > 0 { carry(mut w.vel.view_of_mut(), mut w.base.view_of_mut(), gravity) }
@@ -839,16 +839,40 @@ pub fn World2.step(mut w: World2, dt: f32) requires dt > 0.0 {
     finish2(mut w.pose.view_of_mut(), w.shape, w.shift, w.vel, w.fat, dt, mut w.moved)
 }
 
+// 待っている組から、触れたものと余白ごと離れたものを拾う。
+priv fn wake2(c: Color, base: [simd<f32, 4>], pose: [simd<f32, 4>], shape: [simd<f32, 4>], fat: [simd<f32, 4>], dt: f32, check: bool, mut events: Vec<u64>) {
+    let none: Vec<f32> = []
+    let nothing: Vec<f32> = []
+    let still: Vec<simd<f32, 4>> = []
+    for i in 0..c.live.len() {
+        let near = collide2(mut none.view_of_mut(), mut nothing.view_of_mut(), c.ids[i * 16..i * 16 + 16], mut still.view_of_mut(), base, pose, shape, dt, false, true)
+        sort_lanes2(c.ids[i * 16..i * 16 + 16], near, near ^ 255, WAITING, i, fat, check, mut events)
+    }
+}
+// move のレーンは待ち行列と色の間を移す。far のレーンは、余白ごと離れていれば外す。
+@inline(always)
+priv fn sort_lanes2(ids: [u32], moves: u64, far: u64, list: u64, batch: u64, fat: [simd<f32, 4>], check: bool, mut events: Vec<u64>) {
+    if moves == 0 && !check { return }
+    for lane in 0..8u64 {
+        let b = ids[lane + 8]
+        if b == 0 { break }
+        if check && (far >> lane) & 1 == 1 && !overlap2(fat, ids[lane], b) { events.push(event(list, batch * 8 + lane, LEAVE)) } else if (moves >> lane) & 1 == 1 {
+            events.push(event(list, batch * 8 + lane, CHANGE))
+        }
+    }
+}
+
 priv fn collide_color2(
-    mut c: Color, mut vel: [simd<f32, 4>], base: [simd<f32, 4>], pose: [simd<f32, 4>], shape: [simd<f32, 4>], fat: [simd<f32, 4>],
-    dt: f32, bouncy: bool, check: bool, tag: u64, mut dead: Vec<u64>
+    mut c: Color, list: u64, mut vel: [simd<f32, 4>], base: [simd<f32, 4>], pose: [simd<f32, 4>], shape: [simd<f32, 4>], fat: [simd<f32, 4>],
+    dt: f32, bouncy: bool, check: bool, mut events: Vec<u64>
 ) {
     for i in 0..c.live.len() {
         let hit = collide2(
             mut c.rows.slice_mut(i * ROWS2 * 8, (i + 1) * ROWS2 * 8), mut c.extra.slice_mut(i * EXTRA2 * 8, (i + 1) * EXTRA2 * 8)
-            c.ids[i * 16..i * 16 + 16], mut vel, base, pose, shape, fat, dt, bouncy, check, tag + i * 8, mut dead
+            c.ids[i * 16..i * 16 + 16], mut vel, base, pose, shape, dt, bouncy, false
         )
-        c.live[i] = if hit { 1 } else { 0 }
+        c.live[i] = if hit != 0 { 1 } else { 0 }
+        if hit != 255 { sort_lanes2(c.ids[i * 16..i * 16 + 16], hit ^ 255, hit ^ 255, list, i, fat, check, mut events) }
     }
 }
 priv fn push_color2(mut c: Color, mut vel: [simd<f32, 4>], soft: Soft, inv_h: f32) {
@@ -983,9 +1007,9 @@ pub fn World2.stats(w: World2) -> Stats {
     let s = Stats { pairs: 0, points: 0, depth: 0.0, colors: 0, batches: 0 }
     for c in w.colors {
         s.pairs += if c.live.len() == 0 { 0 } else { c.count }
-        if c.live.len() > 0 { s.colors += 1 }
+        if c.live.len() > 0 && c.stride > 0 { s.colors += 1 }
         for i in 0..c.live.len() {
-            if c.live[i] == 0 { continue }
+            if c.live[i] == 0 || c.stride == 0 { continue }
             s.batches += 1
             for lane in 0..8 {
                 for p in [(M1, S1), (M2, S2)] {
