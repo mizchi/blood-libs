@@ -16,6 +16,8 @@ pub struct Probe {
     coll: u8
     /// 範囲の端を含まない
     open: bool
+    /// LIKE / GLOB の範囲。文字列と BLOB の 2 回に分けて探す。
+    like: bool = false
 }
 
 pub struct Level {
@@ -96,6 +98,8 @@ priv struct Term {
     virtual: bool
     parent: u32
     truth: i64
+    /// LIKE / GLOB から作った範囲条件。下限と上限が必ず続けて並ぶ。
+    like: bool = false
 }
 
 priv const F_IPK: u32 = 1
@@ -563,46 +567,120 @@ priv fn split_or(q: Ast, e: u32, mut out: Vec<u32>) {
     out.push(e)
 }
 
-/// 前方一致の LIKE / GLOB を範囲条件に直す。
+/// 前方一致の LIKE / GLOB を範囲条件に直す (isLikeOrGlob)。
 pub fn Comp.like_terms(mut c: Comp, mut w: Where, owner: [u32], f: u32, base: Term, parent: u32) {
     let call = c.q.calls[f.to_u64()]
-    if call.args.len() != 2 {
-        return
-    }
     let glob = call.f is .Glob
     let target = call.args[1]
     let .Lit(l) = c.q.expr(skip_collate(c.q, call.args[0])) else { return }
     let .Text(p) = c.q.lits[l.to_u64()] else { return }
-    let .Col { aff, .. } = c.q.expr(skip_collate(c.q, target)) else { return }
-    let n: u64 = 0
-    while n < p.len() && p[n] != 0 && p[n] < 0x80 && !(if glob { p[n] is '*' | '?' | '[' } else { p[n] is '%' | '_' }) {
-        n += 1
+    let many: u8 = if glob { '*' } else { '%' }
+    let one: u8 = if glob { '?' } else { '_' }
+    let escape: u8 = 0
+    if call.args.len() == 3 {
+        let .Lit(x) = c.q.expr(call.args[2]) else { return }
+        let .Text(z) = c.q.lits[x.to_u64()] else { return }
+        if z.len() != 1 || z[0] == 0 || z[0] == many || z[0] == one {
+            return
+        }
+        escape = z[0]
     }
-    if n == 0 || aff != AFF_TEXT {
+    // ワイルドカードより前の部分を、エスケープを外して取り出す。
+    let low: Vec<u8> = []
+    let n: u64 = 0
+    while n < p.len() && p[n] != 0 && p[n] != many && p[n] != one && !(glob && p[n] == '[') {
+        if escape != 0 && p[n] == escape && n + 1 < p.len() && p[n + 1] > 0 && p[n + 1] < 0x80 {
+            low.push(p[n + 1])
+            n += 2
+            continue()
+        }
+        if p[n] < 0x80 {
+            low.push(p[n])
+            n += 1
+            continue()
+        }
+        let end = n
+        let code = read_utf8(p, mut end)
+        if p[n] == 0xff || code >= 0xfffd || code == 0x7ff || code == 0xd7ff {
+            break
+        }
+        for k in n..end {
+            low.push(p[k])
+        }
+        n = end
+    }
+    if n == 0 || (n == 1 && p[0] == escape) {
         return
     }
-    let low = p[0..n].to_vec()
+    let text_column = c.q.expr(skip_collate(c.q, target)) is .Col { .. } | .Store { .. } && c.q.affinity(target) == AFF_TEXT && !virtual_column(c.q, w, target)
+    if !text_column {
+        // 数値の表記と一致しうる接頭辞では、数値の行を落としてしまう。
+        let spare = low.len() < p.len()
+        let next = low.clone()
+        next[next.len() - 1] = next[next.len() - 1] + 1
+        if numeric_prefix(low, spare) || numeric_prefix(next, spare) {
+            return
+        }
+    }
+    let fold = !glob && !c.like_sensitive
+    let complete = n < p.len() && p[n] == many && (n + 1 == p.len() || p[n + 1] == 0)
     let high = low.clone()
-    if !glob {
+    if fold {
         for ch in mut low {
             ch = upper_byte(ch)
         }
         for ch in mut high {
             ch = lower_byte(ch)
         }
+        complete = complete && high[high.len() - 1] != '@'
     }
-    let last = high[n - 1]
-    if !glob && last == '@' {
-        return
+    let at = high.len() - 1
+    while at > 0 && high[at] == 0xbf {
+        high[at] = 0x80
+        at -= 1
     }
-    high[n - 1] = last + 1
-    let coll: u8 = if glob { COLL_BINARY } else { COLL_NOCASE }
+    high[at] = high[at] + 1
+    let coll: u8 = if fold { COLL_NOCASE } else { COLL_BINARY }
+    let aff = c.q.affinity(target)
+    if aff != AFF_TEXT {
+        aff = if aff < AFF_TEXT { AFF_BLOB } else { AFF_NUMERIC }
+    }
     let a = c.q.lit(.Text(move low))
     let b = c.q.lit(.Text(move high))
-    let lo = c.q.add(.Cmp { op: .Ge, a: target, b: a, aff: AFF_TEXT, coll })
-    let hi = c.q.add(.Cmp { op: .Lt, a: target, b, aff: AFF_TEXT, coll })
-    c.virtual_term(mut w, owner, lo, base, parent)
-    c.virtual_term(mut w, owner, hi, base, parent)
+    let lo = c.q.add(.Cmp { op: .Ge, a: target, b: a, aff, coll })
+    let hi = c.q.add(.Cmp { op: .Lt, a: target, b, aff, coll })
+    let from = w.terms.len()
+    let owner_term = if complete { parent } else { NONE }
+    c.virtual_term(mut w, owner, lo, base, owner_term)
+    c.virtual_term(mut w, owner, hi, base, owner_term)
+    for i in from..w.terms.len() {
+        w.terms[i].like = true
+    }
+}
+
+/// 整数や実数を文字列にしたものの先頭になりうるか (isNumericPrefix)
+priv fn numeric_prefix(z: [u8], spare: bool) -> bool {
+    if !(apply_affinity(.Text(z.to_vec()), AFF_NUMERIC) is .Text(_)) {
+        return true
+    }
+    if spare {
+        let more = z.to_vec()
+        more.push('0')
+        if !(apply_affinity(.Text(move more), AFF_NUMERIC) is .Text(_)) {
+            return true
+        }
+    }
+    let rest = if z[0] == '-' { z[1..] } else { z }
+    let word: [u8; 3] = ['i', 'n', 'f']
+    if rest.is_empty() || rest.len() > 3 {
+        return false
+    }
+    for i in 0..rest.len() {
+        if lower_byte(rest[i]) != word[i] {
+            return false
+        }
+    }
+    true
 }
 
 /// a = b と b = 定数から a = 定数を導く。
@@ -915,6 +993,9 @@ priv fn extend_index(q: Ast, mut w: Where, mut l: Loop, ix: u32, in_mul: i64) {
         if !term_fits(q, w, t, l.tab, ix, j, mask) || (t.right_mask & me) != 0 || !join_allows(t, w.srcs[s], l.tab) {
             continue
         }
+        if t.like && (t.ops & OP_LT) != 0 {
+            continue
+        }
         if (t.ops & OP_NULL) != 0 && (ix == NONE || key_not_null(q, w.srcs[s], w.srcs[s].indexes[ix.to_u64()], j)) {
             continue
         }
@@ -948,6 +1029,10 @@ priv fn extend_index(q: Ast, mut w: Where, mut l: Loop, ix: u32, in_mul: i64) {
             l.flags = l.flags | F_NULL
         } else if (t.ops & (OP_GT | OP_GE)) != 0 {
             l.flags = l.flags | F_RANGE | F_BTM
+            if t.like {
+                l.flags = l.flags | F_TOP
+                l.terms.push(i.to_u32() + 1)
+            }
         } else {
             l.flags = l.flags | F_RANGE | F_TOP
         }
@@ -1054,7 +1139,8 @@ priv fn add_loops(q: Ast, mut w: Where, tab: u32, prereq: u64) {
         let l = blank.clone()
         l.index = ix
         l.out = x.est[0]
-        l.flags = F_INDEXED | (if x.cover { F_ONLY } else { 0 })
+        // WITHOUT ROWID の表の UPDATE / DELETE は、索引だけで足りても表の行を読む。
+        l.flags = F_INDEXED | (if x.cover && (x.primary || !w.onepass || !w.srcs[s].without_rowid) { F_ONLY } else { 0 })
         if helps || w.srcs[s].without_rowid || x.partial || w.srcs[s].indexed_by || (x.cover && x.size < w.srcs[s].size && !w.onepass) {
             l.sort = if helps { number } else { 0 }
             l.run = x.est[0] + 1 + 15 * x.size / w.srcs[s].size
@@ -1665,7 +1751,7 @@ pub fn Comp.index_infos(mut c: Comp, db: Db, cur: u32, table: u32, used: u64) ->
         }
         if primary {
             for j in 0..c.q.tables[t].cols.len() {
-                if !x.cols.contains(j.to_u32()) {
+                if !x.cols.contains(j.to_u32()) && c.q.tables[t].cols[j].gen_kind != 1 {
                     size += column_size(c.q.tables[t].cols[j].decl)
                 }
             }
@@ -1709,7 +1795,7 @@ pub fn Comp.index_infos(mut c: Comp, db: Db, cur: u32, table: u32, used: u64) ->
 
 /// 仮想生成列の索引は、計算式と同じ形の条件で引ける。
 priv fn table_width(t: Table) -> i64 {
-    let n: i64 = if t.ipk == NONE && !t.without_rowid { 1 } else { 0 }
+    let n: i64 = if t.ipk == NONE || t.without_rowid { 1 } else { 0 }
     for c in t.cols {
         n += column_size(c.decl)
     }
@@ -1808,6 +1894,7 @@ priv fn uses_cursor(q: Ast, cur: u32, e: u32) -> bool {
 pub fn Comp.plan_core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool, limit: i64, outer_rows: i64) fails { Error } {
     let k = core.to_u64()
     c.q.cores[k].plan.ready = true
+    c.like_sensitive = db.like_sensitive
     let count = c.q.cores[k].from.len()
     if count == 0 {
         if c.q.cores[k].where_ != NONE {
@@ -1826,10 +1913,6 @@ pub fn Comp.plan_core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool, 
         if e is .Col { cur, col, .. } && col != ROWID_COL {
             used[cur.to_u64()] = used[cur.to_u64()] | (1u64 << std.num.min(col.to_u64(), 63))
         }
-    }
-    if c.q.cores[k].set_cur != NONE {
-        let at = c.q.cores[k].from[0].cur.to_u64()
-        used[at] = used[at] | used[c.q.cores[k].set_cur.to_u64()]
     }
     for f in c.q.cores[k].from {
         if f.table != NONE && uses_generated(c.q, f.table, f.cur, used[f.cur.to_u64()]) {
@@ -2247,7 +2330,7 @@ priv fn probe_of(q: Ast, t: Term) -> Probe {
         if t.list == NONE { 's' } else { 'l' }
     } else { 'x' }
     let e = if how == 's' { q.expr(skip_likely(q, t.e)) is .InSel { .. } } else { false }
-    Probe { how, e: t.right, list: if how == 's' { t.right } else { t.list }, aff: t.aff, coll: t.coll, open: (t.ops & (OP_LT | OP_GT)) != 0 && !e }
+    Probe { how, e: t.right, list: if how == 's' { t.right } else { t.list }, aff: t.aff, coll: t.coll, open: (t.ops & (OP_LT | OP_GT)) != 0 && !e, like: t.like }
 }
 
 pub fn Comp.build_plan(mut c: Comp, mut w: Where, k: u64, path: Path, owner: [u32], right: bool, last_right: u64) {

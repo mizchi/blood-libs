@@ -299,6 +299,14 @@ priv fn run_compound(q: Ast, db: Db, mut x: Exec, sel: u32, count: u64, need: u6
         if merge_keys(q, sel, count) is .Some(keys) {
             let rows = run_merged(q, db, mut x, sel, 0, count, keys)?
             if resorts(q, sel) {
+                // 本家では並べ替えの前に副問い合わせの列として読むので、列の親和性がかかる。
+                for r in mut rows {
+                    for i in 0..r.len() {
+                        if s.reals[i] {
+                            r[i] = real_column(r[i].clone(), AFF_REAL)
+                        }
+                    }
+                }
                 sort_rows(mut rows, q, sel)
             }
             return rows
@@ -867,15 +875,26 @@ priv fn scan_index(q: Ast, db: Db, mut x: Exec, core: u32, depth: u64, v: Level,
     }
     // 降順の列では、索引の並びで先に来るのは大きいほうの端になる。
     let flip = n < spec.len() && spec[n].desc
-    let (from, to) = if flip { (move hi, move lo) } else { (move lo, move hi) }
+    let ends: Vec<(Option<(Value, bool)>, Option<(Value, bool)>)> = [if flip { (move hi, move lo) } else { (move lo, move hi) }]
+    if v.lo is .Some(b) && b.like {
+        // 文字列の範囲と、同じバイト列の BLOB の範囲を、索引の並びの順に読む。
+        let back = v.reverse != (db.reverse_unordered && !q.cores[core.to_u64()].plan.ordered)
+        let blob = (as_blob_bound(ends[0].0), as_blob_bound(ends[0].1))
+        ends.push(move blob)
+        if flip != back {
+            ends.reverse()
+        }
+    }
     let at: Vec<u64> = std.Vec.filled(n, 0u64)
     loop {
         let key: Vec<Value> = []
         for i in 0..n {
             key.push(choices[i][at[i]].clone())
         }
-        if scan_range(q, db, mut x, core, depth, v, f, spec, key, from, to, mut hit, mut out)? {
-            return true
+        for (from, to) in ends {
+            if scan_range(q, db, mut x, core, depth, v, f, spec, key, from, to, mut hit, mut out)? {
+                return true
+            }
         }
         // IN の組み合わせを順に進める。
         let i = n
@@ -893,6 +912,14 @@ priv fn scan_index(q: Ast, db: Db, mut x: Exec, core: u32, depth: u64, v: Level,
             return false
         }
         continue()
+    }
+}
+
+priv fn as_blob_bound(b: Option<(Value, bool)>) -> Option<(Value, bool)> {
+    match b {
+        .Some((.Text(z), open)) => .Some((.Blob(z.clone()), open))
+        .Some((v, open)) => .Some((v.clone(), open))
+        .None => .None
     }
 }
 
