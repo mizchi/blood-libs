@@ -831,7 +831,7 @@ priv fn remake_balls3(mut c: Color, i: u64, mut vel: [Duo], base: [Duo], pose: [
 priv fn touch_color3(
     mut c: Color, list: u64, mut vel: [Duo], base: [Duo], pose: [Duo], shape: [Duo], fat: [Duo], turned: [u8], scene: Scene3, mut events: Vec<u64>, mut knocks: Vec<u64>
 ) {
-    for i in 0..c.live.len() {
+    for i in 0..if c.spill { c.live.len() } else { (c.stir + 7) / 8 } {
         if c.busy[i] == 0 { continue }
         let found = meet3(mut c, i, list / LISTS, mut vel, base, pose, shape, turned, scene)
         let any = found & 255
@@ -933,6 +933,9 @@ priv fn hold_still3(hot: [u8], awake: [u8], mut shift: [Duo]) {
     }
 }
 
+// 無視できるほど遅い回転を 0 にする。
+@inline(always) priv fn drop_dust(v: simd<f32, 8>) -> simd<f32, 8> { pick(abs(v) < splat(1.0e-6), splat(0.0), v) }
+
 // 移動量を姿勢に反映し、次の step で通る範囲まで含めた AABB を返す。
 @inline(always)
 priv fn advance3(
@@ -985,13 +988,17 @@ priv fn advance3(
     let twice = scale3(splat(2.0), cross(spin, t))
     let spin = add3(axpy(c, twice, spin), cross(twice, t))
     // 歳差。軸ごとに慣性が違う物体は、力がなくても角速度が変わる。陰的に 1 回だけ解く。
+    // 慣性の差を先に取り、慣性が等しい軸ではちょうど 0 にする。丸め誤差を残すと、積が非正規化数になって何十倍も遅くなる。
     let k = v3(one / (inv.x * inv.x), one / (inv.y * inv.y), one / (inv.z * inv.z))
-    let l = mul3(k, spin)
     let h = splat(dt)
-    let g = scale3(h, cross(spin, l))
-    let c1 = v3(k.x, h * fnma(l.z, one, k.x * spin.z), h * fnma(k.x, spin.y, l.y))
-    let c2 = v3(h * fnma(k.y, spin.z, l.z), k.y, h * fnma(l.x, one, k.y * spin.x))
-    let c3 = v3(h * fnma(l.y, one, k.z * spin.y), h * fnma(k.z, spin.x, l.x), k.z)
+    let r = v3(drop_dust(spin.x), drop_dust(spin.y), drop_dust(spin.z))
+    let hyz = h * (k.z - k.y)
+    let hzx = h * (k.x - k.z)
+    let hxy = h * (k.y - k.x)
+    let g = v3(hyz * r.y * r.z, hzx * r.z * r.x, hxy * r.x * r.y)
+    let c1 = v3(k.x, hzx * r.z, hxy * r.y)
+    let c2 = v3(hyz * r.z, k.y, hxy * r.x)
+    let c3 = v3(hyz * r.y, hzx * r.x, k.z)
     let c23 = cross(c2, c3)
     let det = one / dot(c1, c23)
     let spin = sub3(spin, scale3(det, v3(dot(g, c23), dot(c1, cross(g, c3)), dot(c1, cross(c2, g)))))
@@ -1053,7 +1060,9 @@ priv fn finish3(
                 continue
             }
         }
-        for k in 0..8u64 { if (up >> k) & 1 == 1 { hold[at + k] = duo_sub(vel[at + k], base[at + k]) } }
+        if up == 255 { for i in at..at + 8 { hold[i] = duo_sub(vel[i], base[i]) } } else {
+            for k in 0..8u64 { if (up >> k) & 1 == 1 { hold[at + k] = duo_sub(vel[at + k], base[at + k]) } }
+        }
         if rest {
             let v = gather_twin(vel, ids)
             let d = gather_twin(shift, ids)
@@ -1066,31 +1075,25 @@ priv fn finish3(
             let travel = fma(reach, dot(whirled, whirled), dot(head(d.p), head(d.p))) * splat(0.25 / (dt * dt))
             let slow = (max(speed, travel) < limit).bitmask().to_u64()
             let fixed = (v.p.w <= splat(0.0)).bitmask().to_u64()
-            if slow | fixed == 0 { for i in at..at + 8 { quiet[i] = 0 } } else {
-                let frozen = (speed == splat(0.0)).bitmask().to_u64()
-                for k in 0..8u64 {
-                    if (up >> k) & 1 == 0 { continue }
-                    let i = at + k
-                    if (fixed >> k) & 1 == 1 {
-                        if (frozen >> k) & 1 == 1 {
-                            awake[i] = 0
-                            stirred.push(i.to_u32())
-                        }
-                        continue
-                    }
-                    if (slow >> k) & 1 == 0 {
-                        quiet[i] = 0
-                        continue
-                    }
-                    if quiet[i] < CALM_STEPS { quiet[i] += 1 }
-                    if quiet[i] == CALM_STEPS {
-                        awake[i] = 0
-                        stirred.push(i.to_u32())
-                        change += 1
-                        vel[i] = stopped(vel[i], true)
-                        kept[i] = hold[i]
-                    }
-                }
+            // 止まっていれば数え、動いていれば 0 に戻す。物体ごとに結果がばらつくので、分岐を使わない。
+            let ready: u64 = 0
+            for k in 0..8u64 {
+                let calm = ((slow >> k) & 1).to_u8()
+                let n = std.num.min(quiet[at + k] + 1, CALM_STEPS) * calm
+                quiet[at + k] = n
+                ready = ready | (if n == CALM_STEPS { 1u64 << k } else { 0 })
+            }
+            let frozen = (speed == splat(0.0)).bitmask().to_u64()
+            ready = ready & up & (frozen | (fixed ^ 255))
+            while ready != 0 {
+                let i = at + ready.trailing_zeros()
+                ready = ready & (ready - 1)
+                awake[i] = 0
+                stirred.push(i.to_u32())
+                if vel[i].lane(3) == 0.0 { continue }
+                change += 1
+                vel[i] = stopped(vel[i], true)
+                kept[i] = hold[i]
             }
         }
         let box = advance3(mut pose, shape, shift, mut vel, mut trace, mut spun, mut faced, mut turned, dt, at)
