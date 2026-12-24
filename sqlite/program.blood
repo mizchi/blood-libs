@@ -1,0 +1,1371 @@
+namespace playground.sqlite
+
+// INSERT / UPDATE / DELETE とトリガー・外部キー動作のコンパイル。
+// 一つの文、または一本のトリガーが一つの Program になる。
+
+pub struct RowCheck {
+    name: str
+    e: u32
+    /// 参照する列 (64 列目以降は最上位ビットにまとめる)
+    used: u64
+    rowid: bool
+}
+
+/// 索引の項目を計算する式。単純な列では NONE。
+pub struct IndexCode { exprs: Vec<u32>, where_: u32 }
+
+/// 子の行から見た親への参照
+pub struct ParentLink {
+    /// Ast.tables の番号。親の表がなければ NONE。
+    table: u32
+    /// 親の一意索引。rowid を参照するなら NONE。
+    index: u32
+    /// 索引の列の順に並べた子の列
+    cols: Vec<u32>
+    deferred: bool
+    own: bool
+    touched: bool
+}
+
+/// 親の行から見た子の表
+pub struct ChildLink {
+    deferred: bool
+    touched: bool
+    /// 子の行を数えるプログラム (変更前の行・変更後の行)
+    count_old: u32
+    count_new: u32
+    /// 削除・更新時の動作
+    on_delete: u32
+    on_update: u32
+}
+
+pub struct Target {
+    db: u32
+    name: str
+    /// Ast.tables の番号。ビューなら NONE。
+    table: u32
+    width: u64
+    /// CHECK・生成列・索引の式が参照するカーソル
+    row: u32
+    gens: Vec<(u32, u32)>
+    checks: Vec<RowCheck>
+    codes: Vec<IndexCode>
+    /// 列ごとの既定値の式。なければ NONE。
+    defaults: Vec<u32>
+    before: Vec<u32>
+    after: Vec<u32>
+    /// REPLACE で消す行のためのトリガー
+    delete_before: Vec<u32>
+    delete_after: Vec<u32>
+    parents: Vec<ParentLink>
+    children: Vec<ChildLink>
+    /// RETURNING を表す問い合わせ
+    returning: u32
+}
+
+pub struct UpdatePlan {
+    target: Target
+    conflict: Conflict
+    /// SET の式が読む変更前の行
+    cur: u32
+    /// 列ごとの SET の番号。NONE なら変わらない。
+    sets: Vec<u32>
+    exprs: Vec<u32>
+    /// rowid を変える SET の番号
+    rowid: u32
+    where_: u32
+    changed: Vec<bool>
+    index_changed: Vec<bool>
+    key_changed: bool
+    /// 対象の行を求める問い合わせ
+    scan: u32
+    /// UPDATE FROM: SET の値も scan が返す
+    from: bool
+    /// 走査の順のまま更新してよい
+    in_place: bool
+}
+
+pub struct UpsertPlan {
+    /// 対象の索引。rowid なら NONE。
+    index: u32
+    any: bool
+    /// DO NOTHING なら空
+    update: Vec<UpdatePlan>
+    excluded: u32
+}
+
+pub struct InsertPlan {
+    target: Target
+    conflict: Conflict
+    sel: u32
+    /// 列ごとの、値の並びの中の位置。NONE なら既定値。
+    map: Vec<u32>
+    /// rowid の値の位置
+    rowid: u32
+    upserts: Vec<UpsertPlan>
+}
+
+pub struct DeletePlan {
+    target: Target
+    scan: u32
+    /// 条件もトリガーもなく、表ごと空にできる
+    all: bool
+}
+
+pub enum Work { Select(u32), Insert(InsertPlan), Update(UpdatePlan), Delete(DeletePlan) }
+
+pub struct Program {
+    q: Ast
+    /// トリガーの名前。外部キー動作では空。
+    name: str
+    when: u32
+    old: u32
+    new: u32
+    /// old / new の表 (Ast.tables の番号)
+    table: u32
+    steps: Vec<Work>
+}
+
+pub struct Programs {
+    list: Vec<Program>
+    keys: Map<str, u32>
+    /// DROP TABLE の暗黙の DELETE では、トリガーと外部キー動作を動かさない。
+    quiet: bool
+}
+
+pub fn Programs.new() -> Programs {
+    Programs { list: [], keys: Map.new(), quiet: false }
+}
+
+priv fn empty_program() -> Program {
+    Program { q: Ast.new(), name: "", when: NONE, old: NONE, new: NONE, table: NONE, steps: [] }
+}
+
+// ---- トリガー ----
+
+/// トリガーが動く順に (ファイル, 番号) を並べる。
+priv fn triggers_of(db: Db, at: u32, name: str, event: Event, changed: [str]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if at != 1 {
+        let list = db.files[1].schema.triggers
+        for i in 0..list.len() {
+            let t = list[i]
+            if t.event != event || !same_name(t.table, name) || !overlaps(t.of, changed) {
+                continue
+            }
+            let on = if t.on.is_empty() { home_of(db, name) } else { db.schema_index(t.on) }
+            if on == at {
+                out.push((1, i.to_u32()))
+            }
+        }
+    }
+    let list = db.files[at.to_u64()].schema.triggers
+    for k in 0..list.len() {
+        let i = list.len() - 1 - k
+        let t = list[i]
+        if t.event == event && same_name(t.table, name) && overlaps(t.of, changed) {
+            if at == 1 {
+                let on = if t.on.is_empty() { home_of(db, name) } else { db.schema_index(t.on) }
+                if on != 1 {
+                    continue
+                }
+            }
+            out.push((at, i.to_u32()))
+        }
+    }
+    out
+}
+
+/// 修飾のない名前が指す表のデータベース
+priv fn home_of(db: Db, name: str) -> u32 {
+    match db.find("", name, NONE) {
+        .Table { db: i, .. } => i
+        .View { db: i, .. } => i
+        _ => NONE
+    }
+}
+
+priv fn overlaps(of: [str], changed: [str]) -> bool {
+    if of.is_empty() || changed.is_empty() {
+        return true
+    }
+    for n in changed {
+        if has_name(of, n) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn row_binds(c: Comp, table: u32, cols: [ColInfo], old: u32, new: u32, db: u32) -> Vec<Bind> {
+    let out: Vec<Bind> = []
+    let rowid = table != NONE && !c.q.tables[table.to_u64()].without_rowid
+    if new != NONE {
+        out.push(Bind { tab: "new", db: NONE, cur: new, table, cols: cols.to_vec(), join: .Comma, using: [], rowid, qualified: true, alias: true })
+    }
+    if old != NONE {
+        out.push(Bind { tab: "old", db: NONE, cur: old, table, cols: cols.to_vec(), join: .Comma, using: [], rowid, qualified: true, alias: true })
+    }
+    out
+}
+
+priv fn trigger_program(db: Db, mut ps: Programs, file: u32, at: u32, table: Table, cols: [ColInfo]) -> u32 fails { Error } {
+    let tr = db.files[file.to_u64()].schema.triggers[at.to_u64()].clone()
+    let key = "t:$file:${tr.name}"
+    if ps.keys.lookup(key) is .Some(id) {
+        return id
+    }
+    let id = ps.list.len().to_u32()
+    ps.list.push(empty_program())
+    ps.keys.insert(move key, id)
+    let c = Comp.new(Ast.new())
+    c.home = file
+    let s = c.parse_stmt(tr.sql)?
+    let .CreateTrigger(def) = move s else { fail sql_error("malformed database schema (${tr.name})") }
+    let CreateTrigger { when, body, event, .. } = move def
+    ps.list[id.to_u64()] = row_program(db, mut ps, move c, tr.name, table, cols, event, when, move body)?
+    id
+}
+
+/// old / new の行を参照する文の並びをコンパイルする。
+priv fn row_program(db: Db, mut ps: Programs, move c: Comp, name: str, table: Table, cols: [ColInfo], event: Event, when: u32, move body: Vec<Stmt>) -> Program fails { Error } {
+    let t = NONE
+    if table.cols.len() > 0 {
+        c.q.tables.push(table.clone())
+        t = (c.q.tables.len() - 1).to_u32()
+    }
+    let old = if event is .Insert { NONE } else { c.q.cursor() }
+    let new = if event is .Delete { NONE } else { c.q.cursor() }
+    let s = empty_scope()
+    s.binds = row_binds(c, t, cols, old, new, table.db)
+    c.scopes.push(move s)
+    if when != NONE {
+        c.scalar(db, when)?
+    }
+    let steps: Vec<Work> = []
+    for b in move body {
+        steps.push(c.step(db, mut ps, move b)?)
+    }
+    c.plan_all(db)?
+    Program { q: std.mem.replace(mut c.q, Ast.new()), name: name.clone(), when, old, new, table: t, steps: move steps }
+}
+
+pub fn Comp.step(mut c: Comp, db: Db, mut ps: Programs, move s: Stmt) -> Work fails { Error } {
+    match s {
+        .Select(sel) => {
+            c.select(db, sel)?
+            .Select(sel)
+        }
+        .Insert(i) => .Insert(c.insert_plan(db, mut ps, i)?)
+        .Update(u) => .Update(c.update_plan(db, mut ps, u)?)
+        .Delete(e) => .Delete(c.delete_plan(db, mut ps, e)?)
+        _ => fail sql_error("unsupported statement")
+    }
+}
+
+// ---- 書き込み先 ----
+
+/// 名前から書き込み先を探す。ビューでは列を求めるために問い合わせを組み立てる。
+priv fn find_target(db: Db, home: u32, schema: str, name: str) -> Found fails { Error } {
+    let found = db.find(schema, name, home)
+    if found is .Nothing {
+        let prefix = if !schema.is_empty() { "$schema." } else if home != NONE && home != 1 { "${db.files[home.to_u64()].name}." } else { "" }
+        fail sql_error("no such table: $prefix$name")
+    }
+    found
+}
+
+priv fn empty_target(db: u32, name: str) -> Target {
+    Target {
+        db, name: name.clone(), table: NONE, width: 0, row: NONE, gens: [], checks: [], codes: [], defaults: [], before: [], after: [], delete_before: [], delete_after: [],
+        parents: [], children: [], returning: NONE,
+    }
+}
+
+/// 対象の行を求める SELECT を作る。cols が空なら rowid (または主キー) を返す。
+pub fn Comp.scan_select(mut c: Comp, schema: str, name: str, alias: str, index: str, where_: u32, move from: Vec<Source>, move exprs: Vec<u32>) -> u32 {
+    let first = blank_source()
+    first.db = schema.clone()
+    first.name = name.clone()
+    first.alias = alias.clone()
+    first.index = index.clone()
+    let list: Vec<Source> = [move first]
+    for s in move from {
+        list.push(move s)
+    }
+    c.make_select(move list, where_, [ResCol { e, star: false, table: "", alias: "", has_alias: false, text: "" } for e in exprs])
+}
+
+priv fn blank_source() -> Source {
+    Source {
+        db: "", name: "", alias: "", sel: NONE, args: [], is_call: false, join: .Comma, natural: false, on: NONE, using: [], index: "", not_indexed: false,
+        cur: NONE, table: NONE, virtual: .None, cols: [], fixed: false, recursive: false,
+    }
+}
+
+pub fn Comp.make_select(mut c: Comp, move from: Vec<Source>, where_: u32, move cols: Vec<ResCol>) -> u32 {
+    c.q.cores.push(Core {
+        distinct: false, cols: move cols, from: move from, where_, group: [], having: NONE, windows: [], values: [], names: [], affs: [], colls: [], decls: [],
+        aggs: [], wins: [], aggregate: false, plan: Plan.empty(),
+    })
+    let core = (c.q.cores.len() - 1).to_u32()
+    c.q.selects.push(Select {
+        ctes: [], cores: [core], ops: [], order: [], limit: NONE, offset: NONE, nested: false, resolved: false, correlated: false, order_cols: [], recursive_from: 0,
+    })
+    (c.q.selects.len() - 1).to_u32()
+}
+
+/// 表を書き込み先として準備する。changed は UPDATE で変わる列。
+pub fn Comp.table_target(mut c: Comp, db: Db, mut ps: Programs, table: u32, event: Event, changed: [str], touched: [bool], replaces: bool) -> Target fails { Error } {
+    let t = c.q.tables[table.to_u64()].clone()
+    let out = empty_target(t.db, t.name)
+    out.table = table
+    out.width = t.cols.len()
+    out.row = c.q.cursor()
+    out.gens = c.generation_order(db, table, out.row)?
+    if !db.ignore_check {
+        for k in t.checks {
+            let e = c.parse_expr(k.text)?
+            c.resolve_on_row(db, e, out.row, table, "CHECK constraints")?
+            let used: u64 = 0
+            column_use(c.q, out.row, e, mut used)
+            out.checks.push(RowCheck { name: k.name.clone(), e, used, rowid: uses_rowid(c.q, out.row, e) })
+        }
+    }
+    let info = table_columns(t)
+    out.codes = c.index_codes(db, table, out.row)?
+    for j in 0..t.cols.len() {
+        if t.cols[j].has_default {
+            let scopes = std.mem.replace(mut c.scopes, [])
+            let e = c.parse_expr(t.cols[j].default)?
+            c.scalar(db, e)?
+            c.scopes = move scopes
+            out.defaults.push(e)
+        } else {
+            out.defaults.push(NONE)
+        }
+    }
+    if ps.quiet {
+        if db.foreign_keys {
+            out.parents = c.parent_links(db, mut ps, t, touched)?
+            out.children = c.child_links(db, mut ps, t, touched, event)?
+        }
+        return out
+    }
+    for (file, at) in triggers_of(db, t.db, t.name, event, changed) {
+        let id = trigger_program(db, mut ps, file, at, t, info)?
+        if db.files[file.to_u64()].schema.triggers[at.to_u64()].timing is .After {
+            out.after.push(id)
+        } else {
+            out.before.push(id)
+        }
+    }
+    if replaces && db.recursive_triggers {
+        for (file, at) in triggers_of(db, t.db, t.name, .Delete, []) {
+            let id = trigger_program(db, mut ps, file, at, t, info)?
+            if db.files[file.to_u64()].schema.triggers[at.to_u64()].timing is .After {
+                out.delete_after.push(id)
+            } else {
+                out.delete_before.push(id)
+            }
+        }
+    }
+    if db.foreign_keys {
+        out.parents = c.parent_links(db, mut ps, t, touched)?
+        out.children = c.child_links(db, mut ps, t, touched, event)?
+    }
+    out
+}
+
+/// 索引ごとに、項目を計算する式をまとめる。
+pub fn Comp.index_codes(mut c: Comp, db: Db, table: u32, row: u32) -> Vec<IndexCode> fails { Error } {
+    let t = c.q.tables[table.to_u64()].clone()
+    let info = table_columns(t)
+    let out: Vec<IndexCode> = []
+    for ix in t.indexes {
+        let code = IndexCode { exprs: [], where_: NONE }
+        for k in ix.keys {
+            if k.col == NONE {
+                let e = c.parse_expr(k.text)?
+                c.resolve_on_row(db, e, row, table, "index expressions")?
+                code.exprs.push(e)
+            } else if k.col != ROWID_COL && t.cols[k.col.to_u64()].gen_kind == 1 {
+                code.exprs.push(c.column_ref(db, row, table, info, k.col)?)
+            } else {
+                code.exprs.push(NONE)
+            }
+        }
+        if !ix.where_.is_empty() {
+            code.where_ = c.parse_expr(ix.where_)?
+            c.resolve_on_row(db, code.where_, row, table, "partial index WHERE clauses")?
+        }
+        out.push(move code)
+    }
+    out
+}
+
+priv fn uses_rowid(q: Ast, cur: u32, e: u32) -> bool {
+    match q.expr(e) {
+        .Col { cur: c, col, .. } => c == cur && col == ROWID_COL
+        .Store { a, .. } | .Strict { a, .. } | .Un { a, .. } | .Cast { a, .. } | .Collate { a, .. } | .IsNull { a, .. } | .Truth { a, .. } => uses_rowid(q, cur, a)
+        .Bin { a, b, .. } | .Cmp { a, b, .. } | .CmpRow { a, b, .. } => uses_rowid(q, cur, a) || uses_rowid(q, cur, b)
+        .Between { a, list, .. } | .InList { a, list, .. } => uses_rowid(q, cur, a) || list_uses_rowid(q, cur, list)
+        .Row(list) => list_uses_rowid(q, cur, list)
+        .Case { base, list, last, .. } => (base != NONE && uses_rowid(q, cur, base)) || (last != NONE && uses_rowid(q, cur, last)) || list_uses_rowid(q, cur, list)
+        .Func(f) => {
+            for a in q.calls[f.to_u64()].args {
+                if uses_rowid(q, cur, a) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn list_uses_rowid(q: Ast, cur: u32, list: u32) -> bool {
+    for e in q.lists[list.to_u64()] {
+        if uses_rowid(q, cur, e) {
+            return true
+        }
+    }
+    false
+}
+
+/// ビューへの書き込み。INSTEAD OF トリガーだけが実際の変更を行う。
+pub fn Comp.view_target(mut c: Comp, db: Db, mut ps: Programs, file: u32, name: str, cols: [ColInfo], event: Event, changed: [str]) -> Target fails { Error } {
+    let out = empty_target(file, name)
+    out.width = cols.len()
+    let list = triggers_of(db, file, name, event, changed)
+    if list.is_empty() {
+        fail sql_error("cannot modify $name because it is a view")
+    }
+    for (f, at) in list {
+        out.before.push(trigger_program(db, mut ps, f, at, empty_table(file, name), cols)?)
+    }
+    out
+}
+
+/// ビューの列。解決のために使い捨ての問い合わせを一つ作る。
+priv fn view_columns(db: Db, file: u32, name: str) -> Vec<ColInfo> fails { Error } {
+    let c = Comp.new(Ast.new())
+    let e = c.q.lit(.Int(1))
+    let sel = c.scan_select(db.files[file.to_u64()].name, name, "", "", NONE, [], [e])
+    c.select(db, sel)?
+    c.first_core(sel).from[0].cols.clone()
+}
+
+/// RETURNING の列を、変更した行だけを読む問い合わせとして解決する。
+pub fn Comp.returning(mut c: Comp, db: Db, file: u32, name: str, move cols: Vec<ResCol>) -> u32 fails { Error } {
+    if cols.is_empty() {
+        return NONE
+    }
+    for r in cols {
+        if r.star && !r.table.is_empty() {
+            fail sql_error("RETURNING may not use \"TABLE.*\" wildcards")
+        }
+    }
+    let before: Vec<bool> = [s.resolved for s in c.q.selects]
+    let src = blank_source()
+    src.db = db.files[file.to_u64()].name.clone()
+    src.name = name.clone()
+    let sel = c.make_select([move src], NONE, move cols)
+    c.select(db, sel)?
+    if c.first_core(sel).aggs.len() > 0 {
+        fail sql_error("misuse of aggregate function ${c.q.calls[c.first_core(sel).aggs[0].to_u64()].name}()")
+    }
+    if c.first_core(sel).wins.len() > 0 {
+        fail sql_error("misuse of window function ${c.q.calls[c.first_core(sel).wins[0].to_u64()].name}()")
+    }
+    // 変更中の表を読む副問い合わせは、行ごとに計算し直す。
+    for i in 0..c.q.selects.len() {
+        if i < before.len() && before[i] {
+            continue
+        }
+        if i.to_u32() != sel && c.reads_table(i, file, name) {
+            c.q.selects[i].correlated = true
+        }
+    }
+    sel
+}
+
+pub fn Comp.reads_table(c: Comp, sel: u64, file: u32, name: str) -> bool {
+    for k in c.q.selects[sel].cores {
+        for f in c.q.cores[k.to_u64()].from {
+            if f.table != NONE && c.q.tables[f.table.to_u64()].db == file && same_name(c.q.tables[f.table.to_u64()].name, name) {
+                return true
+            }
+            if f.sel != NONE && !f.recursive && c.reads_table(f.sel.to_u64(), file, name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn deny_system(db: Db, found: Found, name: str) fails { Error } {
+    if found is .Master(i) && !db.writable_schema {
+        fail sql_error("table ${if i == 1 { "sqlite_temp_master" } else { "sqlite_master" }} may not be modified")
+    }
+}
+
+/// 書き込み先の表を構文木へ写す。
+pub fn Comp.adopt(mut c: Comp, db: Db, found: Found) -> u32 {
+    match found {
+        .Table { db: i, at } => c.q.tables.push(db.table_copy(i, at))
+        .Master(i) => {
+            let t = schema_table(i)
+            finish_layout(mut t)
+            c.q.tables.push(move t)
+        }
+        _ => return NONE
+    }
+    (c.q.tables.len() - 1).to_u32()
+}
+
+// ---- INSERT ----
+
+pub fn Comp.insert_plan(mut c: Comp, db: Db, mut ps: Programs, s: Insert) -> InsertPlan fails { Error } {
+    c.ctes.push(s.ctes.clone())
+    let found = find_target(db, c.home, s.db, s.table)?
+    let table = c.adopt(db, found)
+    let file: u32 = 0
+    let cols: Vec<ColInfo> = []
+    let name = s.table.clone()
+    if found is .View { db: i, at } {
+        file = i
+        name = db.files[i.to_u64()].schema.views[at.to_u64()].name.clone()
+        cols = view_columns(db, i, name)?
+        if triggers_of(db, i, name, .Insert, []).is_empty() {
+            fail sql_error("cannot modify $name because it is a view")
+        }
+    } else {
+        deny_system(db, found, s.table)?
+        file = c.q.tables[table.to_u64()].db
+        name = c.q.tables[table.to_u64()].name.clone()
+        cols = table_columns(c.q.tables[table.to_u64()])
+    }
+    let shown = if s.db.is_empty() { s.table.clone() } else { "${s.db}.${s.table}" }
+    let map: Vec<u32> = std.Vec.filled(cols.len(), NONE)
+    let rowid = NONE
+    if s.has_cols {
+        for i in 0..s.cols.len() {
+            let at = NONE
+            for j in 0..cols.len() {
+                if same_name(cols[j].name, s.cols[i]) {
+                    at = j.to_u32()
+                    break
+                }
+            }
+            if at != NONE {
+                if table != NONE && c.q.tables[table.to_u64()].cols[at.to_u64()].gen_kind != 0 {
+                    fail sql_error("cannot INSERT into generated column \"${cols[at.to_u64()].name}\"")
+                }
+                if map[at.to_u64()] == NONE {
+                    map[at.to_u64()] = i.to_u32()
+                }
+                if table != NONE && c.q.tables[table.to_u64()].ipk == at {
+                    rowid = i.to_u32()
+                }
+            } else if is_rowid_name(s.cols[i]) && table != NONE && !c.q.tables[table.to_u64()].without_rowid {
+                rowid = i.to_u32()
+            } else {
+                fail sql_error("table $shown has no column named ${s.cols[i]}")
+            }
+        }
+    }
+    if s.sel != NONE {
+        c.select(db, s.sel)?
+        let n = c.first_core(s.sel).affs.len()
+        if s.has_cols {
+            if n != s.cols.len() {
+                fail sql_error("$n values for ${s.cols.len()} columns")
+            }
+        } else {
+            let k: u32 = 0
+            for j in 0..cols.len() {
+                if table != NONE && c.q.tables[table.to_u64()].cols[j].gen_kind != 0 {
+                    continue
+                }
+                map[j] = k
+                if table != NONE && c.q.tables[table.to_u64()].ipk == j.to_u32() {
+                    rowid = k
+                }
+                k += 1
+            }
+            if n != k.to_u64() {
+                fail sql_error("table $shown has $k columns but $n values were supplied")
+            }
+        }
+    }
+    let target = if table != NONE {
+        c.table_target(db, mut ps, table, .Insert, [], [], c.may_replace(table, s.conflict))?
+    } else {
+        c.view_target(db, mut ps, file, name, cols, .Insert, [])?
+    }
+    let upserts: Vec<UpsertPlan> = []
+    if s.upserts.len() > 0 {
+        if table == NONE {
+            fail sql_error("cannot UPSERT a view")
+        }
+        for i in 0..s.upserts.len() {
+            upserts.push(c.upsert_plan(db, mut ps, s, i, table)?)
+        }
+    }
+    target.returning = c.returning(db, file, name, s.returning.clone())?
+    let _ = c.ctes.pop() ?? []
+    InsertPlan { target: move target, conflict: s.conflict, sel: s.sel, map: move map, rowid, upserts: move upserts }
+}
+
+/// REPLACE で行を消す可能性がある。外側の OR REPLACE もあり得るので広めに見る。
+pub fn Comp.may_replace(c: Comp, table: u32, conflict: Conflict) -> bool {
+    if conflict is .Replace || c.scopes.len() > 0 {
+        return true
+    }
+    let t = c.q.tables[table.to_u64()]
+    if t.ipk_conflict is .Replace {
+        return true
+    }
+    for ix in t.indexes {
+        if ix.conflict is .Replace {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Comp.upsert_plan(mut c: Comp, db: Db, mut ps: Programs, s: Insert, at: u64, table: u32) -> UpsertPlan fails { Error } {
+    let u = s.upserts[at].clone()
+    let cur = c.q.cursor()
+    let scope = empty_scope()
+    scope.binds.push(table_bind(c.q.tables[table.to_u64()], table, cur, s.alias))
+    let out = UpsertPlan { index: NONE, any: !u.has_target, update: [], excluded: NONE }
+    if u.has_target {
+        c.scopes.push(scope.clone())
+        for k in u.target {
+            c.scalar(db, k.e)?
+        }
+        if u.target_where != NONE {
+            c.scalar(db, u.target_where)?
+        }
+        let _ = c.scopes.pop() ?? empty_scope()
+        let t = c.q.tables[table.to_u64()].clone()
+        let rowid = false
+        if u.target.len() == 1 && !t.without_rowid && c.q.expr(u.target[0].e) is .Col { col: ROWID_COL, .. } {
+            rowid = true
+        }
+        if !rowid {
+            out.index = c.match_index(db, t, table, cur, u)?
+            if out.index == NONE {
+                let which = if s.upserts.len() == 1 { "" } else { "${ordinal(at + 1)} " }
+                fail sql_error("${which}ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint")
+            }
+        }
+    }
+    if u.update {
+        out.excluded = c.q.cursor()
+        let b = table_bind(c.q.tables[table.to_u64()], table, out.excluded, "excluded")
+        b.qualified = true
+        scope.binds.push(move b)
+        c.scopes.push(move scope)
+        let plan = c.set_plan(db, mut ps, table, cur, u.sets, false, u.where_, .Abort)?
+        let _ = c.scopes.pop() ?? empty_scope()
+        out.update.push(move plan)
+    }
+    out
+}
+
+/// ON CONFLICT の対象と同じ列を持つ一意索引を探す。
+pub fn Comp.match_index(mut c: Comp, db: Db, t: Table, table: u32, cur: u32, u: Upsert) -> u32 fails { Error } {
+    let info = table_columns(t)
+    for i in index_order(t) {
+        let ix = t.indexes[i]
+        if !ix.unique || ix.keys.len() != u.target.len() {
+            continue
+        }
+        if !ix.where_.is_empty() {
+            if u.target_where == NONE {
+                continue
+            }
+            let w = c.parse_expr(ix.where_)?
+            c.resolve_on_row(db, w, cur, table, "partial index WHERE clauses")?
+            if !c.q.same(w, u.target_where) {
+                continue
+            }
+        }
+        let used: Vec<bool> = std.Vec.filled(u.target.len(), false)
+        let ok = true
+        for k in ix.keys {
+            let want = NONE
+            if k.col == NONE {
+                want = c.parse_expr(k.text)?
+                c.resolve_on_row(db, want, cur, table, "index expressions")?
+                want = skip_collate(c.q, want)
+            } else {
+                want = c.column_ref(db, cur, table, info, k.col)?
+            }
+            let hit = false
+            for j in 0..u.target.len() {
+                let coll = u.target[j].coll
+                if c.q.same(u.target[j].e, want) && (coll.is_empty() || (collation_code(coll) ?? COLL_BINARY) == k.coll) {
+                    used[j] = true
+                    hit = true
+                }
+            }
+            ok = ok && hit
+        }
+        for b in used {
+            ok = ok && b
+        }
+        if ok {
+            return i.to_u32()
+        }
+    }
+    NONE
+}
+
+/// 制約を調べる索引の順。新しいものから、REPLACE は最後。
+priv fn index_order(t: Table) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = t.indexes.len()
+    for i in 0..n {
+        if !(t.indexes[n - 1 - i].conflict is .Replace) {
+            out.push(n - 1 - i)
+        }
+    }
+    for i in 0..n {
+        if t.indexes[n - 1 - i].conflict is .Replace {
+            out.push(n - 1 - i)
+        }
+    }
+    out
+}
+
+// ---- UPDATE ----
+
+pub fn Comp.update_plan(mut c: Comp, db: Db, mut ps: Programs, s: Update) -> UpdatePlan fails { Error } {
+    c.ctes.push(s.ctes.clone())
+    let found = find_target(db, c.home, s.db, s.table)?
+    if found is .View { db: file, at } {
+        let name = db.files[file.to_u64()].schema.views[at.to_u64()].name.clone()
+        let plan = c.update_view(db, mut ps, s, file, name)?
+        let _ = c.ctes.pop() ?? []
+        return plan
+    }
+    deny_system(db, found, s.table)?
+    let table = c.adopt(db, found)
+    let file = c.q.tables[table.to_u64()].db
+    let name = c.q.tables[table.to_u64()].name.clone()
+    let from = s.from.len() > 0
+    let cur = c.q.cursor()
+    let sets = s.sets.clone()
+    let scan = NONE
+    if from {
+        let exprs = c.key_slots(table)
+        let n = exprs.len()
+        let (flat, at) = c.flat_sets(sets)?
+        for e in flat {
+            exprs.push(e)
+        }
+        scan = c.scan_select(db.files[file.to_u64()].name, name, s.alias, s.index, s.where_, s.from.clone(), move exprs)
+        c.check_from_names(s, name)?
+        c.select(db, scan)?
+        c.bind_keys(db, scan, table)?
+        // 解決済みの式なので、後段では値の位置だけを使う。
+        sets = move at
+    }
+    let scope = empty_scope()
+    scope.binds.push(table_bind(c.q.tables[table.to_u64()], table, cur, s.alias))
+    c.scopes.push(move scope)
+    let plan = c.set_plan(db, mut ps, table, cur, sets, from, NONE, s.conflict)?
+    let _ = c.scopes.pop() ?? empty_scope()
+    plan.from = from
+    if !from {
+        let nested = s.where_ != NONE && find_node(c.q, s.where_, 's')
+        let keys = c.key_slots(table)
+        scan = c.scan_select(db.files[file.to_u64()].name, name, s.alias, s.index, s.where_, [], move keys)
+        c.select(db, scan)?
+        c.bind_keys(db, scan, table)?
+        plan.in_place = !nested && plan.target.before.is_empty() && plan.target.after.is_empty() && s.returning.is_empty() && !plan.key_changed
+        for p in plan.target.parents {
+            plan.in_place = plan.in_place && !p.touched
+        }
+        for p in plan.target.children {
+            plan.in_place = plan.in_place && !p.touched
+        }
+    }
+    plan.scan = scan
+    plan.target.returning = c.returning(db, file, name, s.returning.clone())?
+    let _ = c.ctes.pop() ?? []
+    plan
+}
+
+/// FROM に更新対象と同じ名前は書けない。
+pub fn Comp.check_from_names(c: Comp, s: Update, name: str) fails { Error } {
+    let own = if s.alias.is_empty() { name.clone() } else { s.alias.clone() }
+    for f in s.from {
+        let other = if f.alias.is_empty() { f.name.clone() } else { f.alias.clone() }
+        if f.sel == NONE && same_name(own, other) {
+            fail sql_error("target object/alias may not appear in FROM clause: $own")
+        }
+    }
+}
+
+/// 行を特定する列の置き場。解決後に bind_keys が埋める。
+pub fn Comp.key_slots(mut c: Comp, table: u32) -> Vec<u32> {
+    let n: u64 = 1
+    if c.q.tables[table.to_u64()].without_rowid {
+        n = c.q.tables[table.to_u64()].indexes[primary_index(c.q.tables[table.to_u64()])].keys.len()
+    }
+    let out: Vec<u32> = []
+    for i in 0..n {
+        out.push(c.q.lit(.Null))
+    }
+    out
+}
+
+pub fn Comp.bind_keys(mut c: Comp, db: Db, sel: u32, table: u32) fails { Error } {
+    let core = c.q.selects[sel.to_u64()].cores[0].to_u64()
+    let cur = c.q.cores[core].from[0].cur
+    let own = c.q.cores[core].from[0].table
+    if !c.q.tables[table.to_u64()].without_rowid {
+        let e = c.q.cores[core].cols[0].e
+        c.set(e, .Col { cur, col: ROWID_COL, aff: AFF_INTEGER, coll: COLL_BINARY })
+        return
+    }
+    let t = c.q.tables[table.to_u64()].clone()
+    let info = table_columns(t)
+    let keys = t.indexes[primary_index(t)].keys
+    for i in 0..keys.len() {
+        let e = c.column_ref(db, cur, own, info, keys[i].col)?
+        let slot = c.q.cores[core].cols[i].e
+        let x = c.q.expr(e)
+        c.set(slot, x)
+    }
+}
+
+/// UPDATE FROM の SET を、問い合わせの結果列として並べる。
+pub fn Comp.flat_sets(mut c: Comp, sets: [Assign]) -> (Vec<u32>, Vec<Assign>) fails { Error } {
+    let flat: Vec<u32> = []
+    let at: Vec<Assign> = []
+    for s in sets {
+        if s.cols.len() == 1 && !(c.q.expr(s.e) is .Row(_)) {
+            at.push(Assign { cols: s.cols.clone(), e: flat.len().to_u32() })
+            flat.push(s.e)
+            continue
+        }
+        if c.q.expr(s.e) is .Row(list) {
+            let items = c.q.lists[list.to_u64()].clone()
+            if items.len() != s.cols.len() {
+                fail sql_error("${s.cols.len()} columns assigned ${items.len()} values")
+            }
+            for i in 0..items.len() {
+                at.push(Assign { cols: [s.cols[i].clone()], e: flat.len().to_u32() })
+                flat.push(items[i])
+            }
+            continue
+        }
+        if c.q.expr(s.e) is .Sub(sel) {
+            for i in 0..s.cols.len() {
+                at.push(Assign { cols: [s.cols[i].clone()], e: flat.len().to_u32() })
+                flat.push(c.q.add(.Pick { sel, at: i.to_u32() }))
+            }
+            continue
+        }
+        fail sql_error("${s.cols.len()} columns assigned 1 values")
+    }
+    (move flat, move at)
+}
+
+pub fn Comp.set_column(c: Comp, table: u32, name: str) -> u32 fails { Error } {
+    let t = c.q.tables[table.to_u64()]
+    let at = t.column(name)
+    if at != NONE {
+        if t.cols[at.to_u64()].gen_kind != 0 {
+            fail sql_error("cannot UPDATE generated column \"${t.cols[at.to_u64()].name}\"")
+        }
+        return if t.ipk == at { ROWID_COL } else { at }
+    }
+    if !t.without_rowid && is_rowid_name(name) {
+        return ROWID_COL
+    }
+    fail sql_error("no such column: $name")
+}
+
+/// SET の列と式を解決し、影響を受ける索引・制約を求める。
+/// 呼び出し側が、更新対象の表を見せる Scope を積んでおく。
+/// ready なら、sets の e は式ではなく UPDATE FROM の結果列の位置を表す。
+pub fn Comp.set_plan(mut c: Comp, db: Db, mut ps: Programs, table: u32, cur: u32, sets: [Assign], ready: bool, where_: u32, conflict: Conflict) -> UpdatePlan fails { Error } {
+    let width = c.q.tables[table.to_u64()].cols.len()
+    let plan = UpdatePlan {
+        target: empty_target(0, ""), conflict, cur, sets: std.Vec.filled(width, NONE), exprs: [], rowid: NONE, where_, changed: std.Vec.filled(width, false),
+        index_changed: [], key_changed: false, scan: NONE, from: false, in_place: false,
+    }
+    let names: Vec<str> = []
+    for s in sets {
+        for i in 0..s.cols.len() {
+            let at = c.set_column(table, s.cols[i])?
+            let e = s.e
+            if !ready {
+                if s.cols.len() == 1 && !(c.q.expr(s.e) is .Row(_)) {
+                    c.expr(db, e)?
+                    let w = width_of(c.q, e)
+                    if w != 1 {
+                        fail sql_error("1 columns assigned $w values")
+                    }
+                } else if c.q.expr(s.e) is .Row(list) {
+                    let items = c.q.lists[list.to_u64()].clone()
+                    if items.len() != s.cols.len() {
+                        fail sql_error("${s.cols.len()} columns assigned ${items.len()} values")
+                    }
+                    e = items[i]
+                    c.scalar(db, e)?
+                } else if c.q.expr(s.e) is .Sub(sel) {
+                    c.expr(db, s.e)?
+                    let w = width_of(c.q, s.e)
+                    if w != s.cols.len() {
+                        fail sql_error("${s.cols.len()} columns assigned $w values")
+                    }
+                    e = c.q.add(.Pick { sel, at: i.to_u32() })
+                    c.q.done[e.to_u64()] = true
+                } else {
+                    fail sql_error("${s.cols.len()} columns assigned 1 values")
+                }
+            }
+            plan.exprs.push(e)
+            let id = (plan.exprs.len() - 1).to_u32()
+            if at == ROWID_COL {
+                plan.rowid = id
+                plan.key_changed = true
+                let ipk = c.q.tables[table.to_u64()].ipk
+                if ipk != NONE {
+                    plan.changed[ipk.to_u64()] = true
+                }
+            } else {
+                plan.sets[at.to_u64()] = id
+                plan.changed[at.to_u64()] = true
+                if c.q.tables[table.to_u64()].without_rowid && c.q.tables[table.to_u64()].cols[at.to_u64()].pk != 0 {
+                    plan.key_changed = true
+                }
+            }
+            names.push(s.cols[i].clone())
+        }
+    }
+    if where_ != NONE {
+        c.scalar(db, where_)?
+    }
+    // 変わる列を読む生成列も変わる。
+    let t = c.q.tables[table.to_u64()].clone()
+    let probe = c.q.cursor()
+    let gens = c.generation_order(db, table, probe)?
+    let more = true
+    while more {
+        more = false
+        for g in gens {
+            if !plan.changed[g.0.to_u64()] {
+                let used: u64 = 0
+                column_use(c.q, probe, g.1, mut used)
+                if touches(used, plan.changed) || (plan.rowid != NONE && uses_rowid(c.q, probe, g.1)) {
+                    plan.changed[g.0.to_u64()] = true
+                    more = true
+                }
+            }
+        }
+    }
+    let scopes = std.mem.replace(mut c.scopes, [])
+    plan.target = c.table_target(db, mut ps, table, .Update, names, plan.changed, conflict is .Replace || scopes.len() > 1 || c.may_replace(table, conflict))?
+    c.scopes = move scopes
+    let strong = false
+    for p in plan.target.parents {
+        strong = strong || (p.touched && p.own)
+    }
+    for p in plan.target.children {
+        strong = strong || (p.touched && (p.on_update != NONE || p.on_delete != NONE))
+    }
+    for i in 0..t.indexes.len() {
+        let ix = t.indexes[i]
+        let hit = plan.key_changed || strong || (t.without_rowid && ix.origin is .Primary)
+        for j in 0..ix.keys.len() {
+            let k = ix.keys[j]
+            if k.col != NONE && k.col != ROWID_COL {
+                hit = hit || plan.changed[k.col.to_u64()]
+            } else if k.col == NONE {
+                let used: u64 = 0
+                column_use(c.q, plan.target.row, plan.target.codes[i].exprs[j], mut used)
+                hit = hit || touches(used, plan.changed)
+            }
+        }
+        let w = plan.target.codes[i].where_
+        if w != NONE {
+            let used: u64 = 0
+            column_use(c.q, plan.target.row, w, mut used)
+            hit = hit || touches(used, plan.changed)
+        }
+        plan.index_changed.push(hit)
+    }
+    plan
+}
+
+priv fn touches(used: u64, changed: [bool]) -> bool {
+    for i in 0..changed.len() {
+        if changed[i] && (used & (1u64 << std.num.min(i, 63))) != 0 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Comp.update_view(mut c: Comp, db: Db, mut ps: Programs, s: Update, file: u32, name: str) -> UpdatePlan fails { Error } {
+    let cols = view_columns(db, file, name)?
+    let names: Vec<str> = []
+    for a in s.sets {
+        for n in a.cols {
+            names.push(n.clone())
+        }
+    }
+    let target = c.view_target(db, mut ps, file, name, cols, .Update, names)?
+    // 変更前の行の全列と、SET の値を並べて返す。
+    let exprs: Vec<u32> = [c.q.lit(.Null) for x in cols]
+    let (flat, at) = c.flat_sets(s.sets)?
+    for e in flat {
+        exprs.push(e)
+    }
+    c.check_from_names(s, name)?
+    let scan = c.scan_select(db.files[file.to_u64()].name, name, s.alias, s.index, s.where_, s.from.clone(), move exprs)
+    c.select(db, scan)?
+    let core = c.q.selects[scan.to_u64()].cores[0].to_u64()
+    let cur = c.q.cores[core].from[0].cur
+    for i in 0..cols.len() {
+        let slot = c.q.cores[core].cols[i].e
+        c.set(slot, .Col { cur, col: i.to_u32(), aff: cols[i].aff, coll: cols[i].coll })
+    }
+    let plan = UpdatePlan {
+        target: move target, conflict: s.conflict, cur: NONE, sets: std.Vec.filled(cols.len(), NONE), exprs: [], rowid: NONE, where_: NONE,
+        changed: std.Vec.filled(cols.len(), false), index_changed: [], key_changed: false, scan, from: true, in_place: true,
+    }
+    for a in at {
+        let found = false
+        for i in 0..cols.len() {
+            if same_name(cols[i].name, a.cols[0]) {
+                plan.sets[i] = a.e
+                plan.changed[i] = true
+                found = true
+                break
+            }
+        }
+        if !found {
+            fail sql_error("no such column: ${a.cols[0]}")
+        }
+    }
+    plan.target.returning = c.returning(db, file, name, s.returning.clone())?
+    plan
+}
+
+// ---- DELETE ----
+
+pub fn Comp.delete_plan(mut c: Comp, db: Db, mut ps: Programs, s: Delete) -> DeletePlan fails { Error } {
+    c.ctes.push(s.ctes.clone())
+    let found = find_target(db, c.home, s.db, s.table)?
+    if found is .View { db: file, at } {
+        let name = db.files[file.to_u64()].schema.views[at.to_u64()].name.clone()
+        let cols = view_columns(db, file, name)?
+        let target = c.view_target(db, mut ps, file, name, cols, .Delete, [])?
+        let exprs: Vec<u32> = [c.q.lit(.Null) for x in cols]
+        let scan = c.scan_select(db.files[file.to_u64()].name, name, s.alias, s.index, s.where_, [], move exprs)
+        c.select(db, scan)?
+        let core = c.q.selects[scan.to_u64()].cores[0].to_u64()
+        let cur = c.q.cores[core].from[0].cur
+        for i in 0..cols.len() {
+            let slot = c.q.cores[core].cols[i].e
+            c.set(slot, .Col { cur, col: i.to_u32(), aff: cols[i].aff, coll: cols[i].coll })
+        }
+        target.returning = c.returning(db, file, name, s.returning.clone())?
+        let _ = c.ctes.pop() ?? []
+        return DeletePlan { target: move target, scan, all: false }
+    }
+    deny_system(db, found, s.table)?
+    let table = c.adopt(db, found)
+    let file = c.q.tables[table.to_u64()].db
+    let name = c.q.tables[table.to_u64()].name.clone()
+    let target = c.table_target(db, mut ps, table, .Delete, [], [], false)?
+    let keys = c.key_slots(table)
+    let scan = c.scan_select(db.files[file.to_u64()].name, name, s.alias, s.index, s.where_, [], move keys)
+    c.select(db, scan)?
+    c.bind_keys(db, scan, table)?
+    target.returning = c.returning(db, file, name, s.returning.clone())?
+    let _ = c.ctes.pop() ?? []
+    let all = s.where_ == NONE && target.before.is_empty() && target.after.is_empty() && target.parents.is_empty() && target.children.is_empty() && target.returning == NONE
+    DeletePlan { target: move target, scan, all }
+}
+
+// ---- 外部キー ----
+
+/// 親の表のどの一意索引を参照するか。(索引の番号, 索引の列の順に並べた子の列)
+priv fn locate_parent(parent: Table, f: Foreign, child: str) -> (u32, Vec<u32>) fails { Error } {
+    if f.cols.len() == 1 && parent.ipk != NONE {
+        if f.refs.is_empty() || same_name(parent.cols[parent.ipk.to_u64()].name, f.refs[0]) {
+            return (NONE, f.cols.clone())
+        }
+    }
+    for i in index_order(parent) {
+        let ix = parent.indexes[i]
+        if ix.keys.len() != f.cols.len() || !ix.unique || !ix.where_.is_empty() {
+            continue
+        }
+        if f.refs.is_empty() {
+            if ix.origin is .Primary {
+                return (i.to_u32(), f.cols.clone())
+            }
+            continue
+        }
+        let cols: Vec<u32> = []
+        for k in ix.keys {
+            if k.col >= ROWID_COL || k.coll != parent.cols[k.col.to_u64()].coll {
+                break
+            }
+            for j in 0..f.refs.len() {
+                if same_name(f.refs[j], parent.cols[k.col.to_u64()].name) {
+                    cols.push(f.cols[j])
+                    break
+                }
+            }
+        }
+        if cols.len() == ix.keys.len() {
+            return (i.to_u32(), move cols)
+        }
+    }
+    fail sql_error("foreign key mismatch - \"$child\" referencing \"${f.table}\"")
+}
+
+/// この表が子になっている外部キー
+pub fn Comp.parent_links(mut c: Comp, db: Db, mut ps: Programs, t: Table, touched: [bool]) -> Vec<ParentLink> fails { Error } {
+    let out: Vec<ParentLink> = []
+    for k in 0..t.foreigns.len() {
+        let f = t.foreigns[t.foreigns.len() - 1 - k]
+        let own = same_name(f.table, t.name)
+        let hit = touched.is_empty()
+        for col in f.cols {
+            if !touched.is_empty() && touched[col.to_u64()] {
+                hit = true
+            }
+        }
+        let needed = hit || own
+        let at = db.files[t.db.to_u64()].schema.table_at(f.table)
+        if at == NONE {
+            if !needed {
+                continue
+            }
+            if ps.quiet {
+                out.push(ParentLink { table: NONE, index: NONE, cols: f.cols.clone(), deferred: f.deferred, own, touched: true })
+                continue
+            }
+            if db.files[t.db.to_u64()].schema.view_at(f.table) != NONE {
+                fail sql_error("foreign key mismatch - \"${t.name}\" referencing \"${f.table}\"")
+            }
+            fail sql_error("no such table: ${db.files[t.db.to_u64()].name}.${f.table}")
+        }
+        let parent = db.table_copy(t.db, at)
+        let located = try locate_parent(parent, f, t.name)
+        let index = NONE
+        let cols: Vec<u32> = []
+        match located {
+            .Ok((i, list)) => {
+                index = i
+                cols = list.clone()
+            }
+            .Err(e) => {
+                if ps.quiet || !needed {
+                    continue
+                }
+                fail Error { code: e.code, message: e.message.clone() }
+            }
+        }
+        c.q.tables.push(move parent)
+        out.push(ParentLink { table: (c.q.tables.len() - 1).to_u32(), index, cols: move cols, deferred: f.deferred, own, touched: needed })
+    }
+    out
+}
+
+/// この表を参照している外部キー。新しい定義から順に並べる。
+pub fn Comp.child_links(mut c: Comp, db: Db, mut ps: Programs, t: Table, touched: [bool], event: Event) -> Vec<ChildLink> fails { Error } {
+    let out: Vec<ChildLink> = []
+    let tables = db.files[t.db.to_u64()].schema.tables
+    for i in 0..tables.len() {
+        let child = tables[tables.len() - 1 - i]
+        for k in 0..child.foreigns.len() {
+            let at = child.foreigns.len() - 1 - k
+            let f = child.foreigns[at]
+            if !same_name(f.table, t.name) {
+                continue
+            }
+            let needed = touched.is_empty() || parent_touched(t, f, touched)
+            let located = try locate_parent(t, f, child.name)
+            match located {
+                .Ok((index, cols)) => {
+                    let link = ChildLink { deferred: f.deferred, touched: needed, count_old: NONE, count_new: NONE, on_delete: NONE, on_update: NONE }
+                    let tag = "${t.db}:${child.name}:$at"
+                    let own = same_name(child.name, t.name)
+                    link.count_old = fk_program(db, mut ps, "o:$tag", t, child, count_sql(t, child, f, index, cols, own))?
+                    link.count_new = fk_program(db, mut ps, "n:$tag", t, child, count_sql(t, child, f, index, cols, false))?
+                    if !ps.quiet {
+                        if !(f.on_delete is .None) && !(f.on_delete is .Restrict && db.defer_foreign) {
+                            link.on_delete = fk_program(db, mut ps, "d:$tag", t, child, action_sql(t, child, f, index, cols, f.on_delete, false))?
+                        }
+                        if !(f.on_update is .None) && !(f.on_update is .Restrict && db.defer_foreign) {
+                            link.on_update = fk_program(db, mut ps, "u:$tag", t, child, action_sql(t, child, f, index, cols, f.on_update, true))?
+                        }
+                    }
+                    out.push(move link)
+                }
+                .Err(e) => {
+                    if !ps.quiet && needed {
+                        fail Error { code: e.code, message: e.message.clone() }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn parent_touched(t: Table, f: Foreign, touched: [bool]) -> bool {
+    for i in 0..touched.len() {
+        if touched[i] {
+            if f.refs.is_empty() {
+                if t.cols[i].pk != 0 {
+                    return true
+                }
+            } else if has_name(f.refs, t.cols[i].name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// 名前を必ず引用符で囲む。
+priv fn quoted(name: str) -> str {
+    "\"${name.replace("\"", "\"\"")}\""
+}
+
+/// 親の i 番目のキー列の名前
+priv fn parent_key(t: Table, index: u32, i: u64) -> str {
+    if index == NONE {
+        return t.cols[t.ipk.to_u64()].name.clone()
+    }
+    t.cols[t.indexes[index.to_u64()].keys[i].col.to_u64()].name.clone()
+}
+
+/// old.親キー = 子の列 の条件 (fkParentChildEq)
+priv fn match_sql(t: Table, child: Table, index: u32, cols: [u32]) -> str {
+    let out = ""
+    for i in 0..cols.len() {
+        if i > 0 {
+            out.push(" AND ")
+        }
+        let col = if index == NONE { t.ipk } else { t.indexes[index.to_u64()].keys[i].col }
+        let left = "old.${quoted(parent_key(t, index, i))}"
+        let right = quoted(child.cols[cols[i].to_u64()].name)
+        let a = if index == NONE { AFF_NUMERIC } else { t.cols[col.to_u64()].aff }
+        let b = child.cols[cols[i].to_u64()].aff
+        if a >= AFF_NUMERIC || (b < AFF_NUMERIC && (a == b || a == AFF_BLOB)) {
+            out.push("$left = $right")
+            continue
+        }
+        out.push("$left = +$right")
+        if t.cols[col.to_u64()].coll == COLL_BINARY && (cols.len() > 1 || child_indexed(child, cols[i])) {
+            out.push(" AND $right COLLATE BINARY IN (+$left, +CAST($left AS NUMERIC))")
+        }
+    }
+    out
+}
+
+priv fn child_indexed(t: Table, col: u32) -> bool {
+    if t.ipk == col {
+        return true
+    }
+    for ix in t.indexes {
+        if ix.keys[0].col == col && ix.where_.is_empty() && ix.keys[0].coll == COLL_BINARY {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_sql(t: Table, child: Table, f: Foreign, index: u32, cols: [u32], own: bool) -> str {
+    let out = "SELECT count(*) FROM ${quoted(child.name)} WHERE ${match_sql(t, child, index, cols)}"
+    if own {
+        if !t.without_rowid {
+            out.push(" AND old.rowid <> ${quoted(child.name)}.rowid")
+        } else {
+            out.push(" AND NOT (")
+            let keys = t.indexes[index.to_u64()].keys
+            for i in 0..keys.len() {
+                let name = quoted(t.cols[keys[i].col.to_u64()].name)
+                if i > 0 {
+                    out.push(" AND ")
+                }
+                out.push("old.$name IS $name")
+            }
+            out.push(")")
+        }
+    }
+    out
+}
+
+priv fn action_sql(t: Table, child: Table, f: Foreign, index: u32, cols: [u32], action: FkAction, update: bool) -> str {
+    let name = quoted(child.name)
+    let where_ = match_sql(t, child, index, cols)
+    let when = ""
+    if update {
+        for i in 0..cols.len() {
+            let key = quoted(parent_key(t, index, i))
+            if i > 0 {
+                when.push(" AND ")
+            }
+            when.push("old.$key IS new.$key")
+        }
+        when = "$when"
+    }
+    let guard = if update { " AND NOT ($when)" } else { "" }
+    if action is .Restrict {
+        return "SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed') FROM $name WHERE $where_$guard"
+    }
+    if action is .Cascade && !update {
+        return "DELETE FROM $name WHERE $where_"
+    }
+    let out = "UPDATE $name SET "
+    for i in 0..cols.len() {
+        let c = child.cols[cols[i].to_u64()]
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(quoted(c.name))
+        out.push(" = ")
+        if action is .Cascade {
+            out.push("new.${quoted(parent_key(t, index, i))}")
+        } else if action is .SetDefault && c.has_default && c.gen_kind == 0 {
+            out.push("(${c.default})")
+        } else {
+            out.push("NULL")
+        }
+    }
+    out.push(" WHERE $where_$guard")
+    out
+}
+
+priv fn fk_program(db: Db, mut ps: Programs, key: str, t: Table, child: Table, sql: str) -> u32 fails { Error } {
+    if ps.keys.lookup(key) is .Some(id) {
+        return id
+    }
+    let id = ps.list.len().to_u32()
+    ps.list.push(empty_program())
+    ps.keys.insert(key.clone(), id)
+    let c = Comp.new(Ast.new())
+    c.home = t.db
+    let s = c.parse_stmt(sql)?
+    let event: Event = if key.starts_with("u:") { .Update } else { .Delete }
+    ps.list[id.to_u64()] = row_program(db, mut ps, move c, "", t, table_columns(t), event, NONE, [move s])?
+    id
+}

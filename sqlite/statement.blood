@@ -1,0 +1,994 @@
+namespace playground.sqlite
+
+// 文の構文解析 (SELECT 以外)。
+
+/// 次の 1 文を読む。残りがなければ None。
+pub fn Parser.statement(mut p: Parser) -> Option<Stmt> fails { Error } {
+    while p.take(.Semi) {}
+    if p.is_tok(.End) {
+        return .None
+    }
+    p.q = Ast.new()
+    p.numbers.clear()
+    p.depth = 0
+    let s = p.command()?
+    if !p.is_tok(.End) {
+        p.need(.Semi)?
+    }
+    .Some(move s)
+}
+
+pub fn Parser.command(mut p: Parser) -> Stmt fails { Error } {
+    if p.accept("explain") {
+        let plan = false
+        if p.accept("query") {
+            p.expect("plan")?
+            plan = true
+        }
+        let _ = p.command()?
+        return .Explain { plan }
+    }
+    if p.word("select") || p.word("values") {
+        return .Select(p.select()?)
+    }
+    if p.word("with") {
+        return p.with_command()?
+    }
+    if p.word("insert") || p.word("replace") {
+        return .Insert(p.insert([], true)?)
+    }
+    if p.accept("update") {
+        return .Update(p.update([], true)?)
+    }
+    if p.accept("delete") {
+        return .Delete(p.delete([], true)?)
+    }
+    if p.word("create") {
+        return p.create()?
+    }
+    if p.accept("drop") {
+        for kind in ["table", "index", "view", "trigger"] {
+            if p.accept(kind) {
+                let if_exists = p.if_exists()?
+                let (db, name) = p.full_name()?
+                return .Drop { kind: kind.clone(), if_exists, db: move db, name: move name }
+            }
+        }
+        fail p.syntax()
+    }
+    if p.accept("alter") {
+        return p.alter()?
+    }
+    if p.accept("begin") {
+        let mode: u8 = if p.accept("deferred") { 0 } else if p.accept("immediate") { 1 } else if p.accept("exclusive") { 2 } else { 0 }
+        p.transaction_name()?
+        return .Begin(mode)
+    }
+    if p.accept("commit") || p.accept("end") {
+        p.transaction_name()?
+        return .Commit
+    }
+    if p.accept("rollback") {
+        if p.accept("transaction") && p.is_name() && !p.word("to") {
+            let _ = p.name()?
+        }
+        if p.accept("to") {
+            let _ = p.accept("savepoint")
+            return .RollbackTo(p.name()?)
+        }
+        return .Rollback
+    }
+    if p.accept("savepoint") {
+        return .Savepoint(p.name()?)
+    }
+    if p.accept("release") {
+        let _ = p.accept("savepoint")
+        return .Release(p.name()?)
+    }
+    if p.accept("pragma") {
+        return p.pragma()?
+    }
+    if p.accept("attach") {
+        let _ = p.accept("database")
+        let file = p.expression()?
+        p.expect("as")?
+        let name = p.expression()?
+        return .Attach { file, name }
+    }
+    if p.accept("detach") {
+        let _ = p.accept("database")
+        return .Detach(p.expression()?)
+    }
+    if p.accept("vacuum") {
+        if p.is_name() && !p.word("into") {
+            let _ = p.name()?
+        }
+        let into = NONE
+        if p.accept("into") {
+            into = p.expression()?
+        }
+        return .Vacuum { into }
+    }
+    if p.accept("reindex") {
+        let (db, name) = if p.is_name() { p.full_name()? } else { ("", "") }
+        return .Reindex { db: move db, name: move name }
+    }
+    if p.accept("analyze") {
+        let (db, name) = if p.is_name() { p.full_name()? } else { ("", "") }
+        return .Analyze { db: move db, name: move name }
+    }
+    fail p.syntax()
+}
+
+pub fn Parser.transaction_name(mut p: Parser) fails { Error } {
+    if p.accept("transaction") {
+        if p.is_name() {
+            let _ = p.name()?
+        }
+    }
+}
+
+pub fn Parser.if_exists(mut p: Parser) -> bool fails { Error } {
+    if p.word("if") && p.next_word(1, "exists") {
+        p.advance()
+        p.advance()
+        return true
+    }
+    false
+}
+
+pub fn Parser.if_not_exists(mut p: Parser) -> bool fails { Error } {
+    if p.word("if") && p.next_word(1, "not") {
+        p.advance()
+        p.advance()
+        p.expect("exists")?
+        return true
+    }
+    false
+}
+
+pub fn Parser.with_command(mut p: Parser) -> Stmt fails { Error } {
+    let from = p.at
+    let ctes = p.with_clause()?
+    if p.word("insert") || p.word("replace") {
+        return .Insert(p.insert(move ctes, true)?)
+    }
+    if p.accept("update") {
+        return .Update(p.update(move ctes, true)?)
+    }
+    if p.accept("delete") {
+        return .Delete(p.delete(move ctes, true)?)
+    }
+    p.at = from
+    .Select(p.select()?)
+}
+
+pub fn Parser.conflict(mut p: Parser) -> Conflict fails { Error } {
+    if p.accept("rollback") {
+        return .Rollback
+    }
+    if p.accept("abort") {
+        return .Abort
+    }
+    if p.accept("fail") {
+        return .Fail
+    }
+    if p.accept("ignore") {
+        return .Ignore
+    }
+    p.expect("replace")?
+    .Replace
+}
+
+/// 制約に付く ON CONFLICT 句
+pub fn Parser.on_conflict(mut p: Parser) -> Conflict fails { Error } {
+    if p.word("on") && p.next_word(1, "conflict") {
+        p.advance()
+        p.advance()
+        return p.conflict()?
+    }
+    .Default
+}
+
+pub fn Parser.insert(mut p: Parser, move ctes: Vec<u32>, top: bool) -> Insert fails { Error } {
+    let conflict: Conflict = .Default
+    if p.accept("replace") {
+        conflict = .Replace
+    } else {
+        p.expect("insert")?
+        if p.accept("or") {
+            conflict = p.conflict()?
+        }
+    }
+    p.expect("into")?
+    let (db, table) = p.full_name()?
+    let table_at = p.last_span()
+    let alias = ""
+    if p.accept("as") {
+        alias = p.name()?
+    }
+    let cols: Vec<str> = []
+    let cols_at: Vec<Span> = []
+    let has_cols = false
+    if p.take(.Lp) {
+        let (names, spans) = p.spanned_names()?
+        cols = move names
+        cols_at = move spans
+        has_cols = true
+        p.need(.Rp)?
+    }
+    let sel = NONE
+    let upserts: Vec<Upsert> = []
+    if p.accept("default") {
+        p.expect("values")?
+    } else {
+        sel = p.select()?
+        while p.word("on") {
+            p.advance()
+            p.expect("conflict")?
+            let u = p.upsert()?
+            let last = !u.has_target
+            upserts.push(move u)
+            if last {
+                break
+            }
+        }
+    }
+    let returning: Vec<ResCol> = []
+    if top && p.accept("returning") {
+        returning = p.result_columns()?
+    }
+    Insert { ctes: move ctes, conflict, db: move db, table: move table, alias: move alias, cols: move cols, has_cols, sel, upserts: move upserts, returning: move returning, table_at, cols_at: move cols_at }
+}
+
+pub fn Parser.upsert(mut p: Parser) -> Upsert fails { Error } {
+    let u = Upsert { target: [], has_target: false, target_where: NONE, update: false, sets: [], where_: NONE }
+    if p.take(.Lp) {
+        u.has_target = true
+        u.target = p.index_columns()?
+        p.need(.Rp)?
+        if p.accept("where") {
+            u.target_where = p.expression()?
+        }
+    }
+    p.expect("do")?
+    if p.accept("nothing") {
+        return u
+    }
+    p.expect("update")?
+    p.expect("set")?
+    u.update = true
+    u.sets = p.assignments()?
+    if p.accept("where") {
+        u.where_ = p.expression()?
+    }
+    u
+}
+
+pub fn Parser.assignments(mut p: Parser) -> Vec<Assign> fails { Error } {
+    let out: Vec<Assign> = []
+    loop {
+        let cols: Vec<str> = []
+        let cols_at: Vec<Span> = []
+        if p.take(.Lp) {
+            let (names, spans) = p.spanned_names()?
+            cols = move names
+            cols_at = move spans
+            p.need(.Rp)?
+        } else {
+            cols.push(p.name()?)
+            cols_at.push(p.last_span())
+        }
+        p.need(.Eq)?
+        let e = p.expression()?
+        out.push(Assign { cols: move cols, e, cols_at: move cols_at })
+        if !p.take(.Comma) {
+            break
+        }
+        continue()
+    }
+    out
+}
+
+/// xfullname: [db.]name [AS alias]
+pub fn Parser.target_name(mut p: Parser) -> (str, str, str, Span) fails { Error } {
+    let (db, table) = p.full_name()?
+    let at = p.last_span()
+    let alias = ""
+    if p.accept("as") {
+        alias = p.name()?
+    }
+    (move db, move table, move alias, at)
+}
+
+pub fn Parser.index_hint(mut p: Parser) -> str fails { Error } {
+    if p.accept("indexed") {
+        p.expect("by")?
+        return p.name()?
+    }
+    if p.word("not") && p.next_word(1, "indexed") {
+        p.advance()
+        p.advance()
+    }
+    ""
+}
+
+pub fn Parser.update(mut p: Parser, move ctes: Vec<u32>, top: bool) -> Update fails { Error } {
+    let conflict: Conflict = if p.accept("or") { p.conflict()? } else { .Default }
+    let (db, table, alias, table_at) = p.target_name()?
+    let index = p.index_hint()?
+    p.expect("set")?
+    let sets = p.assignments()?
+    let from: Vec<Source> = []
+    if p.accept("from") {
+        from = p.table_list()?
+    }
+    let where_ = if p.accept("where") { p.expression()? } else { NONE }
+    let returning: Vec<ResCol> = []
+    if top && p.accept("returning") {
+        returning = p.result_columns()?
+    }
+    Update { ctes: move ctes, conflict, db: move db, table: move table, alias: move alias, index: move index, sets: move sets, from: move from, where_, returning: move returning, table_at }
+}
+
+pub fn Parser.delete(mut p: Parser, move ctes: Vec<u32>, top: bool) -> Delete fails { Error } {
+    p.expect("from")?
+    let (db, table, alias, table_at) = p.target_name()?
+    let index = p.index_hint()?
+    let where_ = if p.accept("where") { p.expression()? } else { NONE }
+    let returning: Vec<ResCol> = []
+    if top && p.accept("returning") {
+        returning = p.result_columns()?
+    }
+    Delete { ctes: move ctes, db: move db, table: move table, alias: move alias, index: move index, where_, returning: move returning, table_at }
+}
+
+pub fn Parser.pragma(mut p: Parser) -> Stmt fails { Error } {
+    let (db, name) = p.full_name()?
+    let arg = ""
+    let has_arg = false
+    let paren = p.is_tok(.Lp)
+    if paren || p.is_tok(.Eq) {
+        p.advance()
+        has_arg = true
+        let t = p.cur()
+        if t.kind is .Minus | .Plus {
+            p.advance()
+            let n = p.cur()
+            if !(n.kind is .Int | .Float) {
+                fail p.syntax()
+            }
+            p.advance()
+            arg = if t.kind is .Minus { "-${p.text(n)}" } else { p.text(n) }
+        } else if t.kind is .Int | .Float || p.word("on") || p.word("delete") || p.word("default") {
+            p.advance()
+            arg = p.text(t)
+        } else {
+            arg = p.name()?
+        }
+        if paren {
+            p.need(.Rp)?
+        }
+    }
+    .Pragma { db: move db, name: move name, arg: move arg, has_arg }
+}
+
+// ---- CREATE ----
+
+pub fn Parser.create(mut p: Parser) -> Stmt fails { Error } {
+    p.expect("create")?
+    let temp = p.accept("temp") || p.accept("temporary")
+    if p.accept("table") {
+        return .CreateTable(p.create_table(temp)?)
+    }
+    if p.accept("view") {
+        let if_not_exists = p.if_not_exists()?
+        let start = p.cur().start
+        let (db, name) = p.full_name()?
+        if !db.is_empty() {
+            start = p.toks[p.at - 1].start
+        }
+        let cols: Vec<str> = []
+        if p.take(.Lp) {
+            cols = p.name_list()?
+            p.need(.Rp)?
+        }
+        p.expect("as")?
+        let sel = p.select()?
+        let end = p.toks[p.at - 1].end
+        return .CreateView(CreateView { temp, if_not_exists, db: move db, name: move name, cols: move cols, sel, start, end })
+    }
+    if p.accept("trigger") {
+        return .CreateTrigger(p.create_trigger(temp)?)
+    }
+    if temp {
+        fail p.syntax()
+    }
+    if p.accept("virtual") {
+        p.expect("table")?
+        let if_not_exists = p.if_not_exists()?
+        let (db, name) = p.full_name()?
+        p.expect("using")?
+        let module = p.name()?
+        if p.take(.Lp) {
+            let depth: u64 = 1
+            while depth > 0 {
+                if p.is_tok(.End) {
+                    fail p.syntax()
+                }
+                if p.is_tok(.Lp) {
+                    depth += 1
+                } else if p.is_tok(.Rp) {
+                    depth -= 1
+                }
+                p.advance()
+            }
+        }
+        return .CreateVirtual { module: move module, if_not_exists, db: move db, name: move name }
+    }
+    let unique = p.accept("unique")
+    p.expect("index")?
+    .CreateIndex(p.create_index(unique)?)
+}
+
+pub fn Parser.create_index(mut p: Parser, unique: bool) -> CreateIndex fails { Error } {
+    let if_not_exists = p.if_not_exists()?
+    let start = p.cur().start
+    let (db, name) = p.full_name()?
+    if !db.is_empty() {
+        start = p.toks[p.at - 1].start
+    }
+    p.expect("on")?
+    let table = p.name()?
+    let table_at = p.last_span()
+    p.need(.Lp)?
+    let cols = p.index_columns()?
+    p.need(.Rp)?
+    let where_ = NONE
+    let where_text = ""
+    if p.accept("where") {
+        let from = p.cur().start
+        where_ = p.expression()?
+        where_text = p.span_text(from, p.toks[p.at - 1].end)
+    }
+    let end = p.toks[p.at - 1].end
+    CreateIndex { unique, if_not_exists, db: move db, name: move name, table: move table, cols: move cols, where_, start, end, where_text: move where_text, table_at }
+}
+
+/// 索引や制約の列の並び。COLLATE は式から外して別に持つ。
+pub fn Parser.index_columns(mut p: Parser) -> Vec<IndexCol> fails { Error } {
+    let out: Vec<IndexCol> = []
+    loop {
+        let start = p.cur().start
+        let e = p.expression()?
+        let text = p.span_text(start, p.toks[p.at - 1].end)
+        let coll = ""
+        let inner = e
+        while p.q.expr(inner) is .Collate { a, coll: c } {
+            if coll.is_empty() {
+                coll = collation_name(c)
+                if p.at >= 2 && p.token_is(p.toks[p.at - 2], "collate") {
+                    coll = lossy(dequote(p.slice(p.toks[p.at - 1].start, p.toks[p.at - 1].end)))
+                }
+            }
+            inner = a
+        }
+        let name = ""
+        let at = Span { start, end: p.src_token_end(start) }
+        if p.q.expr(inner) is .Name(n) {
+            at = Span { start: p.q.names[n.to_u64()].start, end: p.q.names[n.to_u64()].end }
+            if p.q.names[n.to_u64()].tab.is_empty() {
+                name = p.q.names[n.to_u64()].col.clone()
+            }
+        } else if p.q.expr(inner) is .Lit(i) {
+            // 列名は文字列として書いてもよい。
+            if p.q.lits[i.to_u64()] is .Text(t) {
+                name = lossy(t)
+            }
+        }
+        let desc = false
+        if p.accept("desc") {
+            desc = true
+        } else {
+            let _ = p.accept("asc")
+        }
+        if p.word("nulls") {
+            p.advance()
+            let first = p.word("first")
+            if !first && !p.word("last") {
+                fail p.syntax()
+            }
+            p.advance()
+            fail sql_error("unsupported use of NULLS ${if first { "FIRST" } else { "LAST" }}")
+        }
+        out.push(IndexCol { e: inner, name: move name, coll: move coll, desc, text: move text, at })
+        if !p.take(.Comma) {
+            break
+        }
+        continue()
+    }
+    out
+}
+
+priv fn empty_create_table() -> CreateTable {
+    CreateTable {
+        temp: false, if_not_exists: false, db: "", name: "", cols: [], uniques: [], checks: [], foreigns: [], sel: NONE,
+        without_rowid: false, strict: false, start: 0, end: 0,
+    }
+}
+
+pub fn Parser.create_table(mut p: Parser, temp: bool) -> CreateTable fails { Error } {
+    let t = empty_create_table()
+    t.temp = temp
+    t.if_not_exists = p.if_not_exists()?
+    t.start = p.cur().start
+    let (db, name) = p.full_name()?
+    if !db.is_empty() {
+        t.start = p.toks[p.at - 1].start
+    }
+    t.db = move db
+    t.name = move name
+    t.name_at = p.last_span()
+    if p.accept("as") {
+        t.sel = p.select()?
+        t.end = p.toks[p.at - 1].end
+        return t
+    }
+    p.need(.Lp)?
+    loop {
+        if t.cols.len() > 0 && p.at_table_constraint() {
+            break
+        }
+        p.column_def(mut t)?
+        t.cols_end = p.cur().start
+        if !p.take(.Comma) {
+            break
+        }
+        continue()
+    }
+    while !p.is_tok(.Rp) {
+        p.table_constraint(mut t)?
+        let _ = p.take(.Comma)
+    }
+    p.need(.Rp)?
+    if p.is_name() {
+        loop {
+            if p.accept("without") {
+                let from = p.cur()
+                let word = p.name()?
+                if !same_name(word, "rowid") {
+                    fail sql_error("unknown table option: ${p.text(from)}")
+                }
+                t.without_rowid = true
+            } else {
+                let from = p.cur()
+                let word = p.name()?
+                if !same_name(word, "strict") {
+                    fail sql_error("unknown table option: ${p.text(from)}")
+                }
+                t.strict = true
+            }
+            if !p.take(.Comma) {
+                break
+            }
+            continue()
+        }
+    }
+    t.end = p.toks[p.at - 1].end
+    t
+}
+
+pub fn Parser.at_table_constraint(p: Parser) -> bool {
+    p.word("constraint") || p.word("primary") || p.word("unique") || p.word("check") || p.word("foreign")
+}
+
+pub fn Parser.column_def(mut p: Parser, mut t: CreateTable) fails { Error } {
+    let at = p.cur()
+    let name = p.name()?
+    let decl = p.type_name()?
+    let c = ColumnDef {
+        name: move name, decl: move decl, name_start: at.start, name_end: at.end, not_null: false, not_null_on: .Default, default: "",
+        has_default: false, coll: "", generated: "", is_generated: false, stored: false,
+    }
+    let label = ""
+    loop {
+        if p.accept("constraint") {
+            label = p.name()?
+        } else if p.accept("default") {
+            p.default_value(mut c)?
+        } else if p.accept("null") {
+            let _ = p.on_conflict()?
+        } else if p.word("not") && p.next_word(1, "null") {
+            p.advance()
+            p.advance()
+            c.not_null = true
+            c.not_null_on = p.on_conflict()?
+        } else if p.accept("primary") {
+            p.expect("key")?
+            let desc = p.accept("desc")
+            if !desc {
+                let _ = p.accept("asc")
+            }
+            let conflict = p.on_conflict()?
+            let autoincrement = p.accept("autoincrement")
+            let col = IndexCol { e: NONE, name: c.name.clone(), coll: "", desc, text: "" }
+            t.uniques.push(UniqueDef { cols: [move col], primary: true, conflict, autoincrement, column_desc: desc })
+        } else if p.accept("unique") {
+            let conflict = p.on_conflict()?
+            let col = IndexCol { e: NONE, name: c.name.clone(), coll: "", desc: false, text: "" }
+            t.uniques.push(UniqueDef { cols: [move col], primary: false, conflict, autoincrement: false, column_desc: false })
+        } else if p.accept("check") {
+            t.checks.push(p.check(move label)?)
+            label = ""
+        } else if p.word("references") {
+            let f = p.references([c.name.clone()], [Span { start: at.start, end: at.end }])?
+            t.foreigns.push(move f)
+        } else if p.word("not") || p.word("deferrable") {
+            let deferred = p.deferrable()?
+            if t.foreigns.len() > 0 {
+                let last = t.foreigns.len() - 1
+                t.foreigns[last].deferred = deferred
+            }
+        } else if p.accept("collate") {
+            let coll = p.name()?
+            let _ = collation_code(coll)?
+            c.coll = move coll
+        } else if p.word("generated") || p.word("as") {
+            if p.accept("generated") {
+                p.expect("always")?
+            }
+            p.expect("as")?
+            p.need(.Lp)?
+            let from = p.cur().start
+            c.gen_e = p.expression()?
+            c.generated = p.span_text(from, p.cur().start)
+            p.need(.Rp)?
+            c.is_generated = true
+            if p.is_name() && !p.word("constraint") && p.cur().kind is .Word {
+                if p.accept("stored") {
+                    c.stored = true
+                } else if !p.accept("virtual") {
+                    fail sql_error("error in generated column \"${c.name}\"")
+                }
+            }
+        } else {
+            break
+        }
+        continue()
+    }
+    t.cols.push(move c)
+}
+
+pub fn Parser.default_value(mut p: Parser, mut c: ColumnDef) fails { Error } {
+    c.has_default = true
+    let start = p.cur()
+    if p.take(.Lp) {
+        let from = p.cur().start
+        let _ = p.expression()?
+        c.default = p.span_text(from, p.cur().start)
+        p.need(.Rp)?
+        return
+    }
+    if p.take(.Plus) || p.take(.Minus) {
+        let _ = p.prefix()?
+        c.default = p.span_text(start.start, p.toks[p.at - 1].end)
+        return
+    }
+    if start.kind is .Word && !p.word("null") && !p.word("current_time") && !p.word("current_date") && !p.word("current_timestamp") {
+        // 裸の識別子は文字列になる (TRUE / FALSE は除く)。
+        let word = p.name()?
+        c.default = if same_name(word, "true") || same_name(word, "false") { word } else { quote_text(word) }
+        return
+    }
+    if start.kind is .Quoted {
+        let word = p.name()?
+        c.default = quote_text(word)
+        return
+    }
+    let _ = p.prefix()?
+    c.default = p.text(start)
+}
+
+/// 文字列リテラルにする。
+priv fn quote_text(s: str) -> str {
+    let out = "'"
+    out.push(s.replace("'", "''"))
+    out.push("'")
+    out
+}
+
+pub fn Parser.check(mut p: Parser, move label: str) -> CheckDef fails { Error } {
+    p.need(.Lp)?
+    let from = p.cur().start
+    let e = p.expression()?
+    let text = p.span_text(from, p.cur().start)
+    p.need(.Rp)?
+    let _ = p.on_conflict()?
+    CheckDef { name: move label, text: move text, e }
+}
+
+pub fn Parser.table_constraint(mut p: Parser, mut t: CreateTable) fails { Error } {
+    let label = ""
+    while p.accept("constraint") {
+        label = p.name()?
+        if p.is_tok(.Rp) || p.is_tok(.Comma) {
+            return
+        }
+    }
+    if p.accept("primary") {
+        p.expect("key")?
+        p.need(.Lp)?
+        let cols = p.index_columns()?
+        let autoincrement = p.accept("autoincrement")
+        p.need(.Rp)?
+        let conflict = p.on_conflict()?
+        t.uniques.push(UniqueDef { cols: move cols, primary: true, conflict, autoincrement, column_desc: false })
+    } else if p.accept("unique") {
+        p.need(.Lp)?
+        let cols = p.index_columns()?
+        p.need(.Rp)?
+        let conflict = p.on_conflict()?
+        t.uniques.push(UniqueDef { cols: move cols, primary: false, conflict, autoincrement: false, column_desc: false })
+    } else if p.accept("check") {
+        t.checks.push(p.check(move label)?)
+    } else if p.accept("foreign") {
+        p.expect("key")?
+        p.need(.Lp)?
+        let (cols, at) = p.spanned_names()?
+        p.need(.Rp)?
+        t.foreigns.push(p.references(move cols, move at)?)
+    } else {
+        fail p.syntax()
+    }
+}
+
+pub fn Parser.spanned_names(mut p: Parser) -> (Vec<str>, Vec<Span>) fails { Error } {
+    let names: Vec<str> = []
+    let at: Vec<Span> = []
+    loop {
+        let t = p.cur()
+        at.push(Span { start: t.start, end: t.end })
+        names.push(p.name()?)
+        if !p.take(.Comma) {
+            break
+        }
+        continue()
+    }
+    (move names, move at)
+}
+
+pub fn Parser.references(mut p: Parser, move cols: Vec<str>, move cols_at: Vec<Span>) -> ForeignDef fails { Error } {
+    p.expect("references")?
+    let t = p.cur()
+    let table = p.name()?
+    let f = ForeignDef {
+        cols: move cols, table: move table, refs: [], on_delete: .None, on_update: .None, deferred: false, match_: "NONE",
+        cols_at: move cols_at, table_at: Span { start: t.start, end: t.end }, refs_at: [],
+    }
+    if p.take(.Lp) {
+        let (refs, at) = p.spanned_names()?
+        f.refs = move refs
+        f.refs_at = move at
+        p.need(.Rp)?
+    }
+    loop {
+        if p.accept("on") {
+            if p.accept("delete") {
+                f.on_delete = p.fk_action()?
+            } else if p.accept("update") {
+                f.on_update = p.fk_action()?
+            } else {
+                p.expect("insert")?
+                let _ = p.fk_action()?
+            }
+        } else if p.accept("match") {
+            let _ = p.name()?
+        } else {
+            break
+        }
+        continue()
+    }
+    if p.word("deferrable") || (p.word("not") && p.next_word(1, "deferrable")) {
+        f.deferred = p.deferrable()?
+    }
+    f
+}
+
+pub fn Parser.fk_action(mut p: Parser) -> FkAction fails { Error } {
+    if p.accept("set") {
+        if p.accept("null") {
+            return .SetNull
+        }
+        p.expect("default")?
+        return .SetDefault
+    }
+    if p.accept("cascade") {
+        return .Cascade
+    }
+    if p.accept("restrict") {
+        return .Restrict
+    }
+    p.expect("no")?
+    p.expect("action")?
+    .None
+}
+
+pub fn Parser.deferrable(mut p: Parser) -> bool fails { Error } {
+    let not = p.accept("not")
+    p.expect("deferrable")?
+    let deferred = false
+    if p.accept("initially") {
+        if p.accept("deferred") {
+            deferred = true
+        } else {
+            p.expect("immediate")?
+        }
+    }
+    deferred && !not
+}
+
+pub fn Parser.create_trigger(mut p: Parser, temp: bool) -> CreateTrigger fails { Error } {
+    let if_not_exists = p.if_not_exists()?
+    let start = p.cur().start
+    let (db, name) = p.full_name()?
+    if !db.is_empty() {
+        start = p.toks[p.at - 1].start
+    }
+    let timing: Timing = .Before
+    if p.accept("after") {
+        timing = .After
+    } else if p.accept("instead") {
+        p.expect("of")?
+        timing = .Instead
+    } else {
+        let _ = p.accept("before")
+    }
+    let of: Vec<str> = []
+    let of_at: Vec<Span> = []
+    let event: Event = if p.accept("insert") { .Insert } else if p.accept("delete") { .Delete } else {
+        p.expect("update")?
+        .Update
+    }
+    if event is .Update && p.accept("of") {
+        let (names, spans) = p.spanned_names()?
+        of = move names
+        of_at = move spans
+    }
+    p.expect("on")?
+    let (table_db, table) = p.full_name()?
+    let table_at = p.last_span()
+    if p.accept("for") {
+        p.expect("each")?
+        p.expect("row")?
+    }
+    let when = if p.accept("when") { p.expression()? } else { NONE }
+    p.expect("begin")?
+    let body: Vec<Stmt> = []
+    while !p.word("end") || body.is_empty() {
+        let s: Stmt = if p.word("insert") || p.word("replace") {
+            .Insert(p.insert([], false)?)
+        } else if p.accept("update") {
+            .Update(p.update([], false)?)
+        } else if p.accept("delete") {
+            .Delete(p.delete([], false)?)
+        } else if p.word("select") || p.word("values") || p.word("with") {
+            .Select(p.select()?)
+        } else {
+            fail p.syntax()
+        }
+        body.push(move s)
+        p.need(.Semi)?
+    }
+    p.expect("end")?
+    let end = p.toks[p.at - 1].end
+    CreateTrigger {
+        temp, if_not_exists, db: move db, name: move name, timing, event, of: move of, table_db: move table_db, table: move table, when,
+        body: move body, start, end, table_at, of_at: move of_at,
+    }
+}
+
+// ---- ALTER TABLE ----
+
+pub fn Parser.alter(mut p: Parser) -> Stmt fails { Error } {
+    p.expect("table")?
+    let (db, table) = p.full_name()?
+    if p.accept("rename") {
+        if p.accept("to") {
+            let to = p.name()?
+            return .RenameTable { db: move db, table: move table, to: move to }
+        }
+        let _ = p.accept("column")
+        let shown = p.text(p.cur())
+        let from = p.name()?
+        p.expect("to")?
+        let quoted = p.cur().kind is .Quoted | .Str
+        let to = p.name()?
+        return .RenameColumn { db: move db, table: move table, from: move from, shown: move shown, to: move to, quoted }
+    }
+    if p.accept("drop") {
+        if p.accept("constraint") {
+            let name = p.name()?
+            return .DropCheck { db: move db, table: move table, name: move name, column: false }
+        }
+        let _ = p.accept("column")
+        let shown = p.text(p.cur())
+        let name = p.name()?
+        return .DropColumn { db: move db, table: move table, name: move name, shown: move shown }
+    }
+    if p.accept("alter") {
+        let _ = p.accept("column")
+        let name = p.name()?
+        if p.accept("drop") {
+            p.expect("not")?
+            p.expect("null")?
+            return .DropCheck { db: move db, table: move table, name: move name, column: true }
+        }
+        p.expect("set")?
+        let from = p.cur().start
+        p.expect("not")?
+        p.expect("null")?
+        let _ = p.on_conflict()?
+        let text = p.clause_text(from)
+        return .SetNotNull { db: move db, table: move table, name: move name, text: move text }
+    }
+    p.expect("add")?
+    if p.word("constraint") || p.word("check") {
+        let from = p.cur().start
+        let named = p.accept("constraint")
+        let name = if named { p.name()? } else { "" }
+        p.expect("check")?
+        p.need(.Lp)?
+        let e = p.expression()?
+        p.need(.Rp)?
+        let _ = p.on_conflict()?
+        let text = p.clause_text(from)
+        return .AddCheck { db: move db, table: move table, name: move name, named, e, text: move text }
+    }
+    let _ = p.accept("column")
+    let from = p.cur().start
+    let def = empty_create_table()
+    p.column_def(mut def)?
+    let text = p.clause_text(from)
+    .AddColumn(AddColumn { db: move db, table: move table, def: move def, text: move text })
+}
+
+/// from から文の終わりまで。末尾の空白と行コメントは落とし、ブロックコメントは残す。
+pub fn Parser.clause_text(p: Parser, from: u32) -> str {
+    let z = p.src
+    let stop = p.cur().start.to_u64()
+    let end = p.toks[p.at - 1].end.to_u64()
+    let i = end
+    while i < stop {
+        if z[i] == '-' && i + 1 < stop && z[i + 1] == '-' {
+            while i < stop && z[i] != '\n' {
+                i += 1
+            }
+        } else if z[i] == '/' && i + 1 < stop && z[i + 1] == '*' {
+            i += 2
+            while i + 1 < stop && !(z[i] == '*' && z[i + 1] == '/') {
+                i += 1
+            }
+            if i + 1 < stop {
+                i += 2
+                end = i
+            } else {
+                i = stop
+            }
+        } else {
+            i += 1
+        }
+    }
+    p.span_text(from, end.to_u32())
+}
+
+/// 位置 start から始まる字句の終わり
+pub fn Parser.src_token_end(p: Parser, start: u32) -> u32 {
+    let i = p.at
+    while i > 0 {
+        i -= 1
+        if p.toks[i].start == start {
+            return p.toks[i].end
+        }
+    }
+    start
+}

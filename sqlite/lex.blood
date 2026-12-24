@@ -1,0 +1,329 @@
+namespace playground.sqlite
+
+// SQL の字句解析。数値の区切り "_"、16進、BLOB リテラル、引用識別子を含む。
+
+@derive(Copy, Eq)
+pub enum Tok {
+    /// 識別子またはキーワード
+    Word
+    /// "x" `x` [x]
+    Quoted
+    /// 'x'
+    Str
+    Int
+    Float
+    Blob
+    Var
+    Lp
+    Rp
+    Comma
+    Dot
+    Semi
+    Star
+    Plus
+    Minus
+    Slash
+    Percent
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    Shl
+    Shr
+    BitAnd
+    BitOr
+    BitNot
+    Concat
+    Arrow
+    Arrow2
+    End
+    Illegal
+}
+
+@derive(Copy)
+pub struct Token {
+    kind: Tok
+    start: u32
+    end: u32
+    /// そのままでは名前に使えない予約語
+    reserved: bool = false
+}
+
+priv const RESERVED: str = " add all alter and as autoincrement between case check collate commit constraint create default deferrable delete distinct drop else escape except exists foreign from group having in index insert intersect into is isnull join limit not nothing notnull null on or order primary references returning select set table then to transaction union unique update using values when where "
+
+priv fn is_reserved(word: [u8]) -> bool {
+    if word.len() < 2 || word.len() > 13 {
+        return false
+    }
+    let key: Vec<u8> = Vec.with_capacity(16)
+    key.push(' ')
+    for c in word {
+        key.push(lower_byte(c))
+    }
+    key.push(' ')
+    let all: [u8] = RESERVED
+    all.find(0, all.len(), key) < all.len()
+}
+
+priv fn is_id_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80
+}
+
+priv fn is_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn hex_value(c: u8) -> u8 {
+    if c <= '9' { c - '0' } else { (c & 0x5f) - 'A' + 10 }
+}
+
+/// SQL 全体をトークン列にする。空白とコメントは捨てる。
+priv fn tokenize(z: [u8]) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    let n = z.len()
+    while i < n {
+        let c = z[i]
+        let from = i
+        if is_space(c) {
+            i += 1
+            continue
+        }
+        if c == '-' && at_or_zero(z, i + 1) == '-' {
+            while i < n && z[i] != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if c == '/' && at_or_zero(z, i + 1) == '*' && i + 2 < n {
+            i = std.num.min(z.find(i + 2, n, b"*/") + 2, n)
+            continue
+        }
+        let kind = scan_token(z, mut i)
+        out.push(Token { kind, start: from.to_u32(), end: i.to_u32(), reserved: kind is .Word && is_reserved(z[from..i]) })
+    }
+    out.push(Token { kind: .End, start: n.to_u32(), end: n.to_u32() })
+    out
+}
+
+priv fn scan_token(z: [u8], mut i: u64) -> Tok {
+    let c = z[i]
+    let next = at_or_zero(z, i + 1)
+    if is_digit(c) || (c == '.' && is_digit(next)) {
+        return scan_number(z, mut i)
+    }
+    if (c == 'x' || c == 'X') && next == '\'' {
+        i += 2
+        while is_hex(at_or_zero(z, i)) {
+            i += 1
+        }
+        if at_or_zero(z, i) != '\'' || (i & 1) != (scan_start(z, i) & 1) {
+            while i < z.len() && z[i] != '\'' {
+                i += 1
+            }
+            if i < z.len() {
+                i += 1
+            }
+            return .Illegal
+        }
+        i += 1
+        return .Blob
+    }
+    if c != '$' && is_id_char(c) {
+        while i < z.len() && is_id_char(z[i]) {
+            i += 1
+        }
+        return .Word
+    }
+    i += 1
+    match c {
+        '(' => .Lp
+        ')' => .Rp
+        ',' => .Comma
+        '.' => .Dot
+        ';' => .Semi
+        '*' => .Star
+        '+' => .Plus
+        '/' => .Slash
+        '%' => .Percent
+        '&' => .BitAnd
+        '~' => .BitNot
+        '-' => {
+            if next == '>' {
+                i += 1
+                if at_or_zero(z, i) == '>' {
+                    i += 1
+                    return .Arrow2
+                }
+                return .Arrow
+            }
+            .Minus
+        }
+        '=' => {
+            if next == '=' {
+                i += 1
+            }
+            .Eq
+        }
+        '<' => {
+            if next == '=' {
+                i += 1
+                return .Le
+            }
+            if next == '>' {
+                i += 1
+                return .Ne
+            }
+            if next == '<' {
+                i += 1
+                return .Shl
+            }
+            .Lt
+        }
+        '>' => {
+            if next == '=' {
+                i += 1
+                return .Ge
+            }
+            if next == '>' {
+                i += 1
+                return .Shr
+            }
+            .Gt
+        }
+        '!' => {
+            if next == '=' {
+                i += 1
+                return .Ne
+            }
+            .Illegal
+        }
+        '|' => {
+            if next == '|' {
+                i += 1
+                return .Concat
+            }
+            .BitOr
+        }
+        '\'' | '"' | '`' => {
+            while i < z.len() {
+                if z[i] == c {
+                    if at_or_zero(z, i + 1) == c {
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    return if c == '\'' { .Str } else { .Quoted }
+                }
+                i += 1
+            }
+            .Illegal
+        }
+        '[' => {
+            while i < z.len() {
+                i += 1
+                if z[i - 1] == ']' {
+                    return .Quoted
+                }
+            }
+            .Illegal
+        }
+        '?' => {
+            while is_digit(at_or_zero(z, i)) {
+                i += 1
+            }
+            .Var
+        }
+        ':' | '@' | '#' | '$' => {
+            let from = i
+            while i < z.len() && is_id_char(z[i]) {
+                i += 1
+            }
+            if i == from || c == '#' { .Illegal } else { .Var }
+        }
+        _ => .Illegal
+    }
+}
+
+/// x'..' の先頭位置の偶奇を求める (桁数が偶数かの判定用)。
+priv fn scan_start(z: [u8], i: u64) -> u64 {
+    let j = i
+    while j > 0 && z[j - 1] != '\'' {
+        j -= 1
+    }
+    j
+}
+
+priv fn scan_number(z: [u8], mut i: u64) -> Tok {
+    let kind: Tok = .Int
+    if z[i] == '0' && (at_or_zero(z, i + 1) == 'x' || at_or_zero(z, i + 1) == 'X') && is_hex(at_or_zero(z, i + 2)) {
+        i += 3
+        while is_hex(at_or_zero(z, i)) || at_or_zero(z, i) == '_' {
+            i += 1
+        }
+    } else {
+        while is_digit(at_or_zero(z, i)) || at_or_zero(z, i) == '_' {
+            i += 1
+        }
+        if at_or_zero(z, i) == '.' {
+            kind = .Float
+            i += 1
+            while is_digit(at_or_zero(z, i)) || at_or_zero(z, i) == '_' {
+                i += 1
+            }
+        }
+        let e = at_or_zero(z, i)
+        let s = at_or_zero(z, i + 1)
+        if (e == 'e' || e == 'E') && (is_digit(s) || ((s == '+' || s == '-') && is_digit(at_or_zero(z, i + 2)))) {
+            kind = .Float
+            i += 2
+            while is_digit(at_or_zero(z, i)) || at_or_zero(z, i) == '_' {
+                i += 1
+            }
+        }
+    }
+    while i < z.len() && is_id_char(z[i]) {
+        kind = .Illegal
+        i += 1
+    }
+    kind
+}
+
+/// 引用符を外す。引用されていなければそのまま。
+priv fn dequote(z: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if z.len() < 2 {
+        out.push_bytes(z)
+        return out
+    }
+    let q = z[0]
+    if q != '\'' && q != '"' && q != '`' && q != '[' {
+        out.push_bytes(z)
+        return out
+    }
+    if q == '[' {
+        out.push_bytes(z[1..z.len() - 1])
+        return out
+    }
+    let i: u64 = 1
+    while i + 1 < z.len() {
+        out.push(z[i])
+        i += if z[i] == q { 2 } else { 1 }
+    }
+    out
+}
+
+/// 識別子を必要なときだけ引用する。
+priv fn quote_name(name: str) -> str {
+    let out = "\""
+    for part in name.split("\"").view_of() {
+        if out.len() > 1 {
+            out.push("\"\"")
+        }
+        out.push(part)
+    }
+    out.push("\"")
+    out
+}

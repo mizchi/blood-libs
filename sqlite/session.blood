@@ -1,0 +1,225 @@
+namespace playground.sqlite
+
+// 文の原子性とトランザクション。変更はページのジャーナルで取り消す。
+
+/// 文を始めたときの状態
+pub struct Mark { deferred: i64, deferred_now: i64, changes: i64 }
+
+pub fn Db.open_statement(mut d: Db) -> Mark {
+    for i in 0..d.files.len() {
+        d.files[i].pager.begin("", true)
+    }
+    Mark { deferred: d.deferred, deferred_now: d.deferred_now, changes: d.changes }
+}
+
+/// 文が正常に終わったときの後始末。自動コミットなら遅延制約も確かめる。
+pub fn Db.close_statement(mut d: Db, m: Mark) fails { Error } {
+    if !d.explicit && d.deferred + d.deferred_now > 0 {
+        d.undo_statement(m)
+        fail foreign_error()
+    }
+    for i in 0..d.files.len() {
+        if d.files[i].pager.pages.len() > d.files[i].pager.limit {
+            d.undo_statement(m)
+            fail Error { code: FULL, message: "database or disk is full" }
+        }
+    }
+    for i in 0..d.files.len() {
+        d.files[i].pager.release()
+    }
+    if !d.explicit {
+        d.end_transaction()
+    }
+}
+
+pub fn Db.undo_statement(mut d: Db, m: Mark) {
+    d.undo_files(false)
+    d.deferred = m.deferred
+    d.deferred_now = m.deferred_now
+}
+
+/// すべてのファイルのジャーナルを一段戻す。定義が変わっていれば読み直す。
+pub fn Db.undo_files(mut d: Db, keep: bool) {
+    for i in 0..d.files.len() {
+        let before = d.files[i].pager.header(40)
+        d.files[i].pager.undo(keep)
+        if d.files[i].pager.header(40) != before {
+            d.reload(i.to_u32()) ?? ()
+        }
+    }
+}
+
+/// 失敗した文の動作 (ON CONFLICT / RAISE) に従って変更を戻す。
+pub fn Db.fail_statement(mut d: Db, m: Mark, act: Conflict) {
+    if act is .Fail {
+        for i in 0..d.files.len() {
+            d.files[i].pager.release()
+        }
+        if !d.explicit {
+            d.end_transaction()
+        }
+        return
+    }
+    d.undo_statement(m)
+    if act is .Rollback && d.explicit {
+        d.rollback_all()
+    }
+}
+
+pub fn Db.end_transaction(mut d: Db) {
+    d.explicit = false
+    d.by_savepoint = false
+    d.savepoints.clear()
+    d.deferred = 0
+    d.deferred_now = 0
+    d.defer_foreign = false
+}
+
+pub fn Db.rollback_all(mut d: Db) {
+    while d.files[0].pager.journals.len() > 0 {
+        d.undo_files(false)
+    }
+    d.end_transaction()
+}
+
+pub fn Db.begin_transaction(mut d: Db) fails { Error } {
+    if d.explicit {
+        fail sql_error("cannot start a transaction within a transaction")
+    }
+    d.explicit = true
+    for i in 0..d.files.len() {
+        d.files[i].pager.begin("", false)
+    }
+}
+
+pub fn Db.commit_transaction(mut d: Db) fails { Error } {
+    if !d.explicit {
+        fail sql_error("cannot commit - no transaction is active")
+    }
+    if d.deferred + d.deferred_now > 0 {
+        fail foreign_error()
+    }
+    for i in 0..d.files.len() {
+        while d.files[i].pager.journals.len() > 0 {
+            d.files[i].pager.release()
+        }
+    }
+    d.end_transaction()
+}
+
+pub fn Db.rollback_transaction(mut d: Db) fails { Error } {
+    if !d.explicit {
+        fail sql_error("cannot rollback - no transaction is active")
+    }
+    d.rollback_all()
+}
+
+pub fn Db.open_savepoint(mut d: Db, name: str) {
+    if !d.explicit {
+        d.explicit = true
+        d.by_savepoint = true
+    }
+    for i in 0..d.files.len() {
+        d.files[i].pager.begin(name, false)
+    }
+    d.savepoints.push(Point { name: name.clone(), deferred: d.deferred, deferred_now: d.deferred_now })
+}
+
+pub fn Db.find_savepoint(d: Db, name: str) -> u64 fails { Error } {
+    for k in 0..d.savepoints.len() {
+        let i = d.savepoints.len() - 1 - k
+        if same_name(d.savepoints[i].name, name) {
+            return i
+        }
+    }
+    fail sql_error("no such savepoint: $name")
+}
+
+pub fn Db.release_savepoint(mut d: Db, name: str) fails { Error } {
+    let at = d.find_savepoint(name)?
+    if at == 0 && d.by_savepoint {
+        d.commit_transaction()?
+        return
+    }
+    for k in at..d.savepoints.len() {
+        for i in 0..d.files.len() {
+            d.files[i].pager.release()
+        }
+    }
+    d.savepoints.truncate(at)
+}
+
+pub fn Db.rollback_to(mut d: Db, name: str) fails { Error } {
+    let at = d.find_savepoint(name)?
+    while d.savepoints.len() > at + 1 {
+        d.undo_files(false)
+        d.savepoints.truncate(d.savepoints.len() - 1)
+    }
+    d.undo_files(true)
+    d.deferred = d.savepoints[at].deferred
+    d.deferred_now = d.savepoints[at].deferred_now
+}
+
+/// INSERT / UPDATE / DELETE を一つの文として実行する。
+pub fn Db.modify(mut d: Db, mut c: Comp, move s: Stmt, params: [Value]) -> Answer fails { Error } {
+    let ps = Programs.new()
+    let work = c.step(d, mut ps, move s)?
+    c.plan_all(d)?
+    if d.query_only {
+        fail Error { code: READONLY, message: "attempt to write a readonly database" }
+    }
+    let returning = match work {
+        .Insert(p) => p.target.returning
+        .Update(p) => p.target.returning
+        .Delete(p) => p.target.returning
+        .Select(_) => NONE
+    }
+    let m = d.open_statement()
+    let r = Run.new()
+    let done = try d.apply(c.q, ps, work, params, mut r)
+    let act: Conflict = .Abort
+    let failure: Option<Error> = .None
+    if done.err() is .Some(e) {
+        act = if e.act is .Default { .Abort } else { e.act }
+        failure = .Some(e.clone())
+    }
+    if r.immediate > 0 && (failure is .None || act is .Fail) {
+        act = .Abort
+        failure = .Some(foreign_error())
+    }
+    if failure is .Some(e) {
+        d.fail_statement(m, act)
+        d.changes = if act is .Fail { r.changes } else { 0 }
+        d.total += d.changes
+        fail e.clone()
+    }
+    d.changes = r.changes
+    d.total += r.changes
+    let closed = try d.close_statement(m)
+    if closed.err() is .Some(e) {
+        d.total -= r.changes
+        d.changes = 0
+        fail e.clone()
+    }
+    let names: Vec<str> = if returning == NONE { [] } else { c.first_core(returning).names.clone() }
+    Answer { names: move names, rows: std.mem.replace(mut r.out, []) }
+}
+
+pub fn Db.apply(mut d: Db, q: Ast, ps: Programs, work: Work, params: [Value], mut r: Run) fails { Error } {
+    let x = Exec.new(q, d, params.to_vec())
+    let done = try d.apply_work(q, ps, work, mut x, mut r)
+    d.random = x.random
+    match done {
+        .Ok(_) => save_sequences(mut d, mut r)
+        .Err(e) => fail e
+    }
+}
+
+pub fn Db.apply_work(mut d: Db, q: Ast, ps: Programs, work: Work, mut x: Exec, mut r: Run) fails { Error } {
+    match work {
+        .Select(_) => {}
+        .Insert(p) => run_insert(q, ps, mut d, mut x, mut r, p, .Default)?
+        .Update(p) => run_update(q, ps, mut d, mut x, mut r, p, .Default)?
+        .Delete(p) => run_delete(q, ps, mut d, mut x, mut r, p, .Default)?
+    }
+}

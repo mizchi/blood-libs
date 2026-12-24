@@ -1,0 +1,115 @@
+namespace playground.sqlite
+
+// 表・索引・ビュー・トリガーの定義。sqlite_schema の SQL 文から組み立てる。
+
+pub struct Column {
+    name: str
+    decl: str
+    aff: u8
+    coll: u8
+    /// 定義に書かれたとおりの照合順序名
+    coll_name: str
+    not_null: bool
+    not_null_on: Conflict
+    /// PRIMARY KEY の中の位置 (1 始まり、0 は含まれない)
+    pk: u32
+    default: str
+    has_default: bool
+    generated: str
+    /// 0: 通常, 1: VIRTUAL, 2: STORED
+    gen_kind: u8
+    /// ADD COLUMN より前の行で、記録にない列が取る値
+    fill: Value
+}
+
+pub struct IndexKey {
+    /// 表の列番号。式なら NONE、rowid なら ROWID_COL。
+    col: u32
+    text: str
+    coll: u8
+    coll_name: str
+    desc: bool
+}
+
+@derive(Copy, Eq)
+pub enum Origin { Create, Unique, Primary }
+
+pub struct Index {
+    name: str
+    table: str
+    root: u32
+    unique: bool
+    conflict: Conflict
+    origin: Origin
+    /// 利用者が指定した列
+    keys: Vec<IndexKey>
+    /// 索引の行に続けて入る列 (rowid または WITHOUT ROWID の主キー)
+    rest: Vec<IndexKey>
+    where_: str
+    sql: str
+}
+
+pub struct Foreign {
+    cols: Vec<u32>
+    table: str
+    refs: Vec<str>
+    on_delete: FkAction
+    on_update: FkAction
+    deferred: bool
+}
+
+pub struct Check { name: str, text: str }
+
+pub struct Table {
+    db: u32
+    name: str
+    root: u32
+    cols: Vec<Column>
+    indexes: Vec<Index>
+    checks: Vec<Check>
+    foreigns: Vec<Foreign>
+    /// INTEGER PRIMARY KEY の列。なければ NONE。
+    ipk: u32
+    ipk_conflict: Conflict
+    /// WITHOUT ROWID 表の本体は、主キーの索引 (Origin.Primary) と同じ根を持つ。
+    without_rowid: bool
+    strict: bool
+    autoincrement: bool
+    sql: str
+    /// 列番号から記録の中の位置へ。仮想生成列は NONE。
+    place: Vec<u32>
+    /// place が恒等写像
+    plain: bool
+}
+
+pub struct View { name: str, cols: Vec<str>, sql: str }
+
+pub struct Trigger {
+    name: str
+    table: str
+    /// ON の前に書かれたデータベース名 (temp のトリガーだけが持つ)
+    on: str
+    timing: Timing
+    event: Event
+    of: Vec<str>
+    sql: str
+}
+
+pub struct Schema {
+    tables: Vec<Table>
+    views: Vec<View>
+    triggers: Vec<Trigger>
+}
+
+pub fn Table.column(t: Table, name: str) -> u32 {
+    for i in 0..t.cols.len() {
+        if same_name(t.cols[i].name, name) {
+            return i.to_u32()
+        }
+    }
+    NONE
+}
+
+priv fn is_rowid_name(name: str) -> bool {
+    same_name(name, "rowid") || same_name(name, "_rowid_") || same_name(name, "oid")
+}

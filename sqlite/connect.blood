@@ -1,0 +1,68 @@
+namespace playground.sqlite
+
+// 接続: SQL 文を 1 つずつ読んで実行する。
+
+pub struct Answer {
+    /// 結果の列名。行を返さない文では空。
+    pub names: Vec<str>
+    pub rows: Vec<Vec<Value>>
+}
+
+priv fn no_rows() -> Answer { Answer { names: [], rows: [] } }
+
+/// SQL を実行し、最後の文の結果を返す。
+pub fn Db.execute(mut d: Db, sql: str, params: [Value]) -> Answer fails { Error } {
+    let p = Parser.new(sql)
+    let last = no_rows()
+    loop {
+        let next = p.statement()?
+        let .Some(s) = next else { break }
+        let c = Comp.new(std.mem.replace(mut p.q, Ast.new()))
+        last = d.statement(mut c, move s, params, sql)?
+        continue()
+    }
+    last
+}
+
+pub fn Db.statement(mut d: Db, mut c: Comp, move s: Stmt, params: [Value], sql: str) -> Answer fails { Error } {
+    match s {
+        .Select(sel) => {
+            c.select(d, sel)?
+            c.plan_all(d)?
+            let x = Exec.new(c.q, d, params.to_vec())
+            let rows = run_select(c.q, d, mut x, sel, std.u64.MAX)?
+            d.random = x.random
+            Answer { names: c.first_core(sel).names.clone(), rows: move rows }
+        }
+        .Empty => no_rows()
+        .Insert(_) | .Update(_) | .Delete(_) => d.modify(mut c, move s, params)?
+        .Begin(_) => {
+            d.begin_transaction()?
+            no_rows()
+        }
+        .Commit => {
+            d.commit_transaction()?
+            no_rows()
+        }
+        .Rollback => {
+            d.rollback_transaction()?
+            no_rows()
+        }
+        .Savepoint(name) => {
+            d.open_savepoint(name)
+            no_rows()
+        }
+        .Release(name) => {
+            d.release_savepoint(name)?
+            no_rows()
+        }
+        .RollbackTo(name) => {
+            d.rollback_to(name)?
+            no_rows()
+        }
+        .CreateTable(_) | .CreateIndex(_) | .CreateView(_) | .CreateTrigger(_) | .CreateVirtual { .. } | .Drop { .. } | .RenameTable { .. } | .RenameColumn { .. }
+        | .AddColumn(_) | .DropColumn { .. } | .AddCheck { .. } | .DropCheck { .. } | .SetNotNull { .. } => d.define(mut c, s, params, sql)?
+        .Pragma { db, name, arg, has_arg } => d.pragma(db, name, arg, has_arg)?
+        _ => fail sql_error("unsupported statement")
+    }
+}

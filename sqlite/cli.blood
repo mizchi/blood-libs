@@ -1,0 +1,167 @@
+namespace playground.sqlite
+
+// コマンドライン。`--lines` は差分テスト用で、1 行 1 要求の JSON を読んで 1 行で答える。
+
+priv fn push_text_json(mut out: Vec<u8>, s: str) {
+    out.push_bytes(std.bytes.of_str(std.json.encode(s)))
+}
+
+priv fn put(mut out: Vec<u8>, s: str) {
+    out.push_bytes(std.bytes.of_str(s))
+}
+
+priv fn push_hex(mut out: Vec<u8>, b: [u8]) {
+    for c in b {
+        out.push(hex_digit(c >> 4, false))
+        out.push(hex_digit(c & 15, false))
+    }
+}
+
+/// 値を型ごと書く。i: 整数, r: 実数のビット列, t: 文字列, x: UTF-8 でない文字列, b: BLOB
+priv fn push_cell(mut out: Vec<u8>, v: Value) {
+    match v {
+        .Null => put(mut out, "null")
+        .Int(i) => put(mut out, "{\"i\":\"$i\"}")
+        .Real(r) => {
+            put(mut out, "{\"r\":\"")
+            let bits = r.to_bits()
+            for k in 0..16u64 {
+                out.push(hex_digit(((bits >> (60 - 4 * k)) & 15).to_u8(), false))
+            }
+            put(mut out, "\"}")
+        }
+        .Text(z) => {
+            if (try std.text.from_utf8_slice(z)).ok() is .Some(s) {
+                put(mut out, "{\"t\":")
+                push_text_json(mut out, s)
+                put(mut out, "}")
+            } else {
+                put(mut out, "{\"x\":\"")
+                push_hex(mut out, z)
+                put(mut out, "\"}")
+            }
+        }
+        .Blob(b) => {
+            put(mut out, "{\"b\":\"")
+            push_hex(mut out, b)
+            put(mut out, "\"}")
+        }
+    }
+}
+
+priv fn from_hex(s: str) -> Vec<u8> {
+    let z = std.bytes.of_str(s)
+    [hex_value(z[2 * i]) * 16 + hex_value(z[2 * i + 1]) for i in 0..z.len() / 2]
+}
+
+priv fn read_cell(c: std.json.Cursor) -> Value fails { std.json.Bad } {
+    if c.kind()? is .Null {
+        return .Null
+    }
+    if c.opt_str("i")? is .Some(s) {
+        return .Int(scan_int(std.bytes.of_str(s)).value)
+    }
+    if c.opt_str("r")? is .Some(s) {
+        let v: u64 = 0
+        for h in from_hex(s) {
+            v = (v << 8) | h.to_u64()
+        }
+        return .Real(std.f64.from_bits(v))
+    }
+    if c.opt_str("t")? is .Some(s) {
+        return .Text(std.bytes.of_str(s).clone())
+    }
+    if c.opt_str("x")? is .Some(s) {
+        return .Text(from_hex(s))
+    }
+    .Blob(from_hex(c.str_or("b", "")?))
+}
+
+priv fn push_text_json_list(mut out: Vec<u8>, names: [str]) {
+    out.push('[')
+    for i in 0..names.len() {
+        if i > 0 {
+            out.push(',')
+        }
+        push_text_json(mut out, names[i])
+    }
+    out.push(']')
+}
+
+priv fn answer_line(mut d: Db, line: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(line))
+    if c.bool_or("new", false)? {
+        d = Db.new()
+        return "{}\n"
+    }
+    let sql = c.str_or("sql", "")?
+    d.now = c.i64_or("now", d.now)?
+    let params: Vec<Value> = []
+    if c.opt_field("params")? is .Some(list) {
+        let items = list
+        while items.next_elem()? is .Some(e) {
+            params.push(read_cell(e)?)
+        }
+    }
+    let out: Vec<u8> = []
+    match try d.execute(sql, params) {
+        .Ok(a) => {
+            put(mut out, "{\"names\":")
+            push_text_json_list(mut out, a.names)
+            put(mut out, ",\"rows\":[")
+            for i in 0..a.rows.len() {
+                if i > 0 {
+                    put(mut out, ",")
+                }
+                put(mut out, "[")
+                for j in 0..a.rows[i].len() {
+                    if j > 0 {
+                        put(mut out, ",")
+                    }
+                    push_cell(mut out, a.rows[i][j])
+                }
+                put(mut out, "]")
+            }
+            put(mut out, "]")
+        }
+        .Err(e) => {
+            put(mut out, "{\"error\":")
+            push_text_json(mut out, e.message)
+            put(mut out, ",\"code\":${e.code}")
+        }
+    }
+    put(mut out, ",\"changes\":${d.changes},\"total\":${d.total},\"last\":${d.last_rowid}}\n")
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn serve() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let d = Db.new()
+    let r = std.io.StdinLineReader.new(std.io.Options.bounded(1 << 26))
+    loop {
+        let line = try { r.next_line()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("入力を読めません")
+                return 2
+            }
+        }
+        let .Some(z) = line else { break }
+        let out = try { answer_line(mut d, z)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("要求が JSON ではありません: $z")
+                return 2
+            }
+        }
+        std.sys.Stdio.write_out(out)?
+        continue()
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--lines" {
+        return serve()?
+    }
+    std.sys.Stdio.eprintln("just sqlite [DB] SQL")
+    2
+}

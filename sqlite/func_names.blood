@@ -1,0 +1,322 @@
+namespace playground.sqlite
+
+// 関数名と引数の数の一覧。
+
+@derive(Copy, Eq)
+pub enum Fn {
+    None
+    Abs
+    Changes
+    Char
+    Coalesce
+    Concat
+    ConcatWs
+    CurrentDate
+    CurrentTime
+    CurrentTimestamp
+    Format
+    Glob
+    Hex
+    Iif
+    Instr
+    LastInsertRowid
+    Length
+    Like
+    Likely
+    Lower
+    Ltrim
+    Match
+    Max
+    Min
+    Nullif
+    OctetLength
+    CompileGet
+    CompileUsed
+    Offset
+    Quote
+    Random
+    Randomblob
+    Regexp
+    Replace
+    Round
+    Rtrim
+    Sign
+    Soundex
+    SourceId
+    Substr
+    TotalChanges
+    Trim
+    Typeof
+    Unhex
+    Unicode
+    Unistr
+    UnistrQuote
+    Upper
+    Version
+    Zeroblob
+    Pi
+    Acos
+    Acosh
+    Asin
+    Asinh
+    Atan
+    Atan2
+    Atanh
+    Ceil
+    Cos
+    Cosh
+    Degrees
+    Exp
+    Floor
+    Ln
+    Log
+    Log10
+    Log2
+    Mod
+    Pow
+    Radians
+    Sin
+    Sinh
+    Sqrt
+    Tan
+    Tanh
+    Trunc
+    Date
+    Time
+    Datetime
+    Julianday
+    Unixepoch
+    Strftime
+    Timediff
+    Json
+    Jsonb
+    JsonArray
+    JsonbArray
+    JsonArrayLength
+    JsonErrorPosition
+    JsonExtract
+    JsonbExtract
+    Arrow
+    Arrow2
+    JsonInsert
+    JsonbInsert
+    JsonArrayInsert
+    JsonbArrayInsert
+    JsonObject
+    JsonbObject
+    JsonPatch
+    JsonbPatch
+    JsonPretty
+    JsonQuote
+    JsonRemove
+    JsonbRemove
+    JsonReplace
+    JsonbReplace
+    JsonSet
+    JsonbSet
+    JsonType
+    JsonValid
+}
+
+@derive(Copy, Eq)
+pub enum Agg {
+    None
+    CountStar
+    Count
+    Sum
+    Total
+    Avg
+    Min
+    Max
+    GroupConcat
+    JsonArray
+    JsonbArray
+    JsonObject
+    JsonbObject
+    Median
+    Percentile
+    PercentileCont
+    PercentileDisc
+    RowNumber
+    Rank
+    DenseRank
+    PercentRank
+    CumeDist
+    Ntile
+    Lag
+    Lead
+    FirstValue
+    LastValue
+    NthValue
+}
+
+/// OVER を必要とする関数
+priv fn window_only(a: Agg) -> bool {
+    a is .RowNumber | .Rank | .DenseRank | .PercentRank | .CumeDist | .Ntile | .Lag | .Lead | .FirstValue | .LastValue | .NthValue
+}
+
+/// 引数の数が合わないときは Known だけが真になる。
+@derive(Copy)
+pub struct FnMatch { f: Fn, known: bool, fits: bool }
+
+priv const ANY: u64 = 1000
+
+priv fn find_function(name: str, argc: u64) -> FnMatch {
+    let n = lower_name(name)
+    let (f, lo, hi): (Fn, u64, u64) = match n {
+        "abs" => (.Abs, 1, 1)
+        "changes" => (.Changes, 0, 0)
+        "char" => (.Char, 0, ANY)
+        "coalesce" => (.Coalesce, 2, ANY)
+        "ifnull" => (.Coalesce, 2, 2)
+        "concat" => (.Concat, 1, ANY)
+        "concat_ws" => (.ConcatWs, 2, ANY)
+        "current_date" => (.CurrentDate, 0, 0)
+        "current_time" => (.CurrentTime, 0, 0)
+        "current_timestamp" => (.CurrentTimestamp, 0, 0)
+        "format" | "printf" => (.Format, 0, ANY)
+        "glob" => (.Glob, 2, 2)
+        "hex" => (.Hex, 1, 1)
+        "if" | "iif" => (.Iif, 2, ANY)
+        "instr" => (.Instr, 2, 2)
+        "last_insert_rowid" => (.LastInsertRowid, 0, 0)
+        "length" => (.Length, 1, 1)
+        "like" => (.Like, 2, 3)
+        "likelihood" => (.Likely, 2, 2)
+        "likely" | "unlikely" => (.Likely, 1, 1)
+        "lower" => (.Lower, 1, 1)
+        "ltrim" => (.Ltrim, 1, 2)
+        "match" => (.Match, 2, 2)
+        "max" => (.Max, 2, ANY)
+        "min" => (.Min, 2, ANY)
+        "nullif" => (.Nullif, 2, 2)
+        "octet_length" => (.OctetLength, 1, 1)
+        "sqlite_compileoption_get" => (.CompileGet, 1, 1)
+        "sqlite_compileoption_used" => (.CompileUsed, 1, 1)
+        "quote" => (.Quote, 1, 1)
+        "random" => (.Random, 0, 0)
+        "randomblob" => (.Randomblob, 1, 1)
+        "replace" => (.Replace, 3, 3)
+        "round" => (.Round, 1, 2)
+        "rtrim" => (.Rtrim, 1, 2)
+        "sign" => (.Sign, 1, 1)
+        "soundex" => (.Soundex, 1, 1)
+        "sqlite_source_id" => (.SourceId, 0, 0)
+        "substr" | "substring" => (.Substr, 2, 3)
+        "total_changes" => (.TotalChanges, 0, 0)
+        "trim" => (.Trim, 1, 2)
+        "typeof" => (.Typeof, 1, 1)
+        "unhex" => (.Unhex, 1, 2)
+        "unicode" => (.Unicode, 1, 1)
+        "unistr" => (.Unistr, 1, 1)
+        "unistr_quote" => (.UnistrQuote, 1, 1)
+        "upper" => (.Upper, 1, 1)
+        "sqlite_version" => (.Version, 0, 0)
+        "zeroblob" => (.Zeroblob, 1, 1)
+        "pi" => (.Pi, 0, 0)
+        "acos" => (.Acos, 1, 1)
+        "acosh" => (.Acosh, 1, 1)
+        "asin" => (.Asin, 1, 1)
+        "asinh" => (.Asinh, 1, 1)
+        "atan" => (.Atan, 1, 1)
+        "atan2" => (.Atan2, 2, 2)
+        "atanh" => (.Atanh, 1, 1)
+        "ceil" | "ceiling" => (.Ceil, 1, 1)
+        "cos" => (.Cos, 1, 1)
+        "cosh" => (.Cosh, 1, 1)
+        "degrees" => (.Degrees, 1, 1)
+        "exp" => (.Exp, 1, 1)
+        "floor" => (.Floor, 1, 1)
+        "ln" => (.Ln, 1, 1)
+        "log" => (.Log, 1, 2)
+        "log10" => (.Log10, 1, 1)
+        "log2" => (.Log2, 1, 1)
+        "mod" => (.Mod, 2, 2)
+        "pow" | "power" => (.Pow, 2, 2)
+        "radians" => (.Radians, 1, 1)
+        "sin" => (.Sin, 1, 1)
+        "sinh" => (.Sinh, 1, 1)
+        "sqrt" => (.Sqrt, 1, 1)
+        "tan" => (.Tan, 1, 1)
+        "tanh" => (.Tanh, 1, 1)
+        "trunc" => (.Trunc, 1, 1)
+        "date" => (.Date, 0, ANY)
+        "time" => (.Time, 0, ANY)
+        "datetime" => (.Datetime, 0, ANY)
+        "julianday" => (.Julianday, 0, ANY)
+        "unixepoch" => (.Unixepoch, 0, ANY)
+        "strftime" => (.Strftime, 0, ANY)
+        "timediff" => (.Timediff, 2, 2)
+        "json" => (.Json, 1, 1)
+        "jsonb" => (.Jsonb, 1, 1)
+        "json_array" => (.JsonArray, 0, ANY)
+        "jsonb_array" => (.JsonbArray, 0, ANY)
+        "json_array_length" => (.JsonArrayLength, 1, 2)
+        "json_error_position" => (.JsonErrorPosition, 1, 1)
+        "json_extract" => (.JsonExtract, 0, ANY)
+        "jsonb_extract" => (.JsonbExtract, 0, ANY)
+        "->" => (.Arrow, 2, 2)
+        "->>" => (.Arrow2, 2, 2)
+        "json_insert" => (.JsonInsert, 0, ANY)
+        "jsonb_insert" => (.JsonbInsert, 0, ANY)
+        "json_array_insert" => (.JsonArrayInsert, 0, ANY)
+        "jsonb_array_insert" => (.JsonbArrayInsert, 0, ANY)
+        "json_object" => (.JsonObject, 0, ANY)
+        "jsonb_object" => (.JsonbObject, 0, ANY)
+        "json_patch" => (.JsonPatch, 2, 2)
+        "jsonb_patch" => (.JsonbPatch, 2, 2)
+        "json_pretty" => (.JsonPretty, 1, 2)
+        "json_quote" => (.JsonQuote, 1, 1)
+        "json_remove" => (.JsonRemove, 0, ANY)
+        "jsonb_remove" => (.JsonbRemove, 0, ANY)
+        "json_replace" => (.JsonReplace, 0, ANY)
+        "jsonb_replace" => (.JsonbReplace, 0, ANY)
+        "json_set" => (.JsonSet, 0, ANY)
+        "jsonb_set" => (.JsonbSet, 0, ANY)
+        "json_type" => (.JsonType, 1, 2)
+        "json_valid" => (.JsonValid, 1, 2)
+        _ => (.None, 0, 0)
+    }
+    FnMatch { f, known: f != .None, fits: argc >= lo && argc <= hi }
+}
+
+/// 集約関数。該当しなければ None、引数の数が違えば fits が偽。
+priv fn find_aggregate(name: str, argc: u64, star: bool) -> (Agg, bool) {
+    let n = lower_name(name)
+    let (a, lo, hi): (Agg, u64, u64) = match n {
+        "count" => (if star || argc == 0 { .CountStar } else { .Count }, 0, 1)
+        "sum" => (.Sum, 1, 1)
+        "total" => (.Total, 1, 1)
+        "avg" => (.Avg, 1, 1)
+        "min" => (if argc > 1 { .None } else { .Min }, 1, 1)
+        "max" => (if argc > 1 { .None } else { .Max }, 1, 1)
+        "group_concat" => (.GroupConcat, 1, 2)
+        "string_agg" => (.GroupConcat, 2, 2)
+        "json_group_array" => (.JsonArray, 1, 1)
+        "jsonb_group_array" => (.JsonbArray, 1, 1)
+        "json_group_object" => (.JsonObject, 2, 2)
+        "jsonb_group_object" => (.JsonbObject, 2, 2)
+        "median" => (.Median, 1, 1)
+        "percentile" => (.Percentile, 2, 2)
+        "percentile_cont" => (.PercentileCont, 2, 2)
+        "percentile_disc" => (.PercentileDisc, 2, 2)
+        "row_number" => (.RowNumber, 0, 0)
+        "rank" => (.Rank, 0, 0)
+        "dense_rank" => (.DenseRank, 0, 0)
+        "percent_rank" => (.PercentRank, 0, 0)
+        "cume_dist" => (.CumeDist, 0, 0)
+        "ntile" => (.Ntile, 1, 1)
+        "lag" => (.Lag, 1, 3)
+        "lead" => (.Lead, 1, 3)
+        "first_value" => (.FirstValue, 1, 1)
+        "last_value" => (.LastValue, 1, 1)
+        "nth_value" => (.NthValue, 2, 2)
+        _ => (.None, 0, 0)
+    }
+    (a, argc >= lo && argc <= hi)
+}
+
+/// 呼ぶたびに値が変わりうる関数。生成列や索引では使えない。
+priv fn is_volatile(f: Fn) -> bool {
+    f is .Random | .Randomblob | .Changes | .TotalChanges | .LastInsertRowid | .CurrentDate | .CurrentTime | .CurrentTimestamp | .Version | .SourceId
+}
