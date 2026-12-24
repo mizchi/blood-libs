@@ -1,8 +1,10 @@
 //! データ形式と HTTP・メールの見出し
 use crate::crypto::bytes;
 use crate::{row, text, Case};
+use parity_scale_codec::{Compact, DecodeAll, Encode};
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, Serializer};
+use sfv::{FieldType, Parser};
 use std::fmt;
 use std::io::Read;
 
@@ -96,7 +98,7 @@ impl<'de> Deserialize<'de> for Tree {
 impl Serialize for Tree {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
-            Tree::Null => s.serialize_unit(),
+            Tree::Null => s.serialize_none(),
             Tree::Bool(b) => s.serialize_bool(*b),
             Tree::Int(n) => match u64::try_from(*n) {
                 Ok(n) => s.serialize_u64(n),
@@ -161,7 +163,192 @@ pub fn run(c: &Case) -> Option<String> {
             _ => "error".into(),
         },
         "http_auth.answer" => answers(c),
+        "ini" => match ini::Ini::load_from_str(&c.a) {
+            Ok(ini) => {
+                let shown = ini.iter().filter(|(name, all)| name.is_some() || !all.is_empty());
+                let mut out: String = shown.map(|(name, all)| {
+                    all.iter().fold(format!("[{}]", text(name.unwrap_or(""))), |out, (k, v)| out + &text(k) + "=" + &text(v))
+                }).collect();
+                for name in &c.ss {
+                    // [] という節は、こちらでは最初の節より前と同じ空の名前になる。
+                    let before = ini.section_all(None::<&str>).filter(|_| name.is_empty());
+                    out += &text(before.chain(ini.section_all(Some(name))).find_map(|all| all.get("a")).unwrap_or("-"));
+                }
+                out
+            }
+            Err(_) => "error".into(),
+        },
+        "ini.print" => match ini::Ini::load_from_str(&c.a) {
+            Ok(ini) => {
+                let mut out = vec![];
+                ini.write_to(&mut out).unwrap();
+                text(std::str::from_utf8(&out).unwrap())
+            }
+            Err(_) => "error".into(),
+        },
+        "nested_query" => or_error(serde_qs::from_str::<Top>(&c.a).map(|t| t.0)),
+        "nested_query.print" => text_or(serde_json::from_str::<Tree>(&c.a).map_err(|_| ()).and_then(|t| serde_qs::to_string(&t).map_err(|_| ()))),
+        "structured_fields.item" => match Parser::new(&c.a).parse::<sfv::Item>() {
+            Ok(x) => item(&x) + &text(&x.serialize()),
+            Err(_) => "error".into(),
+        },
+        "structured_fields.list" => match Parser::new(&c.a).parse::<sfv::List>() {
+            Ok(all) => all.iter().map(member).collect::<String>() + &text(&all.serialize().unwrap_or_default()),
+            Err(_) => "error".into(),
+        },
+        "structured_fields.dictionary" => match Parser::new(&c.a).parse::<sfv::Dictionary>() {
+            Ok(all) => {
+                let members: String = all.iter().map(|(k, m)| text(k.as_str()) + "=" + &member(m)).collect();
+                members + &text(&all.serialize().unwrap_or_default())
+            }
+            Err(_) => "error".into(),
+        },
+        "rlp" => rlp_tree(&c.p).unwrap_or("error".into()),
+        "rlp.write" => {
+            let mut out = rlp::RlpStream::new();
+            to_rlp(&serde_json::from_str(&c.a).unwrap(), &mut out);
+            bytes(&out.out())
+        }
+        "borsh" => match borsh::from_slice::<Plain<(f32, f64), Option<u32>, Vec<u16>>>(&c.p) {
+            Ok(((a, b, n, m, t), (x, y), o, s, d, v)) => {
+                row([a.into(), b.into(), n.into(), m, t.into()]) + &row([x.to_bits().into(), y.to_bits()])
+                    + &o.map_or(String::new(), |n| n.to_string()) + &text(&s) + &bytes(&d) + &v.iter().map(|n| format!("{n},")).collect::<String>()
+            }
+            Err(_) => "error".into(),
+        },
+        "borsh.write" => crate::put_bytes(borsh::to_vec(&(c.n == 1, c.fs[0] as f32, c.fs[1], &c.a, &c.p, &c.xs)).ok()),
+        "scale" => match <Plain<Option<bool>, Compact<u64>, Vec<Compact<u64>>>>::decode_all(&mut &c.p[..]) {
+            Ok(((a, b, n, m, t), o, x, s, d, v)) => {
+                row([a.into(), b.into(), n.into(), m, t.into()]) + &o.map_or(String::new(), |b| b.to_string()) + &row([x.0])
+                    + &text(&s) + &bytes(&d) + &v.iter().map(|n| format!("{},", n.0)).collect::<String>()
+            }
+            Err(_) => "error".into(),
+        },
+        "scale.write" => {
+            let xs: Vec<_> = c.xs.iter().map(|n| Compact(*n)).collect();
+            bytes(&(c.n == 1, &c.a, &c.p, xs).encode())
+        }
+        "bson" => match bson::RawDocument::from_bytes(&c.p).map_err(|_| ()).and_then(|d| Ok((d, document(d)?))) {
+            Ok((d, shown)) => {
+                let found = d.get(&c.a).unwrap().map_or(String::new(), |v| bson_value(v).unwrap());
+                shown + &found + &bytes(&bson::Document::try_from(d).unwrap().to_vec().unwrap())
+            }
+            Err(_) => "error".into(),
+        },
         _ => return None,
+    })
+}
+
+struct Top(Tree);
+
+impl<'de> Deserialize<'de> for Top {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Top, D::Error> {
+        match d.deserialize_map(TreeVisitor)? {
+            t @ Tree::Map(_) => Ok(Top(t)),
+            _ => Err(serde::de::Error::custom("not a map")),
+        }
+    }
+}
+
+fn bare(v: &sfv::BareItem) -> String {
+    match v {
+        sfv::BareItem::Integer(n) => n.to_string(),
+        sfv::BareItem::Decimal(n) => format!("{}/1000", n.as_integer_scaled_1000()),
+        sfv::BareItem::String(s) => text(s.as_str()),
+        sfv::BareItem::Token(s) => s.to_string(),
+        sfv::BareItem::ByteSequence(b) => bytes(b),
+        sfv::BareItem::Boolean(b) => b.to_string(),
+        sfv::BareItem::Date(d) => format!("@{}", d.unix_seconds()),
+        sfv::BareItem::DisplayString(s) => format!("%{}", text(s)),
+    }
+}
+
+fn params(all: &sfv::Parameters) -> String {
+    all.iter().map(|(k, v)| format!(";{k}={}", bare(v))).collect()
+}
+
+fn item(x: &sfv::Item) -> String {
+    bare(&x.bare_item) + &params(&x.params) + " "
+}
+
+fn member(m: &sfv::ListEntry) -> String {
+    match m {
+        sfv::ListEntry::Item(x) => item(x),
+        sfv::ListEntry::InnerList(l) => format!("({}){} ", l.items.iter().map(item).collect::<String>(), params(&l.params)),
+    }
+}
+
+/// 長さと中身がぴったり合うことを、子も含めて確かめる。
+fn rlp_tree(data: &[u8]) -> Option<String> {
+    let r = rlp::Rlp::new(data);
+    let info = r.payload_info().ok()?;
+    if info.total() != data.len() {
+        return None;
+    }
+    if r.is_data() {
+        let content = r.decoder().decode_value(|b| Ok(b.to_vec())).ok()?;
+        return Some(bytes(&content) + &r.as_val::<u64>().map_or("-".into(), |n| n.to_string()));
+    }
+    let (mut rest, mut out) = (&data[info.header_len..], "[".to_string());
+    while !rest.is_empty() {
+        let (child, more) = rest.split_at(rlp::Rlp::new(rest).payload_info().ok()?.total());
+        out += &rlp_tree(child)?;
+        rest = more;
+    }
+    Some(out + "]")
+}
+
+fn to_rlp(v: &serde_json::Value, out: &mut rlp::RlpStream) {
+    match v {
+        serde_json::Value::String(s) => out.append(s),
+        serde_json::Value::Array(v) => {
+            out.begin_list(v.len());
+            v.iter().for_each(|x| to_rlp(x, out));
+            return;
+        }
+        n => out.append(&n.as_u64().unwrap()),
+    };
+}
+
+/// borsh と SCALE で同じ並びの型を読む。
+type Plain<A, B, C> = ((u8, u16, u32, u64, bool), A, B, String, Vec<u8>, C);
+
+fn document(d: &bson::RawDocument) -> Result<String, ()> {
+    let mut out = "{".to_string();
+    for e in d.iter() {
+        let (k, v) = e.map_err(|_| ())?;
+        out += &format!("{}:{},", text(k.as_str()), bson_value(v)?);
+    }
+    Ok(out + "}")
+}
+
+fn bson_value(v: bson::RawBsonRef) -> Result<String, ()> {
+    use bson::RawBsonRef::*;
+    Ok(match v {
+        Double(x) => format!("#{}", x.to_bits()),
+        String(s) => text(s),
+        Document(d) => document(d)?,
+        Array(a) => {
+            let all: Result<Vec<_>, ()> = a.into_iter().map(|x| bson_value(x.map_err(|_| ())?)).collect();
+            format!("[{}]", all?.iter().map(|x| format!("{x},")).collect::<std::string::String>())
+        }
+        Binary(b) => format!("bin{}{}", u8::from(b.subtype), bytes(b.bytes)),
+        Undefined => "undefined".into(),
+        ObjectId(id) => "id".to_string() + &bytes(&id.bytes()),
+        Boolean(b) => b.to_string(),
+        DateTime(t) => format!("@{}", t.timestamp_millis()),
+        Null => "null".into(),
+        RegularExpression(r) => format!("/{}{}", text(r.pattern.as_str()), text(r.options.as_str())),
+        DbPointer(_) => "ref".into(),
+        JavaScriptCode(s) => "code".to_string() + &text(s),
+        Symbol(s) => "symbol".to_string() + &text(s),
+        JavaScriptCodeWithScope(c) => "scope".to_string() + &text(c.code) + &document(c.scope)?,
+        Int32(n) => format!("{n}i"),
+        Timestamp(t) => format!("{}/{}", t.time, t.increment),
+        Int64(n) => format!("{n}l"),
+        Decimal128(d) => "dec".to_string() + &bytes(&d.bytes()),
+        MinKey => "min".into(),
+        MaxKey => "max".into(),
     })
 }
 

@@ -169,6 +169,187 @@ def http_auth():
         yield {"op": "http_auth", "a": string(', ="\\ab', 10)}
 
 
+INI_WORDS = ["a", "b", "a b", "名前", "a.b", "", "x\\ty", "\\=", "\\x0041", "\\x00e9 z", 'q\\"q', "it's", "\\\\", "a\\", "\\q", "\\x12"]
+
+
+def ini():
+    def word(more=()):
+        return rng.choice(INI_WORDS + [*more])
+    for _ in range(5000):
+        lines = []
+        for _ in range(rng.randrange(1, 7)):
+            kind, pad = rng.randrange(8), rng.choice(("", "", " ", "\t"))
+            if kind == 0:
+                lines.append(rng.choice(("; note = 1", "# [x]", "", " ", ";")))
+            elif kind < 3:
+                lines.append(f"{pad}[{pad}{word(('main', 'a', 'a'))}{pad}]" + rng.choice(("", "", " ")))
+            else:
+                value = rng.choice((word(), word(), f'"{word((" x ", "a=b", "; c", "a" + chr(10) + "b"))}"', f"'{word((' y', 'a;b'))}'", f'"a" b "c"', f"'a'\"b\"  c ", "one \\\n  two", "x ; y"))
+                lines.append(pad + word(("a", "a", "b")) + pad + rng.choice("==:") + rng.choice(("", " ", "\u3000")) + value + pad)
+        s = rng.choice(("\n", "\n", "\r\n")).join(lines) + rng.choice(("", "\n"))
+        for a in (s, mutated(s, "[]=:;#\"'\\ \nax0")):
+            # 行の途中の ; と行頭の空白の後の ; は、本物では誤りになるか次の見出しの一部になる。単独の \r も本物は改行と見ない。
+            yield {"op": "ini", "a": re.sub(r"(?m)^[ \t\u3000\r]+(?=[;#\r])", "", re.sub(r"\r(?!\n)|\\+(?=\r)", "", a)), "ss": ["a", "", "main"]}
+        # 端の空白や引用符のある値は、本物が書くと元に戻らない(こちらは引用符で囲む)ので、ここには入れない。
+        plain = ["a", "a b", "名前", "x\\ty\\n.", "\\\\", "z\\x0001\\x007f\\0\\a\\b\\rz", "", "k;#v=:[]\"'"]
+        body = "".join(f"[{rng.choice(plain[:6])}]\n" + "".join(f"{rng.choice(plain[:6])}={rng.choice(plain)}\n" for _ in range(rng.randrange(1, 4))) for _ in range(3))
+        yield {"op": "ini.print", "a": rng.choice(("", "a=1\n")) + body}
+
+
+def nested_query():
+    names = ["a", "b", "0", "1", "2", "10", "a b", "é", "x.y", "4294967295", "4294967296"]
+    parts = ["a", "a", "b", "c", "d", "e", "f", "%C3%A9", "x+y", "0", "", "a%5Bb%5D", "]", "%zz", "%FF"]
+    brackets = ["[a]", "[b]", "[0]", "[1]", "[0]", "[]", "[0]", "[1]", "[2]", "[é]", "[a&b=c]", "[%41+]", "[4294967296]", "[x]y", "[", "[1]"]
+    values = ["1", "", "a+b", "%26%3d", "日本", "[x]", "a=b", "%E3%81", "%", "%4g", "x%2By"]
+    for _ in range(8000):
+        s = "&".join(rng.choice(parts[:rng.choice((9, 9, 9, 15))]) + string(brackets[rng.choice((0, 4)):][:rng.choice((2, 5, 5, 16))], rng.choice((0, 1, 2, 2, 7))) + rng.choice(("=" + rng.choice(values),) * 4 + ("",)) for _ in range(rng.randrange(1, 6)))
+        for a in (s, mutated(s, "[]=&ab01+%4")):
+            # 本物は、壊れた % の後の文字を調べずに飛ばす。名前の無い値は、最初に来たときだけ誤りにする。
+            # 007 のような名前は、本物では 7 と同じ番号になる。
+            a = re.sub(r"%(?=[0-9a-fA-F]?[%+])", "", re.sub(r"(^|[&\[])0+(?=\d)", r"\1", a))
+            # 6 つ目の [ のすぐ後の文字は、本物では & でも名前の一部になる。
+            yield {"op": "nested_query", "a": re.sub(r"\[(?=&)", "", re.sub(r"(^|&)(?==)", r"\1a", a))}
+        yield {"op": "nested_query.print", "a": _json((dict, [*zip(rng.sample(names, 3), [_tree(rng.randrange(6), names, ["0", "-7", "42", "18446744073709551615"]) for _ in range(3)])]))}
+
+
+def structured_fields():
+    numbers = ["0", "1", "-7", "007", "1.5", "-0.25", "1.500", "0.001", "999999999999999", "1000000000000000", "999999999999.999", "1000000000000.0", "1.", "1.2345", "-", "--1", "-0"]
+    values = numbers + ['"a b"', '"q\\"\\\\"', '"a\\b"', '"é"', '"open', "a", "*x/y:z", "A!#", "gzip", "?0", "?1", "?2", "?", ":aGk=:", ":aGk:", "::", ":YR==:", ":a:", ":a-_:", ":YQ=:", ":YWJj=:",
+                        ":aGk", "@1659578233", "@-1", "@1.5", "@", '%"a%20%c3%a9 é"', '%"%C3"', '%"f%c3%bc%22"', '%"%ff"', '%"%4', "%a", '""', ""]
+    keys = ["a", "b", "*c", "a-b_c.1", "a", "A", "1a", ""]
+
+    def params():
+        return "".join(rng.choice((";",) * 8 + ("; ", " ;")) + rng.choice(keys[:rng.choice((5, 5, 5, 8))]) + rng.choice(("", "=" + good())) for _ in range(rng.choice((0, 0, 1, 2, 3))))
+
+    def good():
+        return rng.choice(values) if rng.random() < .05 else rng.choice([v for v in values if v not in ("", "-", "?", "@") and not re.search(r"é|2$|[-.]$|open|1000|2345|-_|--|:a:|k$|C3|ff|%4$|%a|1\.5", v)])
+
+    def member():
+        if rng.random() < .3:
+            return "(" + rng.choice(("", " ")) + rng.choice((" ", " ", " ", "  ", "")).join(good() + params() for _ in range(rng.randrange(4))) + rng.choice((")", " )", ")", ")", "")) + params()
+        return good() + params()
+    for _ in range(6000):
+        pad, comma = rng.choice(("", "", "", " ", "\t")), rng.choice((", ", ",", " ,\t", ", ", ",", ", ,"))
+        cases = {"item": good() + params(), "list": comma.join(member() for _ in range(rng.randrange(4))) + rng.choice(("",) * 8 + (",",)),
+                 "dictionary": comma.join(rng.choice(keys[:rng.choice((5,) * 7 + (8,))]) + rng.choice((params(), "=" + member(), "=" + member())) for _ in range(rng.randrange(4)))}
+        for op, s in cases.items():
+            yield {"op": f"structured_fields.{op}", "a": pad + s + pad}
+            yield {"op": f"structured_fields.{op}", "a": mutated(s, "();=, \t\"%:?@-.09aAé\\")}
+
+
+def _rlp(depth=4):
+    if depth and rng.random() < .4:
+        body = b"".join(_rlp(depth - 1) for _ in range(rng.randrange(5)))
+        base = 0xc0
+    else:
+        body = bytes(octets(rng.choice((0, 1, 1, 3, 9, 60, 300))))
+        base = 0x80
+        if len(body) == 1 and body[0] < 0x80:
+            return body
+    if len(body) < 56:
+        return bytes([base + len(body)]) + body
+    size = len(body).to_bytes((len(body).bit_length() + 7) // 8, "big")
+    return bytes([base + 55 + len(size)]) + size + body
+
+
+def _damaged(data):
+    """1 か所を書き換えるか、消すか、足す。"""
+    data, at = bytearray(data), rng.randrange(len(data) + 1)
+    data[at:at + rng.randrange(2)] = bytes(rng.choices((0, 1, 2, 3, 5, 0x7f, 0x80, 0x81, 0xb8, 0xc0, 0xc1, 0xf8, 0xff, rng.randrange(256)), k=rng.randrange(2)))
+    return [*data]
+
+
+def rlp():
+    def value(depth):
+        kind = rng.randrange(3 if depth else 2)
+        return string("ab\x00é\x7f", rng.choice((1, 3, 70))) if kind == 0 else rng.choice((0, 1, 127, 128, 255, 256, rng.randrange(2**64))) if kind == 1 else [value(depth - 1) for _ in range(rng.randrange(6))]
+    for _ in range(5000):
+        data = _rlp()
+        yield {"op": "rlp", "p": [*data]}
+        yield {"op": "rlp", "p": _damaged(data)}
+        yield {"op": "rlp", "p": rng.choice(([0xb8, 0x37], [0xb8, 0x38], [0xb9, 0, 0x38], [0xbf] + [255] * 8, [0xff] + [255] * 8, [0xf8, 0x38], [0xbb, 0, 0, 1])) + octets(60)}
+        yield {"op": "rlp.write", "a": json.dumps(value(4))}
+
+
+def _plain(length, middle):
+    """borsh と SCALE で同じ並びの値。"""
+    text = string("ab é名\x00", rng.choice((3, 80))).encode()
+    data = bytes(octets(rng.choice((0, 4, 80))))
+    return (rng.randbytes(15) + bytes([rng.randrange(2)]) + middle[0] + length(len(text)) + text + length(len(data)) + data
+            + length(len(middle[1])) + b"".join(middle[1]))
+
+
+def borsh():
+    def size(n):
+        return n.to_bytes(4, "little")
+    for _ in range(5000):
+        some = rng.choice((b"\0", b"\1" + rng.randbytes(4)))
+        data = _plain(size, (rng.randbytes(12) + some, [rng.randbytes(2) for _ in range(rng.randrange(4))]))
+        yield {"op": "borsh", "p": [*data]}
+        yield {"op": "borsh", "p": _damaged(data)}
+        yield {"op": "borsh.write", "n": rng.randrange(2), "fs": [rng.uniform(-9, 9), rng.choice((0.0, -0.0, 1e300, 0.1))], "a": string("ab é", 9), "p": octets(9), "xs": [rng.randrange(2**64) for _ in range(rng.randrange(4))]}
+
+
+def _compact(n):
+    if n < 2**30:
+        size, mode = (1, 0) if n < 64 else (2, 1) if n < 2**14 else (4, 2)
+        return (n << 2 | mode).to_bytes(size, "little")
+    size = max(4, (n.bit_length() + 7) // 8)
+    return bytes([size - 4 << 2 | 3]) + n.to_bytes(size, "little")
+
+
+def scale():
+    def number():
+        return rng.choice((rng.randrange(70), rng.randrange(2**14 + 9), 2**rng.randrange(1, 64) - rng.randrange(2), rng.randrange(2**64)))
+    for _ in range(5000):
+        # 短く書けるのに長く書いた数と、64 ビットに収まらない数も混ぜる。
+        odd = rng.choice((b"\x01\0", b"\xfd\0", b"\x02\0\0\0", b"\x03\xff\xff\xff\x3f", b"\x07\1\1\1\1\0", b"\x17" + bytes([255] * 9), b"\x13" + bytes([255] * 8)))
+        items = [_compact(number()) for _ in range(rng.randrange(4))] + [odd] * (rng.random() < .1)
+        data = _plain(_compact, (rng.choice((b"\0", b"\1\0", b"\1\1")) + _compact(number()), items))
+        yield {"op": "scale", "p": [*data]}
+        yield {"op": "scale", "p": _damaged(data)}
+        yield {"op": "scale.write", "n": rng.randrange(2), "a": string("ab é", 90), "p": octets(9), "xs": [number() for _ in range(rng.randrange(4))]}
+
+
+def _bson(depth=3, keys=None):
+    def size(n):
+        return n.to_bytes(4, "little")
+
+    def text():
+        s = rng.choice(TEXTS).encode()
+        return size(len(s) + 1) + s + b"\0"
+
+    def name():
+        return rng.choice(TEXTS).replace("\0", "").encode() + b"\0"
+    out = b""
+    for i in range(rng.randrange(5)):
+        kind = rng.choice((1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0x7f, 0xff, 3, 4, 5))
+        if not depth and kind in (3, 4, 15):
+            kind = 16
+        data = bytes(octets(6))
+        old = kind == 5 and rng.random() < .3
+        body = {2: text, 13: text, 14: text, 3: lambda: _bson(depth - 1), 4: lambda: _bson(depth - 1, True), 8: lambda: bytes([rng.randrange(2)]),
+                5: lambda: size(len(data) + 4) + b"\2" + size(len(data)) + data if old else size(len(data)) + bytes([rng.choice((0, 1, 3, 4, 5, 9, 128))]) + data,
+                11: lambda: name() + name(), 12: lambda: text() + rng.randbytes(12)}.get(kind, lambda: rng.randbytes({1: 8, 7: 12, 9: 8, 16: 4, 17: 8, 18: 8, 19: 16}.get(kind, 0)))
+        value = body()
+        if kind == 15:
+            inner = text() + _bson(depth - 1)
+            value = size(len(inner) + 4) + inner
+        key = f"{i}".encode() if keys else WORDS[(i * 5 + rng.randrange(5)) % 16].encode() if i < 3 else f"k{i}".encode()
+        out += bytes([kind]) + key + b"\0" + value
+    return size(len(out) + 5) + out + b"\0"
+
+
+def bson():
+    for _ in range(8000):
+        data = _bson()
+        yield {"op": "bson", "p": [*data], "a": rng.choice(WORDS)}
+        bad = _damaged(data)
+        if rng.random() < .7:
+            bad[:4] = len(bad).to_bytes(4, "little")
+        yield {"op": "bson", "p": bad}
+
+
 def _wider_challenges(c, rust, blood):
     """token68 と、両端の空白、方式の名前の後の 2 つ以上の空白を、本物は読めない。"""
     return rust == "error" and ("token " in blood or re.search(r"^ |\t| {2}| $", c["a"]) is not None)
@@ -182,4 +363,26 @@ def _no_lone_comma(c, rust, blood):
     return kept == rust
 
 
-SAME = {"json_comments": _no_lone_comma, "http_auth": _wider_challenges}
+def _loose_keys(c, rust, blood):
+    """本物は、= の無い行を次の行と合わせて 1 つの見出しにし、行頭の空白の後の誤りは黙って捨て、[a] の後にそのまま見出しを続けてもよいとする。"""
+    lines = re.sub(r"\\[^x]", "?", c["a"]).split("\n")
+    return blood == "error" and any(re.fullmatch(r"\s*[^\s;#\[=:][^=:]*|\s[^=:]*\\x.*|.*\]\s*[^\s].*", line) for line in lines)
+
+
+def _blank_lines(c, rust, blood):
+    """こちらは空の節の前にも空行を入れる。"""
+    return blood.replace(r"\n\n", r"\n") == rust.replace(r"\n\n", r"\n")
+
+
+def _wider_queries(c, rust, blood):
+    """& だけの文字列は、空の文字列と同じく何も無いと読む。0 から続いていない番号は、本物では誤り、こちらでは object の名前になる。"""
+    return blood == {} and not c["a"].strip("&") or rust == "error" and re.search(r'[:\[,]\{"(0|[1-9]\d*)":', blood) is not None
+
+
+def _merged(c, rust, blood):
+    """同じ見出しが 2 度あると、本物は書き直すときに 1 つにまとめてしまう。中身の木は同じ。"""
+    (tree, data), (other, more) = rust.rsplit("[", 1), blood.rsplit("[", 1)
+    return tree == other and len(data) < len(more)
+
+
+SAME = {"json_comments": _no_lone_comma, "http_auth": _wider_challenges, "ini": _loose_keys, "ini.print": _blank_lines, "nested_query": _wider_queries, "bson": _merged}

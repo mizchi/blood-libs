@@ -1,0 +1,21 @@
+namespace playground.bson
+
+test "bson writes the example of the specification" {
+    let doc = Document { entries: [("BSON", .List { items: [.Str { value: "awesome" }, .Double { value: 5.05 }, .Int32 { value: 1986 }] })] }
+    let data = encode(doc)?
+    assert std.enc.hex_str(data) == "310000000442534f4e002600000002300008000000617765736f6d65000131003333333333331440103200c20700000000"
+    let back = decode(data)?
+    assert back.get("BSON") is .Some(.List { items }) && items.len() == 3
+    assert back.get("bson") is .None
+    assert encode(back)? == data
+}
+
+test "bson tells where the data goes wrong" {
+    assert (try decode([5, 0, 0, 0])).err() == .Some(.End { at: 0 })
+    assert (try decode([9, 0, 0, 0, 8, 'a', 0, 2, 0])).err() == .Some(.Bool { at: 7 })
+    assert (try decode([8, 0, 0, 0, 0x40, 'a', 0, 0])).err() == .Some(.Type { at: 4 })
+    assert (try encode(Document { entries: [("a\0b", .Null)] })).err() == .Some(.Zero)
+    let doc = Document { entries: [] }
+    for _ in 0..129 { doc = Document { entries: [("a", .Document { value: doc })] } }
+    assert (try decode(encode(doc)?)).err() is .Some(.TooDeep { .. })
+}

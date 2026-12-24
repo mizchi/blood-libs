@@ -72,9 +72,202 @@ priv fn formats(c: Case, mut out: str) -> bool {
             .Err(_) => out.push("error")
         }
         "http_auth.answer" => formats_answers(c, mut out)
+        "ini" => match try playground.ini.parse(c.a) {
+            .Ok(ini) => {
+                for x in ini.sections {
+                    out.push("[${text(x.name)}]")
+                    for e in x.entries { out.push("${text(e.0)}=${text(e.1)}") }
+                }
+                for name in c.ss { out.push(text(ini.get(name, "a") ?? "-")) }
+            }
+            .Err(_) => out.push("error")
+        }
+        "ini.print" => match try playground.ini.parse(c.a) {
+            .Ok(ini) => out.push(text(playground.ini.to_str(ini)))
+            .Err(_) => out.push("error")
+        }
+        "nested_query" => formats_tree_or(mut out, try playground.nested_query.parse(c.a))
+        "nested_query.print" => match try std.json.Value.parse(c.a) {
+            .Ok(v) => put_str(mut out, try playground.nested_query.to_str(v))
+            .Err(_) => out.push("error")
+        }
+        "structured_fields.item" => match try playground.structured_fields.parse_item(c.a) {
+            .Ok(x) => { formats_item(mut out, x); put_str(mut out, try playground.structured_fields.item_to_str(x)) }
+            .Err(_) => out.push("error")
+        }
+        "structured_fields.list" => match try playground.structured_fields.parse_list(c.a) {
+            .Ok(all) => {
+                for m in all { formats_member(mut out, m) }
+                put_str(mut out, try playground.structured_fields.list_to_str(all))
+            }
+            .Err(_) => out.push("error")
+        }
+        "structured_fields.dictionary" => match try playground.structured_fields.parse_dictionary(c.a) {
+            .Ok(all) => {
+                for e in all { out.push("${text(e.0)}="); formats_member(mut out, e.1) }
+                put_str(mut out, try playground.structured_fields.dictionary_to_str(all))
+            }
+            .Err(_) => out.push("error")
+        }
+        "rlp" => match try playground.rlp.decode(c.p) {
+            .Ok(v) => formats_rlp(mut out, v)
+            .Err(_) => out.push("error")
+        }
+        "rlp.write" => match try std.json.Value.parse(c.a) {
+            .Ok(v) => put_bytes(mut out, playground.rlp.encode(formats_to_rlp(v)))
+            .Err(_) => out.push("error")
+        }
+        "borsh" => match try formats_borsh(c.p) { .Ok(s) => out.push(s), .Err(_) => out.push("error") }
+        "borsh.write" => bytes_or(mut out, try formats_write_borsh(c))
+        "scale" => match try formats_scale(c.p) { .Ok(s) => out.push(s), .Err(_) => out.push("error") }
+        "scale.write" => put_bytes(mut out, formats_write_scale(c))
+        "bson" => match try playground.bson.decode(c.p) {
+            .Ok(d) => {
+                formats_bson(mut out, d)
+                if d.get(c.a) is .Some(v) { formats_bson_value(mut out, v) }
+                bytes_or(mut out, try playground.bson.encode(d))
+            }
+            .Err(_) => out.push("error")
+        }
         _ => return false
     }
     true
+}
+
+priv fn formats_bare(v: playground.structured_fields.Value) -> str {
+    match v {
+        .Integer { value } => "$value"
+        .Decimal { thousandths } => "$thousandths/1000"
+        .Str { value } => text(value)
+        .Token { value } => value.clone()
+        .Bytes { data } => { let s: str = ""; put_bytes(mut s, data); s }
+        .Bool { value } => "$value"
+        .Date { seconds } => "@$seconds"
+        .Display { value } => "%${text(value)}"
+    }
+}
+
+priv fn formats_params(mut out: str, params: Vec<(str, playground.structured_fields.Value)>) {
+    for p in params { out.push(";${p.0}=${formats_bare(p.1)}") }
+}
+
+priv fn formats_item(mut out: str, x: playground.structured_fields.Item) {
+    out.push(formats_bare(x.value))
+    formats_params(mut out, x.params)
+    out.push(" ")
+}
+
+priv fn formats_member(mut out: str, m: playground.structured_fields.Member) {
+    match m {
+        .One { item } => formats_item(mut out, item)
+        .Inner { items, params } => {
+            out.push("(")
+            for x in items { formats_item(mut out, x) }
+            out.push(")")
+            formats_params(mut out, params)
+            out.push(" ")
+        }
+    }
+}
+
+priv fn formats_rlp(mut out: str, v: playground.rlp.Value) {
+    match v {
+        .Bytes { data } => { put_bytes(mut out, data); out.push(if v.as_u64() is .Some(n) { "$n" } else { "-" }) }
+        .List { items } => { out.push("["); for x in items { formats_rlp(mut out, x) }; out.push("]") }
+    }
+}
+
+priv fn formats_to_rlp(v: std.json.Value) -> playground.rlp.Value {
+    match v {
+        .Str { value } => .Bytes { data: std.bytes.of_str(value) }
+        .List { items } => {
+            let all: Vec<playground.rlp.Value> = []
+            for i in 0..items.len() { all.push(formats_to_rlp(items.get(i))) }
+            .List { items: all }
+        }
+        _ => playground.rlp.uint(v.as_u64() ?? 0)
+    }
+}
+
+priv fn formats_borsh(data: [u8]) -> str fails { playground.borsh.Error } {
+    let r = playground.borsh.Reader.new(data)
+    let out: str = ""
+    put_row(mut out, [r.u8()?.to_u64(), r.u16()?.to_u64(), r.u32()?.to_u64(), r.u64()?, if r.bool()? { 1 } else { 0 }])
+    put_row(mut out, [r.f32()?.to_bits().to_u64(), r.f64()?.to_bits()])
+    if r.bool()? { out.push("${r.u32()?}") }
+    out.push(text(r.str()?))
+    put_bytes(mut out, r.bytes()?)
+    for _ in 0..r.len()? { out.push("${r.u16()?},") }
+    r.finish()?
+    out
+}
+
+priv fn formats_write_borsh(c: Case) -> Vec<u8> fails { playground.borsh.Error } {
+    let out: Vec<u8> = []
+    playground.borsh.push_bool(mut out, c.n == 1)
+    playground.borsh.push_f32(mut out, c.fs[0].to_f32())?
+    playground.borsh.push_f64(mut out, c.fs[1])?
+    playground.borsh.push_str(mut out, c.a)
+    playground.borsh.push_bytes(mut out, c.p)
+    playground.borsh.push_len(mut out, c.xs.len())
+    for x in c.xs { out.push_u64_le(x) }
+    out
+}
+
+priv fn formats_scale(data: [u8]) -> str fails { playground.scale.Error } {
+    let r = playground.scale.Reader.new(data)
+    let out: str = ""
+    put_row(mut out, [r.u8()?.to_u64(), r.u16()?.to_u64(), r.u32()?.to_u64(), r.u64()?, if r.bool()? { 1 } else { 0 }])
+    if r.bool()? { out.push("${r.bool()?}") }
+    put_row(mut out, [r.compact()?])
+    out.push(text(r.str()?))
+    put_bytes(mut out, r.bytes()?)
+    for _ in 0..r.len()? { out.push("${r.compact()?},") }
+    r.finish()?
+    out
+}
+
+priv fn formats_write_scale(c: Case) -> Vec<u8> {
+    let out: Vec<u8> = []
+    playground.scale.push_bool(mut out, c.n == 1)
+    playground.scale.push_str(mut out, c.a)
+    playground.scale.push_bytes(mut out, c.p)
+    playground.scale.push_len(mut out, c.xs.len())
+    for x in c.xs { playground.scale.push_compact(mut out, x) }
+    out
+}
+
+priv fn formats_bson(mut out: str, d: playground.bson.Document) {
+    out.push("{")
+    for e in d.entries { out.push("${text(e.0)}:"); formats_bson_value(mut out, e.1); out.push(",") }
+    out.push("}")
+}
+
+priv fn formats_bson_value(mut out: str, v: playground.bson.Value) {
+    match v {
+        .Double { value } => out.push("#${value.to_bits()}")
+        .Str { value } => out.push(text(value))
+        .Document { value } => formats_bson(mut out, value)
+        .List { items } => { out.push("["); for x in items { formats_bson_value(mut out, x); out.push(",") }; out.push("]") }
+        .Binary { subtype, data } => { out.push("bin$subtype"); put_bytes(mut out, data) }
+        .Undefined => out.push("undefined")
+        .ObjectId { id } => { out.push("id"); put_bytes(mut out, id) }
+        .Bool { value } => out.push("$value")
+        .DateTime { millis } => out.push("@$millis")
+        .Null => out.push("null")
+        .Regex { pattern, options } => out.push("/${text(pattern)}${text(options)}")
+        // 本物は中身を見せないので、書き直したバイト列だけで比べる。
+        .DbPointer { .. } => out.push("ref")
+        .Code { code } => out.push("code${text(code)}")
+        .Symbol { value } => out.push("symbol${text(value)}")
+        .CodeWithScope { code, scope } => { out.push("scope${text(code)}"); formats_bson(mut out, scope) }
+        .Int32 { value } => out.push("${value}i")
+        .Timestamp { seconds, count } => out.push("$seconds/$count")
+        .Int64 { value } => out.push("${value}l")
+        .Decimal128 { bytes } => { out.push("dec"); put_bytes(mut out, bytes) }
+        .MinKey => out.push("min")
+        .MaxKey => out.push("max")
+    }
 }
 
 priv fn formats_ranges(header: str, size: u64) -> Vec<playground.http_range.Part> fails { playground.http_range.Error } {
