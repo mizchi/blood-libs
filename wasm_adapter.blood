@@ -1,0 +1,852 @@
+namespace playground.wasm
+
+// 正準 ABI の変換を C で書き出す。
+//
+// lift と lower を別々に行うと、値を一度ホスト側の表現へ組み立て直すことになる。ここでは呼び出し 1 本ごとに
+// 両側の型とメモリが分かっているので、送り手のレジスタ・メモリから受け手のレジスタ・メモリへ直接移す
+// 関数を 1 つ作る。Clang が呼び出し先とまとめて最適化するため、数値だけの呼び出しは跡形なく展開される。
+
+priv const MAX_FLAT: u64 = 16
+// 結果を待たない呼び出しで、レジスタ渡しにする引数の上限。
+priv const MAX_FLAT_ASYNC: u64 = 4
+
+/// レジスタ渡しの値 1 つ。type_of は core 型。
+priv struct Slot { text: str, type_of: u8 }
+
+/// 値の置き場所。Memory の pointer は u32 の変数名。
+priv enum Place {
+    Flat(Vec<Slot>)
+    Memory { pointer: str, offset: u64 }
+}
+
+priv struct Fuse {
+    out: str = ""
+    next: u64 = 0
+    from: Side
+    to: Side
+    // borrow を受け手の表に載せたか。載せたら、戻る前にすべて手放されたかを確かめる。
+    borrows: bool = false
+    // 同じ呼び出しで貸しながら譲っていないかを、常に確かめる。
+    lends: bool = false
+    // 受け手に渡した borrow の数と、送り手が貸した記録の置き場所。
+    scope: str = "&borrows"
+    lent: str = "&lent"
+}
+
+priv fn fresh(mut f: Fuse, prefix: str) -> str {
+    f.next += 1
+    "$prefix${f.next}"
+}
+
+// ---- シグネチャ ----
+
+priv fn flat_params(k: Linker, sig: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in k.signatures[sig].params { for x in k.types[p].flat { out.push(x) } }
+    out
+}
+
+priv fn flat_result(k: Linker, sig: u64) -> Vec<u8> {
+    if k.signatures[sig].result is .Some(t) { k.types[t].flat.clone() } else { [] }
+}
+
+/// lift される側の core 関数の型。
+priv fn lifted_type(k: Linker, g: Function) -> FuncType {
+    let params = flat_params(k, g.sig)
+    let results = flat_result(k, g.sig)
+    if params.len() > MAX_FLAT { params = [I32] }
+    match g.abi {
+        .Sync => { if results.len() > 1 { results = [I32] } }
+        .Callback(_) => results = [I32]
+        .Stackful => results = []
+        .Timer => results = [I64]
+    }
+    FuncType { params, results }
+}
+
+priv fn lowered_type(k: Linker, sig: u64, concurrent: bool) -> FuncType {
+    let params = flat_params(k, sig)
+    let results = flat_result(k, sig)
+    if params.len() > (if concurrent { MAX_FLAT_ASYNC } else { MAX_FLAT }) { params = [I32] }
+    if results.len() > (if concurrent { 0u64 } else { 1 }) {
+        params.push(I32)
+        results = []
+    }
+    if concurrent { results = [I32] }
+    FuncType { params, results }
+}
+
+// ---- 型の性質 ----
+
+/// 型の木のどこかに当てはまるか。
+priv fn any_shape(types: Vec<Type>, t: u64, what: u8) -> bool {
+    match types[t].shape {
+        .Prim(p) => what == POINTER && p == 0x73
+        .List(e) => what == POINTER || any_shape(types, e, what)
+        .Record(fields) => {
+            for x in fields { if any_shape(types, x, what) { return true } }
+            false
+        }
+        .Variant(cases) => {
+            for c in cases { if c is .Some(x) { if any_shape(types, x, what) { return true } } }
+            false
+        }
+        .Fixed { element, .. } => any_shape(types, element, what)
+        .Own(_) => what == OWNED
+        .Borrow(_) => what == BORROWED
+        .Flags(_) | .Stream(_) | .Future(_) => false
+    }
+}
+
+priv const POINTER: u8 = 0
+priv const OWNED: u8 = 1
+priv const BORROWED: u8 = 2
+
+/// 検査も変換も要らず、詰め物もないので、バイト列のまま写してよい型。
+priv fn plain(types: Vec<Type>, t: u64) -> bool {
+    match types[t].shape {
+        .Prim(p) => p != 0x7f && p != 0x74 && p != 0x73
+        .Record(fields) => {
+            let size: u64 = 0
+            for x in fields {
+                if !plain(types, x) { return false }
+                size += types[x].size
+            }
+            size == types[t].size
+        }
+        .Fixed { element, .. } => plain(types, element)
+        .Flags(n) => n == types[t].size * 8
+        _ => false
+    }
+}
+
+// ---- 読み書き ----
+
+priv fn memory_of(s: Side) -> str fails { Error } {
+    let m = s.memory ?? fail .Invalid("canonical option `memory` is required")
+    "M$m"
+}
+
+priv fn access(s: Side, pointer: str, offset: u64) -> str fails { Error } {
+    if offset == 0 { "${memory_of(s)?}+(u64)$pointer" } else { "${memory_of(s)?}+(u64)$pointer+${offset}ull" }
+}
+
+/// バリアントの積み荷を共用のレジスタへ合わせる変換と、その逆。
+priv fn widen(x: str, have: u8, want: u8) -> str {
+    match (have, want) {
+        (0x7d, 0x7f) => "BF($x)"
+        (0x7d, 0x7e) => "(u64)BF($x)"
+        (0x7c, 0x7e) => "BD($x)"
+        (0x7f, 0x7e) => "(u64)$x"
+        _ => x.clone()
+    }
+}
+
+priv fn narrow(x: str, have: u8, want: u8) -> str {
+    match (have, want) {
+        (0x7f, 0x7d) => "FC($x)"
+        (0x7e, 0x7d) => "FC((u32)$x)"
+        (0x7e, 0x7c) => "DC($x)"
+        (0x7e, 0x7f) => "(u32)$x"
+        _ => x.clone()
+    }
+}
+
+/// 読み書きの幅を表す C の型と、レジスタの値を正規化する変換。
+priv fn scalar(p: u8) -> (str, str) {
+    match p {
+        0x7f => ("u8a", "")
+        0x7e => ("s8a", "(u32)(s32)(s8)")
+        0x7d => ("u8a", "(u32)(u8)")
+        0x7c => ("s16a", "(u32)(s32)(s16)")
+        0x7b => ("u16a", "(u32)(u16)")
+        0x78 | 0x77 => ("u64a", "")
+        0x76 => ("f32a", "")
+        0x75 => ("f64a", "")
+        _ => ("u32a", "")
+    }
+}
+
+priv fn read(f: Fuse, from: Place, i: u64, offset: u64, c: str, cast: str) -> str fails { Error } {
+    match from {
+        .Flat(slots) => "$cast${slots[i].text}"
+        .Memory { pointer, offset: base } => "(${if c.starts_with("s") { "(u32)(s32)" } else { "" }}*($c*)(${access(f.from, pointer, base + offset)?}))"
+    }
+}
+
+priv fn write(mut f: Fuse, to: Place, i: u64, offset: u64, c: str, value: str) fails { Error } {
+    match to {
+        .Flat(slots) => f.out.push("${slots[i].text}=$value;")
+        .Memory { pointer, offset: base } => {
+            let at = access(f.to, pointer, base + offset)?
+            f.out.push("*($c*)($at)=$value;")
+        }
+    }
+}
+
+/// レコードの項目など、置き場所の一部分。
+priv fn part(p: Place, skip: u64, n: u64, offset: u64) -> Place {
+    match p {
+        .Flat(slots) => {
+            let out: Vec<Slot> = []
+            for i in skip..skip + n { out.push(Slot { text: slots[i].text.clone(), type_of: slots[i].type_of }) }
+            .Flat(out)
+        }
+        .Memory { pointer, offset: base } => .Memory { pointer: pointer.clone(), offset: base + offset }
+    }
+}
+
+priv fn realloc_of(s: Side) -> str fails { Error } {
+    let r = s.realloc ?? fail .Invalid("canonical option `realloc` is required")
+    "R$r"
+}
+
+/// 受け手のメモリに size バイト（C の式）を確保し、先頭を指す変数名を返す。
+priv fn allocate(mut f: Fuse, align: u64, size: str) -> str fails { Error } {
+    let q = fresh(mut f, "q")
+    f.out.push("u32 $q=${realloc_of(f.to)?}(0,0,$align,$size);in_range($q,$size,$align,N${f.to.memory ?? 0});")
+    q
+}
+
+/// 1 つの値を from から to へ移す C を書く。
+priv fn transfer(mut f: Fuse, k: Linker, t: u64, from: Place, to: Place) fails { Error } {
+    match k.types[t].shape {
+        .Prim(p) => {
+            if p == 0x73 { return string(mut f, from, to)? }
+            let (c, cast) = scalar(p)
+            let x = read(f, from, 0, 0, c, cast)?
+            let value = if p == 0x7f { "($x!=0)" } else if p == 0x74 { "to_char($x)" } else { x }
+            write(mut f, to, 0, 0, c, value)?
+        }
+        .Flags(n) => {
+            let c = "u${k.types[t].size * 8}a"
+            let x = read(f, from, 0, 0, c, "")?
+            write(mut f, to, 0, 0, c, "($x&${((1u64 << n) - 1).to_u32()}u)")?
+        }
+        .Record(fields) => {
+            let slot: u64 = 0
+            let offset: u64 = 0
+            for x in fields {
+                let field = k.types[x]
+                offset = align_to(offset, field.align)
+                transfer(mut f, k, x, part(from, slot, field.flat.len(), offset), part(to, slot, field.flat.len(), offset))?
+                slot += field.flat.len()
+                offset += field.size
+            }
+        }
+        .Fixed { element, count } => {
+            let e = k.types[element]
+            if from is .Memory { pointer: p, offset: a } && to is .Memory { pointer: q, offset: b } {
+                elements(mut f, k, element, "$p+${a}u", "$q+${b}u", "${count}u")?
+                return
+            }
+            for i in 0..count {
+                transfer(mut f, k, element, part(from, i * e.flat.len(), e.flat.len(), i * e.size), part(to, i * e.flat.len(), e.flat.len(), i * e.size))?
+            }
+        }
+        .List(element) => {
+            let e = k.types[element]
+            let p = fresh(mut f, "p")
+            let n = fresh(mut f, "n")
+            f.out.push("u32 $p=${read(f, from, 0, 0, "u32a", "")?},$n=${read(f, from, 1, 4, "u32a", "")?};")
+            f.out.push("list_range($p,(u64)$n*${e.size},${e.align},N${f.from.memory ?? fail .Invalid("canonical option `memory` is required")});")
+            let q = allocate(mut f, e.align, "($n*${e.size})")?
+            elements(mut f, k, element, p, q, n)?
+            write(mut f, to, 0, 0, "u32a", q)?
+            write(mut f, to, 1, 4, "u32a", n)?
+        }
+        .Variant(cases) => variant(mut f, k, t, cases, from, to)?
+        .Own(rid) => {
+            let x = read(f, from, 0, 0, "u32a", "")?
+            // ホストはハンドルの表を持たず、いつも中身の番号で受け渡す。
+            let rep = if f.from.owner == 0 { x } else { "handle_take(&C${f.from.owner},$rid,$x)" }
+            write(mut f, to, 0, 0, "u32a", if f.to.owner == 0 { rep } else { "handle_add(&C${f.to.owner},$rid,$rep,0)" })?
+        }
+        .Borrow(rid) => {
+            let x = read(f, from, 0, 0, "u32a", "")?
+            let rep = if f.from.owner == 0 { x } else { "handle_lend(&C${f.from.owner},$rid,$x,LENDS${f.from.owner}||${if f.lends { "1" } else { "0" }}?${f.lent}:0)" }
+            // リソースを定義した側は、ハンドルではなく中身を直接受け取る。
+            if f.to.owner != 0 && k.resources[rid].owner != f.to.owner {
+                f.borrows = true
+                rep = "handle_borrow(&C${f.to.owner},$rid,$rep,${f.scope})"
+            }
+            write(mut f, to, 0, 0, "u32a", rep)?
+        }
+        .Stream(p) => end(mut f, "STREAM_READ", p, from, to)?
+        .Future(p) => end(mut f, "FUTURE_READ", p, from, to)?
+    }
+}
+
+/// ストリームや future の読み口を譲る。途中では、両端を表す番号で受け渡す。
+priv fn end(mut f: Fuse, kind: str, payload: u64, from: Place, to: Place) fails { Error } {
+    let x = read(f, from, 0, 0, "u32a", "")?
+    let id = if f.from.owner == 0 { x } else { "end_take(&C${f.from.owner},$kind,&PL$payload,$x)" }
+    write(mut f, to, 0, 0, "u32a", if f.to.owner == 0 { id } else { "end_give(&C${f.to.owner},$kind,&PL$payload,$id)" })?
+}
+
+/// 並んだ要素を移す。p, q, n は C の式。
+priv fn elements(mut f: Fuse, k: Linker, element: u64, p: str, q: str, n: str) fails { Error } {
+    let e = k.types[element]
+    let a = memory_of(f.from)?
+    let b = memory_of(f.to)?
+    if plain(k.types, element) {
+        f.out.push("memcpy((void*)($b+(u64)($q)),(void*)($a+(u64)($p)),(u64)$n*${e.size});")
+        return
+    }
+    let i = fresh(mut f, "i")
+    let x = fresh(mut f, "p")
+    let y = fresh(mut f, "q")
+    f.out.push("for(u32 $i=0;$i<$n;$i++){u32 $x=$p+$i*${e.size},$y=$q+$i*${e.size};")
+    transfer(mut f, k, element, .Memory { pointer: x, offset: 0 }, .Memory { pointer: y, offset: 0 })?
+    f.out.push("}\n")
+}
+
+priv fn string(mut f: Fuse, from: Place, to: Place) fails { Error } {
+    let q = fresh(mut f, "q")
+    let n = fresh(mut f, "n")
+    let a = f.from.memory ?? fail .Invalid("canonical option `memory` is required")
+    let b = f.to.memory ?? fail .Invalid("canonical option `memory` is required")
+    f.out.push("u32 $n,$q=move_string(M$a,N$a,${read(f, from, 0, 0, "u32a", "")?},${read(f, from, 1, 4, "u32a", "")?},")
+    f.out.push("${f.from.encoding},${f.to.encoding},M$b,&N$b,${realloc_of(f.to)?},&$n);")
+    write(mut f, to, 0, 0, "u32a", q)?
+    write(mut f, to, 1, 4, "u32a", n)?
+}
+
+priv fn variant(mut f: Fuse, k: Linker, t: u64, cases: Vec<Option<u64>>, from: Place, to: Place) fails { Error } {
+    let c = "u${discriminant_size(cases.len()) * 8}a"
+    let d = fresh(mut f, "d")
+    f.out.push("u32 $d=${read(f, from, 0, 0, c, "")?};if(unlikely($d>=${cases.len()}))trap(T_CANON);")
+    write(mut f, to, 0, 0, c, d)?
+    let offset = payload_offset(k.types, cases)
+    if to is .Flat(slots) { for i in 1..slots.len() { f.out.push("${slots[i].text}=0;") } }
+    let empty = true
+    for x in cases { if x is .Some(_) { empty = false } }
+    if empty { return }
+    f.out.push("switch($d){\n")
+    for i in 0..cases.len() {
+        let .Some(x) = cases[i] else { continue }
+        f.out.push("case $i:{")
+        let flat = k.types[x].flat.clone()
+        let source: Place = match from {
+            .Memory { .. } => part(from, 0, 0, offset)
+            .Flat(slots) => {
+                let own: Vec<Slot> = []
+                for j in 0..flat.len() {
+                    let v = fresh(mut f, "v")
+                    f.out.push("${c_type(flat[j])} $v=${narrow(slots[j + 1].text, slots[j + 1].type_of, flat[j])};")
+                    own.push(Slot { text: v, type_of: flat[j] })
+                }
+                .Flat(own)
+            }
+        }
+        match to {
+            .Memory { .. } => transfer(mut f, k, x, source, part(to, 0, 0, offset))?
+            .Flat(slots) => {
+                let own: Vec<Slot> = []
+                for letter in flat {
+                    let v = fresh(mut f, "v")
+                    f.out.push("${c_type(letter)} $v;")
+                    own.push(Slot { text: v, type_of: letter })
+                }
+                let names: Vec<str> = []
+                for s in own { names.push(s.text.clone()) }
+                transfer(mut f, k, x, source, .Flat(own))?
+                for j in 0..flat.len() { f.out.push("${slots[j + 1].text}=${widen(names[j], flat[j], slots[j + 1].type_of)};") }
+            }
+        }
+        f.out.push("break;}\n")
+    }
+    f.out.push("}\n")
+}
+
+// ---- 関数 1 本分の橋渡し ----
+
+/// 引数の列を 1 つのレコードとして移す。
+priv fn transfer_all(mut f: Fuse, k: Linker, ts: Vec<u64>, from: Place, to: Place) fails { Error } {
+    let slot: u64 = 0
+    let offset: u64 = 0
+    for t in ts {
+        let x = k.types[t]
+        offset = align_to(offset, x.align)
+        transfer(mut f, k, t, part(from, slot, x.flat.len(), offset), part(to, slot, x.flat.len(), offset))?
+        slot += x.flat.len()
+        offset += x.size
+    }
+}
+
+priv fn extent(k: Linker, ts: Vec<u64>) -> (u64, u64) {
+    let align: u64 = 1
+    let size: u64 = 0
+    for t in ts {
+        align = std.num.max(align, k.types[t].align)
+        size = align_to(size, k.types[t].align) + k.types[t].size
+    }
+    (align, align_to(size, align))
+}
+
+/// 呼び出し側の core 引数 have を呼ばれる側の core 引数へ直す C を書き、引数の並びを返す。
+priv fn pass_params(mut f: Fuse, k: Linker, g: Function, have: Vec<Slot>, limit: u64) -> str fails { Error } {
+    let sig = k.signatures[g.sig]
+    let flat = flat_params(k, g.sig)
+    let (align, size) = extent(k, sig.params)
+    let pointers = false
+    let owned = false
+    let borrowed = false
+    for p in sig.params {
+        pointers = pointers || any_shape(k.types, p, POINTER)
+        owned = owned || any_shape(k.types, p, OWNED)
+        borrowed = borrowed || any_shape(k.types, p, BORROWED)
+    }
+    f.lends = owned && borrowed
+    let from: Place = if flat.len() > limit {
+        f.out.push("in_range(${have[0].text},$size,$align,N${f.from.memory ?? fail .Invalid("canonical option `memory` is required")});")
+        .Memory { pointer: have[0].text.clone(), offset: 0 }
+    } else { part(.Flat(have.clone()), 0, flat.len(), 0) }
+    let spilled = flat.len() > MAX_FLAT
+    let locks = f.to.owner != 0 && (pointers || spilled)
+    if locks { f.out.push("C${f.to.owner}.locked=1;") }
+    let args = ""
+    let to: Place = if spilled {
+        let q = allocate(mut f, align, "$size")?
+        args = q.clone()
+        .Memory { pointer: q, offset: 0 }
+    } else {
+        let slots: Vec<Slot> = []
+        for i in 0..flat.len() {
+            f.out.push("${c_type(flat[i])} x$i;")
+            slots.push(Slot { text: "x$i", type_of: flat[i] })
+            args.push(if i > 0 { ",x$i" } else { "x$i" })
+        }
+        .Flat(slots)
+    }
+    transfer_all(mut f, k, sig.params, from, to)?
+    if locks { f.out.push("C${f.to.owner}.locked=0;") }
+    f.lends = false
+    args
+}
+
+/// 呼ばれた側の core の値 have を、結果として呼び出し側へ渡す C を書く。back は呼び出し側が指定した置き場所で、
+/// なければ変数 y に入れる。
+priv fn pass_result(mut f: Fuse, k: Linker, t: u64, have: Vec<Slot>, limit: u64, back: Option<str>) fails { Error } {
+    let x = k.types[t]
+    let source: Place = if x.flat.len() > limit {
+        f.out.push("in_range(${have[0].text},${x.size},${x.align},N${f.from.memory ?? fail .Invalid("canonical option `memory` is required")});")
+        .Memory { pointer: have[0].text.clone(), offset: 0 }
+    } else { .Flat(have.clone()) }
+    let target: Place = if back is .Some(p) {
+        f.out.push("in_range($p,${x.size},${x.align},N${f.to.memory ?? fail .Invalid("canonical option `memory` is required")});")
+        .Memory { pointer: p.clone(), offset: 0 }
+    } else {
+        f.out.push("${c_type(x.flat[0])} y;")
+        .Flat([Slot { text: "y", type_of: x.flat[0] }])
+    }
+    let locks = any_shape(k.types, t, POINTER) && f.to.owner != 0
+    if locks { f.out.push("C${f.to.owner}.locked=1;") }
+    transfer(mut f, k, t, source, target)?
+    if locks { f.out.push("C${f.to.owner}.locked=0;") }
+}
+
+/// lift 済みの関数を、別のインスタンスから呼べる core 関数にする。concurrent なら、結果を待たずに戻る。
+priv fn lower(mut k: Linker, callee: u64, side: Side, concurrent: bool) -> u64 fails { Error } {
+    let g = k.functions[callee]
+    let shape = lowered_type(k, g.sig, concurrent)
+    if g.side.owner != 0 && side.owner != 0 { k.entered.insert(g.side.owner, true) }
+    let body = if g.abi is .Timer {
+        k.concurrent = true
+        if concurrent { "return timer_start(&C${side.owner},w${g.core}(a0));" } else { "timer_wait(w${g.core}(a0));" }
+    } else if g.side.owner != 0 && k.signatures[g.sig].concurrent { spawn(mut k, g, side, concurrent)? } else { bridge(k, g, side, concurrent)? }
+    if side.owner != 0 { body = "if(unlikely(C${side.owner}.locked))trap(T_LEAVE);$body" }
+    host(mut k.p.layout, shape.params, shape.results, body).id
+}
+
+priv fn argument_slots(shape: FuncType) -> Vec<Slot> {
+    let have: Vec<Slot> = []
+    for i in 0..shape.params.len() { have.push(Slot { text: "a$i", type_of: shape.params[i] }) }
+    have
+}
+
+/// 結果の置き場所として渡された引数の番号。
+priv fn back_index(k: Linker, sig: u64, concurrent: bool) -> Option<u64> {
+    if flat_result(k, sig).len() > (if concurrent { 0u64 } else { 1 }) { .Some(lowered_type(k, sig, concurrent).params.len() - 1) } else { .None }
+}
+
+/// 呼び出し側のスタックの上でそのまま最後まで走らせる。
+priv fn bridge(k: Linker, g: Function, side: Side, concurrent: bool) -> str fails { Error } {
+    let sig = k.signatures[g.sig]
+    let core = lifted_type(k, g)
+    let f = Fuse { from: side, to: g.side }
+    let args = pass_params(mut f, k, g, argument_slots(lowered_type(k, g.sig, concurrent)), if concurrent { MAX_FLAT_ASYNC } else { MAX_FLAT })?
+    let guest = g.side.owner != 0
+    if guest { f.out.push("\nSYNC_ENTER(&C${g.side.owner});") }
+    f.out.push("\n${if core.results.is_empty() { "" } else { "${c_type(core.results[0])} r=" }}w${g.core}($args);")
+    if f.borrows { f.out.push("if(unlikely(borrows))trap(T_BORROWED);") }
+    let head = if guest { "" } else { "host_used=16;" }
+    if f.borrows { head.push("u32 borrows=0;") }
+    f.from = g.side
+    f.to = side
+    let back = back_index(k, g.sig, concurrent)
+    if sig.result is .Some(t) {
+        let place: Option<str> = if back is .Some(i) { .Some("a$i") } else { .None }
+        pass_result(mut f, k, t, [Slot { text: "r", type_of: core.results[0] }], 1, place)?
+    }
+    if g.post is .Some(p) { f.out.push(post_return(g, p, core)) }
+    if guest { f.out.push("SYNC_LEAVE();") }
+    let borrowed = false
+    for p in sig.params { borrowed = borrowed || any_shape(k.types, p, BORROWED) }
+    if borrowed && side.owner != 0 {
+        head.push("Lent*lent=0;")
+        f.out.push("if(lent)lent_return(&lent);")
+    }
+    "$head${f.out}${if concurrent { "return RETURNED;" } else if sig.result is .Some(_) && back is .None { "return y;" } else { "" }}"
+}
+
+priv fn post_return(g: Function, post: u64, core: FuncType) -> str {
+    let call = "w$post(${if core.results.is_empty() { "" } else { "r" }});"
+    if g.side.owner != 0 { "C${g.side.owner}.locked=1;${call}C${g.side.owner}.locked=0;" } else { call }
+}
+
+/// 専用のスタックで走らせる。引数を渡すところと結果を返すところは、呼び出しとは別の時点で走る。
+priv fn spawn(mut k: Linker, g: Function, side: Side, concurrent: bool) -> str fails { Error } {
+    k.concurrent = true
+    let id = k.p.layout.funcs.len()
+    let sig = k.signatures[g.sig]
+    let shape = lowered_type(k, g.sig, concurrent)
+    let core = lifted_type(k, g)
+    let have: Vec<Slot> = []
+    for i in 0..shape.params.len() { have.push(Slot { text: unpack(shape.params[i], "k->args[$i]", ""), type_of: shape.params[i] }) }
+    let back: Option<str> = if back_index(k, g.sig, concurrent) is .Some(i) { .Some("(u32)k->args[$i]") } else { .None }
+    // ---- 引数と本体 ----
+    let f = Fuse { from: side, to: g.side, scope: "&k->borrows", lent: "&k->sub->lent" }
+    let args = pass_params(mut f, k, g, have, if concurrent { MAX_FLAT_ASYNC } else { MAX_FLAT })?
+    let call = "w${g.core}($args);"
+    match g.abi {
+        .Callback(_) => f.out.push("\nreturn $call")
+        .Stackful | .Timer => f.out.push("\n${call}return EXIT;")
+        .Sync => {
+            f.out.push("\n${if core.results.is_empty() { "" } else { "${c_type(core.results[0])} r=" }}$call")
+            f.out.push("if(unlikely(k->borrows))trap(T_BORROWED);")
+            f.from = g.side
+            f.to = side
+            if sig.result is .Some(t) {
+                pass_result(mut f, k, t, [Slot { text: "r", type_of: core.results[0] }], 1, back)?
+                if back is .None { f.out.push("k->sub->value=${pack(core.results[0], "y")};") }
+            }
+            f.out.push("task_resolve(k,RETURNED);")
+            if g.post is .Some(p) { f.out.push(post_return(g, p, core)) }
+            f.out.push("return EXIT;")
+        }
+    }
+    k.tasks.push("static u32 start$id(Task*k){${f.out}}\n")
+    // ---- task.return ----
+    let resolve = "0"
+    if !(g.abi is .Sync) {
+        resolve = "resolve$id"
+        let r = Fuse { from: g.side, to: side }
+        if sig.result is .Some(t) {
+            let flat = k.types[t].flat.clone()
+            let values: Vec<Slot> = []
+            for i in 0..(if flat.len() > MAX_FLAT { 1u64 } else { flat.len() }) { values.push(Slot { text: unpack(if flat.len() > MAX_FLAT { I32 } else { flat[i] }, "v[$i]", ""), type_of: flat[i] }) }
+            pass_result(mut r, k, t, values, MAX_FLAT, back)?
+            if back is .None { r.out.push("k->sub->value=${pack(flat[0], "y")};") }
+        }
+        k.tasks.push("static void resolve$id(Task*k,const u64*v){${r.out}}\n")
+    }
+    let callback = if g.abi is .Callback(c) { "w$c" } else { "0" }
+    k.tasks.push("static const Code code$id={start$id,$resolve,$callback,&C${g.side.owner},${result_class(mut k, sig.result)}u,${options_key(g.side)},${if g.abi is .Stackful { "0" } else { "1" }}};\n")
+    // ---- 呼び出し ----
+    let packed = ""
+    for i in 0..shape.params.len() { packed.push("${pack(shape.params[i], "a$i")},") }
+    let n = shape.params.len()
+    if concurrent { return "return call_async(&C${side.owner},&code$id,(u64[]){${packed}0},$n);" }
+    let wait = "u64 y=call_sync(&code$id,(u64[]){${packed}0},$n);"
+    if shape.results.is_empty() { "$wait(void)y;" } else { "${wait}return ${unpack(shape.results[0], "y", "")};" }
+}
+
+/// 結果の型の番号。構造が同じなら同じ番号になる。
+priv fn result_class(mut k: Linker, t: Option<u64>) -> u64 {
+    let .Some(x) = t else { return 0 }
+    for i in 0..k.results.len() { if same_type(k, k.results[i], x) { return i + 1 } }
+    k.results.push(x)
+    k.results.len()
+}
+
+/// 文字コードとメモリを、C の引数 2 つにする。
+priv fn options_key(s: Side) -> str { "${s.encoding}u,${if s.memory is .Some(m) { m + 1 } else { 0 }}u" }
+
+/// インスタンスの状態と、呼び返しの有無、非同期の呼び出しごとの関数。
+priv fn component_state(k: Linker) -> str fails { Error } {
+    let s = ""
+    for i in 0..k.owners { s.push("static Component C$i=NEW_COMPONENT(C$i);\n#define LENDS$i ${if k.concurrent || k.entered.contains(i) { "1" } else { "0" }}\n") }
+    for id in k.reallocs.keys_view() {
+        let owner = k.reallocs.lookup(id) ?? 0
+        if owner == 0 { s.push("#define R$id w$id\n") } else { s.push("INLINE u32 R$id(u32 a,u32 b,u32 c,u32 d){u32 r;CALL_IN(&C$owner,r=w$id(a,b,c,d));return r;}\n") }
+    }
+    for i in 0..k.payloads.len() { s.push(payload_moves(k, i)?) }
+    s.push(k.tasks)
+    s
+}
+
+priv const COMPONENT: str = r#"
+// ---- Component Model ----
+
+// scope が 0 でなければ borrow。object は、リソース以外のものを入れたときの実体。
+typedef struct { u32 rep, type, lends; union { u32 *scope; void *object; }; } Handle;
+typedef struct Link { struct Link *next, *prev; } Link;
+typedef struct {
+  Handle *at;
+  u32 length, capacity, free;
+  u8 locked;
+#ifdef CONCURRENT
+  u32 backpressure, entering;
+  struct Thread *exclusive;
+  Link parked;
+#endif
+} Component;
+#ifdef CONCURRENT
+#define NEW_COMPONENT(c) {.parked = {&c.parked, &c.parked}}
+#else
+#define NEW_COMPONENT(c) {0}
+#define SYNC_ENTER(c)
+#define SYNC_LEAVE()
+#define CALL_IN(c, call) call
+#endif
+
+COLD static void handle_grow(Component *c) {
+  u32 n = c->capacity ? c->capacity * 2 : 64;
+  if (!(c->at = realloc(c->at, n * sizeof(Handle)))) fatal("out of memory");
+  c->capacity = n;
+}
+// 空きは番号の後入れ先出しで再利用する。rep に次の空き番号を入れておく。
+INLINE u32 handle_put(Component *c, u32 type, u32 rep, u32 *scope) {
+  u32 i = c->free;
+  if (likely(i)) c->free = c->at[i].rep;
+  else {
+    i = c->length ? c->length : 1;
+    if (unlikely(i >= 1u << 28)) trap(T_HANDLE);
+    if (unlikely(i >= c->capacity)) handle_grow(c);
+    c->length = i + 1;
+  }
+  c->at[i] = (Handle){rep, type + 1, 0, scope};
+  return i;
+}
+#define handle_add(c, type, rep, scope) handle_put(c, type, rep, scope)
+INLINE u32 handle_borrow(Component *c, u32 type, u32 rep, u32 *scope) { ++*scope; return handle_put(c, type, rep, scope); }
+INLINE Handle *handle_get(Component *c, u32 type, u32 i) {
+  if (unlikely(i >= c->length || c->at[i].type != type + 1)) trap(i < c->length && c->at[i].type ? T_KIND : T_INDEX);
+  return &c->at[i];
+}
+INLINE Handle handle_remove(Component *c, u32 type, u32 i) {
+  Handle *p = handle_get(c, type, i), h = *p;
+  if (unlikely(h.lends)) trap(T_LENT);
+  p->type = 0; p->rep = c->free; c->free = i;
+  return h;
+}
+INLINE u32 handle_take(Component *c, u32 type, u32 i) {
+  Handle h = handle_remove(c, type, i);
+  if (unlikely(h.scope != 0)) trap(T_BORROW);
+  return h.rep;
+}
+// 貸した記録。呼び出しの間に、貸し主が元のハンドルを手放せないようにする。
+typedef struct Lent { struct Lent *next; Component *owner; u32 index; } Lent;
+static Lent *lent_free;
+COLD static void lent_push(Lent **list, Component *c, u32 i) {
+  Lent *l = lent_free;
+  if (l) lent_free = l->next;
+  else if (!(l = malloc(sizeof *l))) fatal("out of memory");
+  c->at[i].lends++;
+  *l = (Lent){*list, c, i};
+  *list = l;
+}
+COLD static void lent_return(Lent **list) {
+  for (Lent *l = *list, *next; l; l = next) { next = l->next; l->owner->at[l->index].lends--; l->next = lent_free; lent_free = l; }
+  *list = 0;
+}
+INLINE u32 handle_lend(Component *c, u32 type, u32 i, Lent **list) {
+  u32 rep = handle_get(c, type, i)->rep;
+  if (list) lent_push(list, c, i);
+  return rep;
+}
+
+INLINE void in_range(u32 p, u64 n, u32 align, u64 size) {
+  if (unlikely(p & (align - 1))) trap(T_ALIGN);
+  if (unlikely(p + n > size)) trap(T_POINTER);
+}
+INLINE void list_range(u32 p, u64 n, u32 align, u64 size) {
+  if (unlikely(n >= 1ull << 28)) trap(T_POINTER);
+  in_range(p, n, align, size);
+}
+INLINE u32 to_char(u32 x) {
+  if (unlikely(x >= 0x110000 || (x >= 0xd800 && x < 0xe000))) trap(T_CANON);
+  return x;
+}
+
+// ---- 文字列 ----
+
+typedef u32 Realloc(u32, u32, u32, u32);
+typedef u8 u8x32 __attribute__((vector_size(32), aligned(1), may_alias));
+typedef u64 u64x4 __attribute__((vector_size(32), aligned(1), may_alias));
+
+// ASCII が続く長さを、写しながら数える。32 バイト単位なので、端数の手前で止まることもある。
+INLINE u64 copy_ascii(u8 *d, const u8 *s, u64 n) {
+  u64 i = 0;
+  for (; i + 32 <= n; i += 32) {
+    u64x4 v = *(const u64x4 *)(s + i);
+    if (((v[0] | v[1] | v[2] | v[3]) & 0x8080808080808080ull)) break;
+    *(u64x4 *)(d + i) = v;
+  }
+  return i;
+}
+// 1 文字を読む。正しくない並びは 0xffffffff。
+INLINE u32 utf8_next(const u8 *s, u64 n, u64 *i) {
+  u64 p = *i;
+  u32 a = s[p];
+  if (a < 0x80) { *i = p + 1; return a; }
+  if (a < 0xc2) return ~0u;
+  if (a < 0xe0) {
+    if (p + 2 > n || (s[p + 1] & 0xc0) != 0x80) return ~0u;
+    *i = p + 2;
+    return (a & 31) << 6 | (s[p + 1] & 63);
+  }
+  if (a < 0xf0) {
+    if (p + 3 > n || (s[p + 1] & 0xc0) != 0x80 || (s[p + 2] & 0xc0) != 0x80) return ~0u;
+    u32 c = (a & 15) << 12 | (s[p + 1] & 63) << 6 | (s[p + 2] & 63);
+    if (c < 0x800 || (c >= 0xd800 && c < 0xe000)) return ~0u;
+    *i = p + 3;
+    return c;
+  }
+  if (a > 0xf4 || p + 4 > n || (s[p + 1] & 0xc0) != 0x80 || (s[p + 2] & 0xc0) != 0x80 || (s[p + 3] & 0xc0) != 0x80) return ~0u;
+  u32 c = (a & 7) << 18 | (s[p + 1] & 63) << 12 | (s[p + 2] & 63) << 6 | (s[p + 3] & 63);
+  if (c < 0x10000 || c >= 0x110000) return ~0u;
+  *i = p + 4;
+  return c;
+}
+COLD static int utf8_copy(u8 *d, const u8 *s, u64 n) {
+  for (u64 i = 0; i < n;) {
+    i += copy_ascii(d + i, s + i, n - i);
+    // 非 ASCII の区間は 1 文字ずつ確かめ、32 文字ごとに高速な写しへ戻れるか試す。
+    for (int k = 0; k < 32 && i < n; k++) {
+      u64 at = i;
+      if (utf8_next(s, n, &i) == ~0u) return 0;
+      for (u64 j = at; j < i; j++) d[j] = s[j];
+    }
+  }
+  return 1;
+}
+INLINE u32 utf16_next(const u16a *s, u64 n, u64 *i) {
+  u32 a = s[(*i)++];
+  if (likely(a < 0xd800 || a >= 0xe000)) return a;
+  if (a >= 0xdc00 || *i >= n) return ~0u;
+  u32 b = s[*i];
+  if (b < 0xdc00 || b >= 0xe000) return ~0u;
+  ++*i;
+  return 0x10000 + ((a & 0x3ff) << 10) + (b & 0x3ff);
+}
+INLINE u64 utf8_put(u8 *d, u32 c) {
+  if (c < 0x80) { d[0] = (u8)c; return 1; }
+  if (c < 0x800) { d[0] = (u8)(0xc0 | c >> 6); d[1] = (u8)(0x80 | (c & 63)); return 2; }
+  if (c < 0x10000) { d[0] = (u8)(0xe0 | c >> 12); d[1] = (u8)(0x80 | (c >> 6 & 63)); d[2] = (u8)(0x80 | (c & 63)); return 3; }
+  d[0] = (u8)(0xf0 | c >> 18); d[1] = (u8)(0x80 | (c >> 12 & 63)); d[2] = (u8)(0x80 | (c >> 6 & 63)); d[3] = (u8)(0x80 | (c & 63));
+  return 4;
+}
+INLINE u64 utf16_put(u16a *d, u32 c) {
+  if (c < 0x10000) { d[0] = (u16)c; return 1; }
+  c -= 0x10000;
+  d[0] = (u16)(0xd800 | c >> 10); d[1] = (u16)(0xdc00 | (c & 0x3ff));
+  return 2;
+}
+
+enum { UTF8, UTF16, COMPACT, LATIN1 };
+#define UTF16_TAG 0x80000000u
+INLINE u32 next_char(const u8 *s, u64 units, u64 *i, int e) {
+  u32 c = e == UTF8 ? utf8_next(s, units, i) : e == UTF16 ? utf16_next((const u16a *)s, units, i) : s[(*i)++];
+  if (unlikely(c == ~0u)) trap(T_STRING);
+  return c;
+}
+INLINE u32 resize(Realloc *r, u32 p, u64 old, u32 align, u64 n, u64 base, const u64 *size) {
+  u32 q = r(p, (u32)old, align, (u32)n);
+  in_range(q, n, align, *size);
+  return q;
+}
+// 文字コードの違う側へ、仕様の手順どおりに書き直す。確保のしかたも仕様で決まっている。
+static u32 transcode(const u8 *s, u64 units, int e, int to, u64 base, const u64 *size, Realloc *r, u32 *length) {
+  u64 i = 0, n = 0;
+  if (to == UTF8) {
+    u32 q = resize(r, 0, 0, 1, units, base, size);
+    while (i < units && (e == UTF16 ? ((const u16a *)s)[i] : s[i]) < 0x80) { ((u8 *)(base + q))[i] = (u8)(e == UTF16 ? ((const u16a *)s)[i] : s[i]); i++; }
+    n = i;
+    if (i < units) {
+      u64 worst = units * (e == UTF16 ? 3 : 2);
+      q = resize(r, q, units, 1, worst, base, size);
+      while (i < units) n += utf8_put((u8 *)(base + q) + n, next_char(s, units, &i, e));
+      if (n < worst) q = resize(r, q, worst, 1, n, base, size);
+    }
+    *length = (u32)n;
+    return q;
+  }
+  if (to == UTF16) {
+    u32 q = resize(r, 0, 0, 2, units * 2, base, size);
+    while (i < units) n += utf16_put((u16a *)(base + q) + n, next_char(s, units, &i, e));
+    if (n < units) q = resize(r, q, units * 2, 2, n * 2, base, size);
+    *length = (u32)n;
+    return q;
+  }
+  u32 q = resize(r, 0, 0, 2, units, base, size);
+  u8 *d = (u8 *)(base + q);
+  while (i < units) {
+    u64 at = i;
+    u32 c = next_char(s, units, &i, e);
+    if (c < 256) { d[n++] = (u8)c; continue; }
+    // Latin-1 に収まらない文字が出たので、書いた分を UTF-16 へ広げて続ける。
+    q = resize(r, q, units, 2, units * 2, base, size);
+    d = (u8 *)(base + q);
+    for (u64 j = n; j-- > 0;) ((u16a *)d)[j] = d[j];
+    for (i = at; i < units;) n += utf16_put((u16a *)d + n, next_char(s, units, &i, e));
+    if (n < units) q = resize(r, q, units * 2, 2, n * 2, base, size);
+    *length = (u32)n | UTF16_TAG;
+    return q;
+  }
+  if (n < units) q = resize(r, q, units, 2, n, base, size);
+  *length = (u32)n;
+  return q;
+}
+static u32 copy_probably_utf16(const u16a *s, u64 units, u64 base, const u64 *size, Realloc *r, u32 *length) {
+  u32 q = resize(r, 0, 0, 2, units * 2, base, size);
+  u16a *d = (u16a *)(base + q);
+  int wide = 0;
+  for (u64 i = 0; i < units;) {
+    u32 c = utf16_next(s, units, &i);
+    if (unlikely(c == ~0u)) trap(T_STRING);
+    wide |= c > 255;
+  }
+  memcpy(d, s, units * 2);
+  *length = (u32)units | (wide ? UTF16_TAG : 0);
+  if (wide) return q;
+  for (u64 i = 0; i < units; i++) ((u8 *)d)[i] = (u8)d[i];
+  return resize(r, q, units * 2, 2, units, base, size);
+}
+INLINE u32 move_string(u64 from, u64 from_size, u32 p, u32 tagged, int e, int to, u64 base, const u64 *size, Realloc *r, u32 *length) {
+  u64 units = tagged;
+  int kind = e;
+  if (e == COMPACT) { kind = tagged & UTF16_TAG ? UTF16 : LATIN1; units = tagged & ~UTF16_TAG; }
+  list_range(p, kind == UTF16 ? units * 2 : units, e == UTF8 ? 1 : 2, from_size);
+  const u8 *s = (const u8 *)(from + p);
+  if (kind == UTF8 && to == UTF8) {
+    u32 q = resize(r, 0, 0, 1, units, base, size);
+    u8 *d = (u8 *)(base + q);
+    u64 i = copy_ascii(d, s, units);
+    // 32 バイト未満の端数は、ASCII ならここで終える。
+    while (i < units && s[i] < 0x80) { d[i] = s[i]; i++; }
+    if (unlikely(i < units) && !utf8_copy(d + i, s + i, units - i)) trap(T_STRING);
+    *length = (u32)units;
+    return q;
+  }
+  if (e == COMPACT && to == COMPACT && kind == UTF16) return copy_probably_utf16((const u16a *)s, units, base, size, r, length);
+  if (kind == LATIN1 && to == COMPACT) {
+    u32 q = resize(r, 0, 0, 2, units, base, size);
+    memcpy((void *)(base + q), s, units);
+    *length = (u32)units;
+    return q;
+  }
+  return transcode(s, units, kind, to, base, size, r, length);
+}
+"#

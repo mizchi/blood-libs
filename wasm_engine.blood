@@ -1,0 +1,112 @@
+namespace playground.wasm
+
+/// ネイティブ化の設定。cpu は Clang の -march / -mcpu に渡す。
+pub struct Options {
+    clang: str = "clang"
+    cpu: str = "native"
+    level: str = "3"
+    // 結果を使わない範囲外の読み込みも、必ず停止させる。
+    strict: bool = false
+    // Clang へそのまま渡す追加の引数。
+    flags: Vec<str> = []
+    // 分割コンパイルの単位（C のバイト数）。0 なら 1 つの翻訳単位のまま。
+    chunk: u64 = 700000
+}
+
+// core module が自分で持つメモリ、またはインポートするメモリの番号。
+// WASI の関数はインスタンスより先に用意するので、これから割り当てる番号を先読みする。
+priv fn memory_ahead(l: Layout, m: Module, imports: Vec<Item>) -> Option<u64> {
+    let index: Option<u32> = .None
+    for e in m.exports { if e.kind == 2 && e.name == "memory" { index = .Some(e.index) } }
+    if index is .None && !m.memories.is_empty() { index = .Some(0) }
+    let .Some(i) = index else { return .None }
+    if i >= m.imported_memories { return .Some(l.memories.len() + i.to_u64() - m.imported_memories) }
+    for k in 0..imports.len() {
+        if imports[k].kind == 2 { return .Some(imports[k].id) }
+    }
+    .None
+}
+
+priv fn host_import(mut l: Layout, from: str, field: str, memory: Option<u64>) -> Option<Item> {
+    match from {
+        "wasi_snapshot_preview1" => preview1(mut l, field, memory)
+        "bench" if field == "start" => .Some(host(mut l, [], [], "bench_start();"))
+        "bench" if field == "end" => .Some(host(mut l, [], [], "bench_end();"))
+        _ => .None
+    }
+}
+
+priv fn link_core(move data: Vec<u8>, path: str) -> (Program, str) fails { Error } {
+    let p = Program { ordered: true }
+    let m = parse_module(data.view_of(), 0, data.len(), 0)?
+    let memory = memory_ahead(p.layout, m, [])
+    let imports: Vec<Item> = []
+    for i in m.imports {
+        let item = host_import(mut p.layout, i.module, i.name, memory) ?? fail .Unlinkable("unknown import: ${i.module}.${i.name}")
+        imports.push(item)
+    }
+    let inst = instantiate(mut p.layout, m, 0, imports)?
+    let entry = ""
+    for e in m.exports {
+        if e.kind == 0 && (e.name == "_start" || e.name == "_initialize" && entry.is_empty()) {
+            entry = "w${exported(p.layout, m, inst, e).id}();"
+        }
+    }
+    // 起動関数が表を使う前に、自分のセグメントは必ず書き込み済みになる。
+    p.modules.push(m)
+    p.files.push(data)
+    p.paths.push(path.clone())
+    (p, "int main(int argc,char**argv){runtime_start();wasi_start(argc,argv);p1_start();program_start();init$inst();${entry}return 0;}\n")
+}
+
+/// バイナリを C へ変換する。path は、データセグメントを読み出すときに Clang が開くファイル。
+pub fn translate(move data: Vec<u8>, path: str, chunk: u64) -> Translation fails { Error } {
+    if data.len() < 8 { fail .Malformed("magic header not detected") }
+    if data[4] == 0x0d && data[6] == 1 {
+        let (k, main) = link_component(move data, path)?
+        return generate(k.p, component_runtime(k)?, main, chunk)?
+    }
+    let (p, main) = link_core(move data, path)?
+    generate(p, [WASI, WASI_P1], main, chunk)?
+}
+
+/// C の翻訳単位を実行ファイルにする。分割した翻訳単位は、コアの数だけ同時にコンパイルする。
+pub fn native(source: str, parts: u64, output: str, o: Options) needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero } {
+    // 固定番地と静的リンクで、番地の計算と起動時の再配置をなくす。
+    let linux = std.os.target() is .Linux
+    let compile: Vec<str> = ["-x", "c", "-std=gnu11", "-w", "-O${o.level}", "-ffp-contract=off", "-fwrapv", "-fno-math-errno",
+        "-fno-stack-protector", "-fomit-frame-pointer", "-fno-asynchronous-unwind-tables", "-fno-ident",
+        "${if std.os.target() is .MacOs { "-mcpu" } else { "-march" }}=${o.cpu}",
+        // 直線的なコードを 256 ビットに詰め込むと、並べ替えが増えて遅くなることが多い（gimli で 2.9 倍）。
+        "-mllvm", "-slp-max-reg-size=128"]
+    if o.strict { compile.push("-DSTRICT") }
+    for f in o.flags { compile.push(f.clone()) }
+    if linux { compile.push("-fno-pie") }
+    let link: Vec<str> = if linux { ["-no-pie", "-static", "-lm"] } else { ["-lm"] }
+    if parts == 1 {
+        let c = std.sys.command(o.clang)
+        for a in compile { std.sys.arg(mut c, a) }
+        for a in [source.clone(), "-o", output.clone()] { std.sys.arg(mut c, a) }
+        for a in link { std.sys.arg(mut c, a) }
+        let _ = std.sys.Process.run(c)?
+        return
+    }
+    let commands: Vec<std.sys.Command> = []
+    let objects: Vec<str> = []
+    for k in 0..parts {
+        let c = std.sys.command(o.clang)
+        for a in compile { std.sys.arg(mut c, a) }
+        let object = "$output.$k.o"
+        for a in ["-DPART=$k", "-c", source.clone(), "-o", object.clone()] { std.sys.arg(mut c, a) }
+        commands.push(c)
+        objects.push(object)
+    }
+    defer { for k in 0..parts { let _ = try std.sys.Fs.remove("$output.$k.o") } }
+    let done = std.sys.run_batch(commands, std.os.cpu_count())?
+    for r in done { if !(r.status is .Code { code: 0 }) { fail std.sys.Nonzero { output: r.clone() } } }
+    let c = std.sys.command(o.clang)
+    for a in objects { std.sys.arg(mut c, a) }
+    for a in link { std.sys.arg(mut c, a) }
+    for a in ["-o", output.clone()] { std.sys.arg(mut c, a) }
+    let _ = std.sys.Process.run(c)?
+}

@@ -27,6 +27,20 @@ just ports-test       # 3 ライブラリのテストと MoonBit 版との照合
 
 [計測条件と結果](bench/PORTS.md) に、画像の差分密度、アンチエイリアス判定、スレッド数による速度差をまとめた。
 
+## Wasm ランタイム
+
+WebAssembly のモジュールとコンポーネントを C に直し、Clang でネイティブにして実行する。Component Model の `async` と WASI 0.3（`cli`、`clocks`、`random`、`filesystem`）に対応する。
+
+```sh
+just wasm-rt run --dir . app.wasm one two   # 実行
+just wasm-rt compile app.wasm app           # 単体の実行ファイルにする
+just wasm-rt-test                           # 公式の仕様テストと WASI のテスト
+just wasm-rt-bench                          # PATH にある他のランタイムと比較
+just wasm-rt-bench-async                    # 非同期の呼び出しとストリームを Wasmtime と比較
+```
+
+[対応範囲としくみ](WASM.md) と [計測結果](bench/WASM.md) を分けて書いた。
+
 ## FlatBuffers で KV スナップショットを読み書きする
 
 ```sh

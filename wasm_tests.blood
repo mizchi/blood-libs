@@ -1,0 +1,134 @@
+namespace playground.wasm
+
+priv fn digit(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
+
+priv fn hex_byte(n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_hex(n, 2, .Lower)
+    b.to_str() ?? ""
+}
+
+priv fn bytes(parts: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for hex in parts {
+        for i in 0..hex.len / 2 {
+            out.push(digit(hex.byte(2 * i)) * 16 + digit(hex.byte(2 * i + 1)))
+        }
+    }
+    out
+}
+
+/// 2 引数の関数 1 つだけのモジュール。code は関数本体の命令列（末尾の end を除く）。
+priv fn module(code: str) -> Vec<u8> {
+    let n = code.len / 2
+    bytes(["0061736d01000000", "0107", "0160027f7f017f", "0302", "0100", "0707", "01036164640000", "0a", hex_byte(n + 4), "01", hex_byte(n + 2), "00", code.clone(), "0b"])
+}
+
+// 引数をそのまま返すコンポーネントと、それを呼んで結果を wasi:cli/run として返すコンポーネント。
+priv const TWO_COMPONENTS: [str; 7] = [
+    "0061736d0d00010004570061736d0d00010001230061736d0100000001060160017f017f03020100070501016600000a0601",
+    "040020000b0204010000000708014001017879007906070100000100016608060100000000000b0701000166010000048f01",
+    "0061736d0d000100070801400101787900790a060100016601000805010100000001340061736d01000000010a0260017f01",
+    "7f6000017f020701016801660000030201010707010372756e00010a08010600410010000b020e0201010166000000000101",
+    "6812000708026a000040000001060901000001010372756e08060100000100020b0901000372756e01010005040100000006",
+    "06010100000166050801000101016601000608010100010372756e050a010101000372756e01010b18010012776173693a63",
+    "6c692f72756e40302e322e30050200",
+]
+
+// 結果を task.return で返す wasi:cli/run@0.3.2。失敗を返すので、終了コードは 1 になる。
+priv const ASYNC_RUN: [str; 5] = [
+    "0061736d0d000100015a0061736d0100000001100360017f006000017f60037f7f7f017f0208010003726574000003030201",
+    "02070c020372756e000102636200020a0e0208004101100041000b0300000b0011046e616d650002016d0106010003726574",
+    "0704016a000008050109000000020f0201010372657400000000010012000708026a00004300000106100200000101037275",
+    "6e000001010263620809010000010206070202050a010101000372756e01000b18010012776173693a636c692f72756e4030",
+    "2e332e32050000",
+]
+
+// 同期の型の関数に、非同期の ABI を指定したコンポーネント。
+priv const ASYNC_ABI_FOR_SYNC: [str; 2] = [
+    "0061736d0d000100012a0061736d0100000001040160000003020100070501016600000a040102000b0009046e616d650002",
+    "014d020401000000070501400001000607010000010001660807010000000106000b0701000166010000",
+]
+
+test "Wasm translates a module and refuses incomplete prefixes" {
+    let data = module("200020016a")
+    assert translate(data.clone(), "a.wasm", 0)?.parts == 1
+    for n in 0..data.len() {
+        let result = try translate(data[0..n].to_vec(), "a.wasm", 0)
+        // 空のモジュールと、型の定義だけのモジュールは正しい。
+        if n == 8 || n == 17 { assert result is .Ok(_) } else { assert result is .Err(_) }
+    }
+}
+
+test "Wasm validation rejects missing operands, wrong types and unknown locals" {
+    for code in ["20006a", "20004200a7", "200020026a", "20002000", "2000450b"] {
+        assert (try translate(module(code), "a.wasm", 0)) is .Err(_)
+    }
+    // unreachable の後は、足りないオペランドを任意の型とみなす。
+    assert (try translate(module("006a"), "a.wasm", 0)) is .Ok(_)
+}
+
+test "Wasm component types use canonical ABI alignment and joined registers" {
+    let k = new_linker(false)
+    let u8_type: u64 = 2
+    let u32_type: u64 = 6
+    let u64_type: u64 = 8
+    let f32_type: u64 = 9
+    let string_type: u64 = 12
+    let record = add_type(mut k, .Record([u8_type, u32_type, u8_type]), ["a", "b", "c"])
+    assert k.types[record].size == 12
+    assert k.types[record].align == 4
+    let mixed = add_type(mut k, .Variant([.Some(f32_type), .None, .Some(string_type), .Some(u64_type)]), ["f", "n", "s", "u"])
+    assert k.types[mixed].flat == [I32, I64, I32]
+    assert k.types[mixed].size == 16
+    let either = add_type(mut k, .Variant([.Some(f32_type), .Some(u32_type)]), ["f", "u"])
+    assert k.types[either].flat == [I32, I32]
+    // 詰め物のあるレコードと、値の検査が要る bool は、バイト列のまま写してはいけない。
+    assert !plain(k.types, record)
+    assert !plain(k.types, 0)
+    assert plain(k.types, add_type(mut k, .Record([u64_type, u32_type, f32_type]), ["a", "b", "c"]))
+    let shared = joined(F32, F64)
+    assert shared == I64
+    assert discriminant_size(256) == 1
+    assert discriminant_size(257) == 2
+}
+
+test "Wasm links two components and finds wasi:cli/run" {
+    let data = bytes(TWO_COMPONENTS)
+    let (k, _) = link_component(data.clone(), "a.wasm")?
+    assert k.p.layout.instances.len() == 2
+    assert k.functions.len() == 2
+    assert k.functions[0].side.owner != k.functions[1].side.owner
+    assert translate(data.clone(), "a.wasm", 0)?.parts == 1
+    for n in 0..data.len() { assert (try translate(data[0..n].to_vec(), "a.wasm", 0)) is .Err(_) }
+}
+
+test "Wasm links an async wasi:cli/run and checks async types" {
+    let data = bytes(ASYNC_RUN)
+    let (k, _) = link_component(data.clone(), "a.wasm")?
+    assert k.concurrent
+    assert k.functions[0].abi is .Callback(_)
+    for n in 0..data.len() { assert (try translate(data[0..n].to_vec(), "a.wasm", 0)) is .Err(_) }
+    assert (try translate(bytes(ASYNC_ABI_FOR_SYNC), "a.wasm", 0)) is .Err(.Invalid(_))
+    // stream<char> は使えない。
+    assert (try translate(bytes(["0061736d0d000100070401660174"]), "a.wasm", 0)) is .Err(.Invalid(_))
+}
+
+test "Wasm host names drop the package version but not the minor series" {
+    assert interface_key("wasi:io/streams@0.2.6") == .Some("io_streams")
+    assert interface_key("wasi:clocks/monotonic-clock@0.2.0") == .Some("clocks_monotonic_clock")
+    assert interface_key("wasi:cli/stdin@0.3.2") == .Some("p3_cli_stdin")
+    assert interface_key("wasi:io/streams@0.4.0") == .None
+    assert interface_key("example:io/streams@0.2.6") == .None
+}
+
+test "Wasm splits a large program into contiguous parts" {
+    let chunks: Vec<Chunk> = []
+    for i in 0..10 { chunks.push(Chunk { id: i, from: i * 100, end: i * 100 + 100, part: 0, calls: [] }) }
+    assert assign_parts(mut chunks, 0) == 1
+    assert assign_parts(mut chunks, 1000) == 1
+    assert assign_parts(mut chunks, 300) == 4
+    for i in 1..10 { assert chunks[i].part == chunks[i - 1].part || chunks[i].part == chunks[i - 1].part + 1 }
+    assert chunks[0].part == 0
+    assert chunks[9].part == 3
+}

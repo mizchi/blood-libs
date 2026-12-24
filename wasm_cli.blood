@@ -1,0 +1,119 @@
+namespace playground.wasm.cli
+
+priv const USAGE: str = """
+    just wasm-rt run [--dir HOST[::GUEST]] [--env NAME[=VALUE]] FILE.wasm [ARG ...]
+    just wasm-rt compile FILE.wasm OUTPUT
+    just wasm-rt emit FILE.wasm
+    """
+
+@derive(Copy)
+priv enum Stop { Usage }
+
+priv fn hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+
+/// 入力を実行ファイルにする。途中のファイルは同じ場所に作り、最後に名前を付け替える。
+priv fn build(path: str, output: str, o: playground.wasm.Options) needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { playground.wasm.Error, std.sys.IoError, std.sys.Nonzero } {
+    // 名前を付け替えるので、/dev/null のような出力先はデバイスごと置き換えてしまう。
+    if (try std.sys.Fs.stat(output)) is .Ok(old) {
+        if old.kind != .File { fail std.sys.io(.Exists, output) }
+    }
+    let data = std.sys.Fs.read(path)?
+    let temp = "$output.${std.sys.Process.pid()}"
+    // 変換と Clang の間に入力が書き換わっても混ざらないよう、データは写しから読ませる。
+    let copy = "$temp.wasm"
+    std.sys.Fs.write(copy, data)?
+    defer { let _ = try std.sys.Fs.remove(copy) }
+    let source = "$temp.c"
+    let made = playground.wasm.translate(move data, copy, o.chunk)?
+    let parts = made.parts
+    std.sys.Fs.write(source, made.text.into_vec())?
+    defer { let _ = try std.sys.Fs.remove(source) }
+    playground.wasm.native(source, parts, temp, o)?
+    std.sys.Fs.rename(temp, output)?
+}
+
+priv fn cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("BLOOD_WASM_CACHE") is .Some(dir) { return dir }
+    let base = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "${std.sys.Env.var_non_empty("HOME") ?? "."}/.cache"
+    "$base/blood-wasm"
+}
+
+/// 入力と処理系と設定が同じなら、前回の実行ファイルをそのまま使う。
+priv fn cached(path: str, o: playground.wasm.Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc }
+    fails { playground.wasm.Error, std.sys.IoError, std.sys.Nonzero } {
+    let h = std.crypto.Sha256.new()
+    h.update(std.sys.Fs.read(path)?.view_of())
+    let me = std.sys.Fs.stat(std.sys.Process.self_path()?)?
+    h.update("${me.len} ${me.modified} ${o.clang} ${o.cpu} ${o.level} ${o.strict} ${o.chunk} ${std.text.join(o.flags, " ")}")
+    let dir = cache_dir()
+    let output = "$dir/${hex(h.finish())}"
+    if !(std.sys.Fs.exists(output)?) {
+        std.sys.Fs.make_dir_all(dir)?
+        build(path, output, o)?
+    }
+    output
+}
+
+priv fn options() -> playground.wasm.Options needs { std.sys.Env } {
+    let env = std.sys.Env.snapshot()
+    playground.wasm.Options {
+        clang: env.get("BLOOD_CC") ?? "clang"
+        cpu: env.get("BLOOD_WASM_CPU") ?? "native"
+        level: env.get("BLOOD_WASM_OPT") ?? "3"
+        strict: env.get("BLOOD_WASM_STRICT") is .Some(_)
+        flags: std.text.split_whitespace(env.get("BLOOD_WASM_CFLAGS") ?? "")
+        chunk: std.text.parse_u64(env.get("BLOOD_WASM_CHUNK") ?? "700000") ?? 700000
+    }
+}
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.os.Libc }
+    fails { Stop, playground.wasm.Error, std.sys.IoError, std.sys.Nonzero, std.os.Errno, std.Malformed } {
+    if args.len() < 2 { fail .Usage }
+    let o = options()
+    match args[0] {
+        "compile" if args.len() == 3 => build(args[1], args[2], o)?
+        "emit" if args.len() == 2 => std.sys.Stdio.write_out(playground.wasm.translate(std.sys.Fs.read(args[1])?, args[1], 0)?.text.view_of())?
+        "run" => {
+            let dirs = ""
+            let names = ""
+            let next = std.sys.Env.snapshot()
+            let i: u64 = 1
+            while i + 1 < args.len() && (args[i] == "--dir" || args[i] == "--env") {
+                if args[i] == "--dir" { dirs.push("${args[i + 1]}\n") } else {
+                    // 値を省いたときは、いまの環境の値を渡す。
+                    if (try std.text.split_once(args[i + 1], "=")) is .Ok(pair) {
+                        next = next.set(pair.before, pair.after)?
+                        names.push("${pair.before},")
+                    } else { names.push("${args[i + 1]},") }
+                }
+                i += 2
+            }
+            if i >= args.len() { fail .Usage }
+            let program = cached(args[i], o)?
+            let argv: Vec<str> = []
+            for a in args[i..] { argv.push(a.clone()) }
+            std.sys.exec_replace(program, argv, next.set("WASM_DIRS", dirs)?.set("WASM_ENV", names)?)?
+        }
+        _ => fail .Usage
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.os.Libc } {
+    try { run(std.os.args())? } catch {
+        Stop.Usage => { std.sys.Stdio.eprintln(USAGE); 2 }
+        playground.wasm.Error.Malformed(reason) => { std.sys.Stdio.eprintln("malformed: $reason"); 2 }
+        playground.wasm.Error.Invalid(reason) => { std.sys.Stdio.eprintln("invalid: $reason"); 2 }
+        playground.wasm.Error.Unlinkable(reason) => { std.sys.Stdio.eprintln("unlinkable: $reason"); 2 }
+        playground.wasm.Error.Unsupported(reason) => { std.sys.Stdio.eprintln("unsupported: $reason"); 2 }
+        std.sys.Nonzero { output } => { std.sys.Stdio.eprintln("clang: ${output.stderr}"); 2 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); 2 }
+        std.os.Errno { code } => { std.sys.Stdio.eprintln("exec: errno $code"); 2 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid environment"); 2 }
+    }
+}

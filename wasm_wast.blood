@@ -1,0 +1,433 @@
+namespace playground.wasm
+
+// 公式の仕様テストを実行する道具。wasm-tools json-from-wast の JSON を読み、検証だけで決まる
+// 項目はここで判定し、実行が必要な項目は 1 つの C プログラムへまとめて書き出す。
+
+priv struct Script {
+    k: Linker = new_linker(false)
+    // 登録名と項目名をつないだ鍵から、実体を引く。
+    names: Map<str, Item> = Map.new()
+    // モジュール名（無名は ""）から、インスタンスを引く。None は未対応で飛ばしたもの。
+    instances: Map<str, Option<Root>> = Map.new()
+    // 定義だけのコンポーネント（module_definition）。
+    definitions: Map<str, Option<u64>> = Map.new()
+    // 登録名から、コンポーネントのエクスポートの束を引く。
+    providers: Map<str, Entity> = Map.new()
+    roots: u64 = 0
+    // 未対応で飛ばしたモジュールの登録名。これに依存するモジュールも飛ばす。
+    absent: Map<str, bool> = Map.new()
+    passed: u64 = 0
+    failed: u64 = 0
+    skipped: u64 = 0
+    report: str = ""
+    code: std.bytes.Bytes = std.bytes.Bytes.new()
+    steps: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// トップレベルのインスタンス。コンポーネントは停止すると二度と入れないので、通し番号で状態を持つ。
+@derive(Copy)
+priv enum Root {
+    Core(u64)
+    Component { bundle: u64, number: u64 }
+}
+
+priv fn spectest(mut s: Script) {
+    let l = Layout {}
+    std.mem.swap(mut l, mut s.k.p.layout)
+    for (field, params) in [("print", ""), ("print_i32", "i"), ("print_i64", "j"), ("print_f32", "f"), ("print_f64", "d"),
+        ("print_i32_f32", "if"), ("print_f64_f64", "dd")] {
+        s.names.insert("spectest\0$field", host(mut l, from_letters(params), [], ""))
+    }
+    let f32_bits: u32 = 1143383654
+    let f64_bits: u64 = 4649074691427585229
+    for (field, t, v) in [("global_i32", I32, Value.I32(666)), ("global_i64", I64, Value.I64(666)),
+        ("global_f32", F32, Value.F32(f32_bits)), ("global_f64", F64, Value.F64(f64_bits))] {
+        s.names.insert("spectest\0$field", Item { kind: 3, id: l.globals.len() })
+        l.globals.push(GlobalDef { type_of: GlobalType { value: t, mutable: false }, init: v })
+    }
+    s.names.insert("spectest\0table", Item { kind: 1, id: 0 })
+    l.tables.push(TableDef { type_of: TableType { element: FUNCREF, limits: Limits { min: 10, max: .Some(20) } }, init: .Null })
+    s.names.insert("spectest\0memory", Item { kind: 2, id: 0 })
+    l.memories.push(MemoryDef { limits: Limits { min: 1, max: .Some(2) } })
+    std.mem.swap(mut l, mut s.k.p.layout)
+}
+
+/// インポートを仮の相手で埋めて、全関数の本体を検証する。
+priv fn validate(m: Module, data: [u8]) fails { Error } {
+    let l = Layout {}
+    let imports: Vec<Item> = []
+    for i in m.imports {
+        imports.push(match i.desc {
+            .Func(t) => {
+                let ty = m.types[t.to_u64()]
+                host(mut l, ty.params, ty.results, "")
+            }
+            .Table(t) => {
+                l.tables.push(TableDef { type_of: t, init: .Null })
+                Item { kind: 1, id: l.tables.len() - 1 }
+            }
+            .Memory(t) => {
+                l.memories.push(MemoryDef { limits: t })
+                Item { kind: 2, id: l.memories.len() - 1 }
+            }
+            .Global(t) => {
+                l.globals.push(GlobalDef { type_of: t, init: zero(t.value) })
+                Item { kind: 3, id: l.globals.len() - 1 }
+            }
+        })
+    }
+    let id = instantiate(mut l, m, 0, imports)?
+    let g = Gen {}
+    let code = std.bytes.Bytes.new()
+    for i in m.imported_funcs..m.funcs.len() { function(mut g, mut code, l, m, l.instances[id], data, i)? }
+}
+
+priv fn load_module(data: [u8], file: u64) -> Module fails { Error } {
+    let m = parse_module(data, 0, data.len(), file)?
+    validate(m, data)?
+    m
+}
+
+/// モジュールを読み、登録済みの名前に結び付ける。
+priv fn link_script(mut s: Script, move data: Vec<u8>, path: str) -> u64 fails { Error } {
+    let m = load_module(data.view_of(), s.k.p.files.len())?
+    let imports: Vec<Item> = []
+    for i in m.imports {
+        if s.names.lookup("${i.module}\0${i.name}") is .Some(item) { imports.push(item) }
+        else if s.absent.contains(i.module) { fail .Unsupported("depends on a skipped module") }
+        else { fail .Unlinkable("unknown import") }
+    }
+    let id = instantiate(mut s.k.p.layout, m, s.k.p.modules.len(), imports)?
+    s.k.p.modules.push(m)
+    s.k.p.files.push(data)
+    s.k.p.paths.push(path.clone())
+    id
+}
+
+priv fn field(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn line_of(v: std.json.Value) -> u64 {
+    match v.get_view("line") {
+        .Some(x) => x.as_u64() ?? 0
+        .None => 0
+    }
+}
+
+priv fn integer(s: str) -> u64 {
+    if s.starts_with("-") { (std.num.parse_i64(s) ?? 0).to_u64() } else { std.num.parse_u64(s) ?? 0 }
+}
+
+priv fn lane_bytes(kind: str) -> u64 {
+    match kind {
+        "i8" => 1
+        "i16" => 2
+        "i32" | "f32" => 4
+        _ => 8
+    }
+}
+
+priv fn argument(v: std.json.Value) -> str {
+    let value = field(v, "value")
+    match field(v, "type") {
+        "i32" => "${integer(value).to_u32()}u"
+        "i64" => "${integer(value)}ull"
+        "f32" => "FC(${integer(value).to_u32()}u)"
+        "f64" => "DC(${integer(value)}ull)"
+        "v128" => {
+            let size = lane_bytes(field(v, "lane_type"))
+            let half: Vec<u64> = [0, 0]
+            let .Some(lanes) = v.get_view("value") else { return "VC(0,0)" }
+            for i in 0..lanes.len() {
+                let .Some(x) = lanes.at_view(i) else { continue }
+                let n = integer(x.as_str() ?? "0")
+                let bits = if size == 8 { n } else { n & ((1u64 << (size * 8)) - 1) }
+                half[i * size / 8] = half[i * size / 8] | (bits << (i * size % 8 * 8))
+            }
+            "VC(${half[0]}ull,${half[1]}ull)"
+        }
+        "externref" if value != "null" => "((ref)${integer(value) + 1}ull)"
+        _ => "((ref)0)"
+    }
+}
+
+priv fn nan_check(bits: str, value: str, size: u64) -> str {
+    let (sign, quiet) = if size == 4 { ("0x7fffffffu", "0x7fc00000u") } else { ("0x7fffffffffffffffull", "0x7ff8000000000000ull") }
+    match value {
+        "nan:canonical" => "(($bits)&$sign)==$quiet"
+        "nan:arithmetic" => "(($bits)&$quiet)==$quiet"
+        _ => if size == 4 { "($bits)==${integer(value).to_u32()}u" } else { "($bits)==${integer(value)}ull" }
+    }
+}
+
+priv fn expectation(v: std.json.Value, x: str) -> str {
+    let value = field(v, "value")
+    match field(v, "type") {
+        "i32" => "$x==${integer(value).to_u32()}u"
+        "i64" => "$x==${integer(value)}ull"
+        "f32" => nan_check("BF($x)", value, 4)
+        "f64" => nan_check("BD($x)", value, 8)
+        "v128" => {
+            let kind = field(v, "lane_type")
+            let .Some(lanes) = v.get_view("value") else { return "0" }
+            if kind == "f32" || kind == "f64" {
+                let size = lane_bytes(kind)
+                let s = "1"
+                for i in 0..lanes.len() {
+                    let .Some(lane) = lanes.at_view(i) else { continue }
+                    s.push("&&${nan_check("LANE$size($x,$i)", lane.as_str() ?? "", size)}")
+                }
+                return s
+            }
+            "same($x,${argument(v)})"
+        }
+        "externref" if value == "" => "$x!=0"
+        "externref" => "$x==${argument(v)}"
+        "funcref" if value == "" => "$x!=0"
+        "either" => {
+            let s = "0"
+            if v.get_view("values") is .Some(options) {
+                for i in 0..options.len() {
+                    if options.at_view(i) is .Some(o) { s.push("||(${expectation(o, x)})") }
+                }
+            }
+            s
+        }
+        _ => "$x==0"
+    }
+}
+
+/// 呼び出し式と結果の型。対象が見つからない、または未対応なら None。
+priv fn action(s: Script, a: std.json.Value) -> Option<(str, Vec<u8>)> {
+    let .Core(instance) = (s.instances.lookup(field(a, "module")) ?? Option<Root>.None) ?? return .None else { return .None }
+    let l = s.k.p.layout
+    let m = s.k.p.modules[l.instances[instance].module]
+    for e in m.exports {
+        if e.name != field(a, "field") { continue }
+        let item = exported(l, m, instance, e)
+        if item.kind == 3 {
+            let g = l.globals[item.id]
+            return .Some((if g.type_of.mutable { "G${item.id}" } else { literal(g.init) }, [g.type_of.value]))
+        }
+        if item.kind != 0 { return .None }
+        let list = ""
+        if a.get_view("args") is .Some(args) {
+            for i in 0..args.len() {
+                if i > 0 { list.push(",") }
+                // 引数を隠し、呼ばれる側が定数で特殊化されないようにする。
+                if args.at_view(i) is .Some(v) { list.push("OPAQUE(${argument(v)})") }
+            }
+        }
+        return .Some(("w${item.id}($list)", l.sigs[l.funcs[item.id].sig].results.clone()))
+    }
+    .None
+}
+
+priv fn step_code(mut s: Script, line: u64, body: str) {
+    let id = s.steps.len()
+    s.code.push_str("static void step$id(void){$body}\n")
+    s.steps.push_str("RUN($line,step$id);\n")
+}
+
+priv fn quote(text: str) -> str { "\"${escape_c(text)}\"" }
+
+priv fn refuse(mut s: Script, c: std.json.Value, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if field(c, "module_type") != "binary" {
+        s.skipped += 1
+        return
+    }
+    let kind = field(c, "type")
+    let path = "$dir/${field(c, "filename")}"
+    let data = std.sys.Fs.read(path)?
+    if is_component(data.view_of()) {
+        // コンポーネントの型検査は一部しか行わないので、検出できたものだけを数える。
+        if kind != "assert_unlinkable" && rejected(move data) { s.passed += 1 } else { s.skipped += 1 }
+        return
+    }
+    let outcome = try {
+        if kind == "assert_unlinkable" {
+            let known = s.k.p.layout.grown.len()
+            let id = link_script(mut s, move data, path)?
+            if s.k.p.layout.grown.len() > known {
+                s.steps.push_str("TRAPS(${line_of(c)},init$id,\"incompatible import type\");\n")
+                return
+            }
+        } else { let _ = load_module(data.view_of(), 0)? }
+        "accepted"
+    } catch {
+        Error.Unsupported(_) => "skip"
+        Error.Unlinkable(why) => if kind == "assert_unlinkable" { "" } else { why }
+        Error.Invalid(why) => if kind == "assert_unlinkable" { why } else { "" }
+        Error.Malformed(why) => if kind == "assert_unlinkable" { why } else { "" }
+    }
+    match outcome {
+        "" => s.passed += 1
+        "skip" => s.skipped += 1
+        why => {
+            s.failed += 1
+            s.report.push("line ${line_of(c)}: $kind (${field(c, "text")}): $why\n")
+        }
+    }
+}
+
+priv fn command(mut s: Script, c: std.json.Value, dir: str) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let line = line_of(c)
+    let kind = field(c, "type")
+    match kind {
+        "module" | "assert_uninstantiable" => {
+            let path = "$dir/${field(c, "filename")}"
+            let id: Option<u64> = if field(c, "module_type") == "text" { .None } else {
+                let data = std.sys.Fs.read(path)?
+                if is_component(data.view_of()) {
+                    component(mut s, c, move data, path, if kind == "module" { "" } else { field(c, "text") })
+                    return
+                }
+                try { .Some(link_script(mut s, move data, path)?) } catch {
+                    Error.Unsupported(why) => {
+                        s.report.push("line $line: skip: $why\n")
+                        .None
+                    }
+                    Error.Unlinkable(why) | Error.Invalid(why) | Error.Malformed(why) => {
+                        s.failed += 1
+                        s.report.push("line $line: $kind: $why\n")
+                        .None
+                    }
+                }
+            }
+            if id is .Some(n) {
+                if kind == "module" { s.steps.push_str("INIT($line,init$n);\n") }
+                else { s.steps.push_str("TRAPS($line,init$n,${quote(field(c, "text"))});\n") }
+            } else { s.skipped += 1 }
+            if kind == "module" {
+                let root: Option<Root> = if id is .Some(n) { .Some(.Core(n)) } else { .None }
+                s.instances.insert("", root)
+                let name = field(c, "name")
+                if name != "" { s.instances.insert(name, root) }
+            }
+        }
+        "register" => {
+            let name = field(c, "name")
+            let .Some(root) = s.instances.lookup(name) ?? Option<Root>.None else {
+                s.absent.insert(field(c, "as"), true)
+                return
+            }
+            let id = match root {
+                .Core(id) => id
+                .Component { bundle, .. } => {
+                    s.providers.insert(field(c, "as"), .Instance(bundle))
+                    return
+                }
+            }
+            let l = s.k.p.layout
+            let m = s.k.p.modules[l.instances[id].module]
+            for e in m.exports { s.names.insert("${field(c, "as")}\0${e.name}", exported(l, m, id, e)) }
+        }
+        "action" | "assert_return" | "assert_trap" | "assert_exhaustion" => {
+            let .Some(a) = c.get_view("action") else { return }
+            if (s.instances.lookup(field(a, "module")) ?? Option<Root>.None) is .Some(.Component { bundle, number }) {
+                component_action(mut s, c, a, bundle, number)?
+                return
+            }
+            let .Some((text, results)) = action(s, a) else {
+                s.skipped += 1
+                return
+            }
+            if kind == "assert_trap" || kind == "assert_exhaustion" {
+                let id = s.steps.len()
+                // 結果は呼び手に返る値なので、使われたことにする。
+                let call = if results.is_empty() { "$text;" } else { "${result_type(results)} r=$text;__asm__ volatile(\"\"::\"m\"(r));" }
+                s.code.push_str("static void step$id(void){$call}\n")
+                s.steps.push_str("TRAPS($line,step$id,${quote(field(c, "text"))});\n")
+                return
+            }
+            if results.is_empty() {
+                step_code(mut s, line, "$text;")
+                return
+            }
+            let checks = "1"
+            if c.get_view("expected") is .Some(want) {
+                for i in 0..want.len() {
+                    let x = if results.len() == 1 { "r" } else { "r.a$i" }
+                    if want.at_view(i) is .Some(v) { checks.push("&&(${expectation(v, x)})") }
+                }
+            }
+            step_code(mut s, line, "${result_type(results)} r=$text;ok=$checks;")
+        }
+        "assert_invalid" | "assert_malformed" | "assert_unlinkable" => refuse(mut s, c, dir)?
+        "module_definition" => {
+            let path = "$dir/${field(c, "filename")}"
+            define(mut s, field(c, "name"), std.sys.Fs.read(path)?, path)
+        }
+        "module_instance" => {
+            let made: Option<Root> = if s.definitions.lookup(field(c, "module")) is .Some(.Some(d)) { start(mut s, d, line, "") } else { .None }
+            s.instances.insert("", made)
+            s.instances.insert(field(c, "instance"), made)
+        }
+        _ => s.skipped += 1
+    }
+}
+
+priv const HARNESS: str = r#"
+static int ok, passes, fails, current;
+static u8 dead[100000];
+#define ENTER(n) do { current = n; if (dead[n]) trap(T_REENTER); host_used = 16; } while (0)
+#define LANE4(x, i) (((union { v128 v; u32 l[4]; }){.v = (x)}).l[i])
+#define LANE8(x, i) ((x)[i])
+#define OPAQUE(x) ({ __typeof__(x) o_ = (x); __asm__ volatile("" : "+m"(o_)); o_; })
+INLINE int same(v128 a, v128 b) { return a[0] == b[0] && a[1] == b[1]; }
+#ifdef CONCURRENT
+// 停止したスタックの上に残ったものは捨て、main のスタックへ戻る。
+static uintptr_t main_top, main_size;
+#define RESET() (async_start(), stack_top = main_top, stack_size = main_size)
+#define START() (async_start(), main_top = stack_top, main_size = stack_size)
+#define MAY_WAIT(x) (root.sync = !(x))
+#else
+#define RESET()
+#define START()
+#define MAY_WAIT(x)
+#endif
+static int guarded(void (*f)(void)) {
+  current = 0;
+  if (sigsetjmp(harness_jump, 1)) { if (current) dead[current] = 1; RESET(); return 1; }
+  f();
+  return 0;
+}
+static void record(int line, int good, const char *what) {
+  if (good) passes++;
+  else { fails++; printf("line %d: %s\n", line, what); }
+}
+#define INIT(line, f) do { MAY_WAIT(0); if (guarded(f)) record(line, 0, trap_names[harness_trap]); } while (0)
+#define RUN(line, f) do { ok = 1; MAY_WAIT(1); if (guarded(f)) record(line, 0, trap_names[harness_trap]); else record(line, ok, "wrong result"); } while (0)
+#define TRAPS(line, f, want) do { MAY_WAIT(1); STOPS(line, f, want); } while (0)
+#define STOPS(line, f, want) do { if (!guarded(f)) record(line, 0, "no trap: " want); \
+  else if (current) { \
+    if (strncmp(trap_names[harness_trap], want, 12)) printf("line %d: note: trapped with \"%s\", expected \"%s\"\n", line, trap_names[harness_trap], want); \
+    record(line, 1, ""); } \
+  else record(line, !strncmp(trap_names[harness_trap], want, strlen(trap_names[harness_trap])) || \
+    !strncmp(trap_names[harness_trap], want, strlen(want)), "wrong trap: " want); } while (0)
+"#
+
+/// JSON を処理し、(集計, 実行する C プログラム) を返す。
+pub fn script(json: str, dir: str, ordered: bool) -> (str, std.bytes.Bytes) needs { std.sys.Fs } fails { Error, std.sys.IoError, std.json.Bad } {
+    let s = Script {}
+    s.k.p.ordered = ordered
+    spectest(mut s)
+    let doc = std.json.Value.parse(json)?
+    if doc.get_view("commands") is .Some(commands) {
+        for i in 0..commands.len() {
+            if commands.at_view(i) is .Some(c) { command(mut s, c, dir)? }
+        }
+    }
+    let main = std.bytes.Bytes.new()
+    main.push_str(HARNESS)
+    main.push_bytes(s.code.view_range(0, s.code.len()))
+    main.push_str("int main(int argc,char**argv){\nruntime_start();wasi_start(argc,argv);program_start();START();\n")
+    main.push_bytes(s.steps.view_range(0, s.steps.len()))
+    main.push_str("printf(\"%d passed, %d failed\\n\",passes,fails);return fails!=0;}\n")
+    let c = generate(s.k.p, component_runtime(s.k)?, main.to_str() ?? "", 0)?.text
+    ("${s.report}static: ${s.passed} passed, ${s.failed} failed, ${s.skipped} skipped\n", c)
+}

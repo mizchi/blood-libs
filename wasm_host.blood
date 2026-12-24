@@ -1,0 +1,155 @@
+namespace playground.wasm
+
+// コンポーネントに渡すホストの機能。ゲストから見れば別のコンポーネントが 1 つ増えるだけなので、独自のメモリを
+// 持たせ、引数と結果の受け渡しはコンポーネント同士と同じ変換コードに任せる。
+
+/// ホスト側のメモリ。
+priv fn host_side(mut k: Linker) -> Side {
+    if k.host.side is .Some(s) { return s }
+    let id = k.p.layout.memories.len()
+    k.p.layout.memories.push(MemoryDef { limits: Limits { min: 16, max: .None } })
+    let realloc = host(mut k.p.layout, [I32, I32, I32, I32], [I32], "return host_realloc(a0,a1,a2,a3);").id
+    k.reallocs.insert(realloc, 0)
+    let s = Side { memory: .Some(id), realloc: .Some(realloc) }
+    k.host.side = .Some(s)
+    s
+}
+
+/// 実行環境のうち、コンポーネントに必要な部分。generate に渡す。
+priv fn component_runtime(k: Linker) -> Vec<str> fails { Error } {
+    let out: Vec<str> = [WASI]
+    if k.concurrent { out.push("#define CONCURRENT 1\n") }
+    out.push(COMPONENT.clone())
+    if k.concurrent { out.push(ASYNC.clone()) }
+    if k.host.side is .Some(s) {
+        let id = s.memory ?? 0
+        out.push("#define HM M$id\n#define HN N$id\n#define HOST_GROW grow$id\n$HOST")
+        if k.wasi { out.push(WASI_P2.clone()) }
+        if k.host.p3 { out.push(WASI_P3.clone()) }
+    }
+    out.push(component_state(k)?)
+    out
+}
+
+/// "wasi:io/streams@0.2.6" を "io_streams" に、"wasi:cli/stdin@0.3.2" を "p3_cli_stdin" にする。知らないものは None。
+priv fn interface_key(interface: str) -> Option<str> {
+    if interface == "bench" { return .Some("bench") }
+    if !interface.starts_with("wasi:") { return .None }
+    let at = std.text.find(interface, "@") ?? interface.len
+    let name = c_word(interface[5..at])
+    let version = interface[at..]
+    if at == interface.len || version.starts_with("@0.2.") { .Some(name) } else if version.starts_with("@0.3.") { .Some("p3_$name") } else { .None }
+}
+
+priv fn c_word(s: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in s {
+        let plain = c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+        out.push_byte(if plain { c } else { '_' })
+    }
+    out.to_str() ?? ""
+}
+
+/// ホストのリソース。捨てられたときに、ホスト側の実体も手放す。
+priv fn host_resource(mut k: Linker, interface: str, label: str) -> u64 {
+    let key = "${interface_key(interface) ?? interface}/$label"
+    if k.host.resources.lookup(key) is .Some(id) { return id }
+    let dtor: Option<u64> = if k.wasi { .Some(host(mut k.p.layout, [I32], [], "object_drop(a0);").id) } else { .None }
+    k.resources.push(Resource { owner: 0, dtor })
+    let id = k.resources.len() - 1
+    k.host.resources.insert(key, id)
+    id
+}
+
+priv fn host_function(mut k: Linker, interface: str, label: str, sig: u64) -> u64 fails { Error } {
+    let side = host_side(mut k)
+    let g = Function { core: 0, sig, side, post: .None, abi: .Sync }
+    let rest = if label.starts_with("[method]") { label[8..] } else { label }
+    let name = "${interface_key(interface) ?? ""}_${c_word(rest)}"
+    let timer = name == "p3_clocks_monotonic_clock_wait_until" || name == "p3_clocks_monotonic_clock_wait_for"
+    if timer { g.abi = .Timer }
+    let t = lifted_type(k, g)
+    let known: Option<str> = .None
+    for (have, want) in [("bench_start", "_"), ("bench_end", "_")] { if have == name { known = .Some(want.clone()) } }
+    for (have, want) in WASI_P2_FUNCTIONS { if have == name { known = .Some(want.clone()) } }
+    for (have, want) in WASI_P3_FUNCTIONS { if have == name { known = .Some(want.clone()) } }
+    let body = "fatal(${quote("$interface $label is not implemented")});"
+    if known is .Some(want) {
+        if want != sig_key(t) { fail .Unlinkable("import `$interface` has an unexpected type for `$label`") }
+        body = "${if t.results.is_empty() { "" } else { "return " }}h_$name(${args_text(t.params.len())});"
+        if name.starts_with("p3_") {
+            k.host.p3 = true
+            k.concurrent = true
+        }
+    }
+    let params = k.signatures[sig].params.clone()
+    for p in params { host_payloads(mut k, p, side) }
+    if k.signatures[sig].result is .Some(r) { host_payloads(mut k, r, side) }
+    g.core = host(mut k.p.layout, t.params, t.results, body).id
+    k.functions.push(g)
+    k.functions.len() - 1
+}
+
+/// ホストが読み書きするストリームと future の要素に、ホストのメモリを相手として加える。
+priv fn host_payloads(mut k: Linker, t: u64, side: Side) {
+    match k.types[t].shape {
+        .Stream(p) | .Future(p) => { let _ = side_index(mut k, p, side) }
+        .Record(fields) => {
+            let inner = fields.clone()
+            for x in inner { host_payloads(mut k, x, side) }
+        }
+        _ => {}
+    }
+}
+
+priv const HOST: str = r#"
+// ホスト側の受け渡し領域。1 回の呼び出しの間だけ使い、次の呼び出しで先頭へ戻す。
+static u64 host_used = 16;
+COLD static void host_more(u64 end) {
+  if (end > 1ull << 32 || HOST_GROW((u32)((end - HN + 65535 + (1 << 20)) >> 16)) == ~0u) fatal("out of host memory");
+}
+INLINE u32 host_alloc(u64 n, u32 align) {
+  u64 p = (host_used + align - 1) & -(u64)align;
+  if (unlikely(p + n > HN)) host_more(p + n);
+  host_used = p + n;
+  return (u32)p;
+}
+INLINE u32 host_realloc(u32 old, u32 size, u32 align, u32 n) {
+  u32 p = host_alloc(n, align);
+  if (old) memcpy((void *)(HM + p), (void *)(HM + old), size < n ? size : n);
+  return p;
+}
+static void h_bench_start(void) { bench_start(); }
+static void h_bench_end(void) { bench_end(); }
+"#
+
+/// コンポーネントを組み立て、wasi:cli/run を呼ぶ main を作る。
+priv fn link_component(move data: Vec<u8>, path: str) -> (Linker, str) fails { Error } {
+    let k = new_linker(true)
+    let end = data.len()
+    let files: Vec<Vec<u8>> = [data]
+    k.p.paths.push(path.clone())
+    let bundle = elaborate(mut k, files, Closure { file: 0, from: 0, end, scope: NO_SCOPE }, Map.new(), true)?
+    std.mem.swap(mut files, mut k.p.files)
+    // 両方の版を備えたコンポーネントでは、新しい方を使う。
+    let newer = exported_run(k, bundle, "wasi:cli/run@0.3.")
+    let found = if newer is .Some(_) { newer } else { exported_run(k, bundle, "wasi:cli/run@0.2.") }
+    let run = found ?? fail .Unlinkable("component does not export wasi:cli/run@0.3 or wasi:cli/run@0.2")
+    let sig = k.functions[run].sig
+    if lowered_type(k, sig, false) != (FuncType { params: [], results: [I32] }) { fail .Unlinkable("wasi:cli/run has an unexpected type") }
+    let _ = host_side(mut k)
+    let id = lower(mut k, run, Side {}, false)?
+    let main = "int main(int argc,char**argv){runtime_start();wasi_start(argc,argv);program_start();"
+    if k.concurrent { main.push("async_start();") }
+    for i in 0..k.p.layout.instances.len() { main.push("init$i();") }
+    main.push(if k.concurrent { "root.sync=0;u32 failed=w$id();async_finish();return failed?1:0;}\n" } else { "return w$id()?1:0;}\n" })
+    (k, main)
+}
+
+priv fn exported_run(k: Linker, bundle: u64, prefix: str) -> Option<u64> {
+    for label in k.bundles[bundle].keys_view() {
+        if !label.starts_with(prefix) { continue }
+        if k.bundles[bundle].lookup(label) is .Some(.Instance(b)) { if k.bundles[b].lookup("run") is .Some(.Func(f)) { return .Some(f) } }
+    }
+    .None
+}

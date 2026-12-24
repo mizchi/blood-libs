@@ -1,0 +1,336 @@
+namespace playground.wasm
+
+// 生成した C の先頭に置く実行環境。生成コードと同じ翻訳単位に入るので、すべてインライン化の対象になる。
+//
+// 線形メモリは固定番地に 8GiB ずつ予約する。32 ビットの番地と 32 ビットの offset の和は必ず予約域に
+// 収まり、使っていないページは PROT_NONE なので、範囲検査をページ保護に任せられる。番地が定数だと
+// メモリの先頭を保持するレジスタも要らない。
+priv const RUNTIME: str = r#"
+#define _GNU_SOURCE 1
+#define _DARWIN_C_SOURCE 1
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <sched.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <time.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/random.h>
+#endif
+
+typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
+typedef int8_t s8; typedef int16_t s16; typedef int32_t s32; typedef int64_t s64;
+typedef float f32; typedef double f64;
+typedef unsigned __int128 u128; typedef __int128 s128;
+typedef const void *ref;
+typedef u64 v128 __attribute__((vector_size(16)));
+
+#define ALIASED __attribute__((aligned(1), may_alias))
+typedef u8 u8a ALIASED; typedef u16 u16a ALIASED; typedef u32 u32a ALIASED; typedef u64 u64a ALIASED;
+typedef s8 s8a ALIASED; typedef s16 s16a ALIASED; typedef s32 s32a ALIASED; typedef s64 s64a ALIASED;
+typedef f32 f32a ALIASED; typedef f64 f64a ALIASED; typedef v128 v128a ALIASED;
+
+#define INLINE static inline __attribute__((always_inline, unused))
+#define COLD __attribute__((cold, noinline, unused))
+// 大きなプログラムは PART ごとに分けて並列にコンパイルする。変数の実体は PART 0 だけが持つ。
+#define HIDDEN __attribute__((visibility("hidden")))
+#ifndef PART
+#define SHARED(T, name, ...) static T name __VA_ARGS__;
+#elif PART == 0
+#define SHARED(T, name, ...) HIDDEN T name __VA_ARGS__;
+#else
+#define SHARED(T, name, ...) extern HIDDEN T name;
+#endif
+#define MUSTTAIL __attribute__((musttail))
+#define likely(x) __builtin_expect(!!(x), 1)
+#define unlikely(x) __builtin_expect(!!(x), 0)
+
+#define FC(x) (((union { u32 i; f32 f; }){.i = (x)}).f)
+#define DC(x) (((union { u64 i; f64 f; }){.i = (x)}).f)
+#define BF(x) (((union { f32 f; u32 i; }){.f = (x)}).i)
+#define BD(x) (((union { f64 f; u64 i; }){.f = (x)}).i)
+#define VC(a, b) ((v128){(a), (b)})
+#define VLO(x) ((x)[0])
+#define VHI(x) ((x)[1])
+#define W(lo, hi) ((u128)(hi) << 64 | (lo))
+
+// 結果を使わない読み込みは、最適化で範囲外の停止ごと消える。STRICT では必ず読む。
+#if defined(__x86_64__)
+#define FLOAT_REGISTER "x"
+#else
+#define FLOAT_REGISTER "w"
+#endif
+#define KEEPER(T, where) INLINE __attribute__((overloadable)) void KEEP(T x) { __asm__ volatile("" : : where(x)); }
+KEEPER(u32, "r") KEEPER(s32, "r") KEEPER(u64, "r") KEEPER(s64, "r") KEEPER(ref, "r")
+KEEPER(f32, FLOAT_REGISTER) KEEPER(f64, FLOAT_REGISTER) KEEPER(v128, FLOAT_REGISTER)
+#ifdef STRICT
+#define LD(T, a) ({ T v_ = *(T *)(a); KEEP(v_); v_; })
+#else
+#define LD(T, a) (*(T *)(a))
+#endif
+#define ST(T, a, v) (*(T *)(a) = (v))
+
+#if defined(__x86_64__)
+#define HIDE(T, x) ({ T h_ = (x); __asm__("" : "+x"(h_)); h_; })
+#else
+#define HIDE(T, x) ({ T h_ = (x); __asm__("" : "+w"(h_)); h_; })
+#endif
+#define HF(x) HIDE(f32, x)
+#define HD(x) HIDE(f64, x)
+
+enum {
+  T_UNREACHABLE, T_MEMORY, T_TABLE, T_UNDEFINED, T_NULL, T_SIGNATURE, T_DIVIDE, T_OVERFLOW,
+  T_CONVERSION, T_STACK, T_CANON, T_HANDLE, T_REENTER, T_EXPLICIT, T_IMPORT,
+  T_LEAVE, T_BORROWED, T_LENT, T_ALIGN, T_POINTER, T_STRING, T_INDEX, T_KIND, T_BORROW,
+  T_BLOCK, T_DEADLOCK, T_JOINED, T_SUBTASK, T_BUSY, T_DONE, T_UNWRITTEN, T_SET, T_CALLBACK,
+  T_INSIDE, T_TASK, T_CANCEL, T_BACKPRESSURE, T_IDLE
+};
+static const char *const trap_names[] = {
+  "unreachable", "out of bounds memory access", "out of bounds table access", "undefined element",
+  "uninitialized element", "indirect call type mismatch", "integer divide by zero", "integer overflow",
+  "invalid conversion to integer", "call stack exhausted", "invalid canonical ABI value",
+  "invalid resource handle", "cannot enter component instance", "explicit trap",
+  "incompatible import type",
+  "cannot leave component instance", "borrow handles still remain at the end of the call",
+  "cannot remove owned resource while borrowed", "unaligned pointer", "pointer out of bounds of memory", "invalid string",
+  "unknown handle index", "handle index used with the wrong type", "cannot lift own resource from a borrow",
+  "cannot block a synchronous task before returning", "deadlock detected: event loop cannot make further progress",
+  "waitable cannot be used synchronously or moved while added to a waitable set", "cannot drop a subtask which has not yet resolved",
+  "cannot use, move or drop a busy stream, future or subtask", "cannot use a stream or future after it has finished",
+  "cannot drop future write end without first writing a value", "cannot drop waitable set with waiters or waitables",
+  "unsupported callback code",
+  "cannot read from and write to intra-component future/stream with non-numeric payload",
+  "`task.return` called in the wrong state or with the wrong type", "`task.cancel` called by task which has not been cancelled",
+  "backpressure counter out of range", "no operation is in progress on the stream, future or subtask",
+};
+
+#ifdef HARNESS
+static sigjmp_buf harness_jump;
+static int harness_trap;
+#endif
+
+COLD _Noreturn static void trap(int kind) {
+#ifdef HARNESS
+  harness_trap = kind;
+  siglongjmp(harness_jump, 1);
+#else
+  static const char head[] = "wasm trap: ";
+  struct iovec v[3] = {{(void *)head, sizeof head - 1}, {(void *)trap_names[kind], strlen(trap_names[kind])}, {"\n", 1}};
+  ssize_t n = writev(2, v, 3);
+  (void)n;
+  _exit(134);
+#endif
+}
+
+COLD _Noreturn static void fatal(const char *why) {
+  fprintf(stderr, "wasm: %s\n", why);
+  _exit(70);
+}
+
+// ---- 線形メモリ ----
+
+#if defined(__x86_64__)
+// 実行ファイル（PIE なし）より上、2GiB より下。番地がそのまま命令の 32 ビット変位に入る。
+#define MEMORY_BASE 0x50000000ull
+#else
+#define MEMORY_BASE 0x10000000000ull
+#endif
+#define MEMORY_SPAN ((8ull << 30) + (2ull << 20))
+static u64 memory_end = MEMORY_BASE;
+static uintptr_t stack_top, stack_size;
+
+static void on_fault(int sig, siginfo_t *info, void *context) {
+  uintptr_t at = (uintptr_t)info->si_addr;
+  if (at >= MEMORY_BASE && at < memory_end) trap(T_MEMORY);
+  if (at <= stack_top && stack_top - at <= stack_size + (1u << 20)) trap(T_STACK);
+  signal(sig, SIG_DFL);
+}
+
+COLD static void runtime_start(void) {
+  static u8 alternate[65536] __attribute__((aligned(16)));
+  stack_t ss = {.ss_sp = alternate, .ss_size = sizeof alternate};
+  sigaltstack(&ss, 0);
+  struct sigaction sa = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER};
+  sigaction(SIGSEGV, &sa, 0);
+  sigaction(SIGBUS, &sa, 0);
+  signal(SIGPIPE, SIG_IGN);
+  struct rlimit r = {.rlim_cur = 8u << 20};
+  getrlimit(RLIMIT_STACK, &r);
+  stack_top = (uintptr_t)__builtin_frame_address(0) + 65536;
+  stack_size = r.rlim_cur > (1ull << 30) ? 1ull << 30 : r.rlim_cur;
+}
+
+COLD static void memory_new(u64 base, u64 size) {
+  void *p = mmap((void *)base, MEMORY_SPAN, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+  if (p != (void *)base) fatal("cannot reserve linear memory");
+#ifdef MADV_HUGEPAGE
+  // 大きいページは、少ししか使わないプログラムではゼロ埋めの分だけ損になる。先頭の 4 MiB には使わない。
+  const u64 small = 4 << 20;
+  madvise((u8 *)p + small, MEMORY_SPAN - small, MADV_HUGEPAGE);
+#endif
+  if (size && mprotect(p, size, PROT_READ | PROT_WRITE)) fatal("cannot commit linear memory");
+  if (base + MEMORY_SPAN > memory_end) memory_end = base + MEMORY_SPAN;
+}
+
+// k 番目のメモリを slot 番目の区画に置く。先頭の区画だけは番地が 32 ビットに収まるので、記号として扱う。
+// 記号にすると、線形メモリへの書き込みがほかの変数を変えないことも LLVM に伝わる。
+#if defined(__x86_64__) && defined(__linux__)
+#define FIRST_MEMORY(k) extern u8 P##k[] __asm__("wasm_memory");
+#if !defined(PART) || PART == 0
+__asm__(".globl wasm_memory\n.hidden wasm_memory\n.set wasm_memory,0x50000000\n");
+#endif
+#else
+#define FIRST_MEMORY(k) static u8 *const P##k = (u8 *)MEMORY_BASE;
+#endif
+
+#define MEMORY(k, base, min, max) \
+  enum { MAX##k = max }; \
+  SHARED(u64, N##k, = (min) * 65536ull) \
+  COLD static u32 grow##k(u32 n) { \
+    u32 old = (u32)(N##k >> 16); \
+    if (n > MAX##k - old) return ~0u; \
+    if (n && mprotect((void *)((base) + N##k), (u64)n << 16, PROT_READ | PROT_WRITE)) return ~0u; \
+    N##k += (u64)n << 16; \
+    return old; \
+  }
+
+INLINE void mem_copy(u64 to, u64 to_size, u64 from, u64 from_size, u32 d, u32 s, u32 n) {
+  if (unlikely((u64)d + n > to_size || (u64)s + n > from_size)) trap(T_MEMORY);
+  __builtin_memmove((void *)(to + d), (void *)(from + s), n);
+}
+INLINE void mem_fill(u64 m, u64 size, u32 d, u32 v, u32 n) {
+  if (unlikely((u64)d + n > size)) trap(T_MEMORY);
+  __builtin_memset((void *)(m + d), (u8)v, n);
+}
+INLINE void mem_init(u64 m, u64 size, const u8 *data, u32 len, u32 d, u32 s, u32 n) {
+  if (unlikely((u64)s + n > len || (u64)d + n > size)) trap(T_MEMORY);
+  __builtin_memcpy((void *)(m + d), data + s, n);
+}
+
+// ---- 関数参照とテーブル ----
+
+typedef struct { const void *fn; u64 type; const void *tail; } Fn;
+
+COLD static ref *table_new(u64 max) {
+  void *p = mmap(0, max * sizeof(ref) + 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+  if (p == MAP_FAILED) fatal("cannot reserve table");
+  return p;
+}
+#define TABLE(k, min, max) SHARED(ref *, T##k, = 0) SHARED(u32, TN##k, = min)
+#define TABLE_GROW(k, max) \
+  COLD static u32 table_grow##k(u32 n, ref v) { \
+    u32 old = TN##k; \
+    if (n > max - old) return ~0u; \
+    for (u32 i = 0; i < n; i++) T##k[old + i] = v; \
+    TN##k += n; \
+    return old; \
+  }
+INLINE ref table_get(ref *t, u32 size, u32 i) {
+  if (unlikely(i >= size)) trap(T_TABLE);
+  return t[i];
+}
+INLINE void table_set(ref *t, u32 size, u32 i, ref v) {
+  if (unlikely(i >= size)) trap(T_TABLE);
+  t[i] = v;
+}
+INLINE void table_fill(ref *t, u32 size, u32 d, ref v, u32 n) {
+  if (unlikely((u64)d + n > size)) trap(T_TABLE);
+  for (u32 i = 0; i < n; i++) t[d + i] = v;
+}
+INLINE void table_copy(ref *to, u32 to_size, ref *from, u32 from_size, u32 d, u32 s, u32 n) {
+  if (unlikely((u64)d + n > to_size || (u64)s + n > from_size)) trap(T_TABLE);
+  __builtin_memmove(to + d, from + s, n * sizeof(ref));
+}
+INLINE void table_init(ref *t, u32 size, const ref *e, u32 len, u32 d, u32 s, u32 n) {
+  if (unlikely((u64)s + n > len || (u64)d + n > size)) trap(T_TABLE);
+  __builtin_memcpy(t + d, e + s, n * sizeof(ref));
+}
+
+// ---- 数値 ----
+
+INLINE u32 clz32(u32 x) { return x ? (u32)__builtin_clz(x) : 32; }
+INLINE u32 ctz32(u32 x) { return x ? (u32)__builtin_ctz(x) : 32; }
+INLINE u64 clz64(u64 x) { return x ? (u64)__builtin_clzll(x) : 64; }
+INLINE u64 ctz64(u64 x) { return x ? (u64)__builtin_ctzll(x) : 64; }
+
+#define DIVIDE(bits, min) \
+  INLINE u##bits div_u##bits(u##bits a, u##bits b) { if (unlikely(!b)) trap(T_DIVIDE); return a / b; } \
+  INLINE u##bits rem_u##bits(u##bits a, u##bits b) { if (unlikely(!b)) trap(T_DIVIDE); return a % b; } \
+  INLINE u##bits div_s##bits(u##bits a, u##bits b) { \
+    if (unlikely(!b)) trap(T_DIVIDE); \
+    if (unlikely(a == min && b == (u##bits)-1)) trap(T_OVERFLOW); \
+    return (u##bits)((s##bits)a / (s##bits)b); \
+  } \
+  INLINE u##bits rem_s##bits(u##bits a, u##bits b) { \
+    if (unlikely(!b)) trap(T_DIVIDE); \
+    return b == (u##bits)-1 ? 0 : (u##bits)((s##bits)a % (s##bits)b); \
+  }
+DIVIDE(32, 0x80000000u)
+DIVIDE(64, 0x8000000000000000ull)
+
+// LLVM の組み込みを直接呼ぶ。対象 CPU に合った命令へ、定義どおりの意味で落ちる。
+#if defined(__x86_64__)
+// x86 の min/max 命令は 0 の符号と NaN の扱いが違う。両順の結果を合わせて符号を決め、NaN は加算で静音化する。
+#define EXTREME(name, F, B, U, op, join) INLINE F name(F a, F b) { \
+  F x = a op b ? a : b, y = b op a ? b : a; \
+  return unlikely(__builtin_isunordered(a, b)) ? a + b : B(U(x) join U(y)); }
+EXTREME(min32, f32, FC, BF, <, |)
+EXTREME(max32, f32, FC, BF, >, &)
+EXTREME(min64, f64, DC, BD, <, |)
+EXTREME(max64, f64, DC, BD, >, &)
+#else
+f32 min32(f32, f32) __asm__("llvm.minimum.f32");
+f32 max32(f32, f32) __asm__("llvm.maximum.f32");
+f64 min64(f64, f64) __asm__("llvm.minimum.f64");
+f64 max64(f64, f64) __asm__("llvm.maximum.f64");
+#endif
+// Clang は f32 → f64 → f32 を恒等変換とみなし、シグナリング NaN を静音化しない。
+// f32 → f64 の変換を含むプログラムだけ、静音化を明示する。
+INLINE f32 demote(f64 d) { f32 x = (f32)d; return unlikely(x != x) ? FC(BF(x) | 0x400000u) : x; }
+s32 sat_s32f(f32) __asm__("llvm.fptosi.sat.i32.f32");
+u32 sat_u32f(f32) __asm__("llvm.fptoui.sat.i32.f32");
+s32 sat_s32d(f64) __asm__("llvm.fptosi.sat.i32.f64");
+u32 sat_u32d(f64) __asm__("llvm.fptoui.sat.i32.f64");
+s64 sat_s64f(f32) __asm__("llvm.fptosi.sat.i64.f32");
+u64 sat_u64f(f32) __asm__("llvm.fptoui.sat.i64.f32");
+s64 sat_s64d(f64) __asm__("llvm.fptosi.sat.i64.f64");
+u64 sat_u64d(f64) __asm__("llvm.fptoui.sat.i64.f64");
+
+#define TRUNCATE(name, T, F, inside) \
+  INLINE __attribute__((overloadable)) u##T name##T(F x) { \
+    if (unlikely(!(inside))) trap(x != x ? T_CONVERSION : T_OVERFLOW); \
+    return (u##T)(CAST_##name##T)x; \
+  }
+#define CAST_trunc_s32 s32
+#define CAST_trunc_u32 u32
+#define CAST_trunc_s64 s64
+#define CAST_trunc_u64 u64
+TRUNCATE(trunc_s, 32, f32, x >= -2147483648.0f && x < 2147483648.0f)
+TRUNCATE(trunc_s, 32, f64, x > -2147483649.0 && x < 2147483648.0)
+TRUNCATE(trunc_u, 32, f32, x > -1.0f && x < 4294967296.0f)
+TRUNCATE(trunc_u, 32, f64, x > -1.0 && x < 4294967296.0)
+TRUNCATE(trunc_s, 64, f32, x >= -9223372036854775808.0f && x < 9223372036854775808.0f)
+TRUNCATE(trunc_s, 64, f64, x >= -9223372036854775808.0 && x < 9223372036854775808.0)
+TRUNCATE(trunc_u, 64, f32, x > -1.0f && x < 18446744073709551616.0f)
+TRUNCATE(trunc_u, 64, f64, x > -1.0 && x < 18446744073709551616.0)
+
+// ---- 末尾呼び出しの戻り値 ----
+
+SHARED(u64, RV[1024], = {0})
+#define PUT1(i, a) RV[i] = (a)
+#define PUT2(i, a, b) (RV[i] = (a), RV[(i) + 1] = (b))
+"#
