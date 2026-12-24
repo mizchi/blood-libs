@@ -671,10 +671,10 @@ priv fn solve3(mut w: World3, dt: f32) {
     for c in mut w.colors { list_todo(mut c) }
     for k in 0..w.substeps {
         if k > 0 { carry3(w.hot, mut w.vel.view_of_mut(), mut w.base.view_of_mut(), w.force) }
-        for c in 0..w.colors.len() { push_color3(mut w.colors[c], mut w.vel.view_of_mut(), if c % LISTS < MOVING_COLORS { soft } else { firm }, inv_h, c >= VOXELS * LISTS) }
+        for c in 0..w.colors.len() { push_color3(mut w.colors[c], mut w.vel.view_of_mut(), if c % LISTS < MOVING_COLORS { soft } else { firm }, inv_h, c / LISTS) }
         drift3(w.hot, w.vel, mut w.shift.view_of_mut(), h)
         if k + 1 == w.substeps && w.resting > 0 { hold_still3(w.hot, w.awake, mut w.shift.view_of_mut()) }
-        for c in 0..w.colors.len() { settle_color3(mut w.colors[c], mut w.vel.view_of_mut(), w.shift, inv_h, k + 1 == w.substeps, c >= VOXELS * LISTS) }
+        for c in 0..w.colors.len() { settle_color3(mut w.colors[c], mut w.vel.view_of_mut(), w.shift, inv_h, k + 1 == w.substeps, c / LISTS) }
         if w.bouncy {
             for c in mut w.colors { peak_color3(mut c) }
         }
@@ -758,7 +758,7 @@ priv fn apart3(ids: [u32], fat: [Duo]) -> u64 {
 // 1 束の接触面を作り直すか使い回す。戻り値は boxes3 と同じで、使い回したときは 255。
 @inline(always)
 priv fn meet3(mut c: Color, i: u64, kind: u64, mut vel: [Duo], base: [Duo], pose: [Duo], shape: [Duo], turned: [u8], scene: Scene3) -> u64 {
-    let fresh = !steady3(c.rows[i * ROWS3 * 8..(i + 1) * ROWS3 * 8])
+    let fresh = !steady3(c.rows[i * ROWS3 * 8..(i + 1) * ROWS3 * 8], kind == BALLS)
     if !fresh && scene.turned {
         for k in 0..16u64 { fresh = fresh || turned[c.ids[i * 16 + k].to_u64()] != 0 }
     }
@@ -807,17 +807,21 @@ priv fn touch_color3(
     }
 }
 @inline(never)
-priv fn push_color3(mut c: Color, mut vel: [Duo], soft: Soft, inv_h: f32, capped: bool) {
+priv fn push_color3(mut c: Color, mut vel: [Duo], soft: Soft, inv_h: f32, kind: u64) {
     for q in 0..c.todo.len() {
         let i = c.todo[q].to_u64()
         let from = i * ROWS3 * 8
         let to = from + ROWS3 * 8
         let ids = c.ids[i * 16..i * 16 + 16]
-        if capped { push3(mut c.rows.slice_mut(from, to), ids, mut vel, soft, inv_h, true) } else { push3(mut c.rows.slice_mut(from, to), ids, mut vel, soft, inv_h, false) }
+        if kind == BOXES {
+            push3(mut c.rows.slice_mut(from, to), ids, mut vel, soft, inv_h, false, false)
+        } else if kind == BALLS {
+            push3(mut c.rows.slice_mut(from, to), ids, mut vel, soft, inv_h, false, true)
+        } else { push3(mut c.rows.slice_mut(from, to), ids, mut vel, soft, inv_h, true, false) }
     }
 }
 @inline(never)
-priv fn settle_color3(mut c: Color, mut vel: [Duo], shift: [Duo], inv_h: f32, last: bool, capped: bool) {
+priv fn settle_color3(mut c: Color, mut vel: [Duo], shift: [Duo], inv_h: f32, last: bool, kind: u64) {
     // 長さをそろえ、同じ番号の範囲検査を 1 回で済ませる。
     let shift = shift[0..vel.len()]
     for q in 0..c.todo.len() {
@@ -825,7 +829,11 @@ priv fn settle_color3(mut c: Color, mut vel: [Duo], shift: [Duo], inv_h: f32, la
         let from = i * ROWS3 * 8
         let to = from + ROWS3 * 8
         let ids = c.ids[i * 16..i * 16 + 16]
-        if capped { settle3(mut c.rows.slice_mut(from, to), ids, mut vel, shift, inv_h, last, true) } else { settle3(mut c.rows.slice_mut(from, to), ids, mut vel, shift, inv_h, last, false) }
+        if kind == BOXES {
+            settle3(mut c.rows.slice_mut(from, to), ids, mut vel, shift, inv_h, last, false, false)
+        } else if kind == BALLS {
+            settle3(mut c.rows.slice_mut(from, to), ids, mut vel, shift, inv_h, last, false, true)
+        } else { settle3(mut c.rows.slice_mut(from, to), ids, mut vel, shift, inv_h, last, true, false) }
     }
 }
 // 跳ね返りのため、力積の最大値を残す。
