@@ -89,6 +89,33 @@ priv fn media_terminfo(c: Case, mut out: str) fails { playground.terminfo.Error 
 }
 
 // 途中まで書いた分は捨てて、失敗したことだけを残す。
+priv fn media_cfb(move data: Vec<u8>, mut out: str) fails { playground.cfb.Error } {
+    let f = playground.cfb.read(move data)?
+    for e in f.entries {
+        out.push("${e.path} ${e.info.state} ${e.info.created} ${e.info.modified} ")
+        put_bytes(mut out, e.info.class_id.to_vec())
+        if e.kind is .Stream { size } {
+            out.push("$size ")
+            match try f.stream(e.path) { .Ok(v) => put_bytes(mut out, v), .Err(_) => out.push("error ") }
+        }
+    }
+}
+
+priv fn media_cfb_write(c: Case, mut out: str) fails { playground.cfb.Error } {
+    let w = playground.cfb.Writer.new()
+    for i in 0..c.ss.len() {
+        let kind = c.xs[2 * i]
+        if kind == 0 { w.add_storage(c.ss[i])? }
+        if kind == 1 { w.add_stream(c.ss[i], [((i + k * k) & 255).to_u8() for k in 0..c.xs[2 * i + 1]])? }
+        if kind != 1 {
+            let class_id: [u8; 16] = [7; 16]
+            class_id[0] = i.to_u8()
+            w.describe(c.ss[i], playground.cfb.Info { class_id, state: 9, created: c.xs[2 * i + 1], modified: i })?
+        }
+    }
+    media_cfb(w.finish(c.n == 1), mut out)?
+}
+
 priv fn media_or<E>(mut out: str, body: str, r: std.Result<(), E>) { out.push(if r is .Ok(_) { body } else { "error" }) }
 
 priv fn media(c: Case, mut out: str) -> bool {
@@ -148,6 +175,8 @@ priv fn media(c: Case, mut out: str) -> bool {
                 .Err(_) => out.push("error")
             }
         }
+        "cfb" => { let r = try media_cfb(c.p.clone(), mut body); media_or(mut out, body, r) }
+        "cfb.write" => { let r = try media_cfb_write(c, mut body); media_or(mut out, body, r) }
         "fax.encode" => { let packed = playground.fax.encode_g4(c.p, c.n); put_bytes(mut out, packed) }
         _ => return false
     }

@@ -719,6 +719,138 @@ def fax():
         yield case
 
 
+def _cfb(entries, wide):
+    """entries は (名前, 種類, 子の番号, 中身, class_id, state, created, modified)。セクターの場所はばらばらに置く。"""
+    size = 4096 if wide else 512
+    end, free = 0xfffffffe, 0xffffffff
+    blocks, table, small, small_table = [], {}, b"", []
+
+    def put(data, pad=b"\0"):
+        at = [len(blocks) + i for i in range((len(data) + size - 1) // size)]
+        blocks.extend(data[i:i + size].ljust(size, pad) for i in range(0, len(data), size))
+        table.update(zip(at, at[1:] + [end]))
+        return at[0] if at else end
+
+    links = [[free, free, free] for _ in entries]
+
+    def tree(ids):
+        if not ids:
+            return free
+        k = rng.randrange(len(ids))
+        links[ids[k]][:2] = tree(ids[:k]), tree(ids[k + 1:])
+        return ids[k]
+
+    starts = []
+    for i, e in enumerate(entries):
+        links[i][2] = tree(sorted(e[2], key=lambda k: (len(entries[k][0].encode("utf-16-le")), entries[k][0].upper())))
+        if len(e[3]) >= 4096:
+            starts.append(put(e[3]))
+        elif e[3]:
+            count = (len(e[3]) + 63) // 64
+            starts.append(len(small_table))
+            small_table += [len(small_table) + i + 1 for i in range(count - 1)] + [end]
+            small += e[3].ljust(64 * count, b"\0")
+        else:
+            starts.append(end)
+    directory = b""
+    for i, (name, kind, _, data, class_id, state, created, modified) in enumerate(entries):
+        starts[i] = put(small) if i == 0 else starts[i]
+        name = name.encode("utf-16-le")
+        directory += struct.pack("<64sHBB3I16sIQQIQ", name, len(name) + 2, kind, rng.randrange(2), *links[i], class_id, state, created, modified, starts[i], len(small) if i == 0 else len(data))
+    while len(directory) % size:
+        directory += struct.pack("<68x3I48x", free, free, free)
+    first, minis = put(directory), put(struct.pack(f"<{len(small_table)}I", *small_table), b"\xff")
+
+    more = rng.random() < .1
+    fats = 1
+    while fats * size // 4 < len(blocks) + fats + more:
+        fats += 1
+    total = len(blocks) + fats + more + rng.choice((0, 0, 1))
+    spots = rng.sample(range(total), total)
+    move = lambda k: spots[k] if k < free - 9 else k
+    fat = [free] * (fats * size // 4)
+    for k, to in table.items():
+        fat[spots[k]] = move(to)
+    places = spots[len(blocks):len(blocks) + fats]
+    for k in places:
+        fat[k] = 0xfffffffd
+    # つながりの表の場所の、ヘッダーに入らない分。小さなファイルでは空になる。
+    extra = spots[len(blocks) + fats] if more else end
+    if more:
+        fat[extra] = 0xfffffffc
+    out = [rng.randbytes(size)] * total
+    for k, b in enumerate(blocks):
+        out[spots[k]] = b
+    for i, k in enumerate(places):
+        out[k] = struct.pack(f"<{size // 4}I", *fat[i * size // 4:(i + 1) * size // 4])
+    if more:
+        out[extra] = struct.pack(f"<{size // 4}I", *[free] * (size // 4 - 1), end)
+    head = struct.pack("<8s16x5H6x9I", bytes.fromhex("d0cf11e0a1b11ae1"), 0x3e, 4 if wide else 3, 0xfffe, 12 if wide else 9, 6,
+                       0, fats, move(first), 0, 4096, move(minis), len(small_table) > 0, extra, int(more))
+    head += struct.pack("<109I", *places, *[free] * (109 - fats))
+    data = bytearray(head.ljust(size, b"\0") + b"".join(out))
+    # 項目の始まりの番号も、混ぜた後の場所にする。
+    k, i = first, 0
+    while k != end:
+        for j in range(size // 128):
+            if i < len(entries) and (i == 0 or len(entries[i][3]) >= 4096):
+                struct.pack_into("<I", data, (spots[k] + 1) * size + 128 * j + 116, move(starts[i]))
+            i += 1
+        k = table[k]
+    return bytes(data)
+
+
+CFB_NAMES = ("a", "B", "b2", "Ab", "aB", "\1CompObj", "WordDocument", "1Table", "é", "É", "яз", "Я", "ß", "x y", "名前", "𝒳", ".x", "a" * 31, "_", "^", "A_", "AZ", "a^")
+
+
+def cfb():
+    for _ in range(1500):
+        wide = rng.random() < .1
+        entries = [["Root Entry", 5, [], b"", rng.randbytes(16), 0, 0, rng.randrange(1 << 60)]]
+        for i in range(rng.randrange(1, 9)):
+            parent = rng.choice([k for k, e in enumerate(entries) if e[1] != 2])
+            used = {entries[k][0].upper() for k in entries[parent][2]}
+            name = rng.choice(CFB_NAMES)
+            if name.upper() in used or name == "ß":
+                continue
+            entries[parent][2].append(len(entries))
+            if rng.random() < .3:
+                entries.append([name, 1, [], b"", rng.randbytes(16), rng.randrange(1 << 32), rng.randrange(1 << 60), rng.choice((0, 1 << 63))])
+            else:
+                size = rng.choice((0, 1, 63, 64, 65, rng.randrange(700), rng.choice((4095, 4096, 4097, 5000)) if rng.random() < .3 else 9))
+                entries.append([name, 2, [], rng.randbytes(size), bytes(16), rng.randrange(3), 0, 0])
+        data = _cfb(entries, wide)
+        case, chance = {"op": "cfb"}, rng.random()
+        if chance < .3:
+            case["b"] = "damaged"
+            # 壊すなら、中身よりも、見出しと表と項目を。
+            data = bytearray(data)
+            for _ in range(rng.randrange(1, 3)):
+                at = rng.choice((rng.randrange(24, 84), 512 * rng.randrange(1, len(data) // 512) + rng.randrange(512)))
+                data[at] = rng.choice((0, 1, 2, 255, rng.randrange(256)))
+        elif chance < .4:
+            case["b"] = "cut"
+            data = data[:rng.randrange(len(data))]
+        yield case | {"p": [*data]}
+
+
+def cfb_write():
+    for _ in range(1500):
+        paths, xs = [], []
+        for i in range(rng.randrange(1, 12)):
+            kind = rng.choice((0, 1, 1, 1))
+            path = "/".join(rng.sample(CFB_NAMES, rng.choice((1, 1, 2, 3))))
+            if rng.random() < .3 and paths:
+                path = rng.choice(paths) + "/" + path
+            if rng.random() < .02:
+                path = rng.choice(("a" * 32, "a:b", "a\\b", "!", "𝒳" * 16))
+            if rng.random() < .05 and paths:
+                kind, path = 2, rng.choice((*paths, "/", "/missing"))
+            paths.append(rng.choice(("", "/")) + path.lstrip("/") if path != "/" else path)
+            xs += [kind, rng.choice((0, 1, 64, 65, 4095, 4096, rng.randrange(900), 9000 if rng.random() < .3 else 5))]
+        yield {"op": "cfb.write", "ss": paths, "xs": xs, "n": int(rng.random() < .2)}
+
+
 def _same_bytes(case, rust, blood):
     """本物の "%c" は、127 より大きい数を 1 バイトではなく UTF-8 で書く。"""
     return rust == blood or "error" not in (rust, blood) and bytes(rust).decode().encode("latin1", "replace") == bytes(blood)
@@ -755,4 +887,9 @@ def _same_fax(case, rust, blood):
     return rust == blood or "b" in case and "error" in (rust, blood)
 
 
-SAME = {"fax.g3": _same_fax, "fax.g4": _same_fax, "tiff": _same_image, "terminfo.expand": _same_bytes, "ixdtf": _same_moment, "iso8601.time": _same_time, "iso8601.duration": _same_duration, "sourcemap": _same_map}
+def _same_storage(case, rust, blood):
+    """壊れたファイルで、本物は兄弟の順や色も調べ、終わりを越えたつながりはそこで終わりとみなす。"""
+    return rust == blood or "b" in case and "error" in (rust, blood)
+
+
+SAME = {"cfb": _same_storage, "fax.g3": _same_fax, "fax.g4": _same_fax, "tiff": _same_image, "terminfo.expand": _same_bytes, "ixdtf": _same_moment, "iso8601.time": _same_time, "iso8601.duration": _same_duration, "sourcemap": _same_map}

@@ -167,3 +167,17 @@ playground.fax.decode_g4(packed, 8, 100)? == pixels // => true
 ```
 
 違い: 行ごとに色の変わる位置を渡すのではなく、1 画素を 1 ビットに詰めた画像を受け渡す。幅に合わない行と、行の途中の終わりの印は誤り。Group 4 を包む TIFF は作らない(読むのは `playground.tiff`)。Group 3 は、本物と同じく 1 次元の行だけで、読むだけ。
+
+### cfb
+
+`playground.cfb` · #854 · 複合ファイル(DOC・XLS・MSG・MSI の入れ物)を読み書きする。
+
+```blood
+let w = playground.cfb.Writer.new()
+w.add_stream("Data/short", b"hello".to_vec())?
+let f = playground.cfb.read(w.finish(false))?
+f.stream("/data/SHORT")? // => b"hello".to_vec()
+f.entries.len() // => 3
+```
+
+違い: 全体を受け取り、全体を作る。開いたファイルの一部だけを書き換える形と、消す操作はない。見落としても読める誤り(兄弟の順、色など)は通すので、本物の `open_strict` にあたる調べ方もない。置き場の深さは 100 まで。

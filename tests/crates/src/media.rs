@@ -471,6 +471,71 @@ fn tiff(c: &Case) -> Result<String, tiff::TiffError> {
     Ok(out)
 }
 
+fn cfb_ticks(t: std::time::SystemTime) -> u64 {
+    // 1601 年からの 100 ns の数。
+    let epoch = 116_444_736_000_000_000u64;
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => epoch + (d.as_nanos() / 100) as u64,
+        Err(e) => epoch - (e.duration().as_nanos() / 100) as u64,
+    }
+}
+
+fn cfb(data: Vec<u8>) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut f = cfb::CompoundFile::open(Cursor::new(data))?;
+    let entries: Vec<cfb::Entry> = f.walk().collect();
+    let mut out = String::new();
+    for e in entries {
+        out += &format!("{} {} {} {} {}", e.path().display(), e.state_bits(), cfb_ticks(e.created()), cfb_ticks(e.modified()), bytes(&e.clsid().to_bytes_le()));
+        if e.is_stream() {
+            let mut data = vec![];
+            // 途中で切れたストリームを、本物は短いまま返すことがある。
+            let whole = f.open_stream(e.path())?.read_to_end(&mut data).is_ok_and(|n| n as u64 == e.len());
+            out += &format!("{} {}", e.len(), if whole { bytes(&data) } else { "error ".into() });
+        }
+    }
+    Ok(out)
+}
+
+fn cfb_write(c: &Case) -> std::io::Result<String> {
+    use std::io::Write;
+    use std::time::{Duration, SystemTime};
+    let version = if c.n == 1 { cfb::Version::V4 } else { cfb::Version::V3 };
+    let mut f = cfb::CompoundFile::create_with_version(version, Cursor::new(vec![]))?;
+    let start = SystemTime::UNIX_EPOCH - Duration::from_secs(11_644_473_600);
+    for (i, path) in c.ss.iter().enumerate() {
+        let (kind, x) = (c.xs[2 * i], c.xs[2 * i + 1]);
+        let before: Vec<_> = f.walk().map(|e| e.path().to_owned()).collect();
+        if kind == 0 && f.exists(path) {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        if kind < 2 {
+            f.create_storage_all(if kind == 0 { path } else { path.rsplit_once('/').map_or("", |p| p.0) })?;
+        }
+        if kind == 1 {
+            let data: Vec<u8> = (0..x).map(|k| (i as u64 + k * k) as u8).collect();
+            f.create_new_stream(path)?.write_all(&data)?;
+        }
+        // 途中の置き場には今の時刻が付くので、消しておく。
+        let made: Vec<_> = f.walk().map(|e| e.path().to_owned()).filter(|p| !before.contains(p)).collect();
+        for p in made {
+            f.set_created_time(&p, start)?;
+            f.set_modified_time(&p, start)?;
+        }
+        if kind != 1 {
+            let mut class = [7; 16];
+            class[0] = i as u8;
+            if !f.is_stream(path) {
+                f.set_storage_clsid(path, uuid::Uuid::from_bytes_le(class))?;
+            }
+            f.set_state_bits(path, 9)?;
+            f.set_created_time(path, start + Duration::from_nanos(x * 100))?;
+            f.set_modified_time(path, start + Duration::from_nanos(i as u64 * 100))?;
+        }
+    }
+    cfb(f.into_inner().into_inner())
+}
+
 pub fn run(c: &Case) -> Option<String> {
     Some(match c.op.as_str() {
         "y4m" => or_error(y4m(c)),
@@ -513,6 +578,8 @@ pub fn run(c: &Case) -> Option<String> {
             }
             bytes(&encoder.finish().unwrap().finish())
         }
+        "cfb" => or_error(cfb(c.p.clone())),
+        "cfb.write" => or_error(cfb_write(c)),
         _ => return None,
     })
 }
