@@ -1,8 +1,390 @@
 namespace playground.crates.oracle
 
+// 数は、64 ビットの整数ならそのまま、ほかは f64 のビット列で書く(formats.rs の Tree)。
+priv fn formats_number(t: str) -> str {
+    let n = std.json.Value.Number { value: std.json.Number { text: t.clone() } }
+    if t != "-0" && (n.as_u64() is .Some(_) || n.as_i64() is .Some(_)) { return t.clone() }
+    match t {
+        "NaN" => "NaN"
+        "Infinity" => "#7ff0000000000000"
+        "-Infinity" => "#fff0000000000000"
+        _ => "#${std.text.fmt_hex_u64((try std.num.parse_f64(t)).ok().unwrap_or(0.0).to_bits(), 16)}"
+    }
+}
+
+priv fn formats_tree(v: std.json.Value, mut out: str) {
+    match v {
+        .Number { value } => out.push(formats_number(value.text))
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() { formats_tree(items.get(i), mut out); out.push(",") }
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            out.push("{")
+            for i in 0..keys.len() { out.push(text(keys.get(i))); out.push(":"); formats_tree(values.get(i), mut out); out.push(",") }
+            out.push("}")
+        }
+        .Null | .Bool { .. } | .Str { .. } => out.push(std.json.encode(v))
+    }
+}
+
+priv fn formats_tree_or<E>(mut out: str, r: std.Result<std.json.Value, E>) {
+    match r { .Ok(v) => formats_tree(v, mut out), .Err(_) => out.push("error") }
+}
+
 priv fn formats(c: Case, mut out: str) -> bool {
     match c.op {
+        "json5" => formats_tree_or(mut out, try playground.json5.parse(c.a))
+        "json5.print" => match try playground.json5.parse(c.a) {
+            .Ok(v) => out.push(text(playground.json5.to_str(v)))
+            .Err(_) => out.push("error")
+        }
+        "json_comments" => put_str(mut out, try playground.json_comments.strip(c.a))
+        "json_canonical" => match try std.json.Value.parse(c.a) {
+            .Ok(v) => put_str(mut out, try playground.json_canonical.to_str(v))
+            .Err(_) => out.push("error")
+        }
+        "data_url" => match try playground.data_url.parse(c.a) {
+            .Ok(d) => {
+                out.push(text("${d.mime}"))
+                put_bytes(mut out, d.data)
+                out.push(if d.fragment is .Some(f) { text(f) } else { "-" })
+            }
+            .Err(_) => out.push("error")
+        }
+        "data_url.mime" => match playground.data_url.parse_mime(c.a) {
+            .Some(m) => out.push(text("$m ${m.param("charset") ?? "-"}"))
+            .None => out.push("error")
+        }
+        "http_range" => match try formats_ranges(c.a, c.n) {
+            .Ok(parts) => for p in parts { put_row(mut out, [p.start, p.end]) }
+            .Err(.Malformed { .. }) => out.push("error")
+            .Err(.Overlap) => out.push("overlap")
+            .Err(.OutOfBounds | .Reversed) => out.push("outside")
+        }
+        "http_auth" => match try playground.http_auth.parse(c.a) {
+            .Ok(all) => for x in all {
+                out.push(text(x.scheme))
+                for p in x.params { out.push("${text(p.0)}=${text(p.1)}") }
+                if !x.token.is_empty() { out.push("token ${x.token}") }
+            }
+            .Err(_) => out.push("error")
+        }
+        "http_auth.answer" => formats_answers(c, mut out)
+        "ini" => match try playground.ini.parse(c.a) {
+            .Ok(ini) => {
+                for x in ini.sections {
+                    out.push("[${text(x.name)}]")
+                    for e in x.entries { out.push("${text(e.0)}=${text(e.1)}") }
+                }
+                for name in c.ss { out.push(text(ini.get(name, "a") ?? "-")) }
+            }
+            .Err(_) => out.push("error")
+        }
+        "ini.print" => match try playground.ini.parse(c.a) {
+            .Ok(ini) => out.push(text(playground.ini.to_str(ini)))
+            .Err(_) => out.push("error")
+        }
+        "nested_query" => formats_tree_or(mut out, try playground.nested_query.parse(c.a))
+        "nested_query.print" => match try std.json.Value.parse(c.a) {
+            .Ok(v) => put_str(mut out, try playground.nested_query.to_str(v))
+            .Err(_) => out.push("error")
+        }
+        "structured_fields.item" => match try playground.structured_fields.parse_item(c.a) {
+            .Ok(x) => { formats_item(mut out, x); put_str(mut out, try playground.structured_fields.item_to_str(x)) }
+            .Err(_) => out.push("error")
+        }
+        "structured_fields.list" => match try playground.structured_fields.parse_list(c.a) {
+            .Ok(all) => {
+                for m in all { formats_member(mut out, m) }
+                put_str(mut out, try playground.structured_fields.list_to_str(all))
+            }
+            .Err(_) => out.push("error")
+        }
+        "structured_fields.dictionary" => match try playground.structured_fields.parse_dictionary(c.a) {
+            .Ok(all) => {
+                for e in all { out.push("${text(e.0)}="); formats_member(mut out, e.1) }
+                put_str(mut out, try playground.structured_fields.dictionary_to_str(all))
+            }
+            .Err(_) => out.push("error")
+        }
+        "rlp" => match try playground.rlp.decode(c.p) {
+            .Ok(v) => formats_rlp(mut out, v)
+            .Err(_) => out.push("error")
+        }
+        "rlp.write" => match try std.json.Value.parse(c.a) {
+            .Ok(v) => put_bytes(mut out, playground.rlp.encode(formats_to_rlp(v)))
+            .Err(_) => out.push("error")
+        }
+        "borsh" => match try formats_borsh(c.p) { .Ok(s) => out.push(s), .Err(_) => out.push("error") }
+        "borsh.write" => bytes_or(mut out, try formats_write_borsh(c))
+        "scale" => match try formats_scale(c.p) { .Ok(s) => out.push(s), .Err(_) => out.push("error") }
+        "scale.write" => put_bytes(mut out, formats_write_scale(c))
+        "bson" => match try playground.bson.decode(c.p) {
+            .Ok(d) => {
+                formats_bson(mut out, d)
+                if d.get(c.a) is .Some(v) { formats_bson_value(mut out, v) }
+                bytes_or(mut out, try playground.bson.encode(d))
+            }
+            .Err(_) => out.push("error")
+        }
+        "multipart" => match try playground.multipart.parse(c.p, c.a) {
+            .Ok(all) => for f in all {
+                out.push("${text(f.name ?? "-")}${text(f.file_name ?? "-")}${text(f.header("Content-Type") ?? "-")}${text(f.text())}")
+                put_bytes(mut out, f.data)
+            }
+            .Err(_) => out.push("error")
+        }
+        "multipart.boundary" => out.push(text(playground.multipart.boundary(c.a) ?? "error"))
+        "mail" => match try playground.mail.parse(c.p) { .Ok(p) => formats_mail(mut out, p), .Err(_) => out.push("error") }
+        "mail.date" => match try playground.mail.parse_date(c.a) { .Ok(t) => out.push("$t"), .Err(_) => out.push("error") }
+        "mail.addresses" => match try playground.mail.parse_addresses(c.a) {
+            .Ok(all) => for x in all {
+                match x {
+                    .One { mailbox } => out.push(formats_mailbox(mailbox))
+                    .Group { name, members } => {
+                        out.push("${text(name)}{")
+                        for m in members { out.push(formats_mailbox(m)) }
+                        out.push("}")
+                    }
+                }
+            }
+            .Err(_) => out.push("error")
+        }
+        "iri" => match try playground.iri.parse(c.a) {
+            .Ok(i) => {
+                for x in [i.scheme.clone(), i.authority.clone(), .Some(i.path.clone()), i.query.clone(), i.fragment.clone(), i.user(), i.host(), i.port()] {
+                    out.push(text(x ?? "-"))
+                }
+                out.push("${playground.iri.to_uri(i)} ${i.is_uri()}")
+            }
+            .Err(_) => out.push("error")
+        }
+        "iri.resolve" => match try formats_resolved(c.a, c.b) { .Ok(i) => out.push("$i"), .Err(_) => out.push("error") }
+        "iri.normalize" => match try playground.iri.parse(c.a) {
+            .Ok(i) => if i.scheme is .None || (c.n == 0 && !i.is_uri()) { out.push("error") } else { out.push("${playground.iri.normalize(i, c.n == 1)}") }
+            .Err(_) => out.push("error")
+        }
+        "ron" => match try playground.ron.parse(c.a) {
+            .Ok(v) => {
+                formats_ron(mut out, v)
+                for pretty in [false, true] {
+                    let again: str = ""
+                    match try playground.ron.parse(playground.ron.to_str(v, pretty)) { .Ok(x) => formats_ron(mut again, x), .Err(_) => {} }
+                    let first: str = ""
+                    formats_ron(mut first, v)
+                    out.push(" ${again == first}")
+                }
+            }
+            .Err(_) => out.push("error")
+        }
+        "ron.print" => match try playground.ron.parse(c.a) {
+            .Ok(v) => {
+                let a = if v.get("a") is .Some(x) { playground.ron.to_str(x) } else { "-" }
+                out.push(text("${playground.ron.to_str(v)} ${playground.ron.to_str(v, true)} $a"))
+            }
+            .Err(_) => out.push("error")
+        }
         _ => return false
     }
     true
+}
+
+priv fn formats_ron(mut out: str, v: playground.ron.Value) {
+    match v {
+        .Unit | .Name { .. } => out.push("()")
+        .Bool { value } => out.push("$value")
+        .Int { negative, size } => match v.as_i64() {
+            .Some(n) => out.push(if playground.ron.int(n).as_i64() == .Some(n) { "$n" } else { "int" })
+            .None => out.push("${if negative { "-" } else { "" }}$size")
+        }
+        .Float { value } => out.push(if value.is_nan() { "NaN" } else { "#${std.text.fmt_hex_u64(value.to_bits(), 16)}" })
+        .Char { value } => { let one: str = ""; one.push_char(value); out.push("'${text(one)}") }
+        .Str { value } => out.push(text(value))
+        .Bytes { data } => { out.push("b"); put_bytes(mut out, data) }
+        .None => out.push("~")
+        .Some { value } => { out.push("?"); formats_ron(mut out, value.view()) }
+        .List { items } | .Tuple { items, .. } => { out.push("["); for x in items { formats_ron(mut out, x); out.push(",") }; out.push("]") }
+        .Map { entries } => { out.push("{"); for e in entries { formats_ron(mut out, e.0); out.push(":"); formats_ron(mut out, e.1); out.push(",") }; out.push("}") }
+        .Struct { fields, .. } => { out.push("{"); for f in fields { out.push("${text(f.0)}:"); formats_ron(mut out, f.1); out.push(",") }; out.push("}") }
+    }
+}
+
+priv fn formats_resolved(base: str, reference: str) -> playground.iri.Iri fails { playground.iri.Error } {
+    playground.iri.resolve(playground.iri.parse(base)?, playground.iri.parse(reference)?)?
+}
+
+priv fn formats_mailbox(m: playground.mail.Mailbox) -> str { "${text(m.name ?? "-")}<${text(m.address)}>" }
+
+priv fn formats_content(c: playground.mail.Content) -> str {
+    let params: Vec<str> = [";${text(p.0)}=${text(p.1)}" for p in c.params]
+    params.sort()
+    "${text(c.value)}${std.text.join(params, "")}"
+}
+
+priv fn formats_mail(mut out: str, p: playground.mail.Part) {
+    out.push("{")
+    for h in p.headers { out.push("${text(h.name)}:${text(h.value())},") }
+    out.push("${formats_content(p.kind)}|${formats_content(p.disposition())}")
+    put_bytes(mut out, p.raw)
+    bytes_or(mut out, try p.bytes())
+    put_str(mut out, try p.text())
+    for x in p.parts { formats_mail(mut out, x) }
+    out.push("}")
+}
+
+priv fn formats_bare(v: playground.structured_fields.Value) -> str {
+    match v {
+        .Integer { value } => "$value"
+        .Decimal { thousandths } => "$thousandths/1000"
+        .Str { value } => text(value)
+        .Token { value } => value.clone()
+        .Bytes { data } => { let s: str = ""; put_bytes(mut s, data); s }
+        .Bool { value } => "$value"
+        .Date { seconds } => "@$seconds"
+        .Display { value } => "%${text(value)}"
+    }
+}
+
+priv fn formats_params(mut out: str, params: Vec<(str, playground.structured_fields.Value)>) {
+    for p in params { out.push(";${p.0}=${formats_bare(p.1)}") }
+}
+
+priv fn formats_item(mut out: str, x: playground.structured_fields.Item) {
+    out.push(formats_bare(x.value))
+    formats_params(mut out, x.params)
+    out.push(" ")
+}
+
+priv fn formats_member(mut out: str, m: playground.structured_fields.Member) {
+    match m {
+        .One { item } => formats_item(mut out, item)
+        .Inner { items, params } => {
+            out.push("(")
+            for x in items { formats_item(mut out, x) }
+            out.push(")")
+            formats_params(mut out, params)
+            out.push(" ")
+        }
+    }
+}
+
+priv fn formats_rlp(mut out: str, v: playground.rlp.Value) {
+    match v {
+        .Bytes { data } => { put_bytes(mut out, data); out.push(if v.as_u64() is .Some(n) { "$n" } else { "-" }) }
+        .List { items } => { out.push("["); for x in items { formats_rlp(mut out, x) }; out.push("]") }
+    }
+}
+
+priv fn formats_to_rlp(v: std.json.Value) -> playground.rlp.Value {
+    match v {
+        .Str { value } => .Bytes { data: std.bytes.of_str(value) }
+        .List { items } => {
+            let all: Vec<playground.rlp.Value> = []
+            for i in 0..items.len() { all.push(formats_to_rlp(items.get(i))) }
+            .List { items: all }
+        }
+        _ => playground.rlp.uint(v.as_u64() ?? 0)
+    }
+}
+
+priv fn formats_borsh(data: [u8]) -> str fails { playground.borsh.Error } {
+    let r = playground.borsh.Reader.new(data)
+    let out: str = ""
+    put_row(mut out, [r.u8()?.to_u64(), r.u16()?.to_u64(), r.u32()?.to_u64(), r.u64()?, if r.bool()? { 1 } else { 0 }])
+    put_row(mut out, [r.f32()?.to_bits().to_u64(), r.f64()?.to_bits()])
+    if r.bool()? { out.push("${r.u32()?}") }
+    out.push(text(r.str()?))
+    put_bytes(mut out, r.bytes()?)
+    for _ in 0..r.len()? { out.push("${r.u16()?},") }
+    r.finish()?
+    out
+}
+
+priv fn formats_write_borsh(c: Case) -> Vec<u8> fails { playground.borsh.Error } {
+    let out: Vec<u8> = []
+    playground.borsh.push_bool(mut out, c.n == 1)
+    playground.borsh.push_f32(mut out, c.fs[0].to_f32())?
+    playground.borsh.push_f64(mut out, c.fs[1])?
+    playground.borsh.push_str(mut out, c.a)
+    playground.borsh.push_bytes(mut out, c.p)
+    playground.borsh.push_len(mut out, c.xs.len())
+    for x in c.xs { out.push_u64_le(x) }
+    out
+}
+
+priv fn formats_scale(data: [u8]) -> str fails { playground.scale.Error } {
+    let r = playground.scale.Reader.new(data)
+    let out: str = ""
+    put_row(mut out, [r.u8()?.to_u64(), r.u16()?.to_u64(), r.u32()?.to_u64(), r.u64()?, if r.bool()? { 1 } else { 0 }])
+    if r.bool()? { out.push("${r.bool()?}") }
+    put_row(mut out, [r.compact()?])
+    out.push(text(r.str()?))
+    put_bytes(mut out, r.bytes()?)
+    for _ in 0..r.len()? { out.push("${r.compact()?},") }
+    r.finish()?
+    out
+}
+
+priv fn formats_write_scale(c: Case) -> Vec<u8> {
+    let out: Vec<u8> = []
+    playground.scale.push_bool(mut out, c.n == 1)
+    playground.scale.push_str(mut out, c.a)
+    playground.scale.push_bytes(mut out, c.p)
+    playground.scale.push_len(mut out, c.xs.len())
+    for x in c.xs { playground.scale.push_compact(mut out, x) }
+    out
+}
+
+priv fn formats_bson(mut out: str, d: playground.bson.Document) {
+    out.push("{")
+    for e in d.entries { out.push("${text(e.0)}:"); formats_bson_value(mut out, e.1); out.push(",") }
+    out.push("}")
+}
+
+priv fn formats_bson_value(mut out: str, v: playground.bson.Value) {
+    match v {
+        .Double { value } => out.push("#${value.to_bits()}")
+        .Str { value } => out.push(text(value))
+        .Document { value } => formats_bson(mut out, value)
+        .List { items } => { out.push("["); for x in items { formats_bson_value(mut out, x); out.push(",") }; out.push("]") }
+        .Binary { subtype, data } => { out.push("bin$subtype"); put_bytes(mut out, data) }
+        .Undefined => out.push("undefined")
+        .ObjectId { id } => { out.push("id"); put_bytes(mut out, id) }
+        .Bool { value } => out.push("$value")
+        .DateTime { millis } => out.push("@$millis")
+        .Null => out.push("null")
+        .Regex { pattern, options } => out.push("/${text(pattern)}${text(options)}")
+        // 本物は中身を見せないので、書き直したバイト列だけで比べる。
+        .DbPointer { .. } => out.push("ref")
+        .Code { code } => out.push("code${text(code)}")
+        .Symbol { value } => out.push("symbol${text(value)}")
+        .CodeWithScope { code, scope } => { out.push("scope${text(code)}"); formats_bson(mut out, scope) }
+        .Int32 { value } => out.push("${value}i")
+        .Timestamp { seconds, count } => out.push("$seconds/$count")
+        .Int64 { value } => out.push("${value}l")
+        .Decimal128 { bytes } => { out.push("dec"); put_bytes(mut out, bytes) }
+        .MinKey => out.push("min")
+        .MaxKey => out.push("max")
+    }
+}
+
+priv fn formats_ranges(header: str, size: u64) -> Vec<playground.http_range.Part> fails { playground.http_range.Error } {
+    playground.http_range.resolve(playground.http_range.parse(header)?, size)?
+}
+
+// 同じ問いに 2 度答えて、回数の進み方も見る。
+priv fn formats_answers(c: Case, mut out: str) {
+    let r = playground.http_auth.Request {
+        method: c.ss[0].clone(), uri: c.ss[1].clone(), user: c.ss[2].clone(), password: c.ss[3].clone()
+        body: if c.n == 1 { .Some(c.p.clone()) } else { .None }
+    }
+    put_str(mut out, try playground.http_auth.respond(c.a, r, c.b))
+    for x in (try playground.http_auth.parse(c.a)).ok() ?? [] {
+        if (try playground.http_auth.Digest.new(x)) is .Ok(d) {
+            let digest = d.clone()
+            for _ in 0..2 { put_str(mut out, try digest.answer(r, c.b)) }
+        }
+    }
 }

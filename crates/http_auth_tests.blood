@@ -1,0 +1,23 @@
+namespace playground.http_auth
+
+test "answers the example of RFC 7616" {
+    let header = "Digest realm=\"http-auth@example.org\", qop=\"auth, auth-int\", algorithm=SHA-256, nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\""
+    let r = Request { method: "GET", uri: "/dir/index.html", user: "Mufasa", password: "Circle of Life" }
+    let d = Digest.new(parse(header)?[0])?
+    let first = d.answer(r, "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ")?
+    assert first.contains("response=\"753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1\"")
+    assert first.contains("nc=00000001") && d.answer(r, "x")?.contains("nc=00000002")
+}
+
+test "splits a header into challenges" {
+    let all = parse("Negotiate YII=, Basic realm=\"a, \\\"b\\\"\", charset=UTF-8, NTLM")?
+    assert all.len() == 3 && all[0].token == "YII=" && all[2].scheme == "NTLM"
+    assert all[1].param("realm") == .Some("a, \"b\"") && all[1].param("charset") == .Some("UTF-8")
+    assert (try parse("Basic realm=\"open")) is .Err(.Syntax { at: 17 })
+}
+
+test "falls back to Basic" {
+    let r = Request { method: "GET", uri: "/", user: "Aladdin", password: "open sesame" }
+    assert respond("Digest algorithm=MD4, Basic realm=x", r, "")? == "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+    assert (try respond("Bearer", r, "")) is .Err(.NoScheme)
+}

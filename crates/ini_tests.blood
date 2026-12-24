@@ -1,0 +1,24 @@
+namespace playground.ini
+
+test "ini values keep their quotes and escapes through a round trip" {
+    let ini = parse("top = 1\n[server]\nhost = example.org ; not a comment\n# note\ntext = \" two \\\n  lines\\n\"\n[server]\nport: 80\n")?
+    assert ini.get("", "top") == .Some("1")
+    assert ini.get("server", "host") == .Some("example.org ; not a comment")
+    assert ini.get("server", "text") == .Some(" two   lines\n")
+    assert ini.get("server", "port") == .Some("80")
+    assert ini.get("client", "port") == .None
+    assert to_str(ini) == "top=1\n\n[server]\nhost=example.org ; not a comment\ntext=\" two   lines\\n\"\n\n[server]\nport=80\n"
+    let odd = Ini { sections: [Section { name: "a]", entries: [("#k=", "'q'"), ("x", " \"\x0c")] }] }
+    let back = parse(to_str(odd))?
+    assert back.get("a]", "#k=") == .Some("'q'")
+    assert back.get("a]", "x") == .Some(" \"\x0c")
+}
+
+test "ini tells where a line goes wrong" {
+    assert (try parse("a=1\nb\nc=2")).err() == .Some(.NoEquals { at: 4 })
+    assert (try parse("[a")).err() == .Some(.Unclosed { at: 0 })
+    assert (try parse("a='b")).err() == .Some(.Unclosed { at: 2 })
+    assert (try parse("[a] b")).err() == .Some(.Leftover { at: 4 })
+    assert (try parse("=1")).err() == .Some(.NoKey { at: 0 })
+    assert (try parse("a=\\x00g0")).err() == .Some(.Escape { at: 2 })
+}
