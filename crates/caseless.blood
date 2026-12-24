@@ -1,0 +1,32 @@
+/// Compares text without regard to case, as Unicode defines it: `Straße` matches `STRASSE`.
+/// `std.text.eq_fold` is faster, but only pairs up single characters.
+namespace playground.caseless
+
+/// Replaces every character by its case-folded form. For comparing, not for showing.
+pub fn fold(s: str) -> str {
+    let out = str.with_capacity(s.len())
+    for c in s.chars() {
+        match (try KEYS.binary_search_by({ k => k.cmp(c) })).ok() {
+            .Some(k) => {
+                // 21 ビットずつ、先の文字から詰めてある。
+                let rest = FOLDED[k]
+                while rest != 0 { out.push_char(std.text.Char.check((rest & 0x1f_ffff).to_u32()) ?? c); rest >>= 21 }
+            }
+            .None => out.push_char(std.text.fold_char(c))
+        }
+    }
+    out
+}
+
+pub fn matches(a: str, b: str) -> bool { fold(a) == fold(b) }
+
+/// Also treats composed and decomposed letters as the same.
+pub fn canonical_matches(a: str, b: str) -> bool { canonical(a) == canonical(b) }
+
+/// Also ignores the differences that NFKD removes: full-width letters, ligatures, circled digits and so on.
+pub fn compatibility_matches(a: str, b: str) -> bool { compatible(a) == compatible(b) }
+
+priv fn canonical(s: str) -> str { playground.normalization.nfd(fold(playground.normalization.nfd(s))) }
+
+// 互換分解は、㎒ から MHz のように大文字を生むので、もう一度畳み込む。
+priv fn compatible(s: str) -> str { playground.normalization.nfkd(fold(playground.normalization.nfkd(fold(playground.normalization.nfd(s))))) }
