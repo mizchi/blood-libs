@@ -31,6 +31,18 @@ ports-test:
 ports-bench *args:
     python3 bench/ports.py "$@"
 
+physics-demo *args:
+    blood run --release playground.physdemo.main -- "$@"
+
+physics-test:
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/sand_tests.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/rigid2d_tests.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/rigid3d_tests.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/voxel_tests.blood --engine native
+
+physics-bench *args:
+    python3 bench/physics.py "$@"
+
 plan *args:
     blood run playground.plan.main -- "$@"
 
