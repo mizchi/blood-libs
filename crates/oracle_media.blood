@@ -136,6 +136,12 @@ priv fn media(c: Case, mut out: str) -> bool {
         "iso8601.duration" => { let r = try media_duration(c, mut body); media_or(mut out, body, r) }
         "sourcemap" => { let r = try media_sourcemap(c, mut body); media_or(mut out, body, r) }
         "sourcemap.url" => { let r = try media_sourcemap_url(c, mut body); media_or(mut out, body, r) }
+        "tiff" => { let r = try media_tiff(c, mut body); media_or(mut out, body, r) }
+        "zopfli" => {
+            let o = playground.zopfli.Options { iterations: c.n, patience: c.xs[0], blocks: c.xs[1] }
+            let packed = match c.a { "gzip" => playground.zopfli.gzip(c.p, o), "zlib" => playground.zopfli.zlib(c.p, o), _ => playground.zopfli.deflate(c.p, o) }
+            put_bytes(mut out, packed)
+        }
         _ => return false
     }
     true
@@ -190,4 +196,27 @@ priv fn media_sourcemap_url(c: Case, mut out: str) fails { playground.sourcemap.
     let url = playground.sourcemap.find_url(c.a) ?? return
     out.push(url)
     if url.starts_with("data:") { out.push(playground.sourcemap.parse_data_url(url)?.to_json()) }
+}
+
+priv fn media_ifd_value(mut out: str, v: playground.ifd.Value) {
+    match v {
+        .Bytes(b) | .Opaque(b) => { let b: Vec<u8> = b.clone(); put_bytes(mut out, b) }
+        .Text(b) => out.push(text(std.text.from_utf8_lossy(b)))
+        .Numbers(v) => for n in v { out.push(" ${n}") }
+        .Signed(v) => for n in v { out.push(" ${n}") }
+        .Ratios(v) => for (a, b) in v { out.push(" ${a}/${b}") }
+        .SignedRatios(v) => for (a, b) in v { out.push(" ${a}/${b}") }
+        .Floats(v) => for x in v { out.push(" d${x.to_bits()}") }
+    }
+}
+
+priv fn media_tiff(c: Case, mut out: str) fails { playground.tiff.Error } {
+    let f = playground.tiff.read(c.p.clone())?
+    for page in 0..f.pages() {
+        let m = f.image(page, 100000)?
+        out.push("${m.width}x${m.height} ${m.color} ${m.alpha} ${m.bits}")
+        for v in m.samples { out.push(" ${v}") }
+        if f.value(page, c.n.to_u16())? is .Some(v) { media_ifd_value(mut out, v) }
+        out.push(";")
+    }
 }

@@ -3,6 +3,7 @@ import base64
 import json
 import re
 import struct
+import zlib
 from pathlib import Path
 
 from cases import mutated, octets, rng, string
@@ -473,6 +474,172 @@ def sourcemap():
         yield {"op": "sourcemap.url", "a": rng.choice(("", "f();\n", "f()\r\n// x\n")) + rng.choice(("//# ", "//# ", "//@ ", "//", "// # ")) + "sourceMappingURL=" + url + rng.choice(("", "\n", "\r\n", "\n\n// end"))}
 
 
+_KINDS = {1: "B", 2: "B", 3: "H", 4: "I", 5: "II", 6: "b", 7: "B", 8: "h", 9: "i", 10: "ii", 11: "f", 12: "d", 13: "I", 16: "Q", 17: "q", 18: "Q"}
+
+
+def _ifd(entries, order, at, big=False, following=0):
+    """at に置く、TIFF の値の表。entries は (番号, 型, 数の列) で、分数の型では分子と分母を順に並べる。値は表の後ろに続ける。"""
+    count, step, word = ("Q", 20, "Q") if big else ("H", 12, "I")
+    room, table = struct.calcsize(word), b""
+    start = at + struct.calcsize(count) + step * len(entries) + room
+    values = b""
+    for tag, kind, xs in entries:
+        raw = struct.pack(order + _KINDS[kind] * (len(xs) // len(_KINDS[kind])), *xs)
+        table += struct.pack(order + "HH" + word, tag, kind, len(xs) // len(_KINDS[kind]))
+        if len(raw) <= room:
+            table += raw.ljust(room, b"\0")
+        else:
+            table += struct.pack(order + word, start + len(values))
+            values += raw + bytes(len(raw) % 2)
+    return struct.pack(order + count, len(entries)) + table + struct.pack(order + word, following and start + len(values)) + values
+
+
+def _lzw(data):
+    table, width, bits, last = {bytes([i]): i for i in range(256)}, 9, "100000000", b""
+    size = 258
+    for b in data:
+        now = last + bytes([b])
+        if now in table:
+            last = now
+            continue
+        bits += f"{table[last]:0{width}b}"
+        table[now], size, last = size, size + 1, bytes([b])
+        if size + 1 > 1 << width and width < 12:
+            width += 1
+        if size > 4093:
+            bits += f"{256:0{width}b}"
+            table, width, size = {bytes([i]): i for i in range(256)}, 9, 258
+    if last:
+        bits += f"{table[last]:0{width}b}"
+        if size + 2 > 1 << width and width < 12:
+            width += 1
+    # 本物は、最後の符号の後ろに余りがないと、終わりを見落とすことがある。
+    bits += f"{257:0{width}b}" + "0" * 64
+    return int(bits.ljust(-len(bits) // 8 * -8, "0"), 2).to_bytes(-len(bits) // 8 * -1, "big")
+
+
+def _pack_bits(data):
+    out, i = b"", 0
+    while i < len(data):
+        n = rng.randrange(1, 129)
+        run = len(data[i:i + n]) - len(data[i:i + n].lstrip(data[i:i + 1]))
+        if run > 1:
+            out += bytes([257 - run, data[i]])
+            i += run
+        else:
+            out += bytes([len(data[i:i + n]) - 1]) + data[i:i + n]
+            i += n
+        if rng.random() < .1:
+            out += b"\x80"
+    return out
+
+
+def _tiff_page(order, big):
+    """(値の表の項目, 詰めた画素の列)。"""
+    w, h = rng.randrange(1, 12), rng.randrange(1, 12)
+    photometric, colors = rng.choice(((0, 1), (1, 1), (1, 1), (2, 3), (2, 3), (3, 1), (5, 4)))
+    extra = rng.choice(([], [], [], [1], [2], [0], [2, 0])) if photometric else []
+    bits = rng.choice((8, 8, 16)) if photometric in (2, 5) or extra else rng.choice((1, 2, 4, 8, 16) if photometric != 3 else (1, 2, 4, 8))
+    # 本物は、捨てる標本があるときの予測を誤る。
+    predictor = 2 if bits > 4 and rng.random() < .4 and 0 not in extra else 1
+    count = colors + len(extra)
+    planar = count > 1 and rng.random() < .3
+    compression = rng.choice((1, 5, 8, 32946, 32773))
+    # 本物は、標本を捨てるとタイルの右の余りを次の行に書き、画像を壊す。
+    tile = 0 not in extra and rng.random() < .4
+    cw, ch = (rng.choice((8, 16, 32)), rng.choice((16, rng.randrange(1, 9)))) if tile else (w, rng.randrange(1, h + 3))
+    # 本物は、面に分けたタイルが画像の下にはみ出すと panic する。
+    if tile and planar:
+        h = ch * rng.randrange(1, 4) if ch < 9 else ch
+    chunks = []
+    noise = rng.choice((1, 4, 1 << bits))
+    for _ in range(count if planar else 1):
+        for top in range(0, h, ch):
+            for _ in range(0, w, cw):
+                data = b""
+                # 最後の帯は短くてよい。
+                for _ in range(ch if tile else min(ch, h - top)):
+                    row = [min(rng.randrange(noise), (1 << bits) - 1) for _ in range(cw * (1 if planar else count))]
+                    if bits > 4:
+                        data += struct.pack(order + ("B" if bits == 8 else "H") * len(row), *row)
+                    else:
+                        s = "".join(f"{v:0{bits}b}" for v in row)
+                        data += int(s.ljust(-(-len(s) // 8) * 8, "0"), 2).to_bytes(-(-len(s) // 8), "big")
+                chunks.append({1: bytes, 5: _lzw, 32773: _pack_bits}.get(compression, zlib.compress)(data))
+    word = 16 if big and rng.random() < .5 else 4
+    entries = [(256, rng.choice((3, 4)), [w]), (257, rng.choice((3, 4)), [h]), (258, 3, [bits] * rng.choice((1, count))), (259, 3, [compression]), (262, 3, [photometric]),
+               (274, 3, [rng.randrange(1, 9)]), (277, 3, [count]), (282, 5, [rng.randrange(99), rng.randrange(9)]), (305, 2, [*b"a name\0"[-rng.randrange(1, 8):]]),
+               (317, 3, [predictor]), (284, 3, [2 if planar else 1]), (339, 3, [1] * count), (700, rng.choice((6, 8, 9)), [-3, 5, 7]), (701, rng.choice((11, 12)), [.5, -1.25]),
+               (702, 10, [-1, 2, 3, -4]), (703, rng.choice((1, 7)), [1, 2, 3, 4, 5, 6, 7, 8, 9])]
+    entries += [(322, 4, [cw]), (323, 4, [ch])] if tile else [(278, 4, [ch])]
+    entries = [e for e in entries if e[0] not in (259, 277, 284, 317, 339) or e[2][0] != 1 or rng.random() < .8]
+    if extra:
+        entries.append((338, 3, extra))
+    if photometric == 3:
+        entries.append((320, 3, [rng.randrange(65536) for _ in range(3 << bits)]))
+    return entries, chunks, (324, 325) if tile else (273, 279), word
+
+
+def tiff():
+    for _ in range(3000):
+        order, big = rng.choice("<>"), rng.random() < .3
+        head = {"<": b"II", ">": b"MM"}[order] + struct.pack(order + ("HHHQ" if big else "HI"), *((43, 8, 0, 16) if big else (42, 8)))
+        pages = [_tiff_page(order, big) for _ in range(rng.choice((1, 1, 1, 2, 3)))]
+
+        def build(gray):
+            out = head
+            for k, (entries, chunks, (places, sizes), word) in enumerate(pages):
+                entries = [(t, kind, [1] if gray and t == 262 else xs) for t, kind, xs in entries]
+                # 画素の位置は表の大きさで決まるので、仮の位置で 1 度作って測る。
+                for at in (0, None):
+                    at = len(out) + size if at is None else at
+                    starts = [at + sum(map(len, chunks[:i])) for i in range(len(chunks))]
+                    whole = sorted(entries + [(places, word, starts), (sizes, word, [*map(len, chunks)])])
+                    table = _ifd(whole, order, len(out), big, 0)
+                    size = len(table)
+                pixels = b"".join(chunks)
+                pixels += bytes(len(pixels) % 2)
+                if k + 1 < len(pages):
+                    where = (8 + 20 * len(whole) if big else 2 + 12 * len(whole))
+                    table = table[:where] + struct.pack(order + ("Q" if big else "I"), len(out) + size + len(pixels)) + table[where + (8 if big else 4):]
+                out += table + pixels
+            return out
+        palettes = {dict((t, xs) for t, _, xs in p[0])[262] == [3] for p in pages}
+        if len(palettes) == 2:
+            continue
+        data = build(False)
+        case = {"op": "tiff", "p": [*data], "n": rng.choice((274, 282, 305, 700, 701, 702, 703, 9))}
+        if palettes == {True}:
+            case |= {"a": "palette", "q": [*build(True)]}
+        elif len(pages) == 1 and rng.random() < .4:
+            entries = len(pages[0][0]) + 2
+            end = 24 + 20 * entries if big else 10 + 12 * entries
+            case["p"] = _damaged(data, range(end, end + (8 if big else 4)))
+            case["b"] = "damaged"
+        yield case
+
+
+def _packable():
+    """よく縮むもの、縮まないもの、途中で性質の変わるもの。"""
+    out = b""
+    for _ in range(rng.choice((1, 1, 2, 5))):
+        n = min(int(rng.expovariate(1 / 150)), 3000)
+        out += rng.choice((
+            lambda: rng.randbytes(n),
+            lambda: bytes(rng.choices(range(rng.choice((2, 4, 30, 256))), k=n)),
+            lambda: rng.randbytes(1) * n,
+            lambda: (rng.randbytes(rng.randrange(1, 40)) * n)[:n],
+            lambda: " ".join(rng.choices(("the", "of", "match", "length", "a", "distance", "\n"), k=n // 5)).encode(),
+            lambda: out[rng.randrange(len(out) + 1):][:n],
+        ))()
+    return out
+
+
+def zopfli():
+    for _ in range(500):
+        yield {"op": "zopfli", "a": rng.choice(("", "gzip", "zlib")), "p": [*_packable()], "n": rng.choice((1, 2, 5, 15)), "xs": [rng.choice((1, 3, 1 << 40)), rng.choice((1, 2, 15))]}
+
+
 def _same_bytes(case, rust, blood):
     """本物の "%c" は、127 より大きい数を 1 バイトではなく UTF-8 で書く。"""
     return rust == blood or "error" not in (rust, blood) and bytes(rust).decode().encode("latin1", "replace") == bytes(blood)
@@ -499,4 +666,9 @@ def _same_map(case, rust, blood):
     return rust == blood or blood == "error" and re.search(r"[g-z0-9+/]{6}", case["a"])
 
 
-SAME = {"terminfo.expand": _same_bytes, "ixdtf": _same_moment, "iso8601.time": _same_time, "iso8601.duration": _same_duration, "sourcemap": _same_map}
+def _same_image(case, rust, blood):
+    """壊れたファイルで、どこまで調べるかは違う。本物は、読まない画素や捨てる面の誤りにも気付くが、圧縮しない帯の長さは見ない。"""
+    return rust == blood or "b" in case and "error" in (rust, blood)
+
+
+SAME = {"tiff": _same_image, "terminfo.expand": _same_bytes, "ixdtf": _same_moment, "iso8601.time": _same_time, "iso8601.duration": _same_duration, "sourcemap": _same_map}
