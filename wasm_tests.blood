@@ -133,3 +133,35 @@ test "Wasm splits a large program into contiguous parts" {
     assert chunks[0].part == 0
     assert chunks[9].part == 3
 }
+
+// compiler-rt（C）と compiler-builtins（Rust）の __multi3。
+priv const PRODUCT_C: str = "0061736d0100000001090160057f7e7e7e7e00030201000503010001070501016d00000a77017501017e2000200420017e200220037e7c20034220882202200142208822047e7c200342ffffffff0f832203200142ffffffff0f8322017e2205422088200320047e7c22034220887c200342ffffffff0f83200220017e7c22014220887c37030820002001422086200542ffffffff0f83843703000b"
+priv const PRODUCT_RUST: str = "0061736d0100000001090160057f7e7e7e7e00030201000503010001070501016d00000a70016e01067e2000200342ffffffff0f832205200142ffffffff0f8322067e22072003422088220820067e22062005200142208822097e7c22054220867c220a3703002000200820097e2005200654ad4220862005422088847c200a200754ad7c200420017e200320027e7c7c3703080b"
+
+priv fn product_of(data: Vec<u8>) -> Option<[(u64, bool); 2]> fails { Error } {
+    let m = parse_module(data.view_of(), 0, data.len(), 0)?
+    wide_product(m, data.view_of(), 0)
+}
+
+test "Wasm recognizes only a proven 128-bit product" {
+    assert product_of(bytes([PRODUCT_C]))? == .Some([(8, true), (0, false)])
+    assert product_of(bytes([PRODUCT_RUST]))? == .Some([(0, false), (8, true)])
+    // 本体を 1 バイト変えて同じ計算のままなのは、配置の指定（3 → 0, 1, 2）を 2 か所と、
+    // 重ならないビットどうしの OR を加算に変える 1 か所だけ。
+    let tries: Vec<u8> = [0, 1, 2, 0x7c, 0x7e, 0x83, 0x84, 0x86, 0x88]
+    let bodies: Vec<str> = [PRODUCT_C.clone(), PRODUCT_RUST.clone()]
+    for hex in bodies {
+        let data = bytes([hex.clone()])
+        let same: u64 = 0
+        for i in 45..data.len() - 1 {
+            let old = data[i]
+            for new in tries {
+                if new == old { continue }
+                data[i] = new
+                if (try translate(data.clone(), "a.wasm", Split {})) is .Ok(_) && product_of(data)? is .Some(_) { same += 1 }
+            }
+            data[i] = old
+        }
+        assert same == 7
+    }
+}
