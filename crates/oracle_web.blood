@@ -52,6 +52,25 @@ priv fn web(c: Case, mut out: str) -> bool {
                 for n in playground.selectors.select(list, page, root) { if page.nodes[n].data is .Element(e) { out.push("${e.name} ${text(page.text(n))} ") } }
             }
         }
+        "bincode" => match try binary(c) { .Ok(s) => out.push(s), .Err(_) => out.push("error") }
+        "bincode.write" => {
+            let w = playground.bincode.Writer.new(binary_format(c))
+            w.bool(c.a == "")
+            w.u8((c.xs[0] & 0xff).to_u8())
+            w.u16((c.xs[0] & 0xffff).to_u16())
+            w.u32((c.xs[0] & 0xffff_ffff).to_u32())
+            w.u64(c.xs[0])
+            w.i8(((c.xs[1] % 256).to_i64() - 128).to_i8())
+            w.i16(((c.xs[1] % 65536).to_i64() - 32768).to_i16())
+            w.i32(((c.xs[1] & 0xffff_ffff).to_i64() - (1 << 31)).to_i32())
+            w.i64(c.xs[1].cast_signed())
+            w.f32(c.fs[0].to_f32())
+            w.f64(c.fs[0])
+            w.variant(c.p.len().to_u32())
+            w.str(c.a)
+            w.bytes(c.p)
+            put_bytes(mut out, w.finish())
+        }
         "cesu8" => put_bytes(mut out, playground.cesu8.encode(c.a, c.n == 1))
         "cesu8.decode" => match try playground.cesu8.decode([x.to_u8() for x in c.xs], c.n == 1) { .Ok(s) => out.push(text(s)), .Err(_) => out.push("error") }
         "resolv" => {
@@ -226,4 +245,25 @@ priv fn html_template(page: playground.html.Document, node: u64) -> bool {
     if page.nodes[node].data is .Element(e) && e.contents is .Some(_) { return true }
     for n in page.children(node) { if html_template(page, n) { return true } }
     false
+}
+
+priv fn binary_format(c: Case) -> playground.bincode.Format { match c.n { 0 => .Fixed, 1 => .Standard, _ => .Postcard } }
+
+priv fn binary(c: Case) -> str fails { playground.bincode.Error } {
+    let r = playground.bincode.Reader.new(c.p, binary_format(c))
+    let out = ""
+    put_row(mut out, [r.u8()?.to_u64(), r.u16()?.to_u64(), r.u32()?.to_u64(), r.u64()?, if r.bool()? { 1 } else { 0 }])
+    out.push("${r.i8()?},${r.i16()?},${r.i32()?},${r.i64()?}")
+    put_row(mut out, [r.f32()?.to_bits().to_u64(), r.f64()?.to_bits()])
+    if r.bool()? { out.push("${r.u32()?}") }
+    match r.variant()? {
+        0 => out.push("first")
+        1 => out.push("second ${r.i16()?}")
+        _ => return "error"
+    }
+    out.push(text(r.str()?))
+    put_bytes(mut out, r.bytes()?)
+    for _ in 0..r.len()? { out.push("${r.u16()?},") }
+    r.finish()?
+    out
 }

@@ -774,3 +774,46 @@ def resolv():
             line = (line + rng.choice(["", "", "", " # x", ";x", "#", "\r"])).encode()
             lines.append(line + rng.choice([b""] * 9 + [b"\xff", b"#\xff"]) if rng.random() < .95 else b" ;\xff")
         yield {"op": "resolv", "xs": [*b"\n".join(lines)]}
+
+
+def _number(form, x, width):
+    if form == 0:
+        return x.to_bytes(width, "little")
+    if form == 1:
+        size = 0 if x < 251 else 2 if x < 1 << 16 else 4 if x < 1 << 32 else 8
+        # ときどき、要るより長い形にする。
+        size = 2 << rng.randrange(3) if rng.random() < .02 and x < 1 << 16 else size
+        return bytes([x]) if not size else bytes([{2: 251, 4: 252, 8: 253}[size]]) + x.to_bytes(size, "little")
+    out = []
+    while x >= 128:
+        out.append(x & 127 | 128)
+        x >>= 7
+    return bytes([x | 128, 0] if rng.random() < .02 else [x]) if not out else bytes(out + [x])
+
+
+def _signed(form, x, width):
+    return _number(form, x % (1 << 8 * width) if form == 0 else (x << 1 if x >= 0 else ~x << 1 | 1), width)
+
+
+def _some(width):
+    return rng.choice([rng.randrange(1 << 8 * width), rng.randrange(260), 250, 251, 127, 128, (1 << rng.randrange(1, 8 * width + 1)) - 1])
+
+
+def bincode():
+    for i in range(9000):
+        form = i % 3
+        # 数の幅は、ときどきわざと超える。
+        width = lambda w: 8 if form and rng.random() < .01 else w
+        near = lambda w: rng.choice([1, -1]) * (_some(w) >> 1)
+        words, data = string("ab é名\0", rng.choice([3, 80])).encode(), rng.randbytes(rng.choice([0, 3, 300]))
+        parts = [rng.randbytes(1), *(_number(form, _some(width(w)), 8 if form else w) for w in (2, 4, 8)), bytes([rng.randrange(2)])]
+        parts += [rng.randbytes(1), *(_signed(form, near(w), w) for w in (2, 4, 8)), rng.randbytes(12)]
+        parts += [rng.choice([b"\0", b"\1" + _number(form, _some(4), 4)]), rng.choice([_number(form, 0, 4), _number(form, 1, 4) + _signed(form, near(2), 2), _number(form, 1, 4) + _signed(form, near(2), 2)])]
+        parts += [_number(form, len(words), 8), words, _number(form, len(data), 8), data]
+        items = [_number(form, _some(2), 2) for _ in range(rng.randrange(4))]
+        whole = [*b"".join(parts + [_number(form, len(items), 8), *items])]
+        yield {"op": "bincode", "n": form, "p": whole}
+        for _ in range(rng.randrange(1, 3)):
+            whole[rng.randrange(len(whole))] = rng.choice([0, 1, 2, 127, 128, 251, 254, 255, rng.randrange(256)])
+        yield {"op": "bincode", "n": form, "p": whole[:rng.randrange(len(whole))] if rng.random() < .2 else whole + [0] * (rng.random() < .1)}
+        yield {"op": "bincode.write", "n": form, "a": string("ab é名\0", 9), "xs": [_some(8), _some(8)], "fs": [rng.choice([0.0, 0.1, -1e30, 1.5])], "p": [*rng.randbytes(rng.choice([0, 3, 300]))]}

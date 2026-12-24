@@ -13,6 +13,31 @@ fn demangled(name: &str, hash: bool) -> String {
     }
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+enum Choice {
+    First,
+    Second(i16),
+}
+
+type Values = ((u8, u16, u32, u64, bool), (i8, i16, i32, i64), (f32, f64), Option<u32>, Choice, String, Vec<u8>, Vec<u16>);
+
+fn binary(c: &Case) -> String {
+    use bincode1::Options;
+    // 余りがあれば誤りとする読み方にそろえる。壊れた長さの分のメモリーを取りに行かないように、上限を付ける。
+    let got: Option<Values> = match c.n {
+        0 => bincode1::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes().with_limit(1 << 20).deserialize(&c.p).ok(),
+        1 => bincode2::serde::decode_from_slice(&c.p, bincode2::config::standard().with_limit::<{ 1 << 20 }>()).ok().and_then(|(v, n)| (n == c.p.len()).then_some(v)),
+        _ => postcard::take_from_bytes(&c.p).ok().and_then(|(v, rest)| rest.is_empty().then_some(v)),
+    };
+    let Some(((a, b, n, m, t), (i, j, k, l), (x, y), o, e, s, d, v)) = got else { return "error".into() };
+    let choice = match e {
+        Choice::First => "first".into(),
+        Choice::Second(n) => format!("second {n}"),
+    };
+    format!("[{a},{b},{n},{m},{}]{i},{j},{k},{l}[{},{}]{}{choice}{}{}{}", t as u8, x.to_bits(), y.to_bits(), o.map_or(String::new(), |n| n.to_string()),
+        text(&s), put_bytes(Some(d)), v.iter().map(|n| format!("{n},")).collect::<String>())
+}
+
 fn resolv(c: &Case) -> String {
     use resolv_conf::{Config, ParseError::*};
     let bytes: Vec<u8> = c.xs.iter().map(|&x| x as u8).collect();
@@ -120,6 +145,18 @@ pub fn run(c: &Case) -> Option<String> {
             value.to_string()
         }
         "json.diff" => "ok".into(),
+        "bincode" => binary(c),
+        "bincode.write" => {
+            let (x, y) = (c.xs[0], c.xs[1]);
+            let signed = ((y as u8 as i16 - 128) as i8, (y as u16 as i32 - 32768) as i16, (y as u32 as i64 - (1 << 31)) as i32, y as i64);
+            // 長さの分だけの番号の変種は作れないので、同じ形で書かれる長さで代える。
+            let head = (c.a.is_empty(), x as u8, x as u16, x as u32, x, signed, c.fs[0] as f32, c.fs[0], c.p.len() as u32, &c.a, &c.p);
+            put_bytes(match c.n {
+                0 => bincode1::serialize(&head).ok(),
+                1 => bincode2::serde::encode_to_vec(head, bincode2::config::standard()).ok(),
+                _ => postcard::to_allocvec(&head).ok(),
+            })
+        }
         "cesu8" => put_bytes(Some(if c.n == 1 { cesu8::to_java_cesu8(&c.a) } else { cesu8::to_cesu8(&c.a) }.into_owned())),
         "cesu8.decode" => {
             let bytes: Vec<u8> = c.xs.iter().map(|&x| x as u8).collect();

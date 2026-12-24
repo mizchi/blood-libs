@@ -1,4 +1,4 @@
-# HTML・CSS・GraphQL・JSON の差分・名前解決・シンボル名
+# Web・設定・serde の形式・シンボル名
 
 ### rustc-demangle
 
@@ -72,7 +72,7 @@ impl playground.selectors.Tree for Items {
 
 ### html5ever
 
-`playground.html` · #569 · HTML を、ブラウザーと同じ決まりで木にして、書き出す。markup5ever #564 の分も含む。
+`playground.html` · #569、markup5ever #564 · HTML を、ブラウザーと同じ決まりで木にして、書き出す。
 
 ```blood
 let page = playground.html.parse("<title>t</title><p class=a>1 &amp; <b>2<p>3")
@@ -134,3 +134,20 @@ problems[0].line // => 1
 playground.cesu8.encode("\0é", true) // => [0xc0, 0x80, 0xc3, 0xa9]
 playground.cesu8.decode([0xed, 0xa0, 0x81, 0xed, 0xb0, 0x81])? // => "\u{10401}"
 ```
+
+### bincode
+
+`playground.bincode` · #498、postcard #724 · Rust のプログラムが serde で書くバイナリ。bincode 1・bincode 2・postcard を読み書きする。
+
+```blood
+let w = playground.bincode.Writer.new(.Postcard)
+w.u32(300)
+w.str("hi")
+let data = w.finish()
+data // => [172, 2, 2, 104, 105]
+let r = playground.bincode.Reader.new(data, .Postcard)
+(r.u32()?, r.str()?) // => (300, "hi")
+r.finish()?
+```
+
+違い: 型から読み書きを作る機能はなく、書いた順に 1 つずつ読む。bincode は既定の設定だけで、ビッグエンディアンと 128 ビットの数は扱わない。postcard の COBS は `playground.cobs` を使う。
