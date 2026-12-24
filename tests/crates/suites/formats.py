@@ -1,7 +1,11 @@
 """データ形式と HTTP・メールの見出し"""
+import base64
 import hashlib
 import json
+import plistlib
 import re
+from datetime import datetime
+from xml.etree import ElementTree
 
 from cases import mutated, octets, rng, string
 
@@ -108,6 +112,7 @@ def json_canonical():
         yield {"op": "json_canonical", "a": f"[{x!r}]"}
 
 
+PLIST_TEXTS = ["", "a", "b", "key", "x<y>&z", "\"q\"", "it's", "é", "😀 b", "a\nb", "\t", "名前", "]]", "long text of words"]
 PATH_KEYS = ["a", "b", "c", "price", "é", "a b", "it's", "x\ny", "0"]
 PATTERNS = ["a", "a.*", ".", "[ab]+", "b$", "^a", "é|x", "(", "a{1,2}", "[.]", "\\\\.", ".b", ""]
 
@@ -631,6 +636,74 @@ def ron():
         yield {"op": "ron", "a": opening * depth + "1" + closing * depth}
 
 
+def _plist(depth=3, uid=True):
+    kind = rng.randrange(12 if depth else 8)
+    if kind == 0:
+        return rng.random() < .5
+    if kind < 3:
+        return rng.choice((0, 1, -1, 255, 256, 65535, 65536, 2**32 - 1, 2**32, -2**63, 2**63 - 1, 2**63, 2**64 - 1, rng.randrange(-2**40, 2**40)))
+    if kind == 3:
+        return rng.choice((0.0, -0.0, 1.0, 0.5, -2.75, 0.1, 1e15, 123456.789, float("inf"), float("nan")))
+    if kind == 4:
+        return bytes(octets(rng.choice((3, 20, 120))))
+    if kind == 5:
+        return datetime(rng.choice((1, 1583, 1700, 1970, 2001, 2024, 9999)), rng.randrange(1, 13), rng.randrange(1, 29), rng.randrange(24), rng.randrange(60), rng.randrange(60))
+    if kind == 6 and uid:
+        return plistlib.UID(rng.choice((0, 1, 255, 256, 70000, 2**32, 2**64 - 1)))
+    if kind < 8:
+        return rng.choice(PLIST_TEXTS) * rng.choice((1, 1, 1, 6))
+    if kind < 10:
+        return [_plist(depth - 1, uid) for _ in range(rng.choice((0, 1, 2, 3, 3, 17)))]
+    return {rng.choice(PLIST_TEXTS): _plist(depth - 1, uid) for _ in range(rng.choice((0, 1, 2, 3, 16)))}
+
+
+def _plist_text(s):
+    out = ""
+    for ch in s:
+        k = rng.randrange(12)
+        if ch in "&<" or k == 0:
+            out += rng.choice((f"&#{ord(ch)};", f"&#x{ord(ch):x};", {"&": "&amp;", "<": "&lt;"}.get(ch, "&#065;")))
+        elif k == 1 and ch != "]":
+            out += f"<![CDATA[{ch}]]>"
+        else:
+            out += rng.choice(("<!-- x -->", "")) + ch if k == 2 else "&gt;" if ch == ">" else ch
+    return out
+
+
+def _plist_xml(v):
+    gap = rng.choice(("", "", "\n\t", " ", "<!--c-->", "<?p i?>"))
+    if isinstance(v, bool):
+        return gap + rng.choice((f"<{str(v).lower()}/>", f"<{str(v).lower()} />", f"<{str(v).lower()}></{str(v).lower()}>"))
+    if isinstance(v, int):
+        return gap + f"<integer>{rng.choice((v, v, v, f'+{v}', hex(v), f' {v}', f'{v}0', '', '-0', '0x', '0xfG', '1.5'))}</integer>"
+    if isinstance(v, float):
+        return gap + f"<real>{rng.choice((v, v, v, '1', '-3e4', '+1.5E-3', '.5', '2.', '1e400', '0x10', '1_0', ' 1', 'nan', '-Infinity', 'INF', 'e5'))}</real>"
+    if isinstance(v, bytes):
+        text = base64.b64encode(v).decode()
+        cut = rng.randrange(len(text) + 1)
+        return gap + f"<data>{text[:cut]}{rng.choice((chr(10), ' ', chr(9), '', '=', 'é'))}{text[cut:]}</data>"
+    if isinstance(v, datetime):
+        text = v.isoformat() + rng.choice(("Z", "Z", "Z", "Z", "+09:00", "-01:30", ".5Z", ".25Z", "", "z"))
+        return gap + f"<date>{mutated(text, '0123456789-:TZ') if rng.random() < .1 else text}</date>"
+    if isinstance(v, str):
+        return gap + (f"<string>{_plist_text(v)}</string>" if v or rng.random() < .5 else "<string/>")
+    if isinstance(v, list):
+        return gap + (f"<array>{''.join(map(_plist_xml, v))}{gap}</array>" if v or rng.random() < .5 else "<array/>")
+    body = "".join(f"{gap}<key>{_plist_text(k)}</key>{_plist_xml(x)}" for k, x in v.items())
+    return gap + (f"<dict>{body}{gap}</dict>" if v or rng.random() < .5 else "<dict/>")
+
+
+def plist():
+    head = '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+    for _ in range(4000):
+        data = plistlib.dumps(_plist(), fmt=plistlib.FMT_BINARY, sort_keys=False)
+        yield {"op": "plist", "p": [*data]}
+        yield {"op": "plist", "p": _damaged(data)}
+        s = rng.choice(("", head)) + f'<plist version="1.0">{_plist_xml(_plist(uid=False))}</plist>' + rng.choice(("", "\n", "<!-- end -->"))
+        yield {"op": "plist", "p": [*s.encode()]}
+        yield {"op": "plist", "p": [*mutated(s, "<>/&;a1 \n\"=").encode()]}
+
+
 def _wider_challenges(c, rust, blood):
     """token68 と、両端の空白、方式の名前の後の 2 つ以上の空白を、本物は読めない。"""
     return rust == "error" and ("token " in blood or re.search(r"^ |\t| {2}| $", c["a"]) is not None)
@@ -674,4 +747,20 @@ def _picked(case, rust, blood):
     return "," in path and sorted(rust.split("\n")) == sorted(blood.split("\n")) or "count(" in path or re.search(r"@\s*(\.\.)?\[[^\]]*\?", path)
 
 
-SAME = {"json_comments": _no_lone_comma, "http_auth": _wider_challenges, "ini": _loose_keys, "ini.print": _blank_lines, "nested_query": _wider_queries, "bson": _merged, "jsonpath": _picked}
+def _apple(case, rust, blood):
+    """XML の外では何が続いても、閉じ忘れても、日付の T が何であっても、本物は見逃す。XML に書けない制御文字は、本物はそのまま書く。"""
+    data = bytes(case["p"])
+    if blood == "error":
+        try:
+            ElementTree.fromstring(data)
+        except ElementTree.ParseError:
+            return not data.startswith(b"bplist00")
+        return re.search(rb"<date>\d{4}-\d\d-\d\d[^T]", data)
+    if re.search(r"\\u00[01]|\\[bf]", rust):
+        rust = re.sub(r'"<\?xml .*</plist>"', "error", rust)
+    # 小数の桁の書き方は問わない。日付は、本物がナノ秒までに丸めるので、書き直したバイト列では比べない。
+    rust, blood = (re.sub(r"<real>([^<]*)</real>", lambda m: repr(float(m[1])), x) for x in (rust, blood))
+    return rust == blood or b"3" in data and rust.rsplit("[", 1)[0] == blood.rsplit("[", 1)[0]
+
+
+SAME = {"json_comments": _no_lone_comma, "http_auth": _wider_challenges, "ini": _loose_keys, "ini.print": _blank_lines, "nested_query": _wider_queries, "bson": _merged, "jsonpath": _picked, "plist": _apple}

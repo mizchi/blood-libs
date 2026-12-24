@@ -280,8 +280,36 @@ pub fn run(c: &Case) -> Option<String> {
             };
             text(&format!("{} {} {}", ron::to_string(&v).unwrap(), ron::ser::to_string_pretty(&v, Default::default()).unwrap(), a.unwrap_or("-".into())))
         })),
+        "plist" => or_error(if c.p.starts_with(b"bplist00") { plist::Value::from_reader(std::io::Cursor::new(&c.p)) } else { plist::Value::from_reader_xml(&c.p[..]) }.map(|v| {
+            let (mut xml, mut binary) = (vec![], vec![]);
+            // Blood 側は Apple と同じ書き方をする。
+            let apples = [("&quot;", "\""), ("&apos;", "'"), ("<real>inf<", "<real>+infinity<"), ("<real>-inf<", "<real>-infinity<"), ("<real>NaN<", "<real>nan<")];
+            let written = v.to_writer_xml(&mut xml).map(|_| apples.iter().fold(String::from_utf8(xml).unwrap(), |s, (from, to)| s.replace(from, to)));
+            v.to_writer_binary(&mut binary).unwrap();
+            apple(&v) + &text_or(written) + &bytes(&binary)
+        })),
         _ => return None,
     })
+}
+
+fn apple(v: &plist::Value) -> String {
+    use plist::Value::*;
+    let epoch = std::time::UNIX_EPOCH + std::time::Duration::from_secs(978_307_200);
+    match v {
+        Boolean(b) => b.to_string(),
+        Integer(n) => n.to_string(),
+        Real(x) => format!("#{}", x.to_bits()),
+        String(s) => text(s),
+        Data(d) => bytes(d),
+        Date(d) => {
+            let at: std::time::SystemTime = (*d).into();
+            format!("@{}", at.duration_since(epoch).map_or_else(|e| -(e.duration().as_millis() as i64), |d| d.as_millis() as i64))
+        }
+        Uid(id) => format!("uid{}", id.get()),
+        Array(all) => format!("[{}]", all.iter().map(|x| apple(x) + ",").collect::<std::string::String>()),
+        Dictionary(all) => format!("{{{}}}", all.iter().map(|(k, x)| text(k) + ":" + &apple(x) + ",").collect::<std::string::String>()),
+        _ => unreachable!(),
+    }
 }
 
 /// RON の値を、読んだ順のまま文字列にしたもの。名前はここには届かない。

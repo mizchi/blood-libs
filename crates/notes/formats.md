@@ -228,3 +228,16 @@ cheap.locate(shop)? // => ["$['items'][0]['name']"]
 ```
 
 違い: 選ぶだけで、書き換えや削除はしない。`count` に空の並びを渡すと 0、`[a, b]` は値ごとに並べるなど、本物が RFC と違うところは RFC に合わせた。本物が足した `in`・`any_of` などの関数は無い。
+
+### plist
+
+`playground.plist` · #751 · Apple の設定ファイル(plist)を、XML とバイナリーのどちらの形でも読み書きする
+
+```blood
+let v = playground.plist.parse("<plist version=\"1.0\"><dict><key>幅</key><integer>640</integer></dict></plist>")?
+v is .Dict { entries } && entries.get("幅")? is .Int { size: 640, .. } // => true
+playground.plist.parse(playground.plist.to_binary(v))? is .Dict { .. } // => true
+playground.plist.to_xml(playground.plist.int(-1))?.contains("<integer>-1</integer>") // => true
+```
+
+違い: 古いテキスト形式(ASCII)は読まない。XML として壊れた文書、XML に書けない文字は誤りにする。同じ部品を何度も指して極端に膨らむバイナリーも断る。

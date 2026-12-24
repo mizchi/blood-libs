@@ -167,6 +167,14 @@ priv fn formats(c: Case, mut out: str) -> bool {
             .Ok(i) => if i.scheme is .None || (c.n == 0 && !i.is_uri()) { out.push("error") } else { out.push("${playground.iri.normalize(i, c.n == 1)}") }
             .Err(_) => out.push("error")
         }
+        "plist" => match try playground.plist.parse(c.p) {
+            .Ok(v) => {
+                formats_plist(mut out, v)
+                put_str(mut out, try playground.plist.to_xml(v))
+                put_bytes(mut out, playground.plist.to_binary(v))
+            }
+            .Err(_) => out.push("error")
+        }
         "ron" => match try playground.ron.parse(c.a) {
             .Ok(v) => {
                 formats_ron(mut out, v)
@@ -368,6 +376,28 @@ priv fn formats_bson_value(mut out: str, v: playground.bson.Value) {
         .Decimal128 { bytes } => { out.push("dec"); put_bytes(mut out, bytes) }
         .MinKey => out.push("min")
         .MaxKey => out.push("max")
+    }
+}
+
+priv fn formats_plist(mut out: str, v: playground.plist.Value) {
+    match v {
+        .Bool { value } => out.push("$value")
+        .Int { negative, size } => out.push("${if negative { "-" } else { "" }}$size")
+        .Real { value } => out.push("#${value.to_bits()}")
+        .Str { value } => out.push(text(value))
+        .Data { bytes } => put_bytes(mut out, bytes)
+        .Date { at } => out.push("@${(at * 1000.0).trunc().to_i64()}")
+        .Uid { id } => out.push("uid$id")
+        .List { items } => { out.push("["); for x in items { formats_plist(mut out, x); out.push(",") }; out.push("]") }
+        .Dict { entries } => {
+            out.push("{")
+            for i in 0..entries.len() {
+                out.push("${text(entries.keys_view()[i])}:")
+                formats_plist(mut out, entries.values_view()[i])
+                out.push(",")
+            }
+            out.push("}")
+        }
     }
 }
 
