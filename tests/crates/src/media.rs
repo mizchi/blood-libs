@@ -228,6 +228,133 @@ fn terminfo_expand(c: &Case) -> Result<String, terminfo::Error> {
     Ok(bytes(&out))
 }
 
+fn ixdtf_offset(o: ixdtf::records::UtcOffsetRecordOrZ) -> (String, i64) {
+    let ixdtf::records::UtcOffsetRecordOrZ::Offset(o) = o else { return (" Z".into(), 0) };
+    let n = o.sign() as i64 * (o.hour() as i64 * 3600 + o.minute() as i64 * 60 + o.second().unwrap_or(0) as i64);
+    (if n == 0 && o.sign() == ixdtf::records::Sign::Negative { " Z".into() } else { format!(" {n}") }, n)
+}
+
+fn ixdtf_moment(c: &Case) -> Result<String, ixdtf::ParseError> {
+    let utf8 = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+    let mut tags = String::new();
+    let r = ixdtf::parsers::IxdtfParser::from_str(&c.a).parse_with_annotation_handler(|a| {
+        if a.key != b"u-ca" {
+            tags += &format!(" {}={}", utf8(a.key), utf8(a.value));
+        }
+        Some(a)
+    })?;
+    let date = r.date.unwrap();
+    let mut out = format!("{} {} {}", date.year, date.month, date.day);
+    if let Some(t) = r.time {
+        out += &format!(" {}:{}:{}.{}", t.hour, t.minute, t.second, t.fraction.map_or(0, |f| f.to_truncated_nanoseconds()));
+    }
+    let offset = r.offset.map(ixdtf_offset);
+    out += offset.as_ref().map_or("", |o| &o.0);
+    if let Some(z) = r.tz {
+        use ixdtf::records::TimeZoneRecord::*;
+        let name = match z.tz {
+            Name(n) => utf8(n),
+            Offset(o) => format!("{}{:02}:{:02}", if o.sign as i8 == 1 { '+' } else { '-' }, o.hour, o.minute),
+            _ => unreachable!(),
+        };
+        out += &format!(" [{} {name}]", z.critical);
+    }
+    if let Some(name) = r.calendar {
+        out += &format!(" calendar {}", utf8(name));
+    }
+    out += &tags;
+    if let (Some(t), Some((_, offset)), 1678..=2261) = (r.time, offset, date.year) {
+        let day = time::Date::from_calendar_date(date.year, date.month.try_into().unwrap(), date.day).unwrap();
+        let seconds = day.midnight().assume_utc().unix_timestamp() + t.hour as i64 * 3600 + t.minute as i64 * 60 + t.second as i64 - offset;
+        out += &format!(" at {}", seconds * 1000000000 + t.fraction.map_or(0, |f| f.to_truncated_nanoseconds()) as i64);
+    }
+    Ok(out)
+}
+
+fn ixdtf_time(c: &Case) -> Result<String, ixdtf::ParseError> {
+    let r = ixdtf::parsers::IxdtfParser::from_str(&c.a).parse_time()?;
+    let t = r.time.unwrap();
+    let offset = r.offset.map_or(String::new(), |o| ixdtf_offset(o).0);
+    Ok(format!(" {}:{}:{}.{}{offset}", t.hour, t.minute, t.second, t.fraction.map_or(0, |f| f.to_truncated_nanoseconds())))
+}
+
+/// 端数は最後の単位に付いたまま返るので、下の単位へ分ける。
+fn ixdtf_duration(c: &Case) -> Result<String, ixdtf::ParseError> {
+    use ixdtf::records::TimeDurationRecord::*;
+    let d = ixdtf::parsers::IsoDurationParser::from_str(&c.a).parse()?;
+    let date = d.date.unwrap_or_default();
+    let (h, mut m, mut s, rest) = match d.time {
+        None => (0, 0, 0, 0),
+        Some(Hours { hours, fraction }) => (hours, 0, 0, fraction.map_or(0, |f| f.to_truncated_nanoseconds() as u64 * 3600)),
+        Some(Minutes { hours, minutes, fraction }) => (hours, minutes, 0, fraction.map_or(0, |f| f.to_truncated_nanoseconds() as u64 * 60)),
+        Some(Seconds { hours, minutes, seconds, fraction }) => (hours, minutes, seconds, fraction.map_or(0, |f| f.to_truncated_nanoseconds() as u64)),
+    };
+    m += rest / 60000000000;
+    s += rest / 1000000000 % 60;
+    let negative = d.sign == ixdtf::records::Sign::Negative;
+    let mut out = format!("{negative} {} {} {} {} {h} {m} {s} {}", date.years, date.months, date.weeks, date.days, rest % 1000000000);
+    if c.n == 1 {
+        out += &format!(" {}", iso8601::duration(&c.a).unwrap());
+    }
+    Ok(out)
+}
+
+/// 本物は残った文字を捨て、週や通し番号の日があるかを確かめないので、time で暦の日付にする。
+fn iso8601_moment(c: &Case) -> Option<String> {
+    let (rest, date, clock) = match iso8601::parsers::parse_datetime(c.a.as_bytes()) {
+        Ok((rest, d)) => (rest, d.date, Some(d.time)),
+        Err(_) => iso8601::parsers::parse_date(c.a.as_bytes()).map(|(rest, d)| (rest, d, None)).ok()?,
+    };
+    let day = match date {
+        iso8601::Date::YMD { year, month, day } => time::Date::from_calendar_date(year, (month as u8).try_into().unwrap(), day as u8),
+        iso8601::Date::Week { year, ww, d } => time::Date::from_iso_week_date(year, ww as u8, time::Weekday::Monday.nth_next(d as u8 - 1)),
+        iso8601::Date::Ordinal { year, ddd } => time::Date::from_ordinal_date(year, ddd as u16),
+    }
+    .ok()
+    .filter(|_| rest.is_empty())?;
+    let mut out = format!("{} {} {}", day.year(), day.month() as u8, day.day());
+    if let Some(t) = clock {
+        let offset = t.tz_offset_hours * 3600 + t.tz_offset_minutes * 60;
+        out += &format!(" {}:{}:{}.{} {offset}", t.hour, t.minute, t.second, t.millisecond * 1000000);
+    }
+    Some(out)
+}
+
+fn sourcemap(c: &Case) -> Result<String, sourcemap::Error> {
+    let m = match sourcemap::decode_slice(c.a.as_bytes())? {
+        sourcemap::DecodedMap::Index(m) => m.flatten()?,
+        sourcemap::DecodedMap::Regular(m) => m,
+        _ => unreachable!(),
+    };
+    // 負になった位置を、本物は大きな正の数として受け取る。
+    if let Some(t) = m.tokens().find(|t| [t.get_dst_col(), t.get_src_line(), t.get_src_col()].iter().any(|&n| n as i32 <= if t.has_source() { -1 } else { -2 })) {
+        return Err(sourcemap::Error::BadSourceReference(t.get_src_id()));
+    }
+    let mut out = Vec::new();
+    m.to_writer(&mut out)?;
+    let mut out = String::from_utf8(out).unwrap();
+    for at in c.xs.chunks(2) {
+        out += " ";
+        if let Some(t) = m.lookup_token(at[0] as u32, at[1] as u32) {
+            out += &format!("{}:{}", t.get_dst_line(), t.get_dst_col());
+            if let Some(source) = t.get_source() {
+                out += &format!("={}:{} {source}", t.get_src_line(), t.get_src_col());
+                out += &t.get_name().map_or(String::new(), |n| format!(" {n}"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn sourcemap_url(c: &Case) -> Result<String, sourcemap::Error> {
+    let Some(r) = sourcemap::locate_sourcemap_reference_slice(c.a.as_bytes())? else { return Ok(String::new()) };
+    let mut out = r.get_url().to_string().into_bytes();
+    if let Some(sourcemap::DecodedMap::Regular(m)) = r.get_embedded_sourcemap()? {
+        m.to_writer(&mut out)?;
+    }
+    Ok(String::from_utf8(out).unwrap())
+}
+
 pub fn run(c: &Case) -> Option<String> {
     Some(match c.op.as_str() {
         "y4m" => or_error(y4m(c)),
@@ -242,6 +369,12 @@ pub fn run(c: &Case) -> Option<String> {
         "maxminddb" => or_error(maxminddb(c)),
         "terminfo" => terminfo(c).unwrap_or("error".into()),
         "terminfo.expand" => or_error(terminfo_expand(c)),
+        "ixdtf" => or_error(ixdtf_moment(c)),
+        "iso8601" => iso8601_moment(c).unwrap_or("error".into()),
+        "iso8601.time" => or_error(ixdtf_time(c)),
+        "iso8601.duration" => or_error(ixdtf_duration(c)),
+        "sourcemap" => or_error(sourcemap(c)),
+        "sourcemap.url" => or_error(sourcemap_url(c)),
         _ => return None,
     })
 }

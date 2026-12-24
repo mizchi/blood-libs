@@ -131,7 +131,63 @@ priv fn media(c: Case, mut out: str) -> bool {
             .Some(l) => out.push("${l.id} ${l.name} ${l.fsf_libre} ${l.osi_approved} ${l.deprecated} ${l.copyleft} ${l.gnu}")
             .None => out.push("none")
         }
+        "ixdtf" | "iso8601" => { let r = try media_moment(c, mut body); media_or(mut out, body, r) }
+        "iso8601.time" => { let r = try media_time(c, mut body); media_or(mut out, body, r) }
+        "iso8601.duration" => { let r = try media_duration(c, mut body); media_or(mut out, body, r) }
+        "sourcemap" => { let r = try media_sourcemap(c, mut body); media_or(mut out, body, r) }
+        "sourcemap.url" => { let r = try media_sourcemap_url(c, mut body); media_or(mut out, body, r) }
         _ => return false
     }
     true
+}
+
+priv fn put_time(mut out: str, t: playground.iso8601.Time) { out.push(" ${t.hour}:${t.minute}:${t.second}.${t.nano}") }
+
+priv fn put_offset(mut out: str, offset: Option<playground.iso8601.Offset>) {
+    match offset { .None => {}, .Some(.Unknown) => out.push(" Z"), .Some(.Seconds(n)) => out.push(" ${n}") }
+}
+
+priv fn media_moment(c: Case, mut out: str) fails { playground.iso8601.Error } {
+    let m = playground.iso8601.parse(c.a)?
+    out.push("${m.date.year} ${m.date.month.to_u64()} ${m.date.day.to_u64()}")
+    if m.time is .Some(t) { put_time(mut out, t) }
+    put_offset(mut out, m.offset)
+    if m.zone is .Some(zone) { out.push(" [${zone.critical} ${zone.name}]") }
+    if m.calendar is .Some(name) { out.push(" calendar ${name}") }
+    for (k, v) in m.tags { out.push(" ${k}=${v}") }
+    // iso8601 には時刻の値にする関数がない。
+    if c.op == "ixdtf" { if m.timestamp() is .Some(t) { out.push(" at ${t.ns}") } }
+}
+
+priv fn media_time(c: Case, mut out: str) fails { playground.iso8601.Error } {
+    let (time, offset) = playground.iso8601.parse_time(c.a)?
+    put_time(mut out, time)
+    put_offset(mut out, offset)
+}
+
+priv fn media_duration(c: Case, mut out: str) fails { playground.iso8601.Error } {
+    let d = playground.iso8601.parse_duration(c.a)?
+    out.push("${d.negative} ${d.years} ${d.months} ${d.weeks} ${d.days} ${d.hours} ${d.minutes} ${d.seconds} ${d.nanos}")
+    if c.n == 1 { out.push(" ${d.text()}") }
+}
+
+priv fn media_sourcemap(c: Case, mut out: str) fails { playground.sourcemap.Error } {
+    let m = playground.sourcemap.parse(c.a)?
+    out.push(m.to_json())
+    for i in 0..c.xs.len() / 2 {
+        out.push(" ")
+        if m.lookup(c.xs[2 * i].to_u32(), c.xs[2 * i + 1].to_u32()) is .Some(x) {
+            out.push("${x.line}:${x.column}")
+            if x.origin is .Some(o) {
+                out.push("=${o.line}:${o.column} ${m.source_name(o.source) ?? "-"}")
+                if o.name is .Some(n) { out.push(" ${m.names[n.to_u64()]}") }
+            }
+        }
+    }
+}
+
+priv fn media_sourcemap_url(c: Case, mut out: str) fails { playground.sourcemap.Error } {
+    let url = playground.sourcemap.find_url(c.a) ?? return
+    out.push(url)
+    if url.starts_with("data:") { out.push(playground.sourcemap.parse_data_url(url)?.to_json()) }
 }

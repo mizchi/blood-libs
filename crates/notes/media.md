@@ -84,3 +84,44 @@ let missing = (try playground.terminfo.parse(b"not an entry")) is .Err(.Magic) /
 ```
 
 違い: 能力は `colors` や `cup` のような短い名前で引く。書式は ncurses と同じ(実物は `%!` が逆、選択の入れ子が誤り、`%3d` を 0 で埋める、知らない命令で無限に回る)。壊れた位置の指定は panic ではなく誤り。環境変数やディスクからの探索と、`tic` の元になる書き方の読み取りはない。
+
+### iso8601
+
+`playground.iso8601` · #2208 · ISO 8601 の日付(暦・週・通し番号)、時刻、期間を読む。日付は `std.time.Date` で返る。
+
+```blood
+playground.iso8601.parse("2024-W01-1")?.date == playground.iso8601.parse("20240101")?.date // => true
+let d = playground.iso8601.parse_duration("P1DT1.5H")?
+(d.days, d.hours, d.minutes) // => (1, 1, 30)
+let twice = playground.iso8601.Duration { days: 2 * d.days, ..d }
+twice.text() // => "P2DT1H30M"
+```
+
+違い: 週と通し番号の日付は、暦にあるかを確かめて普通の日付にする。後ろに余りがある入力、区切りを一部だけ省いた日付、24 時、秒より上の単位に付いた小数の時刻は誤り。`P0003-06-04T12:30:05` の形の期間はない。
+
+### ixdtf
+
+`playground.iso8601` · #1563 · RFC 9557 の注記(時間帯や暦)が付いた日時を読む。iso8601 と同じモジュール。
+
+```blood
+let m = playground.iso8601.parse("2024-05-01T10:00+09:00[Asia/Tokyo][u-ca=japanese]")?
+m.zone // => .Some(playground.iso8601.Zone { name: "Asia/Tokyo", critical: false })
+m.calendar // => .Some("japanese")
+m.timestamp().map({ move t => std.time.format_rfc3339(t) }) // => .Some("2024-05-01T01:00:00Z")
+```
+
+違い: 知らない注記は `tags` に入り、`!` が付いていれば誤り(実物のように関数で差し替えることはできない)。`parse_time` は、`1030` のように月日とも読めるものも時刻とする。年と月だけ、月と日だけの形はない。UTF-16 の入力は扱わない。
+
+### sourcemap
+
+`playground.sourcemap` · #2610 · 縮めた JavaScript や CSS の位置から元の位置を引く表(ソースマップ)を読み書きする。
+
+```blood
+let m = playground.sourcemap.parse("{\"version\":3,\"sources\":[\"a.ts\"],\"names\":[\"add\"],\"mappings\":\"AAAA,GAAGA\"}")?
+let found = m.lookup(0, 5) ?? fail std.NotFound {}
+(found.column, found.origin) // => (3, .Some(playground.sourcemap.Origin { source: 0, line: 0, column: 3, name: .Some(0) }))
+m.names[0] // => "add"
+playground.sourcemap.find_url("f()\n//# sourceMappingURL=out.js.map") // => .Some("out.js.map")
+```
+
+違い: 節に分かれた表(`sections`)は、読むときに 1 つへまとめる。`null` のソースは空の名前ではなく `.None`。版が 3 でないもの、Base64 でない文字、負の位置、32 ビットに収まらない数は誤り。`rangeMappings`・`debugId`・Hermes と RAM bundle の拡張、2 つの表の合成、元の関数名の推測はない。

@@ -1,4 +1,6 @@
 """画像・音声・文書・そのほかのファイル形式"""
+import base64
+import json
 import re
 import struct
 from pathlib import Path
@@ -357,9 +359,144 @@ def terminfo():
         yield {"op": "terminfo.expand", "p": [*s.encode()], "xs": [x + 2**31 for x in (number, rng.randrange(1, 100), rng.randrange(1, 5), 0, 1, 0, 1, 1, 0)], "b": "" if "%t" in s else rng.choice(("", "", "text", "é"))}
 
 
+def iso8601():
+    def date():
+        dash, year = rng.choice(("-", "")), rng.choice(("0000", "1900", "2000", "2023", "2024", "9999", f"{rng.randrange(1600, 2300)}", "+002024", "-000001", "+275760", "-000000"))
+        return f"{year}{dash}{rng.choice((1, 2, 2, 6, 10, 12, rng.randrange(14))):02}{dash}{rng.choice((1, 28, 29, 30, 31, rng.randrange(33))):02}"
+
+    def clock(digits=12):
+        colon = rng.choice((":", ":", ""))
+        s = f"{rng.choice((0, 10, 23, rng.randrange(25))):02}{colon}{rng.randrange(61):02}"
+        if rng.random() < .7:
+            s += f"{colon}{rng.choice((0, 59, 60, rng.randrange(62))):02}"
+            if rng.random() < .5:
+                s += rng.choice(".,") + "".join(rng.choice("0123456789") for _ in range(rng.randrange(1, digits + 1)))
+        return s
+
+    def offset():
+        return rng.choice(("Z", "z", "+00:00", "-00:00", "+09:00", "-0330", "+05", "+01:02:03", "-010203", "+24:00", "", ""))
+
+    keys = "[u-ca=hebrew]", "[u-ca=islamic-civil]", "[!u-ca=hebrew]", "[!u-ca=iso8601]", "[foo=bar]", "[_x-1=a-b2]", "[!foo=bar]", "[x=]", "[X=y]", "[x=a--b]", "[x=-a]", "[1x=a]"
+    zones = "[Asia/Tokyo]", "[!Europe/Paris]", "[UTC]", "[+09:00]", "[!-0330]", "[+05]", "[+01:02:03]", "[Etc/GMT+5]", "[America/Argentina/Buenos_Aires]", "[a//b]", "[/a]", "[]", "[.a]", "[Asia]"
+    for _ in range(6000):
+        s = date()
+        if rng.random() < .8:
+            s += rng.choice("TTTt x") + clock() + offset()
+        if rng.random() < .5:
+            s += rng.choice((*zones, ""))
+        s += "".join(rng.choice(keys[:6] if rng.random() < .8 else keys) for _ in range(rng.choice((0, 0, 1, 2, 3))))
+        yield {"op": "ixdtf", "a": mutated(s, "0123456789-+:TZ[]!=/a.é") if rng.random() < .2 else s}
+        s = rng.choice(("T", "", "t")) + clock() + offset()
+        yield {"op": "iso8601.time", "a": mutated(s, "0123456789-+:TZ.") if rng.random() < .2 else s}
+
+    for _ in range(3000):
+        year, dash = rng.choice((1900, 2000, 2015, 2020, 2023, 2024, 2026, rng.randrange(10000))), rng.choice(("-", ""))
+        # 本物は区切りの有無を混ぜてもよく、秒の後でなくても小数を読み、24 時も受け取る。
+        s = rng.choice((f"{year:04}{dash}W{rng.choice((1, 52, 53, 53, rng.randrange(55))):02}{dash}{rng.randrange(9)}", f"{year:04}{dash}{rng.choice((1, 365, 366, 366, rng.randrange(368))):03}",
+                        f"{year:04}{dash}{rng.randrange(1, 13):02}{dash}{rng.randrange(1, 32):02}"))
+        if rng.random() < .3:
+            s += "T" + clock(3).replace("24", "23", 1) + rng.choice(("+09:00", "-0330", "+05"))
+        yield {"op": "iso8601", "a": s}
+
+    for _ in range(4000):
+        n = lambda: rng.choice((1, 2, 30, 90, rng.randrange(10000)))
+        part = lambda units: "".join(f"{n()}{u}" for u in units if rng.random() < .4)
+        if rng.random() < .3:
+            # 本物が書き出せるのは 1000 分の 1 秒まで。
+            s = part("YMD") + rng.choice(("T1H", f"T{n()}M", f"T{part('HM')}{n()}.{rng.choice(('5', '25', '007', '125'))[:3].ljust(3, '1')}S", f"T{n()}S"))
+            yield {"op": "iso8601.duration", "a": "P" + s, "n": 1}
+            continue
+        time = part("HMS")
+        if time and rng.random() < .5:
+            time = time[:-1] + rng.choice(".,") + "".join(rng.choice("0123456789") for _ in range(rng.randrange(1, 13))) + time[-1]
+        s = rng.choice(("", "", "-", "+")) + "P" + part("YMWD") + ("T" + time if time else rng.choice(("", "", "T")))
+        s = rng.choice((s, s, s, s.lower(), mutated(s, "0123456789PYMWDTHS.,-"), "P4294967296Y", "P4294967295M", "P18446744073709551615D", "PT18446744073709551616S"))
+        yield {"op": "iso8601.duration", "a": s}
+
+
+def _vlq(n):
+    n, out = abs(n) << 1 | (n < 0), ""
+    while True:
+        out += "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[n & 31 | (32 if n > 31 else 0)]
+        n >>= 5
+        if not n:
+            return out
+
+
+def _source_map():
+    sources = rng.sample(("a.js", "b.js", "/c.ts", "https://x.example/d.js", "é \"\t\x01/日本", "", "a.js"), rng.randrange(5))
+    names, lines, last = rng.sample(("a", "$b", "名", "f", ""), rng.randrange(4)), [], [0] * 5
+    for _ in range(rng.randrange(5)):
+        last[0], line = 0, []
+        for _ in range(rng.randrange(5)):
+            # 桁は戻ってもよい。
+            new = [max(0, last[0] + rng.choice((0, 1, 5, 40, 100000, -3))), rng.randrange(len(sources) or 1), rng.choice((0, 3, 2**31 - 1, rng.randrange(1000))), rng.randrange(100), rng.randrange(len(names) or 1)]
+            size = rng.choice((1, 4, 4, *[5] * bool(names))) if sources else 1
+            line.append("".join(_vlq(b - a) for a, b in zip(last[:size], new)))
+            last[:size] = new[:size]
+        lines.append(",".join(line))
+    m = {"version": 3, "sources": sources, "names": names, "mappings": ";".join(lines)}
+    if rng.random() < .3:
+        m["file"] = rng.choice(("out.js", None))
+    if rng.random() < .3:
+        m["sourceRoot"] = rng.choice(("", "/", "src", "src/", "https://x.example/"))
+    if rng.random() < .3:
+        m["sourcesContent"] = [rng.choice((None, "let é\n")) for _ in range(rng.randrange(5))]
+    if rng.random() < .3:
+        m["ignoreList"] = sorted(rng.sample(range(5), rng.randrange(3)))
+    return m
+
+
+def sourcemap():
+    for _ in range(4000):
+        m = _source_map()
+        if rng.random() < .4:
+            sections = []
+            for i in range(rng.randrange(4)):
+                # 本物は、使われたソースについてだけ ignoreList を残す。
+                part = {k: v for k, v in _source_map().items() if k != "ignoreList"}
+                if rng.random() < .1:
+                    part = {"version": 3, "sections": [{"offset": {"line": 1, "column": 2}, "map": part}]}
+                sections.append({"offset": {"line": rng.choice((i * 6, i * 6, rng.randrange(9))), "column": rng.randrange(9)}, **({"map": part} if rng.random() < .95 else {"url": "x"})})
+            m = {"version": 3, "sections": sections, "file": "all.js"}
+        elif rng.random() < .3 and m["mappings"]:
+            m["mappings"] = mutated(m["mappings"], "ACDgz9,;+/")
+        s = json.dumps(m, ensure_ascii=rng.random() < .5)
+        if rng.random() < .2:
+            s = rng.choice((")]}'\n", ")]}'\r\n", ")]}'", "]\n\n", " ")) + s
+        elif rng.random() < .1:
+            s = rng.choice((s[:rng.randrange(len(s))], s.replace('"names"', '"nam"'), s.replace("[", "{", 1), s.replace('"version": 3', '"version": "3"')))
+        yield {"op": "sourcemap", "a": s, "xs": [x for _ in range(6) for x in (rng.randrange(7), rng.choice((0, 1, 5, 6, 40, rng.randrange(100), 2**32 - 1)))]}
+    for _ in range(1000):
+        data = base64.b64encode(json.dumps(_source_map()).encode()).decode()
+        url = rng.choice(("a.js.map", " https://x.example/a%20b.map ", "", f"data:application/json;base64,{data}", f"data:application/json;charset=utf-8;base64,{data}", f"data:application/json;base64,{data[:-3]}", f"data:text/plain;base64,{data}", "data:"))
+        yield {"op": "sourcemap.url", "a": rng.choice(("", "f();\n", "f()\r\n// x\n")) + rng.choice(("//# ", "//# ", "//@ ", "//", "// # ")) + "sourceMappingURL=" + url + rng.choice(("", "\n", "\r\n", "\n\n// end"))}
+
+
 def _same_bytes(case, rust, blood):
     """本物の "%c" は、127 より大きい数を 1 バイトではなく UTF-8 で書く。"""
     return rust == blood or "error" not in (rust, blood) and bytes(rust).decode().encode("latin1", "replace") == bytes(blood)
 
 
-SAME = {"terminfo.expand": _same_bytes}
+def _same_moment(case, rust, blood):
+    """本物は、週の日付と通し番号の日付、小数のあるずれを扱わない(後者は受け取る)。時間帯の名前の部分が数字や記号で始まるのも許す。"""
+    a = case["a"]
+    return rust == blood or rust == "error" and re.match(r"([+-]\d\d)?\d{4}-?(\d{3}(?!\d)|W)", a) or blood == "error" and re.search(r"\d[+-][\d:]+[.,]\d|/[-+\d]|[[/]\.{1,2}[]/]", a)
+
+
+def _same_time(case, rust, blood):
+    """本物は、始めの部分が月と日や年と月とも読めるものを、その先を見ずに誤りとする。"""
+    return rust == blood or rust == "error" and re.match(r"\d\d-?\d\d|\d{4}-?\d\d", case["a"]) or blood == "error" and re.search(r"[+-][\d:]+[.,]\d", case["a"])
+
+
+def _same_duration(case, rust, blood):
+    """本物は、同じ単位が 2 つ続いても後のものを返し、"T" の前の小数点を読み飛ばす。"""
+    return rust == blood or blood == "error" and re.search(r"([YMWDHS])[\d.,]*\1", case["a"].upper())
+
+
+def _same_map(case, rust, blood):
+    """本物は、64 ビットまでの数を 32 ビットに切り詰める。"""
+    return rust == blood or blood == "error" and re.search(r"[g-z0-9+/]{6}", case["a"])
+
+
+SAME = {"terminfo.expand": _same_bytes, "ixdtf": _same_moment, "iso8601.time": _same_time, "iso8601.duration": _same_duration, "sourcemap": _same_map}
