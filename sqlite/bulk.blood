@@ -2,14 +2,19 @@ namespace playground.sqlite
 
 // 一括実行の入口と書き込み。
 //
-// 表の写し (Sheet) はページから作り、ページが変わったら捨てる。メモリ上のデータベースで
-// 大量の行をまとめて書くときは、写しだけを書き換えて「未反映」(loose) とし、ページが要る文
-// (行ごとの実行、トランザクション、PRAGMA など) が来たときに settle でまとめて書く。
+// 表の写し (Sheet) はページから作り、ページが変わったら捨てる。大量の行をまとめて書くときは
+// 写しだけを書き換えて「未反映」(loose) とし、settle でページへまとめて書く。
+// メモリ上のデータベースでは、ページが要る文 (行ごとの実行、BEGIN、PRAGMA など) が来るまで
+// 未反映のままにする。トランザクションの中とファイルでは、その文のうちに書く。
 
 /// 一括実行を試みる行数の下限の既定値
 priv const BATCH_ROWS: u64 = 512
+/// 表の何分の 1 以上が変わるなら、木を作り直すほうが 1 行ずつの変更より速いか
+priv const REBUILD_SHARE: u64 = 32
 /// 未反映のまま実行してよい小さい書き込みの数
 priv const SMALL_WRITES: u32 = 64
+/// 一括の書き込みを続けて見送る回数の上限
+priv const LONGEST_WAIT: u32 = 256
 
 // ---- 写しの管理 ----
 
@@ -59,8 +64,41 @@ pub fn Db.order_ahead(mut d: Db, ci: CreateIndex) fails { Bail } {
     d.load_order(t, ix)?
     if ix.unique {
         let o = d.files[f].pager.sheets[k].order_at(0)
-        check_unique(ix, d.files[f].pager.sheets[k], d.files[f].pager.sheets[k].orders[o].rows)?
+        let fine = try check_unique(ix, d.files[f].pager.sheets[k], d.files[f].pager.sheets[k].orders[o].rows)
+        if fine is .Err(e) {
+            // 仮の並びを残すと、行ごとの作り直しが検査なしで済んだことになる。
+            d.files[f].pager.sheets[k].orders.retain(|o| o.root != 0)
+            fail bail(e.why)
+        }
     }
+}
+
+/// 表の写しを並べ替えて、k 番目の索引の木を作る。
+pub fn Db.batch_index(mut d: Db, t: Table, k: u64) fails { Bail } {
+    let f = t.db.to_u64()
+    if d.batch == std.u64.MAX || t.without_rowid || d.files[f].pager.guess_rows(t.root) < d.batch {
+        fail bail("小さい表の索引")
+    }
+    let ix = t.indexes[k]
+    let need: Vec<bool> = std.Vec.filled(t.cols.len(), false)
+    for key in ix.keys {
+        if key.col == NONE || !ix.where_.is_empty() {
+            fail bail("式の索引")
+        }
+        if key.col != ROWID_COL {
+            need[key.col.to_u64()] = true
+        }
+    }
+    d.load_sheet(t, need)?
+    let at = d.files[f].pager.sheet_at(t.root)
+    d.files[f].pager.sheets[at].sort_for(t, ix)?
+    let s = std.mem.replace(mut d.files[f].pager.sheets[at], Sheet.new(t.root, 0))
+    let fine: Result<(), Bail> = if ix.unique { try check_unique(ix, s, s.orders[s.order_at(ix.root)].rows) } else { .Ok(()) }
+    if fine.is_ok() {
+        d.files[f].pager.pile_index(t, ix, s)
+    }
+    d.files[f].pager.sheets[at] = move s
+    fine?
 }
 
 /// 一意索引の順に並ぶ行に重複があれば Bail
@@ -70,6 +108,9 @@ priv fn check_unique(ix: Index, s: Sheet, rows: [u32]) fails { Bail } {
         let b = rows[i].to_u64()
         let same = true
         for k in ix.keys {
+            if k.col == ROWID_COL {
+                return
+            }
             let c = s.cols[k.col.to_u64()]
             same = same && !c.is_hole(a) && !c.is_hole(b) && same_cell(c, a, c, c.heap, b)
         }
@@ -123,18 +164,30 @@ pub fn Db.settle(mut d: Db) fails { Error } {
             continue
         }
         let sheets = std.mem.replace(mut d.files[i].pager.sheets, [])
+        let failed: Option<Error> = .None
         for s in mut sheets {
-            if s.loose {
-                d.settle_sheet(i, s)?
-                s.loose = false
-                s.small = 0
+            if !s.loose {
+                continue
+            }
+            match try d.settle_sheet(i, mut s) {
+                .Ok(_) => {
+                    s.loose = false
+                    s.small = 0
+                }
+                .Err(e) => {
+                    // 書き戻せなかった表は未反映のまま残す。ほかの表は続ける。
+                    failed = .Some(e)
+                }
             }
         }
         d.files[i].pager.sheets = move sheets
+        if failed is .Some(e) {
+            fail e
+        }
     }
 }
 
-pub fn Db.settle_sheet(mut d: Db, f: u64, s: Sheet) fails { Error } {
+pub fn Db.settle_sheet(mut d: Db, f: u64, mut s: Sheet) fails { Error } {
     let at: Option<u64> = .None
     for i in 0..d.files[f].schema.tables.len() {
         if d.files[f].schema.tables[i].root == s.root {
@@ -143,22 +196,19 @@ pub fn Db.settle_sheet(mut d: Db, f: u64, s: Sheet) fails { Error } {
     }
     let .Some(k) = at else { return }
     let t = d.files[f].schema.tables[k].clone()
-    d.files[f].pager.clear_tree(t.root)
-    let im = Image { rowid: 0, vals: std.Vec.filled(t.cols.len(), .Null) }
-    for i in 0..s.rows {
-        if s.is_dead(i) {
+    d.files[f].pager.pile_table(t, s)
+    for ix in t.indexes {
+        if s.intact.contains(ix.root) {
             continue
         }
-        im.rowid = s.rowid(i)
-        for c in 0..t.cols.len() {
-            im.vals[c] = s.cols[c].value(s.cols[c].heap, i)
+        if (try s.sort_for(t, ix)) is .Ok(_) {
+            d.files[f].pager.pile_index(t, ix, s)
+        } else {
+            d.files[f].pager.clear_tree(ix.root)
+            d.fill_index(f.to_u32(), ix.name)?
         }
-        d.files[f].pager.insert_row(t.root, im.rowid, pack(t, im))
     }
-    for ix in t.indexes {
-        d.files[f].pager.clear_tree(ix.root)
-        d.fill_index(f.to_u32(), ix.name)?
-    }
+    s.intact.clear()
 }
 
 /// 写しをすべて捨てる。未反映の変更は先に settle しておく。
@@ -254,7 +304,12 @@ pub fn Db.load_order(mut d: Db, t: Table, ix: Index) fails { Bail } {
     if at == std.u64.MAX {
         fail bail("列の写しがない表")
     }
-    if d.files[f].pager.sheets[at].order_at(ix.root) != std.u64.MAX {
+    d.files[f].pager.sheets[at].sort_for(t, ix)?
+}
+
+/// 索引の順に並べた行番号を、まだなければ作る。
+pub fn Sheet.sort_for(mut s: Sheet, t: Table, ix: Index) fails { Bail } {
+    if s.order_at(ix.root) != std.u64.MAX {
         return
     }
     if !ix.where_.is_empty() {
@@ -266,32 +321,86 @@ pub fn Db.load_order(mut d: Db, t: Table, ix: Index) fails { Bail } {
             fail bail("式の索引")
         }
         if k.col != ROWID_COL && k.col != t.ipk {
-            if d.files[f].pager.sheets[at].have[k.col.to_u64()] != 1 {
+            if s.have[k.col.to_u64()] != 1 {
                 fail bail("読み込んでいない列の索引")
             }
-            if k.coll != COLL_BINARY && d.files[f].pager.sheets[at].cols[k.col.to_u64()].kind == 't' {
+            if k.coll != COLL_BINARY && s.cols[k.col.to_u64()].kind == 't' {
                 fail bail("照合順序")
             }
         }
         ranks.push(Rank { col: if k.col == t.ipk { ROWID_COL } else { k.col }, desc: k.desc, nulls_last: k.desc })
     }
-    let rows = d.files[f].pager.sheets[at].living()
-    arrange(d.files[f].pager.sheets[at].cols, ranks, mut rows)
-    d.files[f].pager.sheets[at].orders.push(SheetOrder { root: ix.root, rows: move rows })
+    let rows = s.living()
+    arrange(s.cols, ranks, mut rows)
+    s.orders.push(SheetOrder { root: ix.root, rows: move rows })
 }
 
 // ---- 入口 ----
 
 /// 問い合わせが使う表と列を写しに読み込む。行ごとの実行のほうがよければ Bail
+/// 一括実行に見合う大きさの問い合わせか。写しを作る前に、計画だけから決める。
+priv fn Db.worth_reading(d: Db, q: Ast) -> bool {
+    if d.batch == 0 {
+        return true
+    }
+    for s in q.selects {
+        if s.recursive_from == 1 {
+            return true
+        }
+    }
+    for t in q.tables {
+        let at = d.files[t.db.to_u64()].pager.sheet_at(t.root)
+        if at != std.u64.MAX && d.files[t.db.to_u64()].pager.sheets[at].loose {
+            return true
+        }
+    }
+    for i in 0..q.cores.len() {
+        let c = q.cores[i]
+        if !c.plan.ready {
+            continue
+        }
+        if c.values.len() >= d.batch {
+            return true
+        }
+        for v in c.plan.levels {
+            let f = c.from[v.src.to_u64()]
+            if f.table == NONE || !(v.eq.is_empty() || v.eq[0].how == 's') {
+                continue
+            }
+            let t = q.tables[f.table.to_u64()]
+            let p = d.files[t.db.to_u64()].pager
+            if p.guess_rows(t.root) >= d.batch && (p.sheet_at(t.root) != std.u64.MAX || !stops_early(q, i.to_u32())) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// 並べ替えも集約もなく LIMIT で打ち切る問い合わせか。表の全体は読まずに済むことが多い。
+priv fn stops_early(q: Ast, core: u32) -> bool {
+    let c = q.cores[core.to_u64()]
+    if c.aggregate || c.distinct || c.group.len() > 0 || c.wins.len() > 0 {
+        return false
+    }
+    for s in q.selects {
+        if s.limit != NONE && s.order.is_empty() && s.cores.len() == 1 && s.cores[0] == core {
+            return true
+        }
+    }
+    false
+}
+
 pub fn Db.prepare_batch(mut d: Db, q: Ast, extra: u32, extra_table: u32, whole: bool) fails { Bail } {
+    if !d.worth_reading(q) {
+        fail bail("小さい問い合わせ")
+    }
     let owner: Vec<u32> = std.Vec.filled(q.cursors.to_u64(), NONE)
     let needs: Vec<Vec<bool>> = []
     for t in q.tables {
         needs.push(std.Vec.filled(t.cols.len(), false))
     }
     let used: Vec<bool> = std.Vec.filled(q.tables.len(), false)
-    let big = d.batch == 0
-    let loose = false
     for c in q.cores {
         if !c.plan.ready {
             continue
@@ -302,15 +411,12 @@ pub fn Db.prepare_batch(mut d: Db, q: Ast, extra: u32, extra_table: u32, whole: 
                 used[f.table.to_u64()] = true
             }
         }
-        big = big || c.values.len() >= d.batch
         for v in c.plan.levels {
             let f = c.from[v.src.to_u64()]
             if f.table == NONE {
                 continue
             }
             let t = q.tables[f.table.to_u64()]
-            let wide = v.eq.is_empty() || v.eq[0].how == 's'
-            big = big || (wide && d.files[t.db.to_u64()].pager.guess_rows(t.root) >= d.batch)
             if v.kind == 'i' {
                 for k in t.indexes[v.index.to_u64()].keys {
                     if k.col.to_u64() < t.cols.len() {
@@ -323,18 +429,6 @@ pub fn Db.prepare_batch(mut d: Db, q: Ast, extra: u32, extra_table: u32, whole: 
     if extra != NONE {
         owner[extra.to_u64()] = extra_table
         used[extra_table.to_u64()] = true
-    }
-    for i in 0..q.tables.len() {
-        let at = d.files[q.tables[i].db.to_u64()].pager.sheet_at(q.tables[i].root)
-        if at != std.u64.MAX && d.files[q.tables[i].db.to_u64()].pager.sheets[at].loose {
-            loose = true
-        }
-    }
-    for s in q.selects {
-        big = big || s.recursive_from == 1
-    }
-    if !big && !loose {
-        fail bail("小さい問い合わせ")
     }
     for e in q.exprs {
         if e is .Col { cur, col, .. } && col != ROWID_COL && cur.to_u64() < owner.len() && owner[cur.to_u64()] != NONE {
@@ -413,9 +507,23 @@ priv fn grid_rows(g: Grid) -> Vec<Vec<Value>> {
 
 // ---- 書き込み ----
 
+/// 書き込みを文のうちにページへ反映するか。トランザクションの中ではロールバックに、ファイルでは
+/// 保存に、ページの内容が要る。それ以外は写しに変更をためておける。
+pub fn Db.paged(d: Db) -> bool {
+    if d.explicit {
+        return true
+    }
+    for f in d.files {
+        if !f.path.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
 /// 制約やトリガーがなく、写しだけを書き換えれば済む表か
-priv fn plain_target(d: Db, t: Table, g: Target) -> bool {
-    if d.explicit || !d.files[t.db.to_u64()].path.is_empty() || t.without_rowid || t.strict || t.autoincrement || t.root <= 1 || t.name.starts_with("sqlite_") {
+priv fn plain_target(t: Table, g: Target) -> bool {
+    if t.without_rowid || t.strict || t.autoincrement || t.root <= 1 || t.name.starts_with("sqlite_") {
         return false
     }
     if g.returning != NONE || g.before.len() + g.after.len() + g.parents.len() + g.children.len() + g.checks.len() + g.gens.len() > 0 {
@@ -426,7 +534,51 @@ priv fn plain_target(d: Db, t: Table, g: Target) -> bool {
             return false
         }
     }
+    // 式や条件の付いた索引は、あとでまとめて作ると、そこで初めて失敗することがある。
+    for ix in t.indexes {
+        if ix.where_ != "" {
+            return false
+        }
+        for k in ix.keys {
+            if k.col == NONE {
+                return false
+            }
+        }
+    }
     true
+}
+
+/// 一括の書き込みを見送る番か。続けて使えなかった表では、写しを作る手間を省く。
+priv fn Db.waiting(mut d: Db, t: Table) -> bool {
+    if d.batch == 0 {
+        return false
+    }
+    for w in mut d.files[t.db.to_u64()].pager.waits {
+        if w.root == t.root && w.left > 0 {
+            w.left -= 1
+            return true
+        }
+    }
+    false
+}
+
+/// 使えたら待ちを解き、使えなかったら次に見送る回数を倍にする。
+priv fn Db.adjust_wait(mut d: Db, t: Table, used: bool) {
+    let f = t.db.to_u64()
+    if used {
+        if d.files[f].pager.waits.len() > 0 {
+            d.files[f].pager.waits.retain(|w| w.root != t.root)
+        }
+        return
+    }
+    for w in mut d.files[f].pager.waits {
+        if w.root == t.root {
+            w.span = std.num.min(w.span * 2, LONGEST_WAIT)
+            w.left = w.span
+            return
+        }
+    }
+    d.files[f].pager.waits.push(Wait { root: t.root, left: 2, span: 2 })
 }
 
 /// 一括で書き込めたら、変わった行数を返す。
@@ -459,7 +611,8 @@ pub fn Db.worth_writing(mut d: Db, t: Table, rows: u64) fails { Bail } {
     }
     let f = t.db.to_u64()
     let at = d.files[f].pager.sheet_at(t.root)
-    if rows >= d.batch && (at != std.u64.MAX && d.files[f].pager.sheets[at].loose || rows * 8 >= d.files[f].pager.guess_rows(t.root)) {
+    if rows >= d.batch && (at != std.u64.MAX && d.files[f].pager.sheets[at].loose || rows * REBUILD_SHARE >= d.files[f].pager.guess_rows(t.root)) {
+        d.adjust_wait(t, true)
         return
     }
     if at != std.u64.MAX && d.files[f].pager.sheets[at].loose {
@@ -468,6 +621,7 @@ pub fn Db.worth_writing(mut d: Db, t: Table, rows: u64) fails { Bail } {
             return
         }
     }
+    d.adjust_wait(t, false)
     fail bail("小さい書き込み")
 }
 
@@ -477,7 +631,7 @@ pub fn Db.batch_insert(mut d: Db, q: Ast, p: InsertPlan, params: [Value]) -> i64
         fail bail("特別な INSERT")
     }
     let t = q.tables[g.table.to_u64()]
-    if !plain_target(d, t, g) {
+    if !plain_target(t, g) {
         fail bail("制約のある表")
     }
     d.prepare_batch(q, NONE, NONE, false)?
@@ -593,6 +747,7 @@ pub fn Db.batch_insert(mut d: Db, q: Ast, p: InsertPlan, params: [Value]) -> i64
         d.files[f].pager.sheets[at] = move s
         fail bail(e.why)
     }
+    s.intact.clear()
     s.loose = true
     d.files[f].pager.sheets[at] = move s
     d.last_rowid = last
@@ -714,13 +869,16 @@ pub fn Db.batch_update(mut d: Db, q: Ast, p: UpdatePlan, params: [Value]) -> i64
         fail bail("特別な UPDATE")
     }
     let t = q.tables[g.table.to_u64()]
-    if !plain_target(d, t, g) {
+    if !plain_target(t, g) {
         fail bail("制約のある表")
     }
     for i in 0..t.indexes.len() {
         if p.index_changed[i] && t.indexes[i].unique {
             fail bail("一意な列の更新")
         }
+    }
+    if d.waiting(t) {
+        fail bail("書き込みの見送り")
     }
     d.prepare_batch(q, p.cur, g.table, true)?
     let f = t.db.to_u64()
@@ -778,9 +936,12 @@ pub fn Db.batch_update(mut d: Db, q: Ast, p: UpdatePlan, params: [Value]) -> i64
         d.files[f].pager.sheets[at].cols[cols[k]] = move c
     }
     for i in 0..t.indexes.len() {
+        let root = t.indexes[i].root
         if p.index_changed[i] {
-            let root = t.indexes[i].root
             d.files[f].pager.sheets[at].orders.retain(|o| o.root != root)
+            d.files[f].pager.sheets[at].intact.retain(|r| r != root)
+        } else if !d.files[f].pager.sheets[at].loose {
+            d.files[f].pager.sheets[at].intact.push(root)
         }
     }
     d.files[f].pager.sheets[at].loose = true
@@ -846,7 +1007,7 @@ pub fn Db.batch_delete(mut d: Db, q: Ast, p: DeletePlan, params: [Value]) -> i64
         fail bail("特別な DELETE")
     }
     let t = q.tables[g.table.to_u64()]
-    if !plain_target(d, t, g) {
+    if !plain_target(t, g) {
         fail bail("制約のある表")
     }
     let f = t.db.to_u64()
@@ -861,6 +1022,9 @@ pub fn Db.batch_delete(mut d: Db, q: Ast, p: DeletePlan, params: [Value]) -> i64
         s.loose = true
         d.files[f].pager.sheets[at] = move s
         return n.to_i64()
+    }
+    if d.waiting(t) {
+        fail bail("書き込みの見送り")
     }
     d.prepare_batch(q, NONE, NONE, false)?
     // 一部の列だけの写しは、あとでページへ書き戻せない。
@@ -881,6 +1045,7 @@ pub fn Db.batch_delete(mut d: Db, q: Ast, p: DeletePlan, params: [Value]) -> i64
         s.dead[r.to_u64()] = 1
     }
     s.live -= rows.len()
+    s.intact.clear()
     s.loose = true
     if s.live == 0 || s.live * 2 < s.rows {
         s.pack_rows()

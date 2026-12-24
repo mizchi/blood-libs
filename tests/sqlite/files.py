@@ -22,8 +22,11 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 class Blood:
     """`sqlite --lines` と 1 行ずつやり取りする。"""
 
+    # check.py の Blood.batch と同じ
+    batch = None
+
     def __init__(self, binary, path):
-        self.p = subprocess.Popen([binary, "--lines"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.p = subprocess.Popen([binary, "--lines", *(["--batch", self.batch] if self.batch else [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.opened = self.send({"new": True, "path": str(path)})
 
     def send(self, request):
@@ -299,12 +302,71 @@ def refusals(binary, folder):
         blood.close()
 
 
+def bulk(binary, folder):
+    """まとめて組み立てた木を本家に読ませる。ページの大きさ、あふれる行、深い木、取り消しを組み合わせる。"""
+    checked = 0
+    for size in [512, 1024, 4096, 65536]:
+        for rows, text in [(1, "'x'"), (600, "'k'||i"), (9000, "'k'||(i*7919%9000)"), (3000, "substr(printf('%0*d', CASE WHEN i%40=0 THEN 9000 ELSE i%300 END, i), 1)")]:
+            one, two = folder / f"bulk-{size}-{rows}.db", folder / f"bulk-{size}-{rows}-native.db"
+            for path in (one, two):
+                path.unlink(missing_ok=True)
+            blood, native = Blood(binary, one), sqlite3.connect(two, isolation_level=None)
+            fill = f"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{rows}) INSERT INTO t SELECT {{0}}, {text}, ({{0}})*0.5, CASE WHEN i%7 THEN i*31%1000 END FROM n"
+            for step, sql in enumerate([
+                f"PRAGMA page_size={size}",
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT, r REAL, n INT)",
+                "CREATE INDEX early ON t(n, r DESC)",
+                fill.format("i"),
+                "CREATE INDEX late ON t(s)",
+                "CREATE UNIQUE INDEX one ON t(r DESC, s)",
+                "BEGIN",
+                "UPDATE t SET n = n + 1, s = s || 'z' WHERE id % 3 = 0",
+                "SAVEPOINT p",
+                "DELETE FROM t WHERE id % 2 = 0",
+                "ROLLBACK TO p",
+                "COMMIT",
+                "BEGIN",
+                "UPDATE t SET s = 'gone'",
+                "ROLLBACK",
+                "DELETE FROM t WHERE n BETWEEN 100 AND 400",
+                fill.format(f"i + {rows}"),
+            ]):
+                got = blood.run(sql)
+                native.execute(sql).fetchall()
+                if isinstance(got, tuple):
+                    raise SystemExit(f"{size} バイトのページ、{rows} 行: {sql}\n{got}")
+                # 索引がそろった後は、書いたファイルをそのつど本家で開いて調べる。
+                if step > 3 and not native.in_transaction:
+                    other = sqlite3.connect(one)
+                    if other.execute("PRAGMA integrity_check").fetchall() != [("ok",)] or other.execute("PRAGMA page_size").fetchone() != (size,):
+                        raise SystemExit(f"{size} バイトのページ、{rows} 行: {sql} の後のファイルが壊れています")
+                    for ask in ["SELECT * FROM t", "SELECT n, r FROM t INDEXED BY early ORDER BY n, r DESC", "SELECT s FROM t INDEXED BY late ORDER BY s"]:
+                        if other.execute(ask).fetchall() != native.execute(ask).fetchall():
+                            raise SystemExit(f"{size} バイトのページ、{rows} 行: {sql} の後の {ask} が違います")
+                    other.close()
+                    checked += 1
+            # 本家が続きを書き、Blood 版が読む。
+            other = sqlite3.connect(one, isolation_level=None)
+            for db in (other, native):
+                db.execute("DELETE FROM t WHERE id % 5 = 1")
+                db.execute("INSERT INTO t(s, r, n) VALUES('end', -1, 5)")
+            other.close()
+            if blood.run("SELECT * FROM t") != native.execute("SELECT * FROM t").fetchall() or blood.run("PRAGMA integrity_check") != [("ok",)]:
+                raise SystemExit(f"{size} バイトのページ、{rows} 行: 本家が書いた続きを正しく読めません")
+            blood.close()
+            native.close()
+            checked += 1
+    print(f"まとめて書いた木: {checked} 回の確認で一致")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bin", help="作成済みの実行ファイル")
+    ap.add_argument("--batch", help="一括実行を試みる行数の下限 (0 なら必ず試みる)")
     ap.add_argument("--seeds", type=int, default=12)
     ap.add_argument("--steps", type=int, default=250, help="1 つの乱数列で加える変更の数")
     args = ap.parse_args()
+    Blood.batch = args.batch
     binary = args.bin or str(ROOT / "dist/sqlite")
     if not args.bin:
         subprocess.run(["blood", "build", "--release", "playground.sqlite.main", "-o", binary], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
@@ -314,6 +376,7 @@ def main():
         for name, check in [("ロック", locking), ("ジャーナルからの復旧", recovery), ("読めないファイル", refusals)]:
             check(binary, folder)
             print(f"{name}: 一致")
+        bulk(binary, folder)
         total = sum(exchange(binary, folder, seed, args.steps) for seed in range(args.seeds))
         print(f"ファイルの交換: {args.seeds} 通り、{total} 件の変更で一致 ({time.time() - start:.1f} 秒)")
 

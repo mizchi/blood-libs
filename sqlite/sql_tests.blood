@@ -82,3 +82,42 @@ test "sqlite: コマンドラインは結果を出し、失敗した文で止ま
         assert std.sys.Stdio.Capture.stderr_text()? == "Error: no such column: missing\n"
     }
 }
+
+test "sqlite: 一括実行と行ごとの実行が同じ答えになる" {
+    provide { std.sys.MemFs } {
+        let answers: Vec<str> = []
+        // 行ごと、既定、3 行ずつ、1 行ずつ
+        for option in ["off", "", "0:3", "0:1"] {
+            let d = Db.new()
+            d.batch_option(option)
+            let _ = d.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v REAL, s TEXT)", [])?
+            let _ = d.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<900) INSERT INTO t SELECT i, CASE WHEN i%7 THEN i*31%50 END, i*0.5, 'r'||i FROM n", [])?
+            let _ = d.execute("CREATE INDEX tk ON t(k, id DESC)", [])?
+            let out = texts(mut d, "SELECT k, count(*), sum(v), max(s) FROM t WHERE v > 3 GROUP BY k ORDER BY k")?
+            out.push(texts(mut d, "SELECT a.id, b.s FROM t a LEFT JOIN t b ON b.id = a.k AND b.v < 9 WHERE a.id < 40 ORDER BY a.id")?)
+            let _ = d.execute("UPDATE t SET v = v + k, k = k + 1 WHERE k BETWEEN 5 AND 20", [])?
+            let _ = d.execute("DELETE FROM t WHERE s LIKE 'r1%'", [])?
+            // 写しだけにある変更は、トランザクションの前にページへ書かれる。
+            let _ = d.execute("BEGIN; DELETE FROM t WHERE id < 300; ROLLBACK", [])?
+            out.push(texts(mut d, "SELECT count(*), sum(id), sum(k), sum(v), max(s) FROM t")?)
+            out.push(texts(mut d, "SELECT s FROM t ORDER BY v DESC, s LIMIT 7")?)
+            out.push(texts(mut d, "PRAGMA integrity_check")?)
+            assert out.ends_with("ok;")
+            answers.push(out)
+        }
+        for a in answers {
+            assert a == answers[0]
+        }
+    }
+}
+
+test "sqlite: 書き戻しで失敗する変更は一括で行わない" {
+    provide { std.sys.MemFs } {
+        let d = Db.new()
+        d.batch_option("0:2")
+        let _ = d.execute("CREATE TABLE t(a INT); CREATE INDEX i ON t(abs(a)); INSERT INTO t VALUES(1), (2)", [])?
+        assert failure(mut d, "INSERT INTO t SELECT -9223372036854775807 - a FROM t") == "1: integer overflow"
+        assert texts(mut d, "SELECT count(*), sum(a) FROM t")? == "2|3;"
+        assert texts(mut d, "PRAGMA integrity_check")? == "ok;"
+    }
+}

@@ -170,7 +170,8 @@ pub fn Db.modify(mut d: Db, mut c: Comp, move s: Stmt, params: [Value]) -> Answe
         d.changes = 0
         fail Error { code: READONLY, message: "attempt to write a readonly database" }
     }
-    if d.batch_modify(c.q, work, params) is .Some(n) {
+    let paged = d.paged()
+    if !paged && d.batch_modify(c.q, work, params) is .Some(n) {
         d.changes = n
         d.total += n
         return Answer { names: [], rows: [] }
@@ -184,7 +185,18 @@ pub fn Db.modify(mut d: Db, mut c: Comp, move s: Stmt, params: [Value]) -> Answe
     }
     let m = d.open_statement()
     let r = Run.new()
-    let done = try d.apply(c.q, ps, work, params, mut r)
+    let bulk: Option<i64> = if paged { d.batch_modify(c.q, work, params) } else { .None }
+    let done: Result<(), Error> = .Ok(())
+    if bulk is .Some(n) {
+        // 写しに加えた変更を、この文のうちにページへ書く。
+        r.changes = n
+        done = try d.settle()
+        if done.is_err() {
+            d.forget_sheets()
+        }
+    } else {
+        done = try d.apply(c.q, ps, work, params, mut r)
+    }
     let act: Conflict = .Abort
     let failure: Option<Error> = .None
     if done.err() is .Some(e) {

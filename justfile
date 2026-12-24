@@ -38,8 +38,12 @@ sqlite *args:
 sqlite-test:
     BLOOD_NO_VERDICT_CACHE=1 blood test -k 'sqlite:' --engine native
     python3 tests/sqlite/check.py
+    python3 tests/sqlite/check.py --bin dist/sqlite --batch 0:3
     python3 tests/sqlite/files.py --bin dist/sqlite
+    python3 tests/sqlite/files.py --bin dist/sqlite --batch 0
     python3 tests/sqlite/fuzz.py --bin dist/sqlite
+    python3 tests/sqlite/fuzz.py --bin dist/sqlite --batch 0:3
+    python3 tests/sqlite/bulk.py --bin dist/sqlite
 
 # 公式の sqllogictest 全ファイル。初回だけ約 116 MB を取得する。
 sqlite-logic *args:

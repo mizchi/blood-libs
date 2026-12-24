@@ -341,7 +341,16 @@ pub fn Db.create_index(mut d: Db, ci: CreateIndex, sql: str) fails { Error } {
     let root = d.files[f].pager.create_tree(true)
     d.schema_insert(i, "index", ci.name, t.name, root, text, true)
     d.bump(i)
-    d.reload(i)?
+    // 索引を足しても表の中身は変わらないので、読み込んだ写しを残す。
+    let sheets = std.mem.replace(mut d.files[f].pager.sheets, [])
+    let loaded = try d.reload(i)
+    if loaded.is_err() {
+        sheets.retain(|s| s.loose)
+    }
+    d.files[f].pager.sheets = move sheets
+    if loaded is .Err(e) {
+        fail e
+    }
     if !d.files[f].pager.adopt_order(t.root, root) {
         d.fill_index(i, ci.name)?
     }
@@ -361,6 +370,9 @@ priv fn index_tail(sql: str, ci: CreateIndex) -> str {
 /// 表の全行から索引を作り直す。
 pub fn Db.fill_index(mut d: Db, i: u32, name: str) fails { Error } {
     let .Some((_, at, k)) = d.find_index(d.files[i.to_u64()].name, name) else { return }
+    if (try d.batch_index(d.table_copy(i, at), k.to_u64())).is_ok() {
+        return
+    }
     let c = Comp.new(Ast.new())
     c.q.tables.push(d.table_copy(i, at))
     let g = empty_target(i, "")

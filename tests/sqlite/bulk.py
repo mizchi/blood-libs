@@ -169,6 +169,9 @@ class Maker:
         else:
             out = [self.expr(self.pick("i", "r", "t"), scope, 2) if self.chance(0.4) else self.pick(*scope)[0] for _ in range(width)]
             sql = f"SELECT {'DISTINCT ' if self.chance(0.25) else ''}{', '.join(out)} FROM {text}{where}"
+            if self.rows >= 200 and " JOIN " in text:
+                # 多対多の結合は数百万行になりうる。並びをすべて決めて、先頭だけを比べる。
+                return sql + " ORDER BY " + ", ".join(map(str, range(1, len(out) + 1))) + f" LIMIT {self.pick(10, 2500)}"
         if self.chance(0.6):
             order = self.r.sample(range(1, len(out) + 1), self.r.randrange(1, len(out) + 1)) if self.chance(0.4) else range(1, len(out) + 1)
             sql += " ORDER BY " + ", ".join(f"{i}{self.pick('', '', ' DESC', ' NULLS LAST', ' DESC NULLS FIRST')}" for i in order)
