@@ -28,6 +28,14 @@ ports-test:
     BLOOD_NO_VERDICT_CACHE=1 blood test -k Parquet --engine native
     python3 tests/ports/check.py
 
+crates-test:
+    BLOOD_NO_VERDICT_CACHE=1 blood test crates
+    python3 tests/crates/notes.py
+    python3 tests/crates/check.py
+
+crates-tables *args:
+    cd tests/crates && cargo run --release --locked --bin tables -- "$@"
+
 ports-bench *args:
     python3 bench/ports.py "$@"
 

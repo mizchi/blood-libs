@@ -27,6 +27,22 @@ just ports-test       # 3 ライブラリのテストと MoonBit 版との照合
 
 [計測条件と結果](bench/PORTS.md) に、画像の差分密度、アンチエイリアス判定、スレッド数による速度差をまとめた。
 
+## crates.io の上位 crate を移植したライブラリ
+
+@@COUNT@@ [移植した crate の一覧](CRATES.md) から、使い方と元の crate との違いをたどれる。
+
+```blood
+let page = playground.html.parse("<ul><li>1<li class=x>2</ul>")
+let found = playground.selectors.select(playground.selectors.parse("li.x")?, page, page.root() ?? 0)
+page.text(found[0]) // "2"
+```
+
+```sh
+just crates-test                     # テスト、文書の例、元の crate との照合
+python3 tests/crates/check.py html   # 選んだものだけ照合する
+just crates-tables                   # 文字の表などの *_data.blood を作り直す
+```
+
 ## FlatBuffers で KV スナップショットを読み書きする
 
 ```sh
