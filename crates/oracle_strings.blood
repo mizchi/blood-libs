@@ -91,6 +91,14 @@ priv fn strings_more(c: Case, mut out: str) -> bool {
             }
             for w in c.ss { out.push(text(playground.stemmer.stem(w, language))) }
         }
+        "tinytemplate" => match try tiny(c) {
+            .Ok(s) => out.push(text(s))
+            .Err(e) => out.push(match e.reason { .Syntax => "syntax", .TooDeep => "deep", _ => "error" })
+        }
+        "handlebars" => match try hands(c) {
+            .Ok(s) => out.push(text(s))
+            .Err(e) => out.push(if e.reason is .Syntax { "syntax" } else { "error" })
+        }
         _ => return false
     }
     true
@@ -123,4 +131,26 @@ priv fn page(c: Case) -> str {
     }
     r.text(line)
     r.render()
+}
+
+priv fn json(s: str) -> std.json.Value { (try std.json.decode<std.json.Value>(s)).ok() ?? .Null }
+
+priv fn tiny(c: Case) -> str fails { playground.tinytemplate.Error } {
+    let t = playground.tinytemplate.Templates.new()
+    t.add("main", c.a)?
+    t.add("row", c.b)?
+    let data = json(c.ss[0])
+    if c.n == 0 { return t.render("main", data)? }
+    t.render_with("main", data, { name, v => match v { .Str { value } if name == "up" => .Some(std.text.ascii_upper_str(value)), _ => .None } })?
+}
+
+/// `ss` holds names and texts of templates in turn. The first is drawn.
+priv fn hands(c: Case) -> str fails { playground.handlebars.Error } {
+    let h = playground.handlebars.Handlebars.new(escape: c.n & 1 == 0, strict: c.n & 2 == 2)
+    for i in 0..c.ss.len() / 2 { h.add(c.ss[2 * i], c.ss[2 * i + 1])? }
+    if !c.ss[1].contains("up") && !c.ss[3].contains("up") { return h.render(c.ss[0], json(c.a))? }
+    h.render_with(c.ss[0], json(c.a), { name, args, _ => match (name, args) {
+        ("up", args) if args.len() == 1 => if args[0] is .Str { value } { .Some(.Str { value: std.text.ascii_upper_str(value) }) } else { .Some(.Str { value: "" }) }
+        _ => .None
+    } })?
 }

@@ -130,8 +130,46 @@ pub fn run(c: &Case) -> Option<String> {
             let language = [Danish, English, French, German, Italian, Norwegian, Portuguese, Russian, Spanish, Swedish][c.n as usize];
             c.ss.iter().map(|w| text(&rust_stemmers::Stemmer::create(language).stem(w))).collect()
         }
+        "tinytemplate" => match tiny(c) {
+            Ok(s) => text(&s),
+            Err(tinytemplate::error::Error::ParseError { .. }) => "syntax".into(),
+            Err(_) => "error".into(),
+        },
+        "handlebars" => hands(c),
         _ => return None,
     })
+}
+
+fn hands(c: &Case) -> String {
+    let mut h = handlebars::Handlebars::new();
+    if c.n & 1 == 1 {
+        h.register_escape_fn(handlebars::no_escape);
+    }
+    h.set_strict_mode(c.n & 2 == 2);
+    handlebars::handlebars_helper!(up: |v: Json| match v { serde_json::Value::String(s) => s.to_ascii_uppercase(), _ => String::new() });
+    h.register_helper("up", Box::new(up));
+    for pair in c.ss.chunks(2) {
+        if h.register_template_string(&pair[0], &pair[1]).is_err() {
+            return "syntax".into();
+        }
+    }
+    match h.render(&c.ss[0], &serde_json::from_str::<serde_json::Value>(&c.a).unwrap()) {
+        Ok(s) => text(&s),
+        Err(_) => "error".into(),
+    }
+}
+
+fn tiny(c: &Case) -> tinytemplate::error::Result<String> {
+    let mut t = tinytemplate::TinyTemplate::new();
+    t.add_template("main", &c.a)?;
+    t.add_template("row", &c.b)?;
+    if c.n != 0 {
+        t.add_formatter("up", |v, out| {
+            out.push_str(&v.as_str().ok_or_else(|| tinytemplate::error::Error::GenericError { msg: String::new() })?.to_ascii_uppercase());
+            Ok(())
+        });
+    }
+    t.render("main", &serde_json::from_str::<serde_json::Value>(&c.ss[0]).unwrap())
 }
 
 fn tree(c: &Case, at: &mut usize) -> termtree::Tree<String> {

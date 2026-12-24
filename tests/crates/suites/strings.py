@@ -1,4 +1,5 @@
 """文字列の加工・表示・雛形"""
+import json
 import re
 import unicodedata
 from pathlib import Path
@@ -152,6 +153,102 @@ def stemmer():
             yield {"op": "stemmer", "n": n, "ss": words}
 
 
+_DATA = {"s": "a<b>&'\"", "e": "", "n": 0, "m": 12, "t": True, "f": False, "z": None, "xs": [1, "two", None], "no": [], "rows": [{"k": "x", "sub": [1, 2]}, {"k": "y&", "sub": []}],
+         "o": {"p": {"q": "deep"}, "s": "inner", "0": "zero"}, "日": "sun"}
+
+
+def tinytemplate():
+    texts, others = ["s", "e", "n", "m", "t", "z", "o.p.q", "o.s", "xs.1", "rows.0.k", "o.0", "日"], ["xs", "no", "rows", "o", "@root", "xs.9", "nope", "@index", "x", "y", "@", ""]
+    dash = lambda: rng.choice(("", "", "-"))
+
+    def block(depth, names):
+        """names は、囲みの中で使える名前と、その値の道。"""
+        text = lambda: rng.choice(others if rng.random() < .04 else texts + [n for n in names if n[0] == "@" or n in ("xk", "yk")] * 3).replace("xk", "x.k").replace("yk", "y.k")
+        out = []
+        for _ in range(rng.randrange(1, 4)):
+            kind = rng.randrange(12 if depth else 7)
+            open_, close = f"{{{{{dash()} ", f" {dash()}}}}}"
+            name = rng.choice("xy")
+            if kind < 3: out.append(rng.choice((" ", "a", "\n b ", "\\{x}", "}", " \t", "<")))
+            elif kind < 5: out.append(f"{{{dash()}{text()}{dash()}}}")
+            elif kind == 5: out.append(f"{{{text()} | {rng.choice(('unescaped', 'unescaped', 'up'))}}}")
+            elif kind == 6: out.append(rng.choice(("{# note #}", "{#- note -#}", f"{open_}call row with {rng.choice(('rows.0', 'rows.1', 'o'))}{close}")))
+            elif kind == 7: out.append(f"{open_}if {rng.choice(('', 'not '))}{rng.choice((text(), 'xs', 'no', 'o'))}{close}{block(depth - 1, names)}{open_}endif{close}")
+            elif kind == 8: out.append(f"{open_}if {text()}{close}{block(depth - 1, names)}{open_}else{close}{block(depth - 1, names)}{open_}endif{close}")
+            elif kind == 9: out.append(f"{open_}with {rng.choice(('rows.0', 'rows.1'))} as {name}{close}{block(depth - 1, names + [name + 'k'])}{open_}endwith{close}")
+            else: out.append(f"{open_}for {name} in rows{close}{block(depth - 1, names + [name + 'k', '@index', '@first', '@last'])}{open_}endfor{close}")
+        return "".join(out)
+    for _ in range(8000):
+        a = block(3, [])
+        if rng.random() < .15: a = mutated(a, "{}#-\n x")
+        # 本物は、末尾の \ と、{#} と、道の無い not で落ちる。
+        if re.search(r"\\$|\{#\}|if\s+not\s*-?\s*\}", a): continue
+        yield {"op": "tinytemplate", "a": a, "b": rng.choice(("<{k}>", "<{k}>", "{@root}")), "n": rng.choice((0, 1, 1, 1)), "ss": [json.dumps(_DATA, ensure_ascii=False)]}
+
+
+_HANDS = {"e": "", "f": False, "m": 12, "n": 0, "no": [], "o": {"p": {"q": "deep"}, "s": "in&", "x y": "sp"}, "rows": [{"k": "x", "sub": [1, 2]}, {"k": "y=", "sub": []}], "s": "a<b>\"'`", "t": True, "z": None}
+
+
+def _hands(depth, names, loops, partials):
+    """names は、いまの値と as で付けた名前から届く道。loops は、囲む each の数。"""
+    path = lambda: rng.choice(names + ["@root.s", "@root.o.p.q", "nope", "nope.x"] + ["@index", "@first", "@last"] * bool(loops) + ["@../index"] * (loops > 1))
+    top = names[0] != "k"
+    dash = lambda: "~" if rng.random() < .1 else ""
+    tag = lambda mark, body: f"{{{{{dash()}{mark}{body}{dash()}}}}}"
+    line = lambda: rng.choice(("", "", "", "\n", "\n  ", " "))
+    inner = lambda names=names, loops=loops: line() + _hands(depth - 1, names, loops, partials) + line()
+    value = lambda: rng.choice((path(), path(), '"lit"', "'x'", "3", "-1.5", "true", "null", f"(eq {path()} {path()})", f"(not {path()})", f"(up {path()})", "(len rows)" if top else "(len k)"))
+    out = []
+    for _ in range(rng.randrange(1, 4)):
+        kind = rng.randrange(18 if depth else 9)
+        if kind < 3: out.append(rng.choice((" ", "a", "\n", " b\n", "\n  c", "}", "<", "\\{{s}}", "\\\\{{m}}", "日 ")))
+        elif kind < 5: out.append(tag("", path()))
+        elif kind == 5: out.append(rng.choice(("{{{%s}}}", "{{&%s}}", "{{~{%s}~}}")) % path())
+        elif kind == 6: out.append(tag("", rng.choice((f"up {value()}", f"lookup @root.o {rng.choice(('@root.nope', chr(34) + 's' + chr(34)))}", f"{rng.choice(('eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'and', 'or'))} {value()} {value()}"))))
+        elif kind == 7: out.append(rng.choice(("{{! note }}", "{{!-- a }} b --}}", "\n  {{! alone }}\n")))
+        elif kind == 8:
+            out.append("." + rng.choice((tag("> ", partials[0]), tag("> ", f"{partials[0]} h={path()}"), tag("> ", f"{partials[0]} @root.o"))) if partials else " ")
+        elif kind < 12:
+            how = rng.choice(("if", "if", "unless"))
+            test = value() + rng.choice(("", "", " includeZero=true"))
+            other = rng.choice(("", tag("", "else") + inner(), tag("", "^") + inner(), tag("else ", f"if {value()}") + inner(), tag("else ", f"if {value()}") + inner() + tag("", "else") + inner()))
+            out.append(line() + tag("#", f"{how} {test}") + inner() + other + tag("/", how) + line())
+        elif kind == 12: out.append(tag("#", f"eq {value()} {value()}") + inner() + tag("", "else") + inner() + tag("/", "eq"))
+        elif kind < 15:
+            name = f"v{depth}"
+            if rng.random() < .5: head, names2 = f"each {rng.choice(('rows', '@root.rows', '@root.no'))}", ["k", "sub.0", "sub.1", "../s", "this.k", "@root.m"]
+            else: head, names2 = f"each {rng.choice(('rows', '@root.rows'))} as |{name} i{depth}|", ["k", "this.k", f"{name}.k", f"i{depth}", f"{name}.sub.0"] + [n for n in names if n[0] in "vi"]
+            out.append(line() + tag("#", head) + inner(names2, loops + 1) + rng.choice(("", tag("", "else") + inner())) + tag("/", "each") + line())
+        elif kind == 15:
+            over, key = rng.choice((("o.p", "@key"), ("rows.0.sub", "this")))
+            out.append(line() + tag("#", f"each @root.{over}") + inner(["this", key], loops + 1) + tag("/", "each"))
+        elif kind == 16: out.append(line() + tag("#", rng.choice(("with @root.o", "with @root.o as |w|", "with @root.nope", "with rows.0"))) + inner(["s", "p.q", "[x y]", "../s", "this.s", "w.s"], loops) + rng.choice(("", tag("", "else") + inner())) + tag("/", "with") + line())
+        else: out.append("{{{{raw}}}}{{s}} {{{{/raw}}}}")
+    return "".join(out)
+
+
+def _tidy(text):
+    # 本物は、タグの後ろに空白だけが残って終わる最後の行を、タグだけの行とみなさない。
+    return re.sub(r"(\}\})[ \t]+$", r"\1", text)
+
+
+def handlebars():
+    data = json.dumps(_HANDS, ensure_ascii=False)
+    names = ["s", "e", "f", "m", "n", "t", "z", "o.p.q", "o/s", "o.[x y]", "rows.0.k", "rows.[1].k", "this.s", "./s"]
+    # 字下げつきの部品。本物は、行を占めない部品も字下げし、eq などの出力は字下げしない。
+    for _ in range(600):
+        row = "".join(rng.choice(("a", "b c\n", "\n", "{{s}}", "{{#if t}}\n x\n{{/if}}\n", "{{s}}\n", "{{#each no}}{{/each}}")) for _ in range(rng.randrange(1, 6)))
+        a = rng.choice(("a\n", "", "{{#each rows}}\n")) + rng.choice(("  ", "\t", " ")) + rng.choice(("{{> row}}\n", "{{~> row}}\n", "{{> row}}\r\n"))
+        if "each" in a: a += "{{/each}}"
+        yield {"op": "handlebars", "a": data, "ss": ["main", a + "end", "row", _tidy(row)]}
+    for _ in range(6000):
+        n = rng.choice((0, 0, 0, 1, 2))
+        a = _hands(3, names, 0, ["row"])
+        # n の 4 は、壊れているかもしれない印。
+        if rng.random() < .15: a, n = mutated(a, "{}#/~\\ as|"), n | 4
+        yield {"op": "handlebars", "a": data, "n": n, "ss": ["main", _tidy(a), "row", _tidy(_hands(1, ["s", "h", "@root.m"], 0, []))]}
+
+
 _IRREGULAR = "ox man woman die yes foot eave goose tooth quiz mouse louse axis tie pie oxen men women dice yeses feet eaves geese teeth quizzes mice lice axes ties pies".split()
 
 
@@ -185,6 +282,11 @@ SAME = {
     "shellexpand": lambda c, r, b: "${E:-" in c["a"] or c["a"].startswith("~$"),
     # こちらは、みんな や рф のような最上位の名前、path のない #、大文字の HTTP を受け、U+3000 などの空白で切る。本物は、方式のない名前の前の U+00A0 も名前に入れる。
     "linkify": lambda c, r, b: re.search(r"\.[^\x00-\x7f]|\.\w[^\x00-\x7f]|[\x85\u3000]|HTTP|[^\s/]#|://#", c["a"]) is not None or (c["n"] & 4 and "\xa0" in c["a"]),
+    # こちらは、道の無いタグを読むときに断り、@index などにも書式を付けられる。
+    "tinytemplate": lambda c, r, b: (b == "syntax" or r == "error") and re.search(r"\{\s*-?\s*-?\s*[|}]|(if|in|with)\s*-?\s*\}" if b == "syntax" else r"@\w+\s*\|", c["a"]) is not None,
+    # 本物は、部品の空の行を字下げしないことがあり、~ とタグの間が空白だけのとき、効き目が先のタグの後ろまで残る。壊れた書き方では、断るかどうかが食い違うことがある。
+    "handlebars": lambda c, r, b: re.sub(r"[ \t]+\n", "\n", r) == re.sub(r"[ \t]+\n", "\n", b)
+        or c.get("n", 0) & 4 and bool({r, b} & {"syntax", "error"} or "[object" in r) or any(re.search(r"~\}\}(\s*\{\{|[^{]*\{\{!)|\{\{![^}]*~\}\}", t) for t in c["ss"]),
     "inflector.plural": lambda c, r, b: _odd_plural(c["a"]),
     "inflector.singular": lambda c, r, b: _odd_singular(c["a"]),
     "pretty_hex": lambda c, r, b: _odd_address(c),

@@ -179,3 +179,29 @@ playground.stemmer.stem("häuser", .German) // => "haus"
 ```
 
 違い: 入力は小文字で渡す。アラビア・オランダ・フィンランド・ギリシャ・ハンガリー・ルーマニア・タミル・トルコ語は無い。
+
+### tinytemplate
+
+`playground.tinytemplate` · #531 · 分岐と繰り返しだけの小さなテンプレート。
+
+```blood
+let t = playground.tinytemplate.Templates.new()
+t.add("hi", "Hi {{ for n in names }}{n}{{ if not @last }}, {{ endif }}{{ endfor }}!")?
+t.render("hi", std.json.decode<std.json.Value>("{\"names\":[\"Mio\",\"<Rei>\"]}")?)? // => "Hi Mio, &lt;Rei&gt;!"
+```
+
+違い: 本物が落ちる `{{ if not }}` や末尾の `\` を断るか文字として扱う。`@root` も `with` や `call` に渡せて、`@index` などにも書式を付けられる。
+
+### handlebars
+
+`playground.handlebars` · #1424 · Handlebars のテンプレート。部品、行内の部品、`else if`、`as |x i|`、`~`、自作のヘルパーに対応する。
+
+```blood
+let h = playground.handlebars.Handlebars.new()
+h.add("row", "<li>{{name}}{{#unless @last}};{{/unless}}</li>\n")?
+h.add("list", "<ul>\n{{#each users}}\n  {{> row}}\n{{else}}\n  none\n{{/each}}\n</ul>")?
+let data = std.json.decode<std.json.Value>("{\"users\":[{\"name\":\"Mio\"},{\"name\":\"A&B\"}]}")?
+h.render("list", data)? // => "<ul>\n  <li>Mio;</li>\n  <li>A&amp;B</li>\n</ul>"
+```
+
+違い: 食い違うところは handlebars.js 4 に合わせた。配列は `1,2`、オブジェクトは `[object Object]` と描く。`if` は空のオブジェクトを真とみなす。`{{^x}}…{{/x}}` と `{{#x}}…{{/x}}`、`xs.length` が使える。字下げするのは、行を占める部品だけ。文字列の中で逆斜線が効くのは引用符の前だけ。テンプレートの中の配列とオブジェクトの直書き、`log`、自作の修飾子は無い。
