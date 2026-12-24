@@ -1,6 +1,6 @@
 //! 画像・音声・文書・そのほかのファイル形式
 use crate::crypto::bytes;
-use crate::{text, Case};
+use crate::{quiet, text, Case};
 use std::io::Cursor;
 
 fn or_error<E>(r: Result<String, E>) -> String {
@@ -199,7 +199,7 @@ fn maxminddb(c: &Case) -> Result<String, maxminddb::MaxMindDbError> {
 fn terminfo(c: &Case) -> Option<String> {
     use terminfo::Value;
     // 本物は、文字列の位置が表の外を指していると panic し、名前が UTF-8 かどうかを確かめない。
-    let db = crate::survives(|| terminfo::Database::from_buffer(&c.p))?.ok()?;
+    let db = quiet(|| terminfo::Database::from_buffer(&c.p))?.ok()?;
     if [db.name(), db.description()].into_iter().chain(db.aliases().iter().map(|s| &s[..])).any(|s| std::str::from_utf8(s.as_bytes()).is_err()) { return None }
     let mut out = format!("{} [{}] {}", db.name(), db.aliases().join(", "), text(db.description()));
     for name in &c.ss {
@@ -351,6 +351,93 @@ fn sourcemap_url(c: &Case) -> Result<String, sourcemap::Error> {
     Ok(String::from_utf8(out).unwrap())
 }
 
+fn tiff_value(v: &tiff::decoder::ifd::Value) -> String {
+    use tiff::decoder::ifd::Value::*;
+    match v {
+        List(v) if matches!(v[..], [Byte(_), ..]) => bytes(&v.iter().map(|b| if let Byte(b) = b { *b } else { unreachable!() }).collect::<Vec<_>>()),
+        List(v) => v.iter().map(tiff_value).collect(),
+        Byte(b) => bytes(&[*b]),
+        Short(n) => format!(" {n}"),
+        SignedByte(n) => format!(" {n}"),
+        SignedShort(n) => format!(" {n}"),
+        Signed(n) => format!(" {n}"),
+        SignedBig(n) => format!(" {n}"),
+        Unsigned(n) | Ifd(n) => format!(" {n}"),
+        UnsignedBig(n) | IfdBig(n) => format!(" {n}"),
+        Float(x) => format!(" d{}", (*x as f64).to_bits()),
+        Double(x) => format!(" d{}", x.to_bits()),
+        Rational(a, b) => format!(" {a}/{b}"),
+        SRational(a, b) => format!(" {a}/{b}"),
+        Ascii(s) => text(s),
+        _ => unreachable!(),
+    }
+}
+
+/// 標本はファイルの中と同じ詰め方や面の分け方で返るので、1 つずつに開いて並べ直す。
+fn tiff_page(d: &mut tiff::decoder::Decoder<Cursor<&Vec<u8>>>, c: &Case) -> Result<String, tiff::TiffError> {
+    use tiff::{decoder::DecodingResult::*, tags::Tag, ColorType::*};
+    let (width, height) = d.dimensions()?;
+    let extra = d.find_tag_unsigned_vec::<u16>(Tag::ExtraSamples)?;
+    let mut alpha = match extra.as_deref() {
+        Some([1, ..]) => "Premultiplied",
+        Some([2, ..]) => "Straight",
+        _ => "None",
+    };
+    let (mut color, colors) = match d.colortype()? {
+        Gray(_) | Multiband { .. } => ("Gray", 1),
+        RGB(_) => ("Rgb", 3),
+        RGBA(_) => {
+            alpha = if extra.is_none() { "Premultiplied" } else { alpha };
+            ("Rgb", 3)
+        }
+        CMYK(_) | CMYKA(_) => ("Cmyk", 4),
+        _ => unreachable!(),
+    };
+    let kept = colors + (alpha != "None") as usize;
+    let mut data = U8(Vec::new());
+    let layout = d.read_image_to_buffer(&mut data)?;
+    let mut bits = d.colortype()?.bit_depth() as usize;
+    let per = d.colortype()?.num_samples() as usize / layout.planes;
+    let sample = |at: usize| match &data {
+        U8(v) => Ok((v[at / 8] >> (8 - bits - at % 8) & ((1u16 << bits) - 1) as u8) as u16),
+        U16(v) => Ok(v[at / 16]),
+        _ => Err(tiff::TiffError::LimitsExceeded),
+    };
+    let mut out = Vec::new();
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            for i in 0..kept {
+                let row = i / per * layout.len + y * layout.row_stride.unwrap().get();
+                out.push(sample(row * 8 + (x * per + i % per) * bits)?);
+            }
+        }
+    }
+    // 本物はパレットを扱わないので、灰色として読ませて、色はここで引く。
+    if c.a == "palette" {
+        let palette = d.get_tag_u16_vec(Tag::ColorMap)?;
+        let size = 1 << bits;
+        out = out.chunks(kept).flat_map(|p| {
+            let mut v = vec![palette[p[0] as usize], palette[size + p[0] as usize], palette[2 * size + p[0] as usize]];
+            v.extend(p.get(1).map(|&a| (a as u64 * 65535 / (size as u64 - 1)) as u16));
+            v
+        }).collect();
+        (color, bits) = ("Rgb", 16);
+    }
+    let samples: String = out.iter().map(|v| format!(" {v}")).collect();
+    let tag = d.find_tag(Tag::Unknown(c.n as u16))?.map_or(String::new(), |v| tiff_value(&v));
+    Ok(format!("{width}x{height} Color.{color} Alpha.{alpha} {bits}{samples}{tag};"))
+}
+
+fn tiff(c: &Case) -> Result<String, tiff::TiffError> {
+    let mut d = tiff::decoder::Decoder::new(Cursor::new(if c.a == "palette" { &c.q } else { &c.p }))?;
+    let mut out = tiff_page(&mut d, c)?;
+    while d.more_images() {
+        d.next_image()?;
+        out += &tiff_page(&mut d, c)?;
+    }
+    Ok(out)
+}
+
 pub fn run(c: &Case) -> Option<String> {
     Some(match c.op.as_str() {
         "y4m" => or_error(y4m(c)),
@@ -371,6 +458,19 @@ pub fn run(c: &Case) -> Option<String> {
         "iso8601.duration" => or_error(ixdtf_duration(c)),
         "sourcemap" => or_error(sourcemap(c)),
         "sourcemap.url" => or_error(sourcemap_url(c)),
+        "tiff" => quiet(|| or_error(tiff(c))).unwrap_or("error".into()),
+        "zopfli" => {
+            let some = |n: u64| std::num::NonZeroU64::new(n).unwrap();
+            let options = zopfli::Options { iteration_count: some(c.n as u64), iterations_without_improvement: some(c.xs[0]), maximum_block_splits: c.xs[1] as u16 };
+            let format = match &c.a[..] {
+                "gzip" => zopfli::Format::Gzip,
+                "zlib" => zopfli::Format::Zlib,
+                _ => zopfli::Format::Deflate,
+            };
+            let mut out = Vec::new();
+            zopfli::compress(options, format, &c.p[..], &mut out).unwrap();
+            bytes(&out)
+        }
         _ => return None,
     })
 }

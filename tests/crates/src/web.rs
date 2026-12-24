@@ -131,7 +131,7 @@ pub fn run(c: &Case) -> Option<String> {
         "json.patch" => match serde_json::from_value::<json_patch::Patch>(json(&c.b)) {
             Ok(patch) => {
                 // 途中で失敗した操作を巻き戻すところで、異常終了することがある。
-                crate::survives(|| {
+                crate::quiet(|| {
                     let mut value = json(&c.a);
                     json_patch::patch(&mut value, &patch).map_or("error".into(), |_| value.to_string())
                 })

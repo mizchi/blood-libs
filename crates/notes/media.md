@@ -125,3 +125,32 @@ playground.sourcemap.find_url("f()\n//# sourceMappingURL=out.js.map") // => .Som
 ```
 
 違い: 節に分かれた表(`sections`)は、読むときに 1 つへまとめる。`null` のソースは空の名前ではなく `.None`。版が 3 でないもの、Base64 でない文字、負の位置、32 ビットに収まらない数は誤り。`rangeMappings`・`debugId`・Hermes と RAM bundle の拡張、2 つの表の合成、元の関数名の推測はない。
+
+### tiff
+
+`playground.tiff` · #658 · TIFF と BigTIFF の画像を読む。値の表は `playground.ifd` が読む。
+
+```blood
+let data = std.enc.base64_decode_vec(b"SUkqAAgAAAAHAAABAwABAAAAAgAAAAEBAwABAAAAAQAAAAIBAwABAAAACAAAAAYBAwABAAAAAgAAABEBAwABAAAAYgAAABUBAwABAAAAAwAAABcBAwABAAAABgAAAAAAAAAHAAAAAAk=", .Standard)?
+let file = playground.tiff.read(move data)?
+file.value(0, 259)? // => .None
+let image = file.image(0, 1000)?
+(image.width, image.color, image.bits) // => (2, .Rgb, 8)
+image.samples // => [7, 0, 0, 0, 0, 9]
+```
+
+違い: 本物が詰めたまま返す 8 ビット未満の画素や、面ごとに返す色は、1 画素ずつ並べた数にそろえる。パレットの画像も色に直す(本物は断る)。読めるのは 16 ビットまでの整数で、色は灰色・RGB・パレット・CMYK、圧縮は PackBits・LZW・Deflate。JPEG・ZSTD・WebP・CCITT の圧縮、小数、YCbCr、Lab と、書き込みはない。同じ番号の値が 2 つあれば、後ではなく先のものを使う。
+
+### zopfli
+
+`playground.zopfli` · #596 · 時間をかけて、できるだけ小さい Deflate・zlib・gzip を作る。
+
+```blood
+let options = playground.zopfli.Options {}
+let text = std.text.repeat("round and round it goes, ", 40)
+let packed = playground.zopfli.deflate(text, options)
+packed.len() // => 30
+std.compress.deflate.inflate_raw(packed, 1000)?.len() // => 1000
+```
+
+違い: 出力は本物と 1 バイトも違わない。一致の探索は区間ごとに 1 度で済ませて使い回す。少しずつ書き込む形はなく、全部を渡して全部を受け取る。1 つの型だけを強制する設定(`BlockType`)もない。

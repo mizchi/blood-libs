@@ -47,7 +47,7 @@ struct Case {
 }
 
 /// 本物が異常終了する入力でも、続きを比べる。
-fn survives<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> Option<T> {
+fn quiet<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> Option<T> {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let got = std::panic::catch_unwind(f);
