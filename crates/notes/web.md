@@ -1,4 +1,4 @@
-# CSS・GraphQL・JSON の差分・ドメイン・シンボル名
+# HTML・CSS・GraphQL・JSON の差分・ドメイン・シンボル名
 
 ### rustc-demangle
 
@@ -69,6 +69,22 @@ impl playground.selectors.Tree for Items {
 ```
 
 違い: 名前空間は `*|` だけ読む。`:hover` のような状態と疑似要素は読まない(scraper と同じ)。`:is` の中で括弧の種類が食い違うと、仕様どおり全体を無効にする。
+
+### html5ever
+
+`playground.html` · #569 · HTML を、ブラウザーと同じ決まりで木にして、書き出す。markup5ever #564 の分も含む。
+
+```blood
+let page = playground.html.parse("<title>t</title><p class=a>1 &amp; <b>2<p>3")
+page.to_html() // => "<html><head><title>t</title></head><body><p class=\"a\">1 &amp; <b>2</b></p><p><b>3</b></p></body></html>"
+let list = playground.selectors.parse("p.a > b")?
+let found = playground.selectors.select(list, page, page.root() ?? 0)
+[page.text(n) for n in found] // => ["2"]
+playground.html.parse_fragment("<td>1<td>2", "tr").to_html() // => "<td>1</td><td>2</td>"
+```
+
+違い: 木の型は決まっていて、差し替えられない。入力は全体を一度に受け取る。誤りの一覧は出さない。`<template>` の中身も書き出す。
+実物は、`</script>` の直後の BOM を捨てる。また、`<pre>` の後の改行を捨てる決まりが、`&#10` のように `;` を忘れた改行には効かない。どちらも仕様のほうに合わせた。
 
 ### publicsuffix
 

@@ -34,6 +34,24 @@ priv fn web(c: Case, mut out: str) -> bool {
         "css.items" => { out.push("{"); css_items(mut out, playground.css.parse_items(c.a)); out.push("}") }
         "css.nth" => match playground.css.parse_nth(c.a) { .Some(p) => out.push("${p.0} ${p.1}"), .None => out.push("error") }
         "css.number" => out.push("${playground.css.number(c.a)}")
+        "html" | "html.fragment" => {
+            let page = if c.op == "html" { playground.html.parse(c.a, c.n == 0) } else {
+                let space: playground.html.Space = if c.b.starts_with("svg ") { .Svg } else if c.b.starts_with("math ") { .MathMl } else { .Html }
+                let name = c.b[(match try std.text.find(c.b, " ") { .Ok(n) => n + 1, .Err(_) => 0 })..c.b.len()].clone()
+                playground.html.parse_fragment(c.a, name, space, c.n == 0)
+            }
+            out.push(match page.quirks { .None => "none", .Limited => "limited", .Full => "full" })
+            for n in page.children(0) { html_node(mut out, page, n, 0) }
+            out.push(" ${text(page.text(0))} ")
+            out.push(if html_template(page, 0) { "template" } else { text(page.to_html(0, c.n == 0)) })
+        }
+        "html.find" => {
+            let page = playground.html.parse(c.a)
+            let list = playground.selectors.parse(c.b) ?? []
+            if page.root() is .Some(root) {
+                for n in playground.selectors.select(list, page, root) { if page.nodes[n].data is .Element(e) { out.push("${e.name} ${text(page.text(n))} ") } }
+            }
+        }
         "select" => match try playground.selectors.parse(c.a) {
             .Ok(list) => {
                 let page = Page.read(c.b)
@@ -166,3 +184,27 @@ impl playground.selectors.Tree for Page {
 }
 
 priv fn json(text: str) -> std.json.Value { std.json.decode<std.json.Value>(text) ?? .Null }
+
+priv fn html_node(mut out: str, page: playground.html.Document, node: u64, depth: u64) {
+    out.push("|$depth ")
+    match page.nodes[node].data {
+        .Document | .Contents => out.push("top")
+        .Doctype { name, public, system } => out.push("doctype ${text(name)} ${text(public)} ${text(system)}")
+        .Text(s) => out.push(text(s))
+        .Comment(s) => out.push("comment ${text(s)}")
+        .Element(e) => {
+            let space = match e.space { .Html => "", .Svg => "svg ", .MathMl => "math " }
+            out.push("<$space${e.name}")
+            for a in e.attributes { out.push(" ${a.prefix}${if a.prefix == "" { "" } else { " " }}${a.name}=${text(a.value)}") }
+            out.push(">")
+            if e.contents is .Some(inside) { for n in page.children(inside) { html_node(mut out, page, n, depth + 1) } }
+        }
+    }
+    for n in page.children(node) { html_node(mut out, page, n, depth + 1) }
+}
+
+priv fn html_template(page: playground.html.Document, node: u64) -> bool {
+    if page.nodes[node].data is .Element(e) && e.contents is .Some(_) { return true }
+    for n in page.children(node) { if html_template(page, n) { return true } }
+    false
+}

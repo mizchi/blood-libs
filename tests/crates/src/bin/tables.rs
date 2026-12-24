@@ -375,8 +375,19 @@ fn stringprep() {
     f.save("stringprep");
 }
 
+/// 実体参照の名前と文字。`名前=16 進の符号位置` を空白で区切って並べる。2 文字になるものは + でつなぐ。
+fn html() {
+    let mut names: Vec<(&str, u32, u32)> = html5ever::data::NAMED_ENTITIES.entries().filter(|(_, c)| c.0 != 0).map(|(name, &(a, b))| (*name, a, b)).collect();
+    names.sort();
+    let list: Vec<String> = names.iter().map(|(name, a, b)| if *b == 0 { format!("{name}={a:x}") } else { format!("{name}={a:x}+{b:x}") }).collect();
+    let mut f = File::new("playground.html", "html5ever");
+    writeln!(f.0, "\npriv const ENTITIES: Map<str, str> = entities(\"{}\")", list.join(" ")).unwrap();
+    println!("  {} names", names.len());
+    f.save("html");
+}
+
 fn main() {
-    let all: [(&str, fn()); 8] = [("ucd", ucd), ("stringprep", stringprep), ("encoding", encodings), ("crc", crc), ("bidi", bidi), ("linebreak", linebreak), ("segmentation", segmentation), ("normalization", normalization)];
+    let all: [(&str, fn()); 9] = [("html", html), ("ucd", ucd), ("stringprep", stringprep), ("encoding", encodings), ("crc", crc), ("bidi", bidi), ("linebreak", linebreak), ("segmentation", segmentation), ("normalization", normalization)];
     let only: Vec<String> = std::env::args().skip(1).collect();
     let picked = all.iter().filter(|(name, _)| only.is_empty() || only.iter().any(|o| o == name));
     std::thread::scope(|s| picked.for_each(|(_, make)| { s.spawn(make); }));

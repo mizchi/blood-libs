@@ -3,6 +3,7 @@ mod crypto;
 mod css;
 mod data;
 mod formats;
+mod html;
 mod math;
 mod media;
 mod select;

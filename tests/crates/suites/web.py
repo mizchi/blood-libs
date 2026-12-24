@@ -652,3 +652,97 @@ SAME = {
     # 1... は数として読めないので、間を空けるのが正しい。
     "graphql.minify": lambda case, rust, blood: rust == blood.replace(" ...", "..."),
 }
+
+
+HTML = ("a b i em font nobr code p div span ul li dl dt dd h1 h2 table tbody thead tfoot tr td th caption colgroup col form input button select option optgroup "
+        "textarea title style script noscript template svg math br hr img pre listing iframe object marquee applet frameset frame noframes body head html "
+        "address section ruby rb rt rp rtc plaintext xmp image isindex meta link base wbr param source details main search dialog menu").split()
+FOREIGN = "svg math path foreignobject desc title mi mo mtext annotation-xml mglyph malignmark clippath g lineargradient font script style".split()
+ATTRIBUTES = ["class", "id", "type", "href", "color", "xlink:href", "xml:lang", "xmlns", "xmlns:xlink", "viewbox", "definitionurl", "encoding", "form", "ID", "a\0b", "=x", '"', "é"]
+VALUES = ["", "x", "hidden", "HIDDEN", "text/html", "a b", "&amp;", "&lt", "&copy=1", "&copy;", "?a=1&b=2&not", "<", "é&#233;", "\0", "a\r\nb", "&ampx", "&#x41"]
+WORDS = ["x", "a b", " ", "\n", "\n\n", "\r\n", "\0", " y ", "&amp;", "&lt", "&notin;", "&notit;", "&#65;", "&#x80;", "&#0;", "&#xD800;", "&#1114112;", "&#", "&#x", "&", "&;", "&x;", "&NotEqualTilde;",
+         "&CounterClockwiseContourIntegral;", "&#10;", "<", "</", "</>", "<!", "<?php x?>", "é", "\ufeff", "]]>", ">", "'", '"', "\t\f", "&#13;", "&#x99999999999;"]
+COMMENTS = ["<!---->", "<!-->", "<!--->", "<!--x-->", "<!--x--!>", "<!--x--", "<!--<!--x-->", "<!--a--b-->", "<!-x>", "<!--\0-->", "<!----!>", "<!--x-", "<!--->-->", "</ x>", "<![CDATA[x]]>", "<![CDATA[a]]b]]]>", "<![CDATA[\0 ]]", "<!--x--!-->"]
+IDS = ["-//W3C//DTD HTML 4.01//EN", "-//W3C//DTD HTML 4.01 Transitional//EN", "-//W3C//DTD XHTML 1.0 Transitional//EN", "-//w3c//dtd html 3.2//en", "html", "", "-//IETF//DTD HTML 2.0//EN", "x\0"]
+SYSTEMS = ["about:legacy-compat", "http://www.w3.org/TR/html4/strict.dtd", "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd", ""]
+
+
+def _doctype():
+    q = rng.choice("\"'")
+    parts = [rng.choice(["<!DOCTYPE", "<!doctype", "<!docType "]), rng.choice([" ", "", "\n"]), rng.choice(["html", "HTML", "x", "", "html\0"])]
+    if rng.random() < .6:
+        parts += [rng.choice([" ", ""]), rng.choice(["PUBLIC", "public", "SYSTEM", "system", "PUBLI"]), rng.choice([" ", "", "  "])]
+        parts += [q, rng.choice(IDS + SYSTEMS), rng.choice([q, q, q, ""])]
+        if rng.random() < .6:
+            parts += [rng.choice([" ", ""]), q, rng.choice(SYSTEMS), rng.choice([q, q, q, ""])]
+    return "".join(parts) + rng.choice([">", ">", ">", " >", " x>", ""])
+
+
+def _tag(names, near):
+    name = rng.choice(near if near and rng.random() < .5 else names)
+    if rng.random() < .1:
+        name = name.upper()
+    if rng.random() < .4:
+        return f"</{name}" + rng.choice([">", ">", ">", " >", " x=1>", "/>"])
+    out = "<" + name
+    for _ in range(rng.choice([0, 0, 0, 1, 1, 2, 3])):
+        q = rng.choice(["'", '"', ""])
+        out += rng.choice([" ", " ", "\n", "/", " / "]) + rng.choice(ATTRIBUTES)
+        if rng.random() < .8:
+            out += rng.choice(["=", "=", " = "]) + q + rng.choice(VALUES) + q
+    return out + rng.choice([">"] * 8 + ["/>", " />", ""])
+
+
+def _html(names, near):
+    out = []
+    for _ in range(rng.randrange(1, 16)):
+        x = rng.random()
+        out.append(_tag(names, near) if x < .7 else rng.choice(WORDS) if x < .92 else rng.choice(COMMENTS))
+    return "".join(out)
+
+
+# 似た仲間どうしが続くように、組を決めて作る。
+GROUPS = [
+    "table tbody thead tfoot tr td th caption colgroup col template input form script style".split(),
+    "a b i em font nobr p div table td object".split(),
+    "select option optgroup hr input button selectedcontent".split(),
+    "head title meta link noscript script style template body html noframes base".split(),
+    "frameset frame noframes html body p".split(),
+    "ul li dl dt dd p div address button h1 h2".split(),
+    "svg math foreignobject desc title mi mtext annotation-xml p div table font a path clippath mglyph script style template".split(),
+    "ruby rb rt rtc rp span".split(),
+    "form div template p table input button".split(),
+    [],
+]
+
+
+def html():
+    for n in range(6000):
+        near = rng.choice(GROUPS)
+        head = _doctype() if rng.random() < .3 else "<!doctype html>" if rng.random() < .5 else ""
+        yield {"op": "html", "a": head + _html(HTML + (FOREIGN if n % 3 == 0 else []), near), "n": rng.choice([0, 0, 1])}
+    for _ in range(1000):
+        yield {"op": "html", "a": _doctype() + rng.choice(["x", "<table><p>", " <!--x-->"]), "n": 0}
+
+
+def html_script():
+    parts = ["<!--", "-->", "--", "-", "<script", "</script", ">", " ", "/", "x", "<", "<!", "!", "</", "\0", "</scrip>", "<script>", "</script>", "\n", "&amp;", "</script x"]
+    for _ in range(3000):
+        tag = rng.choice(["script", "script", "script", "style", "title", "textarea", "xmp", "plaintext", "noscript", "iframe"])
+        swap = [p.replace("script", tag) for p in parts] if rng.random() < .7 else parts
+        yield {"op": "html", "a": f"<{tag}>" + "".join(rng.choice(swap) for _ in range(rng.randrange(1, 12))) + rng.choice(["", f"</{tag}>y", f"</{tag.upper()} >y"]), "n": rng.choice([0, 1])}
+
+
+def html_fragment():
+    contexts = "div td tr table tbody select template html head body colgroup caption frameset title script style textarea noscript plaintext p a button form option".split()
+    foreign = ["svg svg", "svg foreignObject", "svg desc", "svg path", "math math", "math mi", "math annotation-xml"]
+    for _ in range(6000):
+        b = rng.choice(contexts if rng.random() < .8 else foreign)
+        yield {"op": "html.fragment", "a": _html(HTML + FOREIGN, rng.choice(GROUPS)), "b": b, "n": rng.choice([0, 0, 1])}
+
+
+def html_find():
+    lists = ["p", "div p", "td, th", "li:first-child", "p:last-child", "[id]", "[type=hidden i]", "b > i", "tr > td + td", ":not(div)", "ul li:nth-child(2n+1)", ":has(> b)", "svg *", "p:empty", ":only-child", "a:nth-last-of-type(1)", "* ~ *"]
+    for _ in range(2000):
+        # scraper の木は <template> の中身を分けないので、入れない。
+        yield {"op": "html.find", "a": _html([n for n in HTML if n != "template"], [n for n in rng.choice(GROUPS) if n != "template"]) + "x</p>", "b": rng.choice(lists), "n": 0}

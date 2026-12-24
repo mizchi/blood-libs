@@ -1,5 +1,5 @@
 //! CSS・問い合わせ言語・シンボル名
-use crate::{css, select, text, Case};
+use crate::{css, html, select, text, Case};
 use publicsuffix::Psl;
 
 // 途中で壊れた参照に当たると、実物は {invalid syntax} や ? を混ぜた文字列を返す。Blood 側は名前と認めない。
@@ -90,6 +90,8 @@ pub fn run(c: &Case) -> Option<String> {
             value.to_string()
         }
         "json.diff" => "ok".into(),
+        "html.find" => html::find(c),
+        "html" | "html.fragment" => html::parse(c),
         "select" => select::select(c),
         "css.number" => css::number(&c.a),
         _ => return None,
