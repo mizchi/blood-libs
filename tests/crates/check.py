@@ -549,7 +549,7 @@ def parsed(line):
 
 
 def compare(suite, exes):
-    """1 つの移植について入力を作り、両方の実装に与える。食い違いを (入力, Rust, Blood) で返す。"""
+    """1 つの移植について入力を作り、両方の実装に与える。操作ごとの件数、文字が違っても同じと見なした件数、食い違いの (入力, Rust, Blood) を返す。"""
     rng.seed(suite.__name__)
     cases = [*suite()]
     path = OUT / (suite.__name__ + ".jsonl")
@@ -559,8 +559,10 @@ def compare(suite, exes):
         want, got = pool.map(lambda run: run.communicate()[0].decode().split("\n"), runs)
     if any(run.returncode for run in runs) or not len(cases) + 1 == len(want) == len(got):
         raise RuntimeError(f"{suite.__name__}: {len(cases)} cases, rust {len(want)} lines, blood {len(got)} lines")
-    bad = [(c, w, g) for c, w, g in zip(cases, want, got) if not same(c, w, g)]
-    return Counter(c["op"] for c in cases), bad
+    differ = [(c, w, g) for c, w, g in zip(cases, want, got) if w != g]
+    bad = [d for d in differ if not same(*d)]
+    count = lambda rows: Counter(c["op"] for c, *_ in rows)
+    return Counter(c["op"] for c in cases), count(differ) - count(bad), bad
 
 
 def main(only):
@@ -570,20 +572,21 @@ def main(only):
     suites = [suite for suite in SUITES if not only or suite.__name__ in only]
     with ThreadPoolExecutor() as pool:
         exes = [f.result() for f in (pool.submit(rust), pool.submit(blood))]
-    total = failures = 0
+    total = failures = loose = 0
     with ProcessPoolExecutor() as pool:
-        for counts, bad in pool.map(compare, suites, [exes] * len(suites)):
+        for counts, near_enough, bad in pool.map(compare, suites, [exes] * len(suites)):
             for c, w, g in bad[:10]:
                 for line in (json.dumps(c, ensure_ascii=False), "rust :  " + w, "blood:  " + g):
                     print(line if len(line) < 500 else line[:500] + " ...", file=sys.stderr)
             failed = Counter(c["op"] for c, _, _ in bad)
             for op, n in counts.items():
-                print(f"{op}: {n - failed[op]}/{n}")
+                print(f"{op}: {n - failed[op]}/{n}" + (f" ({near_enough[op]} not byte for byte)" if near_enough[op] else ""))
             total += counts.total()
+            loose += near_enough.total()
             failures += len(bad)
     if failures:
         raise SystemExit(f"{failures} of {total} cases differ")
-    print(f"all {total} cases match")
+    print(f"all {total} cases match, {loose} of them within a tolerance or a known difference")
 
 
 if __name__ == "__main__":
