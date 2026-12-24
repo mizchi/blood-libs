@@ -5,12 +5,14 @@ pub struct Options {
     clang: str = "clang"
     cpu: str = "native"
     level: str = "3"
+    // すぐ動かすための段。ほとんど最適化せず、並列にコンパイルする。
+    quick: bool = false
     // 結果を使わない範囲外の読み込みも、必ず停止させる。
     strict: bool = false
     // Clang へそのまま渡す追加の引数。
     flags: Vec<str> = []
-    // 分割コンパイルの単位（C のバイト数）。0 なら 1 つの翻訳単位のまま。
-    chunk: u64 = 700000
+    // 分割 1 つあたりの C の大きさの下限。0 なら 1 つの翻訳単位のまま。
+    chunk: u64 = 80000
 }
 
 // core module が自分で持つメモリ、またはインポートするメモリの番号。
@@ -60,25 +62,40 @@ priv fn link_core(move data: Vec<u8>, path: str) -> (Program, str) fails { Error
 }
 
 /// バイナリを C へ変換する。path は、データセグメントを読み出すときに Clang が開くファイル。
-pub fn translate(move data: Vec<u8>, path: str, chunk: u64) -> Translation fails { Error } {
+pub fn translate(move data: Vec<u8>, path: str, how: Split) -> Translation fails { Error } {
     if data.len() < 8 { fail .Malformed("magic header not detected") }
     if data[4] == 0x0d && data[6] == 1 {
         let (k, main) = link_component(move data, path)?
-        return generate(k.p, component_runtime(k)?, main, chunk)?
+        return generate(k.p, component_runtime(k)?, main, how)?
     }
     let (p, main) = link_core(move data, path)?
-    generate(p, [WASI, WASI_P1], main, chunk)?
+    generate(p, [WASI, WASI_P1], main, how)?
+}
+
+/// 翻訳単位の分け方。速い段はコアの数だけに分け、最適化する段は偏りをならすためにさらに細かく分ける。
+pub fn split(o: Options, cores: u64) -> Split {
+    if o.quick { Split { size: o.chunk, parts: cores, small: 0 } } else { Split { size: o.chunk, parts: cores * 3 } }
+}
+
+// AVX-512 のある CPU では、マスクレジスタへの載せ替えの検討だけに、大きな関数の 2 乗の時間がかかる。
+// コンパイルの半分を占めることもあるのに、生成コードは速くならない。
+priv fn wide_masks() -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.read("/proc/cpuinfo")) is .Ok(data) { std.text.contains(data.to_str() ?? "", "avx512") } else { false }
 }
 
 /// C の翻訳単位を実行ファイルにする。分割した翻訳単位は、コアの数だけ同時にコンパイルする。
-pub fn native(source: str, parts: u64, output: str, o: Options) needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero } {
+pub fn native(source: str, parts: u64, simd: bool, output: str, o: Options) needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero } {
     // 固定番地と静的リンクで、番地の計算と起動時の再配置をなくす。
     let linux = std.os.target() is .Linux
-    let compile: Vec<str> = ["-x", "c", "-std=gnu11", "-w", "-O${o.level}", "-ffp-contract=off", "-fwrapv", "-fno-math-errno",
+    // SIMD の組み込みは最適化しないと桁違いに遅い。使う関数だけを最適化し、残りは CALM で省く。
+    let level = if !o.quick { o.level.clone() } else if simd { "1" } else { "0" }
+    let compile: Vec<str> = ["-x", "c", "-std=gnu11", "-w", "-O$level", "-ffp-contract=off", "-fwrapv", "-fno-math-errno",
         "-fno-stack-protector", "-fomit-frame-pointer", "-fno-asynchronous-unwind-tables", "-fno-ident",
         "${if std.os.target() is .MacOs { "-mcpu" } else { "-march" }}=${o.cpu}",
         // 直線的なコードを 256 ビットに詰め込むと、並べ替えが増えて遅くなることが多い（gimli で 2.9 倍）。
         "-mllvm", "-slp-max-reg-size=128"]
+    if linux && wide_masks() { for f in ["-mllvm", "-disable-x86-domain-reassignment"] { compile.push(f.clone()) } }
+    if o.quick { compile.push("-DQUICK") }
     if o.strict { compile.push("-DSTRICT") }
     for f in o.flags { compile.push(f.clone()) }
     if linux { compile.push("-fno-pie") }

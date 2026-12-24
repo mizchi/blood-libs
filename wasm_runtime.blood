@@ -6,6 +6,9 @@ namespace playground.wasm
 // 収まり、使っていないページは PROT_NONE なので、範囲検査をページ保護に任せられる。番地が定数だと
 // メモリの先頭を保持するレジスタも要らない。
 priv const RUNTIME: str = r#"
+// 大きなプログラムは PART ごとに分けて並列にコンパイルする。変数と、めったに通らない関数の実体は PART 0 だけが持つ。
+#if !defined(PART) || PART == 0
+#define FIRST 1
 #define _GNU_SOURCE 1
 #define _DARWIN_C_SOURCE 1
 #include <dirent.h>
@@ -31,6 +34,9 @@ priv const RUNTIME: str = r#"
 #ifdef __linux__
 #include <sys/random.h>
 #endif
+#else
+#include <stdint.h>
+#endif
 
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
 typedef int8_t s8; typedef int16_t s16; typedef int32_t s32; typedef int64_t s64;
@@ -45,15 +51,28 @@ typedef s8 s8a ALIASED; typedef s16 s16a ALIASED; typedef s32 s32a ALIASED; type
 typedef f32 f32a ALIASED; typedef f64 f64a ALIASED; typedef v128 v128a ALIASED;
 
 #define INLINE static inline __attribute__((always_inline, unused))
+// 速い段（QUICK）では、SIMD を使わない関数の最適化を省く。
+#ifdef QUICK
+#define CALM __attribute__((optnone, noinline))
+#else
+#define CALM
+#endif
 #define COLD __attribute__((cold, noinline, unused))
-// 大きなプログラムは PART ごとに分けて並列にコンパイルする。変数の実体は PART 0 だけが持つ。
 #define HIDDEN __attribute__((visibility("hidden")))
 #ifndef PART
 #define SHARED(T, name, ...) static T name __VA_ARGS__;
+#define GLOBAL static
 #elif PART == 0
 #define SHARED(T, name, ...) HIDDEN T name __VA_ARGS__;
+#define GLOBAL HIDDEN
 #else
 #define SHARED(T, name, ...) extern HIDDEN T name;
+#define GLOBAL HIDDEN
+#endif
+#ifdef FIRST
+#define BODY(...) __VA_ARGS__
+#else
+#define BODY(...)
 #endif
 #define MUSTTAIL __attribute__((musttail))
 #define likely(x) __builtin_expect(!!(x), 1)
@@ -99,6 +118,9 @@ enum {
   T_BLOCK, T_DEADLOCK, T_JOINED, T_SUBTASK, T_BUSY, T_DONE, T_UNWRITTEN, T_SET, T_CALLBACK,
   T_INSIDE, T_TASK, T_CANCEL, T_BACKPRESSURE, T_IDLE
 };
+COLD _Noreturn GLOBAL void trap(int kind);
+
+#ifdef FIRST
 static const char *const trap_names[] = {
   "unreachable", "out of bounds memory access", "out of bounds table access", "undefined element",
   "uninitialized element", "indirect call type mismatch", "integer divide by zero", "integer overflow",
@@ -123,7 +145,7 @@ static sigjmp_buf harness_jump;
 static int harness_trap;
 #endif
 
-COLD _Noreturn static void trap(int kind) {
+void trap(int kind) {
 #ifdef HARNESS
   harness_trap = kind;
   siglongjmp(harness_jump, 1);
@@ -141,6 +163,8 @@ COLD _Noreturn static void fatal(const char *why) {
   _exit(70);
 }
 
+#endif
+
 // ---- 線形メモリ ----
 
 #if defined(__x86_64__)
@@ -150,6 +174,8 @@ COLD _Noreturn static void fatal(const char *why) {
 #define MEMORY_BASE 0x10000000000ull
 #endif
 #define MEMORY_SPAN ((8ull << 30) + (2ull << 20))
+
+#ifdef FIRST
 static u64 memory_end = MEMORY_BASE;
 static uintptr_t stack_top, stack_size;
 
@@ -185,12 +211,13 @@ COLD static void memory_new(u64 base, u64 size) {
   if (size && mprotect(p, size, PROT_READ | PROT_WRITE)) fatal("cannot commit linear memory");
   if (base + MEMORY_SPAN > memory_end) memory_end = base + MEMORY_SPAN;
 }
+#endif
 
 // k 番目のメモリを slot 番目の区画に置く。先頭の区画だけは番地が 32 ビットに収まるので、記号として扱う。
 // 記号にすると、線形メモリへの書き込みがほかの変数を変えないことも LLVM に伝わる。
 #if defined(__x86_64__) && defined(__linux__)
 #define FIRST_MEMORY(k) extern u8 P##k[] __asm__("wasm_memory");
-#if !defined(PART) || PART == 0
+#ifdef FIRST
 __asm__(".globl wasm_memory\n.hidden wasm_memory\n.set wasm_memory,0x50000000\n");
 #endif
 #else
@@ -200,13 +227,14 @@ __asm__(".globl wasm_memory\n.hidden wasm_memory\n.set wasm_memory,0x50000000\n"
 #define MEMORY(k, base, min, max) \
   enum { MAX##k = max }; \
   SHARED(u64, N##k, = (min) * 65536ull) \
-  COLD static u32 grow##k(u32 n) { \
+  COLD GLOBAL u32 grow##k(u32 n); \
+  BODY(u32 grow##k(u32 n) { \
     u32 old = (u32)(N##k >> 16); \
     if (n > MAX##k - old) return ~0u; \
     if (n && mprotect((void *)((base) + N##k), (u64)n << 16, PROT_READ | PROT_WRITE)) return ~0u; \
     N##k += (u64)n << 16; \
     return old; \
-  }
+  })
 
 INLINE void mem_copy(u64 to, u64 to_size, u64 from, u64 from_size, u32 d, u32 s, u32 n) {
   if (unlikely((u64)d + n > to_size || (u64)s + n > from_size)) trap(T_MEMORY);
@@ -225,20 +253,23 @@ INLINE void mem_init(u64 m, u64 size, const u8 *data, u32 len, u32 d, u32 s, u32
 
 typedef struct { const void *fn; u64 type; const void *tail; } Fn;
 
+#ifdef FIRST
 COLD static ref *table_new(u64 max) {
   void *p = mmap(0, max * sizeof(ref) + 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
   if (p == MAP_FAILED) fatal("cannot reserve table");
   return p;
 }
+#endif
 #define TABLE(k, min, max) SHARED(ref *, T##k, = 0) SHARED(u32, TN##k, = min)
 #define TABLE_GROW(k, max) \
-  COLD static u32 table_grow##k(u32 n, ref v) { \
+  COLD GLOBAL u32 table_grow##k(u32 n, ref v); \
+  BODY(u32 table_grow##k(u32 n, ref v) { \
     u32 old = TN##k; \
     if (n > max - old) return ~0u; \
     for (u32 i = 0; i < n; i++) T##k[old + i] = v; \
     TN##k += n; \
     return old; \
-  }
+  })
 INLINE ref table_get(ref *t, u32 size, u32 i) {
   if (unlikely(i >= size)) trap(T_TABLE);
   return t[i];

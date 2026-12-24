@@ -121,35 +121,35 @@ priv fn simd_float(op: u64) -> bool { op >= 228 && op <= 231 || op >= 240 && op 
 priv fn simd(mut g: Gen, m: Module, inst: Instance, mut r: Reader) fails { Error } {
     let op = leb32(mut r)?.to_u64()
     g.simd = true
+    g.vectors = true
     match op {
         n if n <= 11 || n >= 84 && n <= 93 => simd_memory(mut g, m, inst, mut r, op)?
         12 => {
             let lo = fixed(mut r, 8)?
             let hi = fixed(mut r, 8)?
-            push_text(mut g, V128, "VC(${lo}ull,${hi}ull)", NONE)
+            push_constant(mut g, V128, "VC(${lo}ull,${hi}ull)")
         }
         13 => {
             let lanes = ""
             for _ in 0..16 { lanes.push(",${lane(mut r, 32)?}") }
             let b = pop(mut g, V128)?
             let a = pop(mut g, V128)?
-            let x = push(mut g, V128)
-            put(mut g, "$x=(v128)__builtin_shufflevector((u8x16)$a,(u8x16)$b$lanes);\n")
+            fold(mut g, V128, "((v128)__builtin_shufflevector((u8x16)$a,(u8x16)$b$lanes))")
         }
         21 | 22 | 24 | 25 | 27 | 29 | 31 | 33 => {
             let (t, n, result) = lane_type(op)
             let i = lane(mut r, n)?
             let v = pop(mut g, V128)?
-            let x = push(mut g, result)
-            put(mut g, "$x=${if op == 21 || op == 24 { "(u32)(s32)" } else { "" }}(($t)$v)[$i];\n")
+            // 32 ビットより狭いレーンは int に広がるので、符号なしへ直しておく。
+            let cast = if op == 21 || op == 24 { "(u32)(s32)" } else if result == I32 { "(u32)" } else { "" }
+            fold(mut g, result, "($cast(($t)$v)[$i])")
         }
         23 | 26 | 28 | 30 | 32 | 34 => {
             let (t, n, from) = lane_type(op)
             let i = lane(mut r, n)?
             let y = pop(mut g, from)?
             let v = pop(mut g, V128)?
-            let x = push(mut g, V128)
-            put(mut g, "$x=LANE_SET($t,$v,$i,$y);\n")
+            fold(mut g, V128, "LANE_SET($t,$v,$i,$y)")
         }
         _ => {
             let name = if op < SIMD_NAMES.len() { SIMD_NAMES[op] } else { "" }
@@ -171,8 +171,7 @@ priv fn simd(mut g: Gen, m: Module, inst: Instance, mut r: Reader) fails { Error
             if simd_float(op) {
                 for i in 0..args.len() { if unit_vector(args[i]) { args[i] = "HV(${args[i]})" } }
             }
-            let x = push(mut g, result)
-            put(mut g, "$x=$name(${join(args)});\n")
+            fold(mut g, result, if result == I32 { "((u32)$name(${join(args)}))" } else { "$name(${join(args)})" })
         }
     }
 }
@@ -181,7 +180,8 @@ priv fn simd(mut g: Gen, m: Module, inst: Instance, mut r: Reader) fails { Error
 // 専用命令がある所だけ CPU ごとの組み込みを使う。
 priv const SIMD: str = r#"
 #if defined(__x86_64__)
-#include <immintrin.h>
+// immintrin.h は読むだけで 0.15 秒かかる。SSE4.1 より後の命令は 4 種類しか使わないので、組み込みを直接呼ぶ。
+#include <smmintrin.h>
 #elif defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -341,7 +341,7 @@ INLINE v128 i16x8_q15mulr(v128 a, v128 b) { u16x8 r = (u16x8)relaxed_q15mulr(a, 
 V2(relaxed_dot8, __m128i, _mm_maddubs_epi16(b, a))
 INLINE v128 relaxed_dot8_add(v128 a, v128 b, v128 c) {
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-  return (v128)_mm_dpbusd_epi32(I(c), I(b), I(a));
+  return (v128)__builtin_ia32_vpdpbusd128((s32x4)c, (s32x4)b, (s32x4)a);
 #else
   return (v128)_mm_add_epi32(_mm_madd_epi16(_mm_maddubs_epi16(I(b), I(a)), _mm_set1_epi16(1)), I(c));
 #endif
@@ -352,8 +352,10 @@ V2(f64x2_pmin, __m128d, _mm_min_pd(b, a)) V2(f64x2_pmax, __m128d, _mm_max_pd(b, 
 V2(relaxed_min32, __m128, _mm_min_ps(a, b)) V2(relaxed_max32, __m128, _mm_max_ps(a, b))
 V2(relaxed_min64, __m128d, _mm_min_pd(a, b)) V2(relaxed_max64, __m128d, _mm_max_pd(a, b))
 #if defined(__AVX512DQ__) && defined(__AVX512VL__)
-#define LEAST(s, a, b) _mm_range_##s(a, b, 4)
-#define GREATEST(s, a, b) _mm_range_##s(a, b, 5)
+#define LEAST(s, a, b) RANGE_##s(a, b, 4)
+#define GREATEST(s, a, b) RANGE_##s(a, b, 5)
+#define RANGE_ps(a, b, how) __builtin_ia32_rangeps128_mask(a, b, how, _mm_setzero_ps(), (u8)-1)
+#define RANGE_pd(a, b, how) __builtin_ia32_rangepd128_mask(a, b, how, _mm_setzero_pd(), (u8)-1)
 #else
 #define LEAST(s, a, b) _mm_or_##s(_mm_min_##s(a, b), _mm_min_##s(b, a))
 #define GREATEST(s, a, b) _mm_and_##s(_mm_max_##s(a, b), _mm_max_##s(b, a))
@@ -372,9 +374,10 @@ INLINE v128 i32x4_trunc_f64_s(v128 v) {
 }
 V1(relaxed_trunc_f32_s, __m128, _mm_cvttps_epi32(a)) V1(relaxed_trunc_f64_s, __m128d, _mm_cvttpd_epi32(a))
 #if defined(__AVX512VL__)
-V1(i32x4_trunc_f32_u, __m128, _mm_cvttps_epu32(_mm_max_ps(a, _mm_setzero_ps())))
-V1(i32x4_trunc_f64_u, __m128d, _mm_cvttpd_epu32(_mm_max_pd(a, _mm_setzero_pd())))
-V1(relaxed_trunc_f32_u, __m128, _mm_cvttps_epu32(a)) V1(relaxed_trunc_f64_u, __m128d, _mm_cvttpd_epu32(a))
+V1(relaxed_trunc_f32_u, __m128, __builtin_ia32_cvttps2udq128_mask(a, (s32x4){0}, (u8)-1))
+V1(relaxed_trunc_f64_u, __m128d, __builtin_ia32_cvttpd2udq128_mask(a, (s32x4){0}, (u8)-1))
+INLINE v128 i32x4_trunc_f32_u(v128 a) { return relaxed_trunc_f32_u((v128)_mm_max_ps(P(a), _mm_setzero_ps())); }
+INLINE v128 i32x4_trunc_f64_u(v128 a) { return relaxed_trunc_f64_u((v128)_mm_max_pd(D(a), _mm_setzero_pd())); }
 #else
 u32x4 trunc_u32x4(f32x4) __asm__("llvm.fptoui.sat.v4i32.v4f32");
 V1(i32x4_trunc_f32_u, f32x4, trunc_u32x4(a))

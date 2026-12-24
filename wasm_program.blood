@@ -20,10 +20,18 @@ priv fn prototype(l: Layout, id: u64) -> str {
 }
 
 /// 変換した関数 1 つ。code の from から end までが本体。
-priv struct Chunk { id: u64, from: u64, end: u64, part: u64, calls: Vec<u64> }
+priv struct Chunk { id: u64, from: u64, end: u64, part: u64, calls: Vec<u64>, vectors: bool = false }
 
-/// これより短い関数は、ほかの分割からもインライン展開できるように本体を見せる。
-priv const SMALL: u64 = 1500
+/// 翻訳単位の分け方。分けると並列にコンパイルでき、分けないと全体をまたいで最適化できる。
+@derive(Copy)
+pub struct Split {
+    // 分割 1 つあたりの C の大きさ。0 なら分けない。
+    size: u64 = 0
+    // 分割の数の上限。
+    parts: u64 = 1
+    // これより短い関数は、ほかの分割からもインライン展開できるように本体を見せる。
+    small: u64 = 600
+}
 
 priv fn collect_refs(l: Layout, mut u: Uses) {
     for g in l.globals { if g.init is .Func(f) { u.refs.insert(f, true) } }
@@ -279,7 +287,7 @@ priv const BLOB: str = r#"
 #define RODATA ".section .rodata\n"
 #define EXPORT(name) ".globl " name "\n.hidden " name "\n"
 #endif
-#if !defined(PART) || PART == 0
+#ifdef FIRST
 #define BLOB(name, from) __asm__(RODATA ".balign 16\n" EXPORT(#name) SYM #name ":\n.incbin " from "\n.text\n");
 #else
 #define BLOB(name, from)
@@ -287,11 +295,12 @@ priv const BLOB: str = r#"
 "#
 
 /// 変換した関数を分割へ割り当てる。元の順に区切るので、同じライブラリの関数は同じ分割に集まりやすい。
-priv fn assign_parts(mut chunks: Vec<Chunk>, limit: u64) -> u64 {
+priv fn assign_parts(mut chunks: Vec<Chunk>, split: Split) -> u64 {
     let total: u64 = 0
     for c in chunks { total += c.end - c.from }
-    if limit == 0 || total <= limit { return 1 }
-    let parts = (total + limit - 1) / limit
+    if split.size == 0 { return 1 }
+    let parts = std.num.min((total + split.size - 1) / split.size, split.parts)
+    if parts <= 1 { return 1 }
     let at: u64 = 0
     for c in mut chunks {
         c.part = std.num.min(at * parts / total, parts - 1)
@@ -318,7 +327,7 @@ priv fn public_functions(p: Program, u: Uses, chunks: Vec<Chunk>) -> Map<u64, bo
 }
 
 /// 翻訳単位と、それをいくつに分けてコンパイルするか。
-pub struct Translation { text: std.bytes.Bytes, parts: u64 }
+pub struct Translation { text: std.bytes.Bytes, parts: u64, simd: bool }
 
 /// 最もよく使うメモリを先頭の区画に置く。先頭だけは、番地が命令の中に収まる。
 priv fn memory_slots(l: Layout, u: Uses) -> Vec<u64> {
@@ -331,8 +340,8 @@ priv fn memory_slots(l: Layout, u: Uses) -> Vec<u64> {
     slots
 }
 
-/// 全関数を検証・変換し、C の翻訳単位を返す。limit は分割 1 つあたりの C の大きさで、0 なら分けない。runtime には WASI など追加の実行環境を続けて渡す。
-priv fn generate(p: Program, runtime: Vec<str>, tail: str, limit: u64) -> Translation fails { Error } {
+/// 全関数を検証・変換し、C の翻訳単位を返す。runtime には WASI など追加の実行環境を続けて渡す。
+priv fn generate(p: Program, runtime: Vec<str>, tail: str, how: Split) -> Translation fails { Error } {
     let l = p.layout
     let g = Gen {}
     let code = std.bytes.Bytes.new()
@@ -344,10 +353,10 @@ priv fn generate(p: Program, runtime: Vec<str>, tail: str, limit: u64) -> Transl
             function(mut g, mut code, l, m, inst, p.files[m.file].view_of(), i)?
             let calls: Vec<u64> = []
             for f in g.calls.keys_view() { calls.push(f) }
-            chunks.push(Chunk { id: inst.funcs[i], from, end: code.len(), part: 0, calls })
+            chunks.push(Chunk { id: inst.funcs[i], from, end: code.len(), part: 0, calls, vectors: g.vectors })
         }
     }
-    let parts = assign_parts(mut chunks, limit)
+    let parts = assign_parts(mut chunks, how)
     let out = std.bytes.Bytes.new()
     let init = std.bytes.Bytes.new()
     collect_refs(l, mut g.uses)
@@ -398,9 +407,9 @@ priv fn generate(p: Program, runtime: Vec<str>, tail: str, limit: u64) -> Transl
     for f in entries.keys_view() { emit_tail_entry(mut out, l, g.uses, f) }
     if split { out.push_str("#endif\n") }
     out.push_str(if g.promotes { "#define DEMOTE(x) demote(x)\n" } else { "#define DEMOTE(x) ((f32)(x))\n" })
-    if split { emit_parts(mut out, l, code, chunks, public, parts) } else {
+    if split { emit_parts(mut out, l, code, chunks, public, parts, how.small) } else {
         for c in chunks {
-            out.push_str("static ")
+            out.push_str(if c.vectors { "static " } else { "CALM static " })
             out.push_bytes(code.view_range(c.from, c.end))
         }
     }
@@ -412,11 +421,11 @@ priv fn generate(p: Program, runtime: Vec<str>, tail: str, limit: u64) -> Transl
     out.push_str("}\n")
     out.push_str(tail)
     if split { out.push_str("#endif\n") }
-    Translation { text: out, parts }
+    Translation { text: out, parts, simd: g.simd }
 }
 
 /// 分割ごとの関数本体。短い関数は、持ち主以外の分割ではインライン展開専用の定義になる。
-priv fn emit_parts(mut out: std.bytes.Bytes, l: Layout, code: std.bytes.Bytes, chunks: Vec<Chunk>, public: Map<u64, bool>, parts: u64) {
+priv fn emit_parts(mut out: std.bytes.Bytes, l: Layout, code: std.bytes.Bytes, chunks: Vec<Chunk>, public: Map<u64, bool>, parts: u64, small_size: u64) {
     for k in 0..parts {
         out.push_str("#if PART==$k\n#define SMALL$k HIDDEN\n")
         for c in chunks { if c.part == k && !public.contains(c.id) { out.push_str("static ${prototype(l, c.id)};\n") } }
@@ -424,22 +433,26 @@ priv fn emit_parts(mut out: std.bytes.Bytes, l: Layout, code: std.bytes.Bytes, c
     }
     for k in 0..parts {
         // 短くても、この分割の中だけの関数を呼ぶものは外に見せられない。
+        // 最適化しないコンパイルでは展開されないので、持ち主だけが読む。
+        out.push_str("#if PART==$k||defined(__OPTIMIZE__)\n")
         let hidden: Vec<u64> = []
         for i in 0..chunks.len() {
             let c = chunks[i]
             if c.part != k { continue }
-            let small = public.contains(c.id) && c.end - c.from <= SMALL
+            let small = public.contains(c.id) && c.end - c.from <= small_size
             for f in c.calls { small = small && (public.contains(f) || l.funcs[f].origin is .Host { .. }) }
             if !small {
                 hidden.push(i)
                 continue
             }
+            if !c.vectors { out.push_str("CALM ") }
             out.push_str("SMALL$k ")
             out.push_bytes(code.view_range(c.from, c.end))
         }
-        out.push_str("#if PART==$k\n")
+        out.push_str("#endif\n#if PART==$k\n")
         for i in hidden {
             let c = chunks[i]
+            if !c.vectors { out.push_str("CALM ") }
             out.push_str(if public.contains(c.id) { "HIDDEN " } else { "static " })
             out.push_bytes(code.view_range(c.from, c.end))
         }

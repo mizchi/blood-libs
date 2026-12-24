@@ -2,9 +2,9 @@ namespace playground.wasm
 
 // 関数本体を 1 回の走査で検証し、同時に C へ変換する。
 //
-// オペランドスタックの i 番目は、型ごとの変数（i32 なら i0, i1, ...）に対応する。定数と
-// local.get は変数へ写さず、式の文字列のまま積む。C の変数はすべて Clang が SSA へ戻すので、
-// 生成する側は代入の数を減らすことだけを考えればよい。
+// オペランドスタックの i 番目は、型ごとの変数（i32 なら i0, i1, ...）に対応する。ただし定数、
+// local.get、副作用も停止もない演算は変数へ写さず、C の式のまま積む。読み込みや呼び出しの結果と、
+// 制御の合流をまたぐ値だけが変数になる。文が減る分、Clang の構文解析と最適化なしの実行が速くなる。
 
 priv struct Frame {
     // 0=関数、2=block、3=loop、4=if、5=else
@@ -44,10 +44,12 @@ priv struct Gen {
     // いま変換している関数が直接呼ぶ相手。
     calls: Map<u64, bool> = Map.new()
     live: bool = true
-    // オペランドスタック。text は C の式、source は式が参照するローカル（なければ NONE）。
+    // オペランドスタック。texts は C の式、refs はその式が読む変数。
     types: Vec<u8> = []
     texts: Vec<str> = []
-    sources: Vec<u32> = []
+    refs: Vec<Refs> = []
+    // いまの命令が取り出した値の refs を合わせたもの。
+    taken: Refs = Refs {}
     frames: Vec<Frame> = []
     locals: Vec<u8> = []
     labels: u64 = 0
@@ -59,12 +61,25 @@ priv struct Gen {
     // f64.promote_f32 を使ったか。
     promotes: bool = false
     simd: bool = false
+    // いまの関数が SIMD を使うか。
+    vectors: bool = false
     tail_seen: bool = false
 }
 
-priv const NONE: u32 = 0xffffffff
-// メモリから読んだ値。捨てられても、範囲外なら停止しなければならない。
-priv const LOADED: u32 = 0xfffffffe
+/// 式が読む変数の集合。番号を 64 で割った余りだけを覚えるので、余分な退避はあっても見落としはない。
+@derive(Copy)
+priv struct Refs {
+    locals: u64 = 0
+    slots: u64 = 0
+    // メモリから読んだ値そのもの。捨てられても、範囲外なら停止しなければならない。
+    loaded: bool = false
+}
+
+/// これより長い式は変数へ移す。文字列の写しと、括弧の深さの上限（Clang は 256）を抑える。
+priv const LONG: u64 = 240
+
+@inline(always)
+priv fn bit(i: u64) -> u64 { 1u64 << (i & 63) }
 
 @inline(always)
 priv fn put(mut g: Gen, s: str) { if g.live { g.out.push_str(s) } }
@@ -104,21 +119,45 @@ priv fn pop_any(mut g: Gen, want: u8) -> (u8, str) fails { Error } {
     }
     let got = g.types.pop() ?? ANY
     let text = g.texts.pop() ?? ""
-    let _ = g.sources.pop() ?? NONE
+    let refs = g.refs.pop() ?? Refs {}
+    g.taken.locals |= refs.locals
+    g.taken.slots |= refs.slots
     if got != want && got != ANY && want != ANY { fail mismatch(want, got) }
     (got, text)
 }
 
-priv fn push_text(mut g: Gen, t: u8, move text: str, source: u32) {
+priv fn push_text(mut g: Gen, t: u8, move text: str, refs: Refs) {
     g.types.push(t)
     g.texts.push(text)
-    g.sources.push(source)
+    g.refs.push(refs)
+}
+
+priv fn push_constant(mut g: Gen, t: u8, move text: str) { push_text(mut g, t, text, Refs {}) }
+
+/// 副作用も停止もない演算の結果を、式のまま積む。
+priv fn fold(mut g: Gen, t: u8, move text: str) {
+    if text.len() > LONG {
+        let r = push(mut g, t)
+        put(mut g, "$r=$text;\n")
+        return
+    }
+    push_text(mut g, t, text, Refs { locals: g.taken.locals, slots: g.taken.slots })
+}
+
+/// depth 番目の変数を書き換える前に、それを読む式を退避する。式が読むのは自分以降の深さだけなので、
+/// 退避先どうしが壊し合うことはない。
+priv fn release(mut g: Gen, depth: u64) {
+    for i in g.frames[g.frames.len() - 1].height..std.num.min(depth, g.types.len()) {
+        if g.refs[i].slots & bit(depth) != 0 { settle(mut g, i) }
+    }
 }
 
 /// 結果の置き場所を積み、代入先の変数名を返す。
 priv fn push(mut g: Gen, t: u8) -> str {
-    let s = slot(mut g, t, g.types.len())
-    push_text(mut g, t, s.clone(), NONE)
+    let depth = g.types.len()
+    release(mut g, depth)
+    let s = slot(mut g, t, depth)
+    push_text(mut g, t, s.clone(), Refs { slots: bit(depth) })
     s
 }
 
@@ -127,19 +166,25 @@ priv fn settle(mut g: Gen, i: u64) {
     if !g.live { return }
     let home = slot(mut g, g.types[i], i)
     if g.texts[i] != home {
+        release(mut g, i)
         g.out.push_str("$home=${g.texts[i]};\n")
         g.texts[i] = home
-        g.sources[i] = NONE
+        g.refs[i] = Refs { slots: bit(i) }
     }
 }
 
 // 分岐の片側だけで退避が起きると合流後の値が壊れるので、制御構造へ入る前に
-// ローカルへの参照をすべて変数へ移しておく。定数はどこで使っても同じ値なので残す。
-priv fn settle_locals(mut g: Gen) {
-    let from = g.frames[g.frames.len() - 1].height
-    for i in from..g.types.len() {
-        if g.sources[i] != NONE { settle(mut g, i) }
+// 式をすべて変数へ移しておく。定数はどこで使っても同じ値なので残す。
+priv fn settle_all(mut g: Gen) {
+    for i in g.frames[g.frames.len() - 1].height..g.types.len() {
+        if g.refs[i].locals | g.refs[i].slots != 0 { settle(mut g, i) }
     }
+}
+
+/// 上から n 個のうち、演算を含む式を変数へ移す。同じ式を何度も書き出す分岐の前に使う。
+priv fn settle_folded(mut g: Gen, n: u64) {
+    if !g.live { return }
+    for i in g.types.len() - n..g.types.len() { if g.texts[i].starts_with("(") { settle(mut g, i) } }
 }
 
 priv fn set_local(mut g: Gen, local: u32, source: str) {
@@ -147,10 +192,12 @@ priv fn set_local(mut g: Gen, local: u32, source: str) {
     let value = if is_unit(source) { hidden(source) } else { source.clone() }
     let from = g.frames[g.frames.len() - 1].height
     for i in from..g.types.len() {
-        if g.sources[i] == local { settle(mut g, i) }
+        if g.refs[i].locals & bit(local.to_u64()) != 0 { settle(mut g, i) }
     }
     if value != "l$local" { put(mut g, "l$local=$value;\n") }
 }
+
+priv fn push_local(mut g: Gen, t: u8, i: u32) { push_text(mut g, t, "l$i", Refs { locals: bit(i.to_u64()) }) }
 
 priv fn local_type(g: Gen, index: u32) -> u8 fails { Error } {
     if index >= g.locals.len() { fail .Invalid("unknown local") }
@@ -162,7 +209,7 @@ priv fn stop(mut g: Gen) {
     let height = g.frames[top].height
     g.types.truncate(height)
     g.texts.truncate(height)
-    g.sources.truncate(height)
+    g.refs.truncate(height)
     g.frames[top].unreachable = true
     g.live = false
 }
@@ -173,7 +220,7 @@ priv fn check_top(mut g: Gen, types: Vec<u8>) fails { Error } {
     let n = types.len()
     if g.frames[top].unreachable {
         for i in 0..n { let _ = pop(mut g, types[n - 1 - i])? }
-        for t in types { push_text(mut g, t, "0", NONE) }
+        for t in types { push_constant(mut g, t, "0") }
         return
     }
     if g.types.len() - g.frames[top].height < n { fail .Invalid("type mismatch: operand stack is too short") }
@@ -337,7 +384,7 @@ priv fn tail_call(mut g: Gen, callee: str, t: FuncType) fails { Error } {
 
 priv fn enter(mut g: Gen, op: u8, t: FuncType) fails { Error } {
     check_top(mut g, t.params)?
-    settle_locals(mut g)
+    settle_all(mut g)
     let n = t.params.len()
     if g.live { for i in g.types.len() - n..g.types.len() { settle(mut g, i) } }
     let label = g.labels
@@ -361,7 +408,7 @@ priv fn settle_top(mut g: Gen, n: u64) {
 priv fn restart(mut g: Gen, types: Vec<u8>, height: u64) {
     g.types.truncate(height)
     g.texts.truncate(height)
-    g.sources.truncate(height)
+    g.refs.truncate(height)
     for t in types { let _ = push(mut g, t) }
 }
 
@@ -428,7 +475,7 @@ priv fn address(mut g: Gen, a: Access, base: str) -> str {
 priv fn load(mut g: Gen, a: Access, c: str, t: u8) fails { Error } {
     let base = pop(mut g, I32)?
     let r = push(mut g, t)
-    g.sources[g.sources.len() - 1] = LOADED
+    g.refs[g.refs.len() - 1].loaded = true
     let at = address(mut g, a, base)
     put(mut g, "$r=LD($c,$at);\n")
 }
@@ -440,17 +487,32 @@ priv fn store(mut g: Gen, a: Access, c: str, t: u8) fails { Error } {
     put(mut g, "ST($c,$at,$value);\n")
 }
 
+/// 演算子の前後を括弧で囲む。関数呼び出しの形なら囲まなくてよい。
+priv fn group(pre: str, move text: str) -> str { if pre.ends_with("(") { text } else { "($text)" } }
+
 priv fn unary(mut g: Gen, from: u8, to: u8, pre: str, post: str) fails { Error } {
     let a = pop(mut g, from)?
-    let r = push(mut g, to)
-    put(mut g, "$r=$pre$a$post;\n")
+    fold(mut g, to, group(pre, "$pre$a$post"))
 }
 
 priv fn binary(mut g: Gen, from: u8, to: u8, pre: str, mid: str, post: str) fails { Error } {
     let b = pop(mut g, from)?
     let a = pop(mut g, from)?
+    fold(mut g, to, group(pre, "$pre$a$mid$b$post"))
+}
+
+/// C の比較は int になるので、符号なしへ直しておく。
+priv fn compare(mut g: Gen, from: u8, cast: str, op: str) fails { Error } {
+    let b = pop(mut g, from)?
+    let a = pop(mut g, from)?
+    fold(mut g, I32, "((u32)($cast$a$op$cast$b))")
+}
+
+/// 停止しうる演算や、状態を変える演算。書かれた順に実行されるよう、すぐ文にする。
+priv fn effect(mut g: Gen, params: Vec<u8>, to: u8, name: str) fails { Error } {
+    let args = pop_args(mut g, params)?
     let r = push(mut g, to)
-    put(mut g, "$r=$pre$a$mid$b$post;\n")
+    put(mut g, "$r=$name(${join(args)});\n")
 }
 
 // x*1.0 や x-0.0 を Clang が x に置き換えると、シグナリング NaN が静音化されずに残る。
@@ -470,50 +532,49 @@ priv fn arithmetic(mut g: Gen, t: u8, op: str) fails { Error } {
     let a = pop(mut g, t)?
     if is_unit(b) { b = hidden(b) }
     if is_unit(a) && op != "/" { a = hidden(a) }
-    let r = push(mut g, t)
-    put(mut g, "$r=$a$op$b;\n")
+    fold(mut g, t, "($a$op$b)")
 }
 
 priv fn numeric(mut g: Gen, op: u8) fails { Error } {
     match op {
-        0x45 => unary(mut g, I32, I32, "!", "")?
-        0x46 => binary(mut g, I32, I32, "", "==", "")?
-        0x47 => binary(mut g, I32, I32, "", "!=", "")?
-        0x48 => binary(mut g, I32, I32, "(s32)", "<(s32)", "")?
-        0x49 => binary(mut g, I32, I32, "", "<", "")?
-        0x4a => binary(mut g, I32, I32, "(s32)", ">(s32)", "")?
-        0x4b => binary(mut g, I32, I32, "", ">", "")?
-        0x4c => binary(mut g, I32, I32, "(s32)", "<=(s32)", "")?
-        0x4d => binary(mut g, I32, I32, "", "<=", "")?
-        0x4e => binary(mut g, I32, I32, "(s32)", ">=(s32)", "")?
-        0x4f => binary(mut g, I32, I32, "", ">=", "")?
-        0x50 => unary(mut g, I64, I32, "!", "")?
-        0x51 => binary(mut g, I64, I32, "", "==", "")?
-        0x52 => binary(mut g, I64, I32, "", "!=", "")?
-        0x53 => binary(mut g, I64, I32, "(s64)", "<(s64)", "")?
-        0x54 => binary(mut g, I64, I32, "", "<", "")?
-        0x55 => binary(mut g, I64, I32, "(s64)", ">(s64)", "")?
-        0x56 => binary(mut g, I64, I32, "", ">", "")?
-        0x57 => binary(mut g, I64, I32, "(s64)", "<=(s64)", "")?
-        0x58 => binary(mut g, I64, I32, "", "<=", "")?
-        0x59 => binary(mut g, I64, I32, "(s64)", ">=(s64)", "")?
-        0x5a => binary(mut g, I64, I32, "", ">=", "")?
-        0x5b | 0x61 => binary(mut g, if op == 0x5b { F32 } else { F64 }, I32, "", "==", "")?
-        0x5c | 0x62 => binary(mut g, if op == 0x5c { F32 } else { F64 }, I32, "", "!=", "")?
-        0x5d | 0x63 => binary(mut g, if op == 0x5d { F32 } else { F64 }, I32, "", "<", "")?
-        0x5e | 0x64 => binary(mut g, if op == 0x5e { F32 } else { F64 }, I32, "", ">", "")?
-        0x5f | 0x65 => binary(mut g, if op == 0x5f { F32 } else { F64 }, I32, "", "<=", "")?
-        0x60 | 0x66 => binary(mut g, if op == 0x60 { F32 } else { F64 }, I32, "", ">=", "")?
+        0x45 => unary(mut g, I32, I32, "(u32)!", "")?
+        0x46 => compare(mut g, I32, "", "==")?
+        0x47 => compare(mut g, I32, "", "!=")?
+        0x48 => compare(mut g, I32, "(s32)", "<")?
+        0x49 => compare(mut g, I32, "", "<")?
+        0x4a => compare(mut g, I32, "(s32)", ">")?
+        0x4b => compare(mut g, I32, "", ">")?
+        0x4c => compare(mut g, I32, "(s32)", "<=")?
+        0x4d => compare(mut g, I32, "", "<=")?
+        0x4e => compare(mut g, I32, "(s32)", ">=")?
+        0x4f => compare(mut g, I32, "", ">=")?
+        0x50 => unary(mut g, I64, I32, "(u32)!", "")?
+        0x51 => compare(mut g, I64, "", "==")?
+        0x52 => compare(mut g, I64, "", "!=")?
+        0x53 => compare(mut g, I64, "(s64)", "<")?
+        0x54 => compare(mut g, I64, "", "<")?
+        0x55 => compare(mut g, I64, "(s64)", ">")?
+        0x56 => compare(mut g, I64, "", ">")?
+        0x57 => compare(mut g, I64, "(s64)", "<=")?
+        0x58 => compare(mut g, I64, "", "<=")?
+        0x59 => compare(mut g, I64, "(s64)", ">=")?
+        0x5a => compare(mut g, I64, "", ">=")?
+        0x5b | 0x61 => compare(mut g, if op == 0x5b { F32 } else { F64 }, "", "==")?
+        0x5c | 0x62 => compare(mut g, if op == 0x5c { F32 } else { F64 }, "", "!=")?
+        0x5d | 0x63 => compare(mut g, if op == 0x5d { F32 } else { F64 }, "", "<")?
+        0x5e | 0x64 => compare(mut g, if op == 0x5e { F32 } else { F64 }, "", ">")?
+        0x5f | 0x65 => compare(mut g, if op == 0x5f { F32 } else { F64 }, "", "<=")?
+        0x60 | 0x66 => compare(mut g, if op == 0x60 { F32 } else { F64 }, "", ">=")?
         0x67 => unary(mut g, I32, I32, "clz32(", ")")?
         0x68 => unary(mut g, I32, I32, "ctz32(", ")")?
         0x69 => unary(mut g, I32, I32, "(u32)__builtin_popcount(", ")")?
         0x6a => binary(mut g, I32, I32, "", "+", "")?
         0x6b => binary(mut g, I32, I32, "", "-", "")?
         0x6c => binary(mut g, I32, I32, "", "*", "")?
-        0x6d => binary(mut g, I32, I32, "div_s32(", ",", ")")?
-        0x6e => binary(mut g, I32, I32, "div_u32(", ",", ")")?
-        0x6f => binary(mut g, I32, I32, "rem_s32(", ",", ")")?
-        0x70 => binary(mut g, I32, I32, "rem_u32(", ",", ")")?
+        0x6d => effect(mut g, [I32, I32], I32, "div_s32")?
+        0x6e => effect(mut g, [I32, I32], I32, "div_u32")?
+        0x6f => effect(mut g, [I32, I32], I32, "rem_s32")?
+        0x70 => effect(mut g, [I32, I32], I32, "rem_u32")?
         0x71 => binary(mut g, I32, I32, "", "&", "")?
         0x72 => binary(mut g, I32, I32, "", "|", "")?
         0x73 => binary(mut g, I32, I32, "", "^", "")?
@@ -528,10 +589,10 @@ priv fn numeric(mut g: Gen, op: u8) fails { Error } {
         0x7c => binary(mut g, I64, I64, "", "+", "")?
         0x7d => binary(mut g, I64, I64, "", "-", "")?
         0x7e => binary(mut g, I64, I64, "", "*", "")?
-        0x7f => binary(mut g, I64, I64, "div_s64(", ",", ")")?
-        0x80 => binary(mut g, I64, I64, "div_u64(", ",", ")")?
-        0x81 => binary(mut g, I64, I64, "rem_s64(", ",", ")")?
-        0x82 => binary(mut g, I64, I64, "rem_u64(", ",", ")")?
+        0x7f => effect(mut g, [I64, I64], I64, "div_s64")?
+        0x80 => effect(mut g, [I64, I64], I64, "div_u64")?
+        0x81 => effect(mut g, [I64, I64], I64, "rem_s64")?
+        0x82 => effect(mut g, [I64, I64], I64, "rem_u64")?
         0x83 => binary(mut g, I64, I64, "", "&", "")?
         0x84 => binary(mut g, I64, I64, "", "|", "")?
         0x85 => binary(mut g, I64, I64, "", "^", "")?
@@ -569,16 +630,16 @@ priv fn numeric(mut g: Gen, op: u8) fails { Error } {
         0xa5 => binary(mut g, F64, F64, "max64(", ",", ")")?
         0xa6 => binary(mut g, F64, F64, "__builtin_copysign(", ",", ")")?
         0xa7 => unary(mut g, I64, I32, "(u32)", "")?
-        0xa8 => unary(mut g, F32, I32, "trunc_s32(", ")")?
-        0xa9 => unary(mut g, F32, I32, "trunc_u32(", ")")?
-        0xaa => unary(mut g, F64, I32, "trunc_s32(", ")")?
-        0xab => unary(mut g, F64, I32, "trunc_u32(", ")")?
+        0xa8 => effect(mut g, [F32], I32, "trunc_s32")?
+        0xa9 => effect(mut g, [F32], I32, "trunc_u32")?
+        0xaa => effect(mut g, [F64], I32, "trunc_s32")?
+        0xab => effect(mut g, [F64], I32, "trunc_u32")?
         0xac => unary(mut g, I32, I64, "(u64)(s64)(s32)", "")?
         0xad => unary(mut g, I32, I64, "(u64)", "")?
-        0xae => unary(mut g, F32, I64, "trunc_s64(", ")")?
-        0xaf => unary(mut g, F32, I64, "trunc_u64(", ")")?
-        0xb0 => unary(mut g, F64, I64, "trunc_s64(", ")")?
-        0xb1 => unary(mut g, F64, I64, "trunc_u64(", ")")?
+        0xae => effect(mut g, [F32], I64, "trunc_s64")?
+        0xaf => effect(mut g, [F32], I64, "trunc_u64")?
+        0xb0 => effect(mut g, [F64], I64, "trunc_s64")?
+        0xb1 => effect(mut g, [F64], I64, "trunc_u64")?
         0xb2 => unary(mut g, I32, F32, "(f32)(s32)", "")?
         0xb3 => unary(mut g, I32, F32, "(f32)", "")?
         0xb4 => unary(mut g, I64, F32, "(f32)(s64)", "")?
@@ -766,6 +827,7 @@ priv fn br_table(mut g: Gen, mut r: Reader) fails { Error } {
         }
     }
     if g.live {
+        settle_folded(mut g, arity)
         g.out.push_str("switch($index){\n")
         for i in 0..n {
             g.out.push_str("case $i:")
@@ -788,12 +850,7 @@ priv fn select(mut g: Gen, want: u8) fails { Error } {
     let t = if want != ANY { want } else if t1 == ANY { t2 } else { t1 }
     if want == ANY && (is_ref(t1) || is_ref(t2)) { fail .Invalid("type mismatch: select needs a type") }
     if t1 != t2 && t1 != ANY && t2 != ANY { fail mismatch(t1, t2) }
-    if t == ANY {
-        push_text(mut g, ANY, "0", NONE)
-        return
-    }
-    let r = push(mut g, t)
-    put(mut g, "$r=$c?$a:$b;\n")
+    if t == ANY { push_constant(mut g, ANY, "0") } else { fold(mut g, t, "($c?$a:$b)") }
 }
 
 priv fn function_index(m: Module, mut r: Reader) -> u64 fails { Error } {
@@ -805,6 +862,7 @@ priv fn function_index(m: Module, mut r: Reader) -> u64 fails { Error } {
 /// 1 命令を処理する。関数の最後の end まで来たら false を返す。
 priv fn step(mut g: Gen, l: Layout, m: Module, inst: Instance, mut r: Reader) -> bool fails { Error } {
     let op = u8_of(mut r)?
+    g.taken = Refs {}
     if op >= 0x45 && op <= 0xc4 {
         numeric(mut g, op)?
         return true
@@ -852,6 +910,7 @@ priv fn step(mut g: Gen, l: Layout, m: Module, inst: Instance, mut r: Reader) ->
             let c = pop(mut g, I32)?
             let types = label_types(g.frames[g.frames.len() - 1 - d])
             check_top(mut g, types)?
+            settle_folded(mut g, types.len())
             let s = jump(mut g, d)
             put(mut g, "if($c){$s}\n")
         }
@@ -892,8 +951,8 @@ priv fn step(mut g: Gen, l: Layout, m: Module, inst: Instance, mut r: Reader) ->
             tail_call(mut g, "t${inst.funcs[f]}", m.types[m.funcs[f].to_u64()])?
         }
         0x1a => {
-            let top = g.sources.len()
-            let loaded = top > 0 && g.sources[top - 1] == LOADED
+            let top = g.refs.len()
+            let loaded = top > 0 && g.refs[top - 1].loaded
             let v = pop(mut g, ANY)?
             if loaded { put(mut g, "KEEP($v);\n") }
         }
@@ -904,7 +963,7 @@ priv fn step(mut g: Gen, l: Layout, m: Module, inst: Instance, mut r: Reader) ->
         }
         0x20 => {
             let i = leb32(mut r)?
-            push_text(mut g, local_type(g, i)?, "l$i", i)
+            push_local(mut g, local_type(g, i)?, i)
         }
         0x21 => {
             let i = leb32(mut r)?
@@ -916,7 +975,7 @@ priv fn step(mut g: Gen, l: Layout, m: Module, inst: Instance, mut r: Reader) ->
             let t = local_type(g, i)?
             let v = pop(mut g, t)?
             set_local(mut g, i, v)
-            push_text(mut g, t, "l$i", i)
+            push_local(mut g, t, i)
         }
         0x23 => {
             let i = leb32(mut r)?
@@ -928,7 +987,7 @@ priv fn step(mut g: Gen, l: Layout, m: Module, inst: Instance, mut r: Reader) ->
                 put(mut g, "$to=G$id;\n")
             } else {
                 if g.live && def.init is .Func(f) { g.uses.refs.insert(f, true) }
-                push_text(mut g, def.type_of.value, literal(def.init), NONE)
+                push_constant(mut g, def.type_of.value, literal(def.init))
             }
         }
         0x24 => {
@@ -961,24 +1020,23 @@ priv fn step(mut g: Gen, l: Layout, m: Module, inst: Instance, mut r: Reader) ->
         0x40 => {
             let mem = memory_index(m, inst, mut r)?
             if g.live { g.uses.grown_memories.insert(mem, true) }
-            unary(mut g, I32, I32, "grow$mem(", ")")?
+            effect(mut g, [I32], I32, "grow$mem")?
         }
-        0x41 => push_text(mut g, I32, "${leb_s(mut r, 32)?.to_u32()}u", NONE)
-        0x42 => push_text(mut g, I64, "${leb_s(mut r, 64)?.to_u64()}ull", NONE)
-        0x43 => push_text(mut g, F32, "FC(${fixed(mut r, 4)?}u)", NONE)
-        0x44 => push_text(mut g, F64, "DC(${fixed(mut r, 8)?}ull)", NONE)
-        0xd0 => push_text(mut g, reference_type(mut r)?, "((ref)0)", NONE)
+        0x41 => push_constant(mut g, I32, "${leb_s(mut r, 32)?.to_u32()}u")
+        0x42 => push_constant(mut g, I64, "${leb_s(mut r, 64)?.to_u64()}ull")
+        0x43 => push_constant(mut g, F32, "FC(${fixed(mut r, 4)?}u)")
+        0x44 => push_constant(mut g, F64, "DC(${fixed(mut r, 8)?}ull)")
+        0xd0 => push_constant(mut g, reference_type(mut r)?, "((ref)0)")
         0xd1 => {
             let (t, v) = pop_any(mut g, ANY)?
             if t != ANY && !is_ref(t) { fail .Invalid("type mismatch: expected a reference") }
-            let to = push(mut g, I32)
-            put(mut g, "$to=!$v;\n")
+            fold(mut g, I32, "((u32)!$v)")
         }
         0xd2 => {
             let f = function_index(m, mut r)?
             if !m.declared.contains(f.to_u32()) { fail .Invalid("undeclared function reference") }
             if g.live { g.uses.refs.insert(inst.funcs[f], true) }
-            push_text(mut g, FUNCREF, "((ref)&F${inst.funcs[f]})", NONE)
+            push_constant(mut g, FUNCREF, "((ref)&F${inst.funcs[f]})")
         }
         0xfc => misc(mut g, m, inst, mut r)?
         0xfd => simd(mut g, m, inst, mut r)?
@@ -999,7 +1057,7 @@ priv fn body(mut g: Gen, l: Layout, m: Module, inst: Instance, data: [u8], index
     g.live = true
     g.types = []
     g.texts = []
-    g.sources = []
+    g.refs = []
     g.labels = 1
     g.slots = []
     g.tail = tail
@@ -1022,6 +1080,7 @@ priv fn body(mut g: Gen, l: Layout, m: Module, inst: Instance, data: [u8], index
 priv fn function(mut g: Gen, mut code: std.bytes.Bytes, l: Layout, m: Module, inst: Instance, data: [u8], index: u64) fails { Error } {
     g.tail_seen = false
     g.calls = Map.new()
+    g.vectors = false
     body(mut g, l, m, inst, data, index, false)?
     let tail = g.tail_seen
     // 末尾呼び出しを含む関数は、共通シグネチャで出力し直す。
