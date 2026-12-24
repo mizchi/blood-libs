@@ -143,6 +143,14 @@ pub fn run(c: &Case) -> Option<String> {
             let data: serde_json::Value = serde_json::from_str(&c.b).unwrap();
             text_or(jsonpath_rust::query::js_path(&c.a, &data).map(|all| all.into_iter().map(|n| format!("{}={}\n", n.path, n.val)).collect::<String>()))
         }
+        "json_schema" => {
+            let read = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+            let schema = read(&c.a);
+            match jsonschema::draft202012::new(&schema) {
+                Ok(v) => c.ss.iter().map(|s| broken_rules(&v, &read(s))).collect(),
+                Err(_) => "error".into(),
+            }
+        }
         "data_url" => match data_url::DataUrl::process(&c.a).ok().and_then(|u| u.decode_to_vec().ok().map(|(d, f)| (u, d, f))) {
             Some((u, data, fragment)) => {
                 let fragment = fragment.map_or("-".into(), |f| text(&f.to_percent_encoded()));
@@ -552,4 +560,25 @@ fn answers(c: &Case) -> String {
         }
     }
     out
+}
+
+// 許されない名前は、本物は入れ物ごとに 1 つの誤りにまとめるが、Blood 側はその値ごとに分ける。
+fn broken_rules(v: &jsonschema::Validator, value: &serde_json::Value) -> String {
+    use jsonschema::error::ValidationErrorKind as Kind;
+    let mut lines: Vec<String> = vec![];
+    for e in v.iter_errors(value) {
+        let (at, rule) = (e.instance_path().to_string(), e.schema_path().to_string());
+        let under = |name: &str| format!("{at}/{} {rule} ", name.replace('~', "~0").replace('/', "~1"));
+        match e.kind() {
+            Kind::AdditionalProperties { unexpected } | Kind::UnevaluatedProperties { unexpected } => {
+                lines.extend(unexpected.iter().map(|x| under(x)))
+            }
+            Kind::PropertyNames { error } => lines.push(under(error.instance().as_str().unwrap())),
+            Kind::FalseSchema if rule.ends_with("/propertyNames") => lines.extend(e.instance().as_object().unwrap().keys().map(|x| under(x))),
+            Kind::Required { property } => lines.push(format!("{at} {rule} {}", property.as_str().unwrap())),
+            _ => lines.push(format!("{at} {rule} ")),
+        }
+    }
+    lines.sort();
+    text(&format!("{}\n{}", v.is_valid(value), lines.join("\n")))
 }

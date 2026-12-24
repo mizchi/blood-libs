@@ -241,3 +241,20 @@ playground.plist.to_xml(playground.plist.int(-1))?.contains("<integer>-1</intege
 ```
 
 違い: 古いテキスト形式(ASCII)は読まない。XML として壊れた文書、XML に書けない文字は誤りにする。同じ部品を何度も指して極端に膨らむバイナリーも断る。
+
+### jsonschema
+
+`playground.json_schema` · #704 · JSON の値が JSON Schema(draft 2020-12)の規則に合うかを調べ、破られた規則の場所を返す
+
+```blood
+let rules = std.json.Value.parse("{\"properties\": {\"年\": {\"type\": \"integer\", \"minimum\": 0}}, \"required\": [\"名\"]}")?
+let schema = playground.json_schema.compile(rules)?
+schema.accepts(std.json.Value.parse("{\"名\": \"花\", \"年\": 3}")?)? // => true
+let found = schema.check(std.json.Value.parse("{\"年\": -1}")?)?
+found[0].missing // => .Some("名")
+"${found[1].value} ${found[1].rule}" // => "/年 /properties/年/minimum"
+```
+
+違い: draft 2020-12 だけを読み、文書の外への参照は誤りにする。`format` と `content…` は調べない(本物も 2020-12 では既定で調べない)。
+使われない `$defs` の中の切れた参照も `compile` が見つける。規則の場所は、いつも文書の根から数える。
+許されない名前は、入れ物ごとではなく、その値ごとに 1 件とする。参照が同じ値のまま回る規則には、答えずに `Loop` を返す。

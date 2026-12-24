@@ -46,6 +46,7 @@ priv fn formats(c: Case, mut out: str) -> bool {
             .Err(_) => out.push("error")
         }
         "jsonpath" => put_str(mut out, try formats_picked(c.a, c.b))
+        "json_schema" => formats_checked(c.a, c.ss, mut out)
         "data_url" => match try playground.data_url.parse(c.a) {
             .Ok(d) => {
                 out.push(text("${d.mime}"))
@@ -409,6 +410,27 @@ priv fn formats_picked(path: str, data: str) -> str fails { playground.jsonpath.
     let paths = p.locate(v)?
     for i in 0..values.len() { out.push("${paths[i]}=${values[i].encode()}\n") }
     out
+}
+
+// 規則を読めなければ error。読めれば、値ごとに、破られた規則を順によらず並べる。
+priv fn formats_checked(schema: str, values: Vec<str>, mut out: str) {
+    let s = (try playground.json_schema.compile(std.json.Value.parse(schema) ?? .Null)).ok() ?? {
+        out.push("error")
+        return
+    }
+    for x in values {
+        let v = std.json.Value.parse(x) ?? .Null
+        let lines: Vec<str> = []
+        match try s.check(v) {
+            .Ok(all) => for p in all { lines.push("${p.value} ${p.rule} ${p.missing ?? ""}") }
+            .Err(e) => {
+                out.push(text(if e is .Loop { .. } { "loop" } else { "error" }))
+                continue
+            }
+        }
+        lines.sort()
+        out.push(text("${(try s.accepts(v)).ok() ?? false}\n${std.text.join(lines, "\n")}"))
+    }
 }
 
 priv fn formats_ranges(header: str, size: u64) -> Vec<playground.http_range.Part> fails { playground.http_range.Error } {

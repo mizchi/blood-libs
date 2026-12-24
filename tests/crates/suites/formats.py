@@ -198,6 +198,133 @@ def jsonpath():
         yield {"op": "jsonpath", "a": mutated(re.sub(r"\s", "", s), "$@.[]()'\"*?:,!=<>&|\\u01-ab"), "b": data}
 
 
+TYPES = ("null", "boolean", "string", "array", "object", "number", "integer")
+REFERENCES = ("#/$defs/a", "#/$defs/b", "#/$defs/c", "#spot", "sub.json", "sub.json#/$defs/a", "sub.json#spot", "/sub.json", "#/$defs/c/$defs/a", "#/$defs/a%62", "#/%24defs/a")
+SHORT_TEXTS = ("", "a", "b", "ab", "é", "1", "x\ny", "a/b", "~")
+
+
+def _number():
+    return rng.choice((0, 1, 2, 3, 2.0, 2.5, -1, 10, 0.1, 0.3, 1e3, 7.5, 9007199254740993, 1e20))
+
+
+def _part(depth=3):
+    """JSON Schema で調べる値。"""
+    kind = rng.randrange(12 if depth else 7)
+    if kind < 3:
+        return rng.choice((None, True, False)) if rng.random() < .3 else _number()
+    if kind < 7:
+        return rng.choice(SHORT_TEXTS)
+    if kind < 9:
+        return [_part(depth - 1) for _ in range(rng.randrange(4))]
+    return {k: _part(depth - 1) for k in rng.sample(("a", "b", "ab", "é", "a/b", "~"), rng.randrange(5))}
+
+
+def _schema(depth):
+    if depth == 0 or rng.random() < .1:
+        return rng.choice((True, True, False, {}, {"type": rng.choice(TYPES)}, {"type": rng.sample(TYPES, 2)}, {"$ref": rng.choice(REFERENCES)}))
+    out = {}
+    for _ in range(rng.choice((1, 1, 2, 2, 3, 4))):
+        out |= _keyword(depth - 1)
+    return out
+
+
+def _keyword(depth):
+    one, some = lambda: _schema(depth), lambda: [_schema(depth) for _ in range(rng.choice((1, 2, 2, 3)))]
+    named = lambda keys: {k: _schema(depth) for k in rng.sample(keys, rng.randrange(1, 4))}
+    names = lambda: rng.sample(("a", "b", "ab", "a/b"), rng.randrange(3))
+    count = lambda: rng.choice((0, 1, 1, 2, 2, 3, 2.0))
+    return rng.choice((
+        lambda: {"type": rng.choice((rng.choice(TYPES), rng.sample(TYPES, rng.randrange(1, 4))))},
+        lambda: {"type": rng.choice(TYPES[2:])},
+        lambda: {"enum": [_part(1) for _ in range(5)]},
+        lambda: {"const": _part(1)},
+        lambda: {rng.choice(("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")): _number()},
+        lambda: {"multipleOf": rng.choice((1, 2, 0.1, 0.5, 2.5, 3, 1e-3, 0.01))},
+        lambda: {rng.choice(("minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties")): count()},
+        lambda: {"pattern": rng.choice(RULES)},
+        lambda: {"uniqueItems": rng.random() < .8},
+        lambda: {"required": names()},
+        lambda: {"dependentRequired": {k: names() for k in names()}},
+        lambda: {"dependencies": {k: rng.choice((names, one))() for k in names()}},
+        lambda: {"properties": named(("a", "b", "ab", "é", "a/b", "~"))} | rng.choice(({}, {"additionalProperties": one()}, {"additionalProperties": False})),
+        lambda: {"patternProperties": named(RULES)} | rng.choice(({}, {"additionalProperties": one()})),
+        lambda: {"propertyNames": one()},
+        lambda: rng.choice(({}, {"prefixItems": some()})) | {"items": one()},
+        lambda: {"prefixItems": some()},
+        lambda: {"contains": one()} | rng.choice(({}, {"minContains": count()}, {"maxContains": count()})),
+        # 両方あると、本物は contains の中の節と、それを書いた節を取り違えるので、参照されない所に置く。
+        lambda: {"allOf": [{"contains": {"type": rng.choice(TYPES)}, "minContains": count(), "maxContains": count()}]},
+        lambda: {rng.choice(("allOf", "anyOf", "oneOf")): some()},
+        lambda: {rng.choice(("allOf", "anyOf", "oneOf")): some(), "unevaluatedProperties": False},
+        lambda: {"not": one()},
+        lambda: {"if": one()} | rng.choice(({}, {"then": one()}, {"else": one()}, {"then": one(), "else": one()})),
+        lambda: {"dependentSchemas": named(("a", "b", "ab"))},
+        # 本物は入れ物の誤りとだけ言うので、参照の先の規則が破られたとは分からない。
+        lambda: {rng.choice(("unevaluatedProperties", "unevaluatedItems")): rng.choice((False, False, _without(one(), "$ref", "$dynamicRef")))},
+        lambda: {"$ref": rng.choice(REFERENCES)},
+        lambda: {rng.choice(("items", "additionalProperties")): {"$ref": "#"}},
+        lambda: {"$dynamicRef": rng.choice(("#node", "#node", "#spot", "#/$defs/a", "sub.json#node"))},
+        lambda: {rng.choice(("title", "format", "$comment", "contentEncoding", "unknown")): "x", "default": _part(1), "examples": []},
+    ))()
+
+
+# 先読みなどのある式では、本物は \w が日本語などにも合うままなので、一緒には使わない。
+RULES = ("a", "^a", "b$", "^.$", "\\d", "\\w", "^\\W+$", "\\s", "[\\d~]", "é|/", "^(?=.*a).*b", "^(?!a)", "(.)\\1", "[^\\w]", "^[\\S\\d]+$", "[^\\S]", "^(?!1)[\\D1]", "^(?=.*[\\D]).$", "")
+
+
+def _spoil(rule):
+    """$defs のほかの、どこか 1 か所の値を取りかえる。"""
+    while True:
+        key = rng.choice([k for k in rule if k[:1] != "$"] or [*rule] if isinstance(rule, dict) else range(len(rule)))
+        if not (isinstance(rule[key], (dict, list)) and rule[key]) or rng.random() < .2:
+            rule[key] = rng.choice((None, -1, 1.5, 0, [], [1], ["a", "a"], "x", "type", {}, {"a": 1}, True, -0.0, 1e300))
+            return
+        rule = rule[key]
+
+
+def _without(rule, *unwanted):
+    if isinstance(rule, list):
+        return [_without(x, *unwanted) for x in rule]
+    return {k: _without(v, *unwanted) for k, v in rule.items() if k not in unwanted} if isinstance(rule, dict) else rule
+
+
+def _pointing(rule, table):
+    """$ref などの行き先を、表に従って付け替える。"""
+    if isinstance(rule, list):
+        return [_pointing(x, table) for x in rule]
+    return {k: table.get(v, v) if k in ("$ref", "$dynamicRef") else _pointing(v, table) for k, v in rule.items()} if isinstance(rule, dict) else rule
+
+
+def json_schema():
+    # sub.json の中からは、その外にある節を # で指せない。使われない所の切れた参照は、Blood 側だけが見つける。
+    inner = {x: "#/$defs/a" for x in ("#/$defs/b", "#/$defs/c", "#/$defs/c/$defs/a", "#/$defs/a%62")}
+    outer = {x: "root.json" + x for x in ("#", *REFERENCES) if x[0] == "#"} | {"#spot": "root.json#/$defs/b"}
+    for _ in range(6000):
+        rule = _schema(3)
+        rule = rule if isinstance(rule, dict) else {"allOf": [rule]}
+        defs = {"a": _schema(2), "ab": _schema(1), "b": {"$anchor": "spot"} | _keyword(2)}
+        sub = _pointing({"$id": "sub.json", "$defs": {"a": _schema(1)}, "$anchor": "spot"} | _keyword(1), inner)
+        kind = rng.randrange(4)
+        if kind < 2:
+            # 本物は、$anchor のある所を文書の根と同じ場所とみなすので、根への参照とは混ぜない。
+            rule, defs, sub = (_pointing(x, dict.fromkeys(("#", "#node", "sub.json#node"), "#spot")) for x in (rule, defs, sub))
+        else:
+            # 本物は、$dynamicRef で外の文書に出ても、その中の # を元の文書で読むので、文書の名前から書く。
+            rule, defs = (_pointing(x, outer) for x in (rule, defs))
+            rule |= {"$id": "http://localhost/root.json", "$dynamicAnchor": "node"}
+            sub["$dynamicAnchor"] = "node"
+        # 参照が回っている所に unevaluated… があると、本物はスタックを使い果たして落ちる。
+        if kind == 0:
+            defs, sub = (_without(x, "$ref", "$dynamicRef") for x in (defs, sub))
+        else:
+            rule, defs, sub = (_without(x, "unevaluatedItems", "unevaluatedProperties") for x in (rule, defs, sub))
+        if rng.random() < .1:
+            _spoil(rule or {"type": None})
+        if rng.random() < .03:
+            rule["$ref"] = rng.choice(("#/$defs/no", "#no", "no.json", "http://localhost/no", "#/$defs", "#/$defs/a/", "#/$defs/~2", "sub.json#/$defs/b", "%", "#%ff"))
+        yield {"op": "json_schema", "a": json.dumps(rule | {"$defs": defs | {"c": sub}}, ensure_ascii=False), "ss": [json.dumps(_part(), ensure_ascii=False) for _ in range(4)]}
+
+
 def data_url():
     types = ["", "text/plain", "TEXT/Html", "image/svg+xml", "text", "/", "a/b c", "text/x-é", "*/*", " text/plain ", "a/b?c d"]
     params = [";charset=utf-8", "; Charset=UTF-8", ";CHARSET=x", ";a=b", ";A=c", ';q="a\\"b;c"', ';q="open', ";x", ";=y", ";n=", ';n=""', ';n="v" junk', ";é=1", ";b=é", ";\t k = v ", ";base64=1"]
@@ -763,4 +890,32 @@ def _apple(case, rust, blood):
     return rust == blood or b"3" in data and rust.rsplit("[", 1)[0] == blood.rsplit("[", 1)[0]
 
 
-SAME = {"json_comments": _no_lone_comma, "http_auth": _wider_challenges, "ini": _loose_keys, "ini.print": _blank_lines, "nested_query": _wider_queries, "bson": _merged, "jsonpath": _picked, "plist": _apple}
+def _placed(case, rust, blood):
+    """本物の言う規則の場所は、$id や $anchor のある所から数えるので、文書の根からの場所の終わりだけになる。
+    unevaluated… の誤りは入れ物ごとにまとめ、同じ誤りを何度も言うことがある。参照が同じ値のまま回っていれば、Blood 側は答えない。
+    allOf の節が破られていると、本物はその節の見たものを、見ていないとも言う。"""
+    rust, blood = (x.strip('"').split('""') for x in (rust, blood))
+    if len(rust) != len(blood):
+        return False
+    for theirs, ours in zip(rust, blood):
+        if ours.startswith("loop") and re.search(r'"\$(ref|dynamicRef)"', case["a"]):
+            continue
+        (valid, *theirs), (expected, *ours) = theirs.split("\\n"), ours.split("\\n")
+        theirs, ours = {_broken(x) for x in theirs if x}, {_broken(x) for x in ours if x}
+        same = lambda x, y: (x[0], x[2]) == (y[0], y[2]) and y[1].endswith(x[1])
+        # additionalProperties: false のそばの required は、あっても許されない名前を、ないと言う。
+        theirs -= {x for x in theirs if x[2] and (f"{x[0]}/{x[2].replace('/', '~1')}", x[1][:-8] + "additionalProperties", "") in theirs}
+        theirs -= {x for x in theirs if len(ours) > 0 and "/unevaluated" in x[1] and not any(same(x, y) for y in ours)}
+        if valid != expected or not all(any(same(x, y) for y in ours) for x in theirs) or not all(any(same(x, y) for x in theirs) for y in ours):
+            return False
+    return True
+
+
+def _broken(line):
+    at, rule, missing = line.rsplit(" ", 2)
+    if m := re.match("(.*?/unevaluated(Items|Properties))", rule):
+        return "", m[1], ""
+    return at, re.sub("(/contains)?/(contains|minContains|maxContains)$", "/contains", rule), missing
+
+
+SAME = {"json_comments": _no_lone_comma, "http_auth": _wider_challenges, "ini": _loose_keys, "ini.print": _blank_lines, "nested_query": _wider_queries, "bson": _merged, "jsonpath": _picked, "plist": _apple, "json_schema": _placed}
