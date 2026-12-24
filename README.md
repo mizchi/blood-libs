@@ -29,7 +29,7 @@ just ports-test       # 3 ライブラリのテストと MoonBit 版との照合
 
 ## crates.io の上位 crate を移植したライブラリ
 
-@@COUNT@@ [移植した crate の一覧](CRATES.md) から、使い方と元の crate との違いをたどれる。
+Blood の標準ライブラリーにも公式パッケージにもない 156 個を、上位 3000 位までから選んで移植した。暗号、文字コード、HTML と CSS、データ形式、画像やフォントなどがある。[移植した crate の一覧](CRATES.md) から、使い方と元の crate との違いをたどれる。
 
 ```blood
 let page = playground.html.parse("<ul><li>1<li class=x>2</ul>")
