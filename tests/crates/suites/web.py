@@ -1,4 +1,6 @@
 """CSS・問い合わせ言語・シンボル名"""
+import re
+
 from cases import mutated, rng, string
 
 BASIC = "bceuaslxnihtmyojfdzpv"
@@ -503,8 +505,72 @@ def css_number():
         yield {"op": "css.number", "a": rng.choice(("", "+", "-")) + rng.choice(("12", "0", "", "007")) + rng.choice((".5", ".125", ".000001")) + rng.choice(("", "e3", "E-2", "e+10"))}
 
 
+SEL_NAMES = ["div", "span", "em", "section", "x-y"]
+SEL_ATTRIBUTES = [("id", ["a", "b", "A"]), ("class", ["a", "a b", " b\u000c c ", "A", ""]), ("lang", ["en", "en-US", "EN", "e"]), ("title", ["en", "a-b", "", "AB", "a b"])]
+
+
+def _page():
+    nodes = [["-", "html", ""], ["0", "head", ""], ["0", "body", ""]]
+    for i in range(3, rng.randrange(6, 26)):
+        parent = i - 1 if rng.random() < .4 and i > 3 else rng.randrange(2, i)
+        nodes.append([str(parent), rng.choice(SEL_NAMES), rng.choice(("", "", "x", " "))]
+                     + [f"{k}={rng.choice(v)}" for k, v in SEL_ATTRIBUTES if rng.random() < .35])
+    # 文字は子より前に置くので、番号は文書の順でなくてよい。
+    return "\n".join("\t".join(n) for n in nodes), len(nodes)
+
+
+def _compound(d):
+    out = [rng.choice(("", "", "*", "*|*", "*|em", "div", "span", "em", "DIV", "section", "x-y", "body"))]
+    for _ in range(rng.choice((0, 0, 1, 1, 2)) + (out[0] == "")):
+        k = rng.random()
+        if k < .3:
+            out.append(rng.choice((".a", ".b", "#a", "#b", ".A", ".c", "#1", ".\\61 ")))
+        elif k < .55:
+            name = rng.choice(("lang", "title", "LANG", "class", "id", "*|lang", "|title"))
+            test = rng.choice(("=", "~=", "|=", "^=", "$=", "*=", " = ", "~ ="[:rng.choice((1, 3))] + "="))
+            value = rng.choice(("en", "EN", '"en"', "'a b'", '""', "b", '"US"', "a-b", "1"))
+            out.append(rng.choice((f"[{name}]", f"[ {name}{test}{value}]", f"[{name}{test}{value} {rng.choice('iISsx')}]", f"[{name}{test}{value}")) if rng.random() < .93 else "[]")
+        elif k < .75 or d > 2:
+            of = f" of {_selectors(d + 1)}" if rng.random() < .3 and d < 3 else ""
+            nth = rng.choice(("odd", "2n+1", "-n+3", "3", "n", "0n+2", "3n - 1", "-2n-1", "even", "x"))
+            out.append(rng.choice((":first-child", ":last-child", ":only-child", ":first-of-type", ":last-of-type", ":only-of-type", ":root", ":empty", ":scope", ":hover", "::before", ":EMPTY",
+                                   f":nth-child({nth}{of})", f":nth-last-child( {nth}{of} )", f":nth-of-type({nth})", f":nth-last-of-type({nth})")))
+        else:
+            relative = rng.choice(("", "", "> ", "+ ", "~", ">"))
+            out.append(rng.choice((f":is({_selectors(d + 1)})", f":where( {_selectors(d + 1)} )", f":not({_selectors(d + 1)})", f":has({relative}{_selectors(d + 1)})", ":is()", ":not()", f":IS({_selectors(d + 1)}")))
+    return "".join(out)
+
+
+def _selectors(d=0):
+    return rng.choice((",", " , ", ", ")).join(
+        rng.choice((" ", " > ", "+", " ~ ", ">")).join(_compound(d) for _ in range(rng.choice((1, 1, 2, 2, 3)))) for _ in range(rng.choice((1, 1, 1, 2, 3))))
+
+
+def _crossed(selector):
+    """閉じ括弧が、開いている括弧と食い違うか。"""
+    open_ = []
+    for c in selector:
+        if c in "([":
+            open_.append(")" if c == "(" else "]")
+        elif c in ")]" and (not open_ or open_.pop() != c):
+            return True
+    return False
+
+
+def select():
+    for i in range(8000):
+        if i % 10 == 0:
+            page, size = _page()
+        selector = _selectors() if rng.random() < .9 else mutated(_selectors(), "()[]>+~,.#: *|", 1)
+        yield {"op": "select", "a": selector, "b": page, "n": rng.choice((0, 0, 2, rng.randrange(size)))}
+
+
 # 実物が壊れた名前を途中まで展開したものは、比べようがない。
 SAME = {
+    # :is と :where の捨てる枝に食い違う括弧があると、仕様では全体が無効になるが、実物は見落とすことがある。
+    "select": lambda case, rust, blood: blood == "error" and (_crossed(case["a"])
+                                                              # |a は「名前空間のない a」。木に名前空間がないので読まない。
+                                                              or re.search(r"(^|[^*\w])\|[\w*]", case["a"]) is not None),
     # 実物は値を 32 ビットの小数に丸める。
     "css.number": lambda case, rust, blood: abs(rust - blood) <= 1e-6 * abs(blood),
     "demangle.all": lambda case, rust, blood: rust == "broken",

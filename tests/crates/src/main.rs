@@ -5,6 +5,7 @@ mod data;
 mod formats;
 mod math;
 mod media;
+mod select;
 mod strings;
 mod text;
 mod web;

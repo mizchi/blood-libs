@@ -34,6 +34,19 @@ priv fn web(c: Case, mut out: str) -> bool {
         "css.items" => { out.push("{"); css_items(mut out, playground.css.parse_items(c.a)); out.push("}") }
         "css.nth" => match playground.css.parse_nth(c.a) { .Some(p) => out.push("${p.0} ${p.1}"), .None => out.push("error") }
         "css.number" => out.push("${playground.css.number(c.a)}")
+        "select" => match try playground.selectors.parse(c.a) {
+            .Ok(list) => {
+                let page = Page.read(c.b)
+                for i in 0..list.len() {
+                    let (ids, classes, names) = list[i].specificity()
+                    out.push("${if i > 0 { "," } else { "" }}$ids.$classes.$names")
+                }
+                out.push(" ${playground.selectors.matches(list, page, c.n, .Some(c.n))} ")
+                let found = playground.selectors.select(list, page, c.n)
+                for i in 0..found.len() { out.push("${if i > 0 { "," } else { "" }}${found[i]}") }
+            }
+            .Err(_) => out.push("error")
+        }
         _ => return false
     }
     true
@@ -89,4 +102,45 @@ priv fn css_items(mut out: str, items: [playground.css.Item]) {
             }
         }
     }
+}
+
+// 1 行に 1 要素。親の番号・名前・文字・属性をタブで区切る。
+priv struct Page { nodes: Vec<PageNode> }
+
+priv struct PageNode { parent: Option<u64>, first: Option<u64>, next: Option<u64>, previous: Option<u64>, last: Option<u64>, name: str, text: bool, attributes: Vec<(str, str)> }
+
+priv fn Page.read(text: str) -> Page {
+    let nodes: Vec<PageNode> = []
+    for line in text.split("\n") {
+        let fields = [f.clone() for f in line.split("\t")]
+        let parent: Option<u64> = try std.num.parse_u64(fields[0])
+        let at = nodes.len()
+        let previous: Option<u64> = match parent { .Some(p) => nodes[p].last, .None => .None }
+        if previous is .Some(p) { nodes[p].next = .Some(at) }
+        if parent is .Some(p) {
+            if nodes[p].first is .None { nodes[p].first = .Some(at) }
+            nodes[p].last = .Some(at)
+        }
+        let attributes: Vec<(str, str)> = [("data-n", "$at")]
+        for f in fields[3..fields.len()] {
+            let cut = std.text.find(f, "=") ?? 0
+            attributes.push((f[0..cut].clone(), f[cut + 1..f.len()].clone()))
+        }
+        nodes.push(PageNode { parent, first: .None, next: .None, previous, last: .None, name: fields[1].clone(), text: fields[2] != "", attributes })
+    }
+    Page { nodes }
+}
+
+impl playground.selectors.Tree for Page {
+    fn html(_: Page) -> bool { true }
+    fn name(t: Page, node: u64) -> str { t.nodes[node].name.clone() }
+    fn attribute(t: Page, node: u64, name: str) -> Option<str> {
+        for a in t.nodes[node].attributes { if a.0 == name { return .Some(a.1.clone()) } }
+        .None
+    }
+    fn parent(t: Page, node: u64) -> Option<u64> { t.nodes[node].parent }
+    fn first_child(t: Page, node: u64) -> Option<u64> { t.nodes[node].first }
+    fn next(t: Page, node: u64) -> Option<u64> { t.nodes[node].next }
+    fn previous(t: Page, node: u64) -> Option<u64> { t.nodes[node].previous }
+    fn has_text(t: Page, node: u64) -> bool { t.nodes[node].text }
 }
