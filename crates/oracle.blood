@@ -129,10 +129,66 @@ priv fn strings(c: Case, mut out: str) -> bool {
             }
         }
         "humantime.format" => out.push(playground.humantime.format(std.time.nanos(c.n)))
+        "winnow" => {
+            match try playground.winnow.parse(c.a, { mut i => try expression(mut i) }) {
+                .Ok(tree) => out.push(tree)
+                // 選択肢が全て外れたときの位置は Rust と違う(こちらは最も奥)ので、閉じ括弧の失敗だけ位置まで比べる。
+                .Err(e) => out.push(if !e.cut { "error" } else if e.expected == "`)`" { "open ${e.at}" } else { "cut" })
+            }
+        }
         "strsim.dice" => out.push_hex_u64(playground.strsim.sorensen_dice(c.a, c.b).to_bits(), 16)
         _ => return false
     }
     true
+}
+
+// main.rs の同名の関数と同じ文法。結果は括弧の木にする。
+priv fn expression(mut i: playground.winnow.Input) -> str fails { playground.winnow.Miss } {
+    playground.winnow.fold_left(mut i, { mut i => try operand(mut i) }, { mut i => try sign(mut i) }, { a, op, b => "(${std.text.from_scalar(op)} $a $b)" })?
+}
+priv fn sign(mut i: playground.winnow.Input) -> std.text.Char fails { playground.winnow.Miss } {
+    playground.winnow.space(mut i)
+    playground.winnow.one_of(mut i, "an operator", { c => c == '+' || c == '-' })?
+}
+priv fn operand(mut i: playground.winnow.Input) -> str fails { playground.winnow.Miss } {
+    playground.winnow.space(mut i)
+    playground.winnow.alt(mut i, 4) { mut i, k => match k {
+        0 => try digits(mut i)
+        1 => try group(mut i)
+        2 => try call(mut i)
+        _ => try quoted(mut i)
+    } }?
+}
+priv fn digits(mut i: playground.winnow.Input) -> str fails { playground.winnow.Miss } {
+    let n = playground.winnow.uint(mut i)?
+    let part = playground.winnow.opt(mut i) { mut i => try {
+        playground.winnow.literal(mut i, ".")?
+        playground.winnow.take_while(mut i, 1, "digit", { c => c >= '0' && c <= '9' })?.to_owned()
+    } }?
+    if part is .Some(p) { "$n.$p" } else { "$n" }
+}
+priv fn group(mut i: playground.winnow.Input) -> str fails { playground.winnow.Miss } {
+    playground.winnow.literal(mut i, "(")?
+    let inner = playground.winnow.cut(mut i) { mut i => try expression(mut i) }?
+    playground.winnow.space(mut i)
+    playground.winnow.cut(mut i) { mut i => try playground.winnow.literal(mut i, ")") }?
+    inner
+}
+priv fn call(mut i: playground.winnow.Input) -> str fails { playground.winnow.Miss } {
+    let name = playground.winnow.take_while(mut i, 1, "name", { c => std.text.is_alphabetic(c) })?.to_owned()
+    playground.winnow.literal(mut i, "[")?
+    let args = playground.winnow.separated(mut i, 1, { mut i => try expression(mut i) }, { mut i => try playground.winnow.literal(mut i, ",") })?
+    playground.winnow.literal(mut i, "]")?
+    let out = "($name"
+    for a in args { out.push(" "); out.push(a) }
+    out.push(")")
+    out
+}
+priv fn quoted(mut i: playground.winnow.Input) -> str fails { playground.winnow.Miss } {
+    playground.winnow.literal(mut i, "'")?
+    let text = playground.winnow.take_until(mut i, "'")?.to_owned()
+    playground.winnow.literal(mut i, "'")?
+    "<$text>"
 }
 
 // xs をバイト列として使う。

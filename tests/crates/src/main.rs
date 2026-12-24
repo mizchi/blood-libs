@@ -69,6 +69,30 @@ fn crc_of(name: &str, data: &[u8]) -> String {
     }
 }
 
+type Text<'a> = winnow::stream::LocatingSlice<&'a str>;
+type Modal<T> = winnow::ModalResult<T>;
+
+fn expression(i: &mut Text) -> Modal<String> {
+    use winnow::{ascii::multispace0, combinator::preceded, prelude::*, token::one_of};
+    let first = operand(i)?;
+    winnow::combinator::repeat(0.., (preceded(multispace0, one_of(['+', '-'])), operand))
+        .fold(move || first.clone(), |a, (op, b): (char, String)| format!("({op} {a} {b})"))
+        .parse_next(i)
+}
+fn operand(i: &mut Text) -> Modal<String> {
+    use winnow::ascii::{dec_uint, digit1, multispace0};
+    use winnow::combinator::{alt, cut_err, delimited, opt, preceded, separated};
+    use winnow::{prelude::*, token::{take_until, take_while}};
+    use winnow::error::StrContext::Label;
+    let digits = (dec_uint::<_, u64, _>, opt(preceded('.', digit1)))
+        .map(|(n, part): (u64, Option<&str>)| part.map_or(n.to_string(), |p| format!("{n}.{p}")));
+    let group = delimited('(', cut_err(expression), (multispace0, cut_err(')').context(Label("close"))));
+    let call = (take_while(1.., char::is_alphabetic), delimited('[', separated(1.., expression, ','), ']'))
+        .map(|(name, args): (&str, Vec<String>)| format!("({name} {})", args.join(" ")));
+    let quoted = delimited('\'', take_until(0.., "'"), '\'').map(|s: &str| format!("<{s}>"));
+    preceded(multispace0, alt((digits, group, call, quoted))).parse_next(i)
+}
+
 fn run(c: &Case) -> String {
     let xs = || c.xs.iter().copied();
     let ys = || c.ys.iter().copied();
@@ -192,6 +216,19 @@ fn run(c: &Case) -> String {
             let (d, s) = (f64::from_bits(x), f32::from_bits((x >> 32) as u32));
             [half::f16::from_f32(s).to_bits(), half::f16::from_f64(d).to_bits(), half::bf16::from_f32(s).to_bits(), half::bf16::from_f64(d).to_bits()].map(u64::from)
         })),
+        "winnow" => {
+            use winnow::Parser;
+            // cut の印は Parser::parse が剥がすので、parse_next と eof で代える。
+            let mut input = winnow::stream::LocatingSlice::new(c.a.as_str());
+            match (expression, winnow::combinator::eof).parse_next(&mut input) {
+                Ok((tree, _)) => tree,
+                Err(winnow::error::ErrMode::Cut(e)) if e.context().next().is_some() => {
+                    format!("open {}", winnow::stream::Location::current_token_start(&input))
+                }
+                Err(winnow::error::ErrMode::Cut(_)) => "cut".into(),
+                Err(_) => "error".into(),
+            }
+        }
         "strsim.dice" => bits(strsim::sorensen_dice(&c.a, &c.b)),
         other => panic!("unknown op {other}"),
     }

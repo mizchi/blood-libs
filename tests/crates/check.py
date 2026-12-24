@@ -195,7 +195,30 @@ def encoding():
         yield {"op": "encoding.decode", "a": "gb18030", "xs": [0x81 + p // 12600, 0x30 + p // 1260 % 10, 0x81 + p // 10 % 126, 0x30 + p % 10]}
 
 
-SUITES = [itertools, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, half, humantime, encoding]
+def winnow():
+    def tree(depth):
+        kind = rng.randrange(6 if depth else 3)
+        if kind == 0:
+            return str(rng.randrange(1000)) + rng.choice(("", "", ".5", ".07"))
+        if kind == 1:
+            return "'" + string("a (]日", 4) + "'"
+        if kind == 2:
+            return str(rng.randrange(10))
+        if kind == 3:
+            return "(" + tree(depth - 1) + rng.choice(("", " ")) + ")"
+        if kind == 4:
+            return rng.choice(("f", "関数")) + "[" + ",".join(tree(depth - 1) for _ in range(rng.randrange(1, 4))) + "]"
+        return tree(depth - 1) + rng.choice((" + ", "-", " +")) + tree(depth - 1)
+
+    for n in range(6000):
+        s = tree(4)
+        if n % 2:  # 半分は壊す
+            at = rng.randrange(len(s))
+            s = s[:at] + rng.choice(("", "(", ")", ",", "[", "]", "'", ".", "+", "x", " ")) + s[at + rng.randrange(2):]
+        yield {"op": "winnow", "a": s}
+
+
+SUITES = [itertools, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, half, humantime, encoding, winnow]
 
 
 def rust():
