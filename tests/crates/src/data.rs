@@ -1,7 +1,9 @@
 //! データ構造・統計・幾何・言語タグ
 use crate::{row, text, Case};
 
+mod colours;
 mod stats;
+mod tags;
 
 /// 値のないことを 99 で表す。入力の値はそれより小さい。
 fn maybe(x: Option<u64>) -> u64 { x.unwrap_or(99) }
@@ -495,6 +497,8 @@ pub fn run(c: &Case) -> Option<String> {
         "bm25" => ranked(c),
         "robust" => signs(c),
         "special" => stats::special(c),
+        "lab" => colours::lab(c),
+        "langid" => tags::langid(c),
         "stats" => stats::stats(c),
         "rtree.2" => trees2(c),
         "rtree.3" => trees3(c),
