@@ -1,0 +1,190 @@
+namespace playground.crates.oracle
+
+priv fn draws<R: playground.rng.Source>(move r: R, mut out: str) {
+    let r = move r
+    let words: Vec<u64> = []
+    for _ in 0..20 { words.push(r.next()) }
+    put_row(mut out, words)
+}
+
+priv fn draw(name: str, mut r: playground.rng.Xoshiro256, p: [f64]) -> f64 {
+    match name {
+        "standard_normal" => playground.distr.standard_normal(mut r)
+        "standard_exponential" => playground.distr.standard_exponential(mut r)
+        "normal" => playground.distr.normal(mut r, p[0], p[1])
+        "log_normal" => playground.distr.log_normal(mut r, p[0], p[1])
+        "exponential" => playground.distr.exponential(mut r, p[0])
+        "gamma" => playground.distr.gamma(mut r, p[0], p[1])
+        "chi_squared" => playground.distr.chi_squared(mut r, p[0])
+        "fisher_f" => playground.distr.fisher_f(mut r, p[0], p[1])
+        "student_t" => playground.distr.student_t(mut r, p[0])
+        "beta" => playground.distr.beta(mut r, p[0], p[1])
+        "pert" => playground.distr.pert(mut r, 0.0, p[0] + p[1], p[0], p[2])
+        "triangular" => playground.distr.triangular(mut r, 0.0, p[0] + p[1], p[0])
+        "cauchy" => playground.distr.cauchy(mut r, p[0], p[1])
+        "gumbel" => playground.distr.gumbel(mut r, p[0], p[1])
+        "frechet" => playground.distr.frechet(mut r, p[0], p[1], p[2])
+        "weibull" => playground.distr.weibull(mut r, p[0], p[1])
+        "pareto" => playground.distr.pareto(mut r, p[0], p[1])
+        "inverse_gaussian" => playground.distr.inverse_gaussian(mut r, p[0], p[1])
+        "skew_normal" => playground.distr.skew_normal(mut r, p[0], p[1], p[2] - 1.0)
+        "poisson" => playground.distr.poisson(mut r, p[0])
+        "binomial" => playground.distr.binomial(mut r, p[0].to_u64(), p[1]).to_f64()
+        "geometric" => playground.distr.geometric(mut r, p[0]).to_f64()
+        "zipf" => playground.distr.zipf(mut r, p[0].to_u64(), p[1])
+        "zeta" => playground.distr.zeta(mut r, p[0])
+        "on_circle" => playground.distr.on_circle(mut r)[1]
+        "in_disc" => playground.distr.in_disc(mut r)[1]
+        "on_sphere" => playground.distr.on_sphere(mut r)[0]
+        _ => playground.distr.in_ball(mut r)[2]
+    }
+}
+
+priv fn numbers(c: Case, mut out: str) -> bool {
+    match c.op {
+        "rng" => {
+            draws(move playground.rng.Pcg32.seeded(c.n), mut out)
+            draws(move playground.rng.Pcg64.seeded(c.n), mut out)
+            draws(move playground.rng.Pcg64Mcg.seeded(c.n), mut out)
+            draws(move playground.rng.Pcg64Dxsm.seeded(c.n), mut out)
+            draws(move playground.rng.Xoroshiro128.seeded(c.n), mut out)
+            draws(move playground.rng.Xoshiro128.seeded(c.n), mut out)
+            draws(move playground.rng.XorShift.seeded(c.n), mut out)
+            let r = playground.rng.Xoshiro256.seeded(c.n)
+            draws(move r, mut out)
+            r.jump()
+            draws(move r, mut out)
+            r.long_jump()
+            draws(move r, mut out)
+        }
+        "rng.new" => {
+            let x = c.xs.view_of()
+            draws(move playground.rng.Pcg32.new(x[0], x[1]), mut out)
+            draws(move playground.rng.Pcg64.new((x[0], x[1]), (x[2], x[3])), mut out)
+            draws(move playground.rng.Pcg64Mcg.new((x[0], x[1])), mut out)
+            draws(move playground.rng.Pcg64Dxsm.new((x[0], x[1]), (x[2], x[3])), mut out)
+        }
+        "distr" => {
+            let r = playground.rng.Xoshiro256.seeded(c.n)
+            let params: Vec<f64> = [std.f64.from_bits(x) for x in c.xs]
+            let bits: Vec<u64> = []
+            for _ in 0..12 { bits.push(draw(c.a, mut r, params).to_bits()) }
+            put_row(mut out, bits)
+        }
+        "seahash" => {
+            let data: Vec<u8> = [x.to_u8() for x in c.xs]
+            put_row(mut out, [playground.seahash.hash(data), playground.seahash.hash_seeded(data, [1, 2, 3, c.n])])
+        }
+        "approx" => {
+            let a = std.f64.from_bits(c.xs[0])
+            let b = std.f64.from_bits(c.xs[1])
+            let limit = std.f64.from_bits(c.xs[2])
+            let exact = playground.approx.EXACT
+            let x = a.to_f32()
+            let y = b.to_f32()
+            for ok in [
+                playground.approx.near(a, b, .{ absolute: limit, relative: 0.0, ulps: 0 }),
+                playground.approx.near(a, b, .{ absolute: 0.0, relative: limit, ulps: 0 }),
+                playground.approx.near(a, b, .{ absolute: 0.0, relative: 0.0, ulps: c.n }),
+                playground.approx.near(a, b, playground.approx.F64), playground.approx.near(a, b, exact),
+                playground.approx.near32(x, y, .{ absolute: 0.0, relative: 0.0, ulps: c.n }), playground.approx.near32(x, y, playground.approx.F32)
+            ] { out.push(if ok { " 1" } else { " 0" }) }
+        }
+        "js_number" => {
+            let x = std.f64.from_bits(c.xs[0])
+            out.push("${playground.js_number.to_str(x)} ${playground.js_number.f32_to_str(x.to_f32())} ${playground.js_number.to_fixed(x, c.n)}")
+        }
+        "color_quant" => {
+            let pixels: Vec<u8> = [x.to_u8() for x in c.xs]
+            let p = playground.color_quant.Palette.learn(pixels, c.n, c.ys[0])
+            let all: Vec<u8> = []
+            for color in p.colors { for x in color { all.push(x) } }
+            put_bytes(mut out, all)
+            let bytes = p.indices(pixels)
+            put_row(mut out, [far(p, bytes[i].to_u64(), [pixels[4 * i], pixels[4 * i + 1], pixels[4 * i + 2], pixels[4 * i + 3]]) for i in 0..bytes.len()])
+        }
+        "ddsketch" => {
+            let s = playground.ddsketch.Sketch.new(std.f64.from_bits(c.ys[0]), c.ys[1])
+            let t = playground.ddsketch.Sketch.new(std.f64.from_bits(c.ys[0]), c.ys[1])
+            for i in 0..c.xs.len() {
+                let x = std.f64.from_bits(c.xs[i])
+                if i < c.n { s.add(x) } else { t.add_many(x, i % 3 + 1) }
+            }
+            if !(try s.merge(t)).is_ok() { return true }
+            let bits: Vec<u64> = [s.count(), (s.min() ?? 0.0).to_bits(), (s.max() ?? 0.0).to_bits(), s.sum().to_bits()]
+            for q in [0.0f64, 0.01, 0.25, 0.5, 0.75, 0.9, 0.99, 1.0] { bits.push((s.quantile(q) ?? 0.0).to_bits()) }
+            put_row(mut out, bits)
+        }
+        "ddsketch.encode" => {
+            let s = playground.ddsketch.Sketch.default()
+            for x in c.xs { s.add_many(std.f64.from_bits(x), c.n) }
+            put_bytes(mut out, s.encode())
+        }
+        "ddsketch.decode" => {
+            let data: Vec<u8> = [x.to_u8() for x in c.xs]
+            if (try playground.ddsketch.decode(data)) is .Ok(s) {
+                put_bytes(mut out, s.encode())
+            } else { out.push("error") }
+        }
+        "ndarray" => arrays(c, mut out)
+        _ => return false
+    }
+    true
+}
+
+priv fn far(p: playground.color_quant.Palette, index: u64, color: [u8; 4]) -> u64 {
+    let sum: i64 = 0
+    for k in 0..4 {
+        let d = p.colors[index][k].to_i64() - color[k].to_i64()
+        sum += d * d
+    }
+    sum.to_u64()
+}
+
+priv fn put_array(mut out: str, a: playground.ndarray.Array<u64>) {
+    put_row(mut out, a.shape())
+    put_row(mut out, a.elements())
+}
+
+// xs は形、ys は操作の番号と引数 2 つの組。
+priv fn arrays(c: Case, mut out: str) {
+    let base = playground.ndarray.Array.from_fn(c.xs) { at =>
+        let n: u64 = 7
+        for x in at { n = n * 10 + x }
+        n
+    }
+    // ビューから作ったビューは関数の外へ返せないので、操作の数の上限だけ並べる。
+    let v0 = base.view()
+    let v1 = step(v0, c.ys, 0)
+    let v2 = step(v1, c.ys, 1)
+    let v3 = step(v2, c.ys, 2)
+    let v4 = step(v3, c.ys, 3)
+    let v = step(v4, c.ys, 4)
+    put_array(mut out, v.to_array())
+    let n = v.shape().len()
+    let axis = c.n % n
+    put_array(mut out, v.fold_axis(axis, 1, { (a: u64, x: u64) -> u64 => (a * 3 + x) % 1000003 }))
+    // 総和した軸を大きさ 1 で戻し、もとの配列へ放送する。
+    let sums = v.fold_axis(axis, 0, { (a: u64, x: u64) -> u64 => a + x })
+    if (try playground.ndarray.zip(v, sums.view().insert_axis(axis), { (x: u64, y: u64) -> u64 => x * 2 + y })) is .Ok(z) { put_array(mut out, z) }
+    if (try playground.ndarray.join(axis, v, v.flip(axis))) is .Ok(z) { put_array(mut out, z) }
+    if n == 2 {
+        let f = v.map { x => x.to_f64() }
+        if (try playground.ndarray.dot(f.view(), f.view().transpose())) is .Ok(z) { put_row(mut out, [x.to_u64() for x in z.elements()]) }
+    }
+}
+
+priv fn step(v: playground.ndarray.View<u64>, ops: [u64], i: u64) -> playground.ndarray.View<u64> from { v } {
+    if 3 * i < ops.len() { changed(v, ops[3 * i], ops[3 * i + 1], ops[3 * i + 2]) } else { v }
+}
+
+priv fn changed(v: playground.ndarray.View<u64>, op: u64, axis: u64, k: u64) -> playground.ndarray.View<u64> from { v } {
+    let n = v.shape().len()
+    let size = if axis < n { v.shape()[axis] } else { 0 }
+    if op == 0 { return v.slice(axis, std.num.min(k, size), size, k % 3 + 1) }
+    if op == 1 { return if size > 0 { v.pick(axis, k % size) } else { v } }
+    if op == 2 { return v.flip(axis) }
+    if op == 3 { return v.transpose() }
+    if op == 4 { return v.insert_axis(axis) }
+    v.swap_axes(axis, k % n)
+}

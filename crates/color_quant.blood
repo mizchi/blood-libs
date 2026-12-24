@@ -1,0 +1,150 @@
+/// Picks a small palette for an RGBA image with a neural net (NeuQuant, Anthony Dekker 1994), for GIF and other indexed formats.
+namespace playground.color_quant
+
+priv const PRIMES: [u64; 4] = [499, 491, 478, 503]
+priv const BETA: f64 = 0.0009765625
+
+pub struct Palette {
+    /// RGBA, by rising green.
+    colors: Vec<[u8; 4]>,
+    // colors を緑の値で引くための、値ごとの最初の位置。
+    priv first: Vec<u64>,
+}
+
+/// Learns `count` colours from RGBA pixels. `skip` 1 looks at every pixel and is best; 10 is ten times faster and usually good enough.
+pub fn Palette.learn(pixels: [u8], count: u64, skip: u64) -> Palette requires count >= 1 && count <= 256 && skip >= 1 && pixels.len % 4 == 0 {
+    let net = train(pixels, count, skip)
+    let colors: Vec<[u8; 4]> = [[byte(n[0]), byte(n[1]), byte(n[2]), byte(n[3])] for n in net]
+    // Rust 版と同じ並びにするため、選択ソートのまま。
+    for i in 0..colors.len() {
+        let small = i
+        for j in i + 1..colors.len() { if colors[j][1] < colors[small][1] { small = j } }
+        let c = colors[i]
+        colors[i] = colors[small]
+        colors[small] = c
+    }
+    let first: Vec<u64> = []
+    let at: u64 = 0
+    for g: u64 in 0..257 {
+        while at < colors.len() && colors[at][1].to_u64() < g { at += 1 }
+        first.push(at)
+    }
+    Palette { colors, first }
+}
+
+/// The index of the colour closest to this one.
+pub fn Palette.index_of(p: Palette, color: [u8; 4]) -> u64 {
+    let best: u64 = 0
+    let least: i64 = std.i64.MAX
+    // 緑の近い順に両側へ広げ、緑だけの差が最善を超えた側から打ち切る。
+    let up = p.first[color[1].to_u64()]
+    let down = up
+    loop {
+        let rises = up < p.colors.len() && square(p.colors[up][1], color[1]) < least
+        if rises {
+            let d = distance(p.colors[up], color)
+            if d < least { least = d; best = up }
+            up += 1
+        }
+        let falls = down > 0 && square(p.colors[down - 1][1], color[1]) < least
+        if falls {
+            down -= 1
+            let d = distance(p.colors[down], color)
+            if d < least { least = d; best = down }
+        }
+        if !rises && !falls { return best }
+    }
+}
+
+/// One index for each RGBA pixel.
+pub fn Palette.indices(p: Palette, pixels: [u8]) -> Vec<u8> requires pixels.len % 4 == 0 {
+    let out: Vec<u8> = []
+    let last: [u8; 4] = [0; 4]
+    let known: u64 = p.index_of(last)
+    for i in 0..pixels.len() / 4 {
+        let color: [u8; 4] = [pixels[4 * i], pixels[4 * i + 1], pixels[4 * i + 2], pixels[4 * i + 3]]
+        // 同じ色が続くことは多い。
+        if color != last { last = color; known = p.index_of(color) }
+        out.push(known.to_u8())
+    }
+    out
+}
+
+priv fn square(a: u8, b: u8) -> i64 {
+    let d = a.to_i64() - b.to_i64()
+    d * d
+}
+
+priv fn distance(a: [u8; 4], b: [u8; 4]) -> i64 { square(a[0], b[0]) + square(a[1], b[1]) + square(a[2], b[2]) + square(a[3], b[3]) }
+
+priv fn byte(x: f64) -> u8 { x.round().clamp(0.0, 255.0).to_u8() }
+
+priv fn pull(mut n: [f64; 4], color: [f64; 4], alpha: f64) { for k in 0..4 { n[k] = n[k] - alpha * (n[k] - color[k]) } }
+
+priv fn train(pixels: [u8], count: u64, skip: u64) -> Vec<[f64; 4]> {
+    let size = count.to_f64()
+    let net: Vec<[f64; 4]> = []
+    for i in 0..count {
+        let v = i.to_f64() * 256.0 / size
+        net.push([v, v, v, if i < 16 { i.to_f64() * 16.0 } else { 255.0 }])
+    }
+    // 勝ちすぎた色に負けの下駄を履かせて、色を散らばらせる。
+    let wins: Vec<f64> = [1.0 / size for _ in 0..count]
+    let bias: Vec<f64> = [0.0 for _ in 0..count]
+    let total = pixels.len() / 4
+    let samples = total / skip
+    let delta = std.num.max(samples / std.num.max(count / 2, 100), 1)
+    let step: u64 = 503
+    for i in 0..4 { if total % PRIMES[3 - i] != 0 { step = PRIMES[3 - i] } }
+    let alpha: i64 = 1024
+    let wide: i64 = (count / 8 * 64).to_i64()
+    let at: u64 = 0
+    for i in 0..samples {
+        let color: [f64; 4] = [pixels[4 * at].to_f64(), pixels[4 * at + 1].to_f64(), pixels[4 * at + 2].to_f64(), pixels[4 * at + 3].to_f64()]
+        let winner = contest(net, mut wins, mut bias, color)
+        let rate = alpha.to_f64() / 1024.0
+        pull(mut net[winner], color, rate)
+        if wide >> 6 > 1 { spread(mut net, winner.to_i64(), wide >> 6, color, rate) }
+        at = (at + step) % total
+        if (i + 1) % delta == 0 {
+            alpha -= alpha / (30 + (skip.to_i64() - 1) / 3)
+            wide -= wide / 30
+        }
+    }
+    net
+}
+
+priv fn spread(mut net: Vec<[f64; 4]>, winner: i64, radius: i64, color: [f64; 4], alpha: f64) {
+    let lo = std.num.max(winner - radius, 0)
+    let hi = std.num.min(winner + radius, net.len().to_i64())
+    let all = (radius * radius).to_f64()
+    for q: i64 in 0..radius {
+        let up = winner + 1 + q
+        let down = winner - 1 - q
+        if up >= hi && down <= lo { break }
+        let rate = alpha * (all - (q * q).to_f64()) / all
+        if up < hi { pull(mut net[up.to_u64()], color, rate) }
+        if down > lo { pull(mut net[down.to_u64()], color, rate) }
+    }
+}
+
+priv fn contest(net: [[f64; 4]], mut wins: Vec<f64>, mut bias: Vec<f64>, color: [f64; 4]) -> u64 {
+    let least = std.f64.INFINITY
+    let least_biased = std.f64.INFINITY
+    let best: u64 = 0
+    let best_biased: u64 = 0
+    for i in 0..net.len() {
+        let n = net[i]
+        let d = (n[2] - color[2]).abs() + (n[0] - color[0]).abs()
+        if d < least || d < least_biased + bias[i] {
+            d = d + (n[1] - color[1]).abs() + (n[3] - color[3]).abs()
+            if d < least { least = d; best = i }
+            if d - bias[i] < least_biased { least_biased = d - bias[i]; best_biased = i }
+        }
+        wins[i] = wins[i] - BETA * wins[i]
+        bias[i] = bias[i] + wins[i]
+    }
+    wins[best] = wins[best] + BETA
+    bias[best] = bias[best] - 1.0
+    best_biased
+}

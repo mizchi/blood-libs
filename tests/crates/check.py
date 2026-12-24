@@ -236,6 +236,98 @@ def truncate():
             yield {"op": "truncate", "a": s, "n": n}
 
 
+def rng_():
+    for n in range(300):
+        yield {"op": "rng", "n": n if n < 9 else rng.getrandbits(63)}
+        yield {"op": "rng.new", "xs": [rng.getrandbits(64) for _ in range(4)]}
+
+
+def distr():
+    pair = lambda: [rng.choice((.3, 1, 2, rng.uniform(.05, 9))), rng.choice((.5, 1, rng.uniform(.05, 9)))]
+    params = {
+        "standard_normal": lambda: [], "standard_exponential": lambda: [], "exponential": pair, "chi_squared": pair, "student_t": pair,
+        "poisson": lambda: [rng.choice((.1, 3, 11.9, 12, 13, 40, rng.uniform(12, 1e4), 1e15))],
+        "binomial": lambda: [rng.choice((1, 20, 1000, 10**6, 10**15)), rng.choice((0, 1, .5, 1e-17, .001, rng.random(), rng.random()))],
+        "geometric": lambda: [rng.choice((1, .7, .5, .01, 1e-9, rng.uniform(1e-6, 1)))],
+        "zipf": lambda: [rng.choice((1, 2, 100, 10**9)), rng.choice((0, .5, 1, 1.5, rng.uniform(0, 5)))],
+        "zeta": lambda: [rng.choice((1.1, 2, rng.uniform(1.05, 6)))],
+        "on_circle": lambda: [], "in_disc": lambda: [], "on_sphere": lambda: [], "in_ball": lambda: [],
+    }
+    names = "normal log_normal gamma fisher_f beta pert triangular cauchy gumbel frechet weibull pareto inverse_gaussian skew_normal"
+    for name in [*params, *names.split()]:
+        for _ in range(250):
+            xs = params.get(name, lambda: pair() + [rng.choice((0, 1, 2, 4, rng.uniform(.1, 5)))])()
+            if name == "frechet" and not xs[2]:
+                xs[2] = 1
+            yield {"op": "distr", "a": name, "xs": [bits(float(x)) for x in xs], "n": rng.getrandbits(60)}
+
+
+def seahash():
+    for n in [*range(70)] * 5 + [1000, 4096]:
+        yield {"op": "seahash", "xs": [*rng.randbytes(n)], "n": rng.getrandbits(60)}
+
+
+def approx():
+    edge = (0.0, -0.0, 1.0, -1.0, 5e-324, -5e-324, 1e-17, 1.7976931348623157e308, math.inf, -math.inf, math.nan)
+    for _ in range(3000):
+        a = rng.choice(edge) if rng.random() < .3 else rng.uniform(-3, 3)
+        b = rng.choice((rng.choice(edge), a, -a, a + rng.choice((1e-16, 1e-15, 1e-7, 1e-3)), a * (1 + 2.0 ** -rng.randrange(20, 54))))
+        if a * b <= 0 and abs(a) + abs(b) < 1e-300:
+            # 0 をまたぐ非正規化数を、Rust 版は符号が違うというだけで遠いとする。
+            continue
+        yield {"op": "approx", "xs": [*map(bits, (a, b, rng.choice((0.0, 1e-15, 1e-7, .001))))], "n": rng.choice((0, 1, 2, 5, 1000))}
+
+
+def js_number():
+    xs = [0.0, -0.0, math.inf, -math.inf, math.nan, 1e21, 999999999999999900000, 1e-6, 1e-7, 9.5e-7, 5e-324, 1.7976931348623157e308, .5, 1.5, 2.5, -.5, 1.005, 1.45, 123.456, 1e20, 100.0]
+    for _ in range(6000):
+        x = rng.choice((rng.uniform(-1e3, 1e3), rng.randrange(10**6) / 8, round(rng.random(), rng.randrange(1, 9)), rng.random() * 10.0 ** rng.randrange(-20, 25), *struct.unpack("<d", rng.randbytes(8))))
+        xs.append(x)
+    for x in xs:
+        yield {"op": "js_number", "xs": [bits(x)], "n": rng.choice((0, 1, 2, 3, 10, 20, 100))}
+
+
+def color_quant():
+    for n in range(60):
+        size = rng.choice((1, 7, 499, 1500, 4000))
+        few = [[*rng.randbytes(3), rng.choice((0, 128, 255))] for _ in range(rng.choice((2, 30, 3000)))]
+        yield {"op": "color_quant", "xs": sum((rng.choice(few) for _ in range(size)), []), "n": rng.choice((8, 16, 64, 200, 256)), "ys": [rng.choice((1, 3, 10))]}
+
+
+def ddsketch():
+    for _ in range(600):
+        spread = rng.choice((1, 3, 30))
+        xs = [bits(rng.choice((1, 1, 1, -1, 0)) * math.exp(rng.gauss(0, spread))) for _ in range(rng.choice((0, 1, 10, 300)))]
+        yield {"op": "ddsketch", "xs": xs, "n": rng.randrange(len(xs) + 1), "ys": [bits(rng.choice((.01, .05, .001))), rng.choice((128, 256, 2048))]}
+        yield {"op": "ddsketch.encode", "xs": xs[:40], "n": rng.choice((1, 2, 1000, 2**40 + 1))}
+    store = lambda kind: bytes([1 << 2 | kind, 2, rng.randrange(128), 2 << 1, rng.randrange(128), 4])
+    each = lambda kind: bytes([2 << 2 | kind, 3, *(rng.randrange(128) for _ in range(3))])
+    dense = lambda kind: bytes([3 << 2 | kind, 3, rng.randrange(128), rng.randrange(8), 2, 4, 6])
+    for _ in range(2000):
+        data = b"\x02" + struct.pack("<dd", 1.02, 0) + b"".join(rng.choice((store, each, dense))(rng.choice((1, 3))) for _ in range(rng.randrange(4)))
+        if rng.random() < .3:
+            data = data[:rng.randrange(len(data) + 1)]
+        yield {"op": "ddsketch.decode", "xs": [*data]}
+
+
+def ndarray_():
+    for _ in range(3000):
+        shape = [rng.choice((1, 2, 3, 4)) for _ in range(rng.randrange(1, 5))]
+        if rng.random() < .05:
+            shape[-1] = 0
+        axes, ops = len(shape), []
+        zero = 0 in shape
+        for _ in range(rng.randrange(6)):
+            op = rng.randrange(6)
+            # 空の軸からは選べないので、軸の数が分からなくなる。
+            if op == 1 and (axes == 1 or zero) or op == 4 and axes == 5:
+                continue
+            ops += [op, rng.randrange(axes + (op == 4)), rng.randrange(5 if op else 2)]
+            zero = zero or op == 0
+            axes += {1: -1, 4: 1}.get(op, 0)
+        yield {"op": "ndarray", "xs": shape, "ys": ops, "n": rng.randrange(9)}
+
+
 def email():
     words = ["a", "b.c", "joe", "José", "用户", ".", "@", "@", "@", "\"", "\\", " ", "<", ">", " <", "example.com", "Example.COM", "-", "[127.0.0.1]", "[", "]", "+tag",
              "x" * 60, "..", "!#$%&'*/=?^_`{|}~", "(", ",", "\t", "\x7f", "é.jp", "\"a@b\"", "\\\""]
@@ -425,13 +517,17 @@ def same(case, want, got):
     want, got = parsed(want), parsed(got)
     if case["op"] in ("complex", "complex.near"):
         return near(want, got, 0 if case["op"] == "complex" else 1e-11)
+    if case["op"] == "ddsketch":
+        return want[0] == got[0] and near(want[1:], got[1:], 1e-11)
+    if case["op"] == "distr":
+        return near(want, got, 1e-11)
     if case["op"] == "bzip2":
         # 同じ並びの繰り返しでは、等しい回転のどれを元の位置とするかが違いうる。
         return len(want) == len(got) and bz2.decompress(bytes(got)) == bytes(case["xs"])
     return want == got
 
 
-SUITES = [itertools, smallvec, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, bzip2, lzw, ucd, stringprep, truncate, email, unit_prefix, half, humantime, encoding, winnow, complex_, bidi, linebreak, smawk, textwrap_]
+SUITES = [itertools, smallvec, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, bzip2, lzw, ucd, stringprep, truncate, rng_, distr, seahash, approx, js_number, color_quant, ddsketch, ndarray_, email, unit_prefix, half, humantime, encoding, winnow, complex_, bidi, linebreak, smawk, textwrap_]
 
 
 def rust():
