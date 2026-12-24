@@ -33,10 +33,11 @@ pub fn Body3.box(x: f32, y: f32, z: f32, hx: f32, hy: f32, hz: f32) -> Body3 { B
 pub fn Body3.ball(x: f32, y: f32, z: f32, radius: f32) -> Body3 { Body3 { x, y, z, hx: 0.0, hy: 0.0, hz: 0.0, radius } }
 pub fn Body3.fixed(x: f32, y: f32, z: f32, hx: f32, hy: f32, hz: f32) -> Body3 { Body3 { x, y, z, hx, hy, hz, density: 0.0 } }
 
-// 箱どうしの接触と球が絡む接触は計算が違うので、色を別に持つ。
+// 箱どうし、球が絡むもの、ボクセルが絡むものは接触の求め方が違うので、色を別に持つ。
 priv const BOXES: u64 = 0
 priv const BALLS: u64 = 1
-priv const KINDS: u64 = 2
+priv const VOXELS: u64 = 2
+priv const KINDS: u64 = 3
 
 pub struct World3 {
     pub gravity_x: f32
@@ -53,13 +54,13 @@ pub struct World3 {
     priv base: Vec<simd<f32, 8>>
     // 姿勢: x, y, z, 0, 四元数。
     priv pose: Vec<simd<f32, 8>>
-    // 形状: hx, hy, hz, 半径, 回転半径の逆数 (3 軸), 0。
+    // 形状: hx, hy, hz, 半径, 回転半径の逆数 (3 軸), ボクセルなら 1。
     priv shape: Vec<simd<f32, 8>>
     // 余白つき AABB: 最小 xyz, 0, 最大 xyz, 0。
     priv fat: Vec<simd<f32, 8>>
     priv friction: Vec<f32>
     priv restitution: Vec<f32>
-    // 物体が使っている色のビット集合。箱どうし、球の順に 2 個ずつ。
+    // 物体が使っている色のビット集合。接触の種類ごとに 1 個ずつ。
     priv used: Vec<u64>
     priv count: u64
     priv colors: Vec<Color>
@@ -72,6 +73,8 @@ pub struct World3 {
     priv turned_any: bool
     priv hits: Vec<u32>
     priv grid: Grid3
+    // ボクセルが絡む新しい組。voxel.blood が引き取る。
+    priv links: Vec<(u32, u32)>
     priv bouncy: bool
     // 取り除いた物体の番号。接触が消える次の step の後で使い回す。
     priv gone: Vec<u32>
@@ -87,7 +90,7 @@ pub fn World3.new(gravity_x: f32, gravity_y: f32, gravity_z: f32) -> World3 {
         vel: [], shift: [], base: [], pose: [], shape: [], fat: [], friction: [], restitution: [], used: []
         count: 1, colors: color_list(ROWS3, EXTRA3, KINDS), pairs: Pairs { slots: [], len: 0 }, moved: [], events: [], hits: [], faced: [], turned: [], turned_any: true
         grid: Grid3 { inv: 1.0, bits_x: 0, bits_y: 0, bits_z: 0, start: [], cell: [], boxes: [], span: 0, id: [] }
-        bouncy: false, gone: [], free: []
+        links: [], bouncy: false, gone: [], free: []
     }
     w.grow()
     w
@@ -117,23 +120,32 @@ pub fn World3.add(mut w: World3, b: Body3) -> u64 {
     let kx = if ball { 0.4 * b.radius * b.radius } else { (b.hy * b.hy + b.hz * b.hz) / 3.0 }
     let ky = if ball { kx } else { (b.hx * b.hx + b.hz * b.hz) / 3.0 }
     let kz = if ball { kx } else { (b.hx * b.hx + b.hy * b.hy) / 3.0 }
-    w.place(b, volume * b.density, kx, ky, kz)
+    let i = vacancy3(mut w)
+    place3(mut w, i, b, volume * b.density, kx, ky, kz, 0.0)
+    i
 }
 
-// 質量と、3 軸それぞれの回転半径の 2 乗を指定して追加する。
-priv fn World3.place(mut w: World3, b: Body3, mass: f32, kx: f32, ky: f32, kz: f32) -> u64 {
-    let i = w.count
+// 使える番号を 1 つ確保する。
+priv fn vacancy3(mut w: World3) -> u64 {
     if w.free.len() > 0 {
-        i = w.free[w.free.len() - 1].to_u64()
+        let i = w.free[w.free.len() - 1].to_u64()
         w.free.truncate(w.free.len() - 1)
-    } else { w.count += 1 }
+        return i
+    }
+    let i = w.count
+    w.count += 1
     if i >= w.vel.len() { w.grow() }
+    i
+}
+
+// 質量と、3 軸それぞれの回転半径の 2 乗を指定して i 番に置く。
+priv fn place3(mut w: World3, i: u64, b: Body3, mass: f32, kx: f32, ky: f32, kz: f32, voxel: f32) {
     let moves = mass > 0.0
     let gx: f32 = if moves { kx.sqrt() } else { 1.0 }
     let gy: f32 = if moves { ky.sqrt() } else { 1.0 }
     let gz: f32 = if moves { kz.sqrt() } else { 1.0 }
     w.pose[i] = eights(b.x, b.y, b.z, 0.0, b.qx, b.qy, b.qz, b.qw)
-    w.shape[i] = eights(b.hx, b.hy, b.hz, b.radius, 1.0 / gx, 1.0 / gy, 1.0 / gz, 0.0)
+    w.shape[i] = eights(b.hx, b.hy, b.hz, b.radius, 1.0 / gx, 1.0 / gy, 1.0 / gz, voxel)
     let im: f32 = if moves { 1.0 / mass } else { 0.0 }
     w.vel[i] = eights(0.0, 0.0, 0.0, im, 0.0, 0.0, 0.0, 0.0)
     w.set_velocity(i, (b.vx, b.vy, b.vz), (b.wx, b.wy, b.wz))
@@ -143,7 +155,6 @@ priv fn World3.place(mut w: World3, b: Body3, mass: f32, kx: f32, ky: f32, kz: f
     w.friction[i] = b.friction
     w.restitution[i] = b.restitution
     if b.restitution > 0.0 { w.bouncy = true }
-    i
 }
 
 // 物体を取り除く。番号は次の step の後で使い回される。
@@ -215,6 +226,10 @@ priv fn World3.find_pairs(mut w: World3, dt: f32) {
 
 // 新しい組は待ち行列に入れる。
 priv fn World3.link(mut w: World3, ia: u32, ib: u32) {
+    if w.shape[ia.to_u64()].lane(7) > 0.0 || w.shape[ib.to_u64()].lane(7) > 0.0 {
+        w.links.push((ia, ib))
+        return
+    }
     let kind = if w.round(ia.to_u64()) || w.round(ib.to_u64()) { BALLS } else { BOXES }
     let _ = open_lane(mut w.colors[kind * LISTS + WAITING], ia, ib)
 }
@@ -236,6 +251,7 @@ priv fn World3.attach(mut w: World3, kind: u64, ia: u32, ib: u32) {
     w.colors[list].rows[row0 + C3_FRICTION * 8] = (w.friction[a] * w.friction[b]).sqrt()
     // 接触面はまだないので、必ず作り直させる。
     w.colors[list].rows[row0 + C3_MADE * 8] = 1.0e9
+    w.colors[list].rows[row0 + C3_CAP * 8] = NO_CAP
     w.colors[list].extra[(at / 8 * EXTRA3 + E3_BOUNCE) * 8 + at % 8] = std.num.max(w.restitution[a], w.restitution[b])
 }
 
@@ -260,26 +276,44 @@ priv fn World3.settle_events(mut w: World3) {
 }
 
 pub fn World3.step(mut w: World3, dt: f32) requires dt > 0.0 {
+    let refitted = pair3(mut w, dt)
+    touch3(mut w, dt, refitted)
+    solve3(mut w, dt)
+}
+
+// step の第 1 段。余白から出た物体の組を探し直す。探したら true。
+priv fn pair3(mut w: World3, dt: f32) -> bool {
     let refitted = w.moved.len() > 0
     if refitted { w.find_pairs(dt) }
     w.moved.truncate(0)
-    let h = dt / w.substeps.to_f32()
-    let inv_h = 1.0 / h
-    let hertz = std.num.min(30.0, 0.125 * inv_h)
-    let soft = soften(hertz, 10.0, h)
-    let firm = soften(hertz * 2.0, 10.0, h)
-    let gravity = eights(w.gravity_x * h, w.gravity_y * h, w.gravity_z * h, 0.0, 0.0, 0.0, 0.0, 0.0)
+    refitted
+}
 
+priv fn pull_step(w: World3, h: f32) -> simd<f32, 8> { eights(w.gravity_x * h, w.gravity_y * h, w.gravity_z * h, 0.0, 0.0, 0.0, 0.0, 0.0) }
+
+// 第 2 段。重力を加え、箱と球の接触を作る。
+priv fn touch3(mut w: World3, dt: f32, refitted: bool) {
+    let gravity = pull_step(w, dt / w.substeps.to_f32())
     begin3(mut w.vel.view_of_mut(), mut w.base.view_of_mut(), mut w.shift.view_of_mut(), gravity)
     let scene = Scene3 { dt, bouncy: w.bouncy, check: refitted || w.gone.len() > 0, turned: w.turned_any }
-    for kind in 0..KINDS { wake3(w.colors[kind * LISTS + WAITING], kind, w.base, w.pose, w.shape, w.fat, scene, mut w.events) }
+    for kind in 0..VOXELS { wake3(w.colors[kind * LISTS + WAITING], kind, w.base, w.pose, w.shape, w.fat, scene, mut w.events) }
     w.settle_events()
-    for c in 0..w.colors.len() {
+    for c in 0..VOXELS * LISTS {
         if c % LISTS != WAITING { touch_color3(mut w.colors[c], c, mut w.vel.view_of_mut(), w.base, w.pose, w.shape, w.fat, w.turned, scene, mut w.events) }
     }
     w.settle_events()
     for i in w.gone { w.free.push(i) }
     w.gone.truncate(0)
+}
+
+// 第 3 段。接触を解き、姿勢を進める。
+priv fn solve3(mut w: World3, dt: f32) {
+    let h = dt / w.substeps.to_f32()
+    let inv_h = 1.0 / h
+    let hertz = std.num.min(30.0, 0.125 * inv_h)
+    let soft = soften(hertz, 10.0, h)
+    let firm = soften(hertz * 2.0, 10.0, h)
+    let gravity = pull_step(w, h)
     for k in 0..w.substeps {
         if k > 0 { carry3(mut w.vel.view_of_mut(), mut w.base.view_of_mut(), gravity) }
         for c in 0..w.colors.len() { push_color3(mut w.colors[c], mut w.vel.view_of_mut(), if c % LISTS < MOVING_COLORS { soft } else { firm }, inv_h) }

@@ -38,7 +38,10 @@ priv const C3_FRICTION: u64 = 82
 // 接触面を作ったときの隙間と、それ以降の相対移動 (接線 1, 接線 2, ねじれ)。
 priv const C3_MADE: u64 = 83
 priv const C3_SLID: u64 = 87
-priv const ROWS3: u64 = 90
+// 1 点が支えられる力積の上限。壊れる物体だけが使い、他は事実上無限大にする。
+priv const C3_CAP: u64 = 90
+priv const ROWS3: u64 = 91
+priv const NO_CAP: f32 = 1.0e30
 
 priv const E3_BOUNCE: u64 = 0
 priv const E3_V: u64 = 1
@@ -135,13 +138,14 @@ priv fn normals(
     gain1: simd<f32, 8>, gain2: simd<f32, 8>, gain3: simd<f32, 8>, gain4: simd<f32, 8>
 ) -> V3 {
     let zero = splat(0.0)
-    let p1 = max(fnma(gain1, at_point(r, 0, v), aim1), zero)
+    let cap = row(r, C3_CAP)
+    let p1 = min(max(fnma(gain1, at_point(r, 0, v), aim1), zero), cap)
     let d1 = p1 - row(r, C3_L)
-    let p2 = max(fnma(gain2, fma(d1, row(r, C3_K), at_point(r, 1, v)), aim2), zero)
+    let p2 = min(max(fnma(gain2, fma(d1, row(r, C3_K), at_point(r, 1, v)), aim2), zero), cap)
     let d2 = p2 - row(r, C3_L + 1)
-    let p3 = max(fnma(gain3, fma(d2, row(r, C3_K + 3), fma(d1, row(r, C3_K + 1), at_point(r, 2, v))), aim3), zero)
+    let p3 = min(max(fnma(gain3, fma(d2, row(r, C3_K + 3), fma(d1, row(r, C3_K + 1), at_point(r, 2, v))), aim3), zero), cap)
     let d3 = p3 - row(r, C3_L + 2)
-    let p4 = max(fnma(gain4, fma(d3, row(r, C3_K + 5), fma(d2, row(r, C3_K + 4), fma(d1, row(r, C3_K + 2), at_point(r, 3, v)))), aim4), zero)
+    let p4 = min(max(fnma(gain4, fma(d3, row(r, C3_K + 5), fma(d2, row(r, C3_K + 4), fma(d1, row(r, C3_K + 2), at_point(r, 3, v)))), aim4), zero), cap)
     let d4 = p4 - row(r, C3_L + 3)
     put(mut r, C3_L, p1)
     put(mut r, C3_L + 1, p2)
@@ -288,6 +292,11 @@ priv struct Patch {
     // 使う点は 1、使わない点は 0。
     on: [simd<f32, 8>; 4]
 }
+// 引き継ぐ力積。
+priv struct Held {
+    l: [simd<f32, 8>; 4]
+    lt: V3
+}
 
 // 物体 1 つ分の、接触面の中心での動きやすさ。
 @derive(Copy)
@@ -338,10 +347,11 @@ priv fn give(m: simd<f32, 8>, turn: Basis, r: V3) -> Give {
 @inline(always) priv fn add3(a: V3, b: V3) -> V3 { V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
 
 // 接触面から拘束の行を作り、前回の力積を引き継いで速度に加える。
+// given なら引き継ぐ力積を held で受け取り、そうでなければ行に残っている前回の接触面と照らし合わせて決める。
 @inline(always)
 priv fn prepare3(
     mut r: [f32], mut e: [f32], ia: [u64; 8], ib: [u64; 8], mut vel: [simd<f32, 8>], base: [simd<f32, 8>]
-    d: V3, ra: Basis, rb: Basis, inv_a: V3, inv_b: V3, patch: Patch, bouncy: bool
+    d: V3, ra: Basis, rb: Basis, inv_a: V3, inv_b: V3, patch: Patch, given: bool, held: Held, bouncy: bool
 ) {
     let zero = splat(0.0)
     let one = splat(1.0)
@@ -369,24 +379,27 @@ priv fn prepare3(
     }
     let lever = lever * share
 
-    // 同じ番号の点が、動く側の物体から見て前回と同じ場所にあれば、力積を引き継ぐ。
-    let use_b = b.p.w > zero
-    let old_x = pick(use_b, row(r, C3_RB1), row(r, C3_RA1))
-    let old_y = pick(use_b, row(r, C3_RB2), row(r, C3_RA2))
-    let new_x = pick(use_b, arm_b.y, arm_a.y)
-    let new_y = pick(use_b, arm_b.z, arm_a.z)
-    let same = dot(row3(r, C3_N), frame.x) > splat(0.9)
-    let near = fma(lever, splat(0.25), splat(SLOP * 4.0))
-    let near = near * near
-    let l: [simd<f32, 8>; 4] = [zero, zero, zero, zero]
-    for k in 0..4u64 {
-        let dx = (new_x + x[k]) - (old_x + row(r, C3_X + k))
-        let dy = (new_y + y[k]) - (old_y + row(r, C3_Y + k))
-        let keep = same & (fma(dx, dx, dy * dy) < near) & (patch.on[k] > zero)
-        l[k] = pick(keep, row(r, C3_L + k), zero)
-    }
     let live = count > zero
-    let lt = pick3(same & live, row3(r, C3_LT), v3(zero, zero, zero))
+    let l = held.l
+    let lt = held.lt
+    if !given {
+        // 同じ番号の点が、動く側の物体から見て前回と同じ場所にあれば、力積を引き継ぐ。
+        let use_b = b.p.w > zero
+        let old_x = pick(use_b, row(r, C3_RB1), row(r, C3_RA1))
+        let old_y = pick(use_b, row(r, C3_RB2), row(r, C3_RA2))
+        let new_x = pick(use_b, arm_b.y, arm_a.y)
+        let new_y = pick(use_b, arm_b.z, arm_a.z)
+        let same = dot(row3(r, C3_N), frame.x) > splat(0.9)
+        let near = fma(lever, splat(0.25), splat(SLOP * 4.0))
+        let near = near * near
+        for k in 0..4u64 {
+            let dx = (new_x + x[k]) - (old_x + row(r, C3_X + k))
+            let dy = (new_y + y[k]) - (old_y + row(r, C3_Y + k))
+            let keep = same & (fma(dx, dx, dy * dy) < near) & (patch.on[k] > zero)
+            l[k] = pick(keep, row(r, C3_L + k), zero)
+        }
+        lt = pick3(same & live, row3(r, C3_LT), v3(zero, zero, zero))
+    }
 
     // 点 k に単位の力積を加えたときの、中心での速度の変化。
     let nn = ka.nn + kb.nn
@@ -463,6 +476,12 @@ priv fn prepare3(
     let t1 = fma(l[0], y[0], l[1] * y[1]) + fma(l[2], y[2], l[3] * y[3])
     let t2 = zero - (fma(l[0], x[0], l[1] * x[1]) + fma(l[2], x[2], l[3] * x[3]))
     shove(r, mut vel, ia, ib, a, b, v3(push, lt.x, lt.y), v3(lt.z, t1, t2))
+}
+
+@inline(always)
+priv fn nothing_held() -> Held {
+    let zero = splat(0.0)
+    Held { l: [zero, zero, zero, zero], lt: v3(zero, zero, zero) }
 }
 
 // 跳ね返りのため、衝突前の相対速度を残す。
