@@ -87,6 +87,8 @@ pub struct World2 {
     // 取り直す前の余白つき AABB と、この step で取り直したかどうか。
     priv was: Vec<simd<f32, 4>>
     priv fresh: Vec<u8>
+    // 起きている物体が 1 つもない step を終えたか。
+    priv still: bool
     priv steps: u64
     // 直前の step の時間の刻み。
     priv last: f32
@@ -1011,7 +1013,7 @@ pub fn World2.new(gravity_x: f32, gravity_y: f32) -> World2 {
         pins: [], bouncy: false
         rest: true, awake: std.Vec.filled<u8>(8, 0), quiet: std.Vec.filled<u8>(8, CALM_STEPS), resting: 0, slot: std.Vec.filled<u32>(8 * SLOTS, 0), knocks: [], queue: [], felt: (gravity_x, gravity_y)
         hot: [1], force: std.Vec.filled<simd<f32, 4>>(8, zero), hold: std.Vec.filled<simd<f32, 4>>(8, zero), kept: std.Vec.filled<simd<f32, 4>>(8, zero), bear: std.Vec.filled<f32>(8, 0.0)
-        holding: false, stirred: [], doubt: [], trace: std.Vec.filled<simd<f32, 4>>(8, zero)
+        holding: false, still: false, stirred: [], doubt: [], trace: std.Vec.filled<simd<f32, 4>>(8, zero)
         was: std.Vec.filled<simd<f32, 4>>(8, std.simd.f32x4.splat(std.f32.NAN)), fresh: std.Vec.filled<u8>(8, 0), steps: 0, last: 0.0
     }
 }
@@ -1222,6 +1224,8 @@ priv fn World2.settle_events(mut w: World2) {
 
 pub fn World2.step(mut w: World2, dt: f32) requires dt > 0.0 {
     if w.resting > 0 && (!w.rest || w.felt.0 != w.gravity_x || w.felt.1 != w.gravity_y) { w.rouse() }
+    // 全員が休んでいて、前の step から誰も手を加えていなければ、何も変わらない。
+    if w.still && w.stirred.len() == 0 && w.moved.len() == 0 { return }
     w.felt = (w.gravity_x, w.gravity_y)
     if dt > w.last { w.foresee(dt) }
     w.last = dt
@@ -1382,14 +1386,17 @@ priv fn World2.plan(mut w: World2) {
         w.stirred.truncate(0)
     }
     if w.resting == 0 {
+        w.still = false
         for i in 0..w.hot.len() { w.hot[i] = 1 }
         for c in 0..LISTS { for i in 0..w.colors[c].busy.len() { w.colors[c].busy[i] = 1 } }
         return
     }
+    w.still = true
     for b in 0..w.hot.len() {
         let any: u8 = 0
         for i in b * 8..b * 8 + 8 { any = any | w.awake[i] }
         w.hot[b] = any
+        if any != 0 { w.still = false }
     }
     for c in 0..LISTS { if c == SPILL { mark_busy(mut w.colors[c], w.awake, mut w.hot.view_of_mut(), true) } else { mark_front(mut w.colors[c], mut w.hot.view_of_mut(), c != WAITING) } }
 }

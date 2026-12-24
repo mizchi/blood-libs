@@ -112,6 +112,8 @@ pub struct World3 {
     priv hot: Vec<u8>
     // hold を使えるか。false の間は、接触ごとに前回の力積を加え直す。
     priv holding: bool
+    // 起きている物体が 1 つもない step を終えたか。
+    priv still: bool
     priv steps: u64
     // 取り除いた物体の番号。接触が消える次の step の後で使い回す。
     priv gone: Vec<u32>
@@ -130,7 +132,7 @@ pub fn World3.new(gravity_x: f32, gravity_y: f32, gravity_z: f32) -> World3 {
         vel: [], shift: [], base: [], hold: [], kept: [], bear: [], pose: [], shape: [], fat: [], was: [], force: [], trace: [], spun: [], friction: [], restitution: [], used: [], slot: []
         count: 1, colors: color_list(ROWS3, EXTRA3, WAIT3, KINDS), pairs: Pairs { slots: [], len: 0 }, moved: [], refits: [], fresh: [], events: [], hits: [], faced: [], turned: [], turned_any: true
         grid: Grid3 { size: [1.0, 1.0, 1.0], inv: [1.0, 1.0, 1.0], wide: 4, tall: 4, deep: 4, start: [], cell: [], place: [], boxes: [], span: 0, id: [], large: 0, end: 0, age: 0 }
-        links: [], bouncy: false, awake: [], quiet: [], resting: 0, stirred: [], doubt: [], knocks: [], queue: [], felt: (gravity_x, gravity_y, gravity_z), hot: [], holding: false, steps: 0, gone: [], free: [], last: 0.0
+        links: [], bouncy: false, awake: [], quiet: [], resting: 0, stirred: [], doubt: [], knocks: [], queue: [], felt: (gravity_x, gravity_y, gravity_z), hot: [], holding: false, still: false, steps: 0, gone: [], free: [], last: 0.0
     }
     w.grow()
     w
@@ -415,6 +417,9 @@ priv fn World3.settle_events(mut w: World3) {
 }
 
 pub fn World3.step(mut w: World3, dt: f32) requires dt > 0.0 {
+    w.obey()
+    // 全員が休んでいて、前の step から誰も手を加えていなければ、何も変わらない。
+    if w.still && w.stirred.len() == 0 && w.moved.len() == 0 { return }
     let refitted = pair3(mut w, dt)
     touch3(mut w, dt, refitted)
     solve3(mut w, dt)
@@ -473,6 +478,12 @@ priv fn World3.forget(mut w: World3) {
     if w.resting == 0 { w.holding = false }
 }
 
+// 重力や rest が変わっていたら、全員を起こす。
+priv fn World3.obey(mut w: World3) {
+    let felt = (w.gravity_x, w.gravity_y, w.gravity_z)
+    if w.resting > 0 && (!w.rest || w.felt.0 != felt.0 || w.felt.1 != felt.1 || w.felt.2 != felt.2) { w.rouse() }
+    w.felt = felt
+}
 // 全員を起こす。
 priv fn World3.rouse(mut w: World3) {
     for i in 1..w.count { if w.moves(i) { w.wake_up(i) } }
@@ -562,14 +573,17 @@ priv fn World3.plan(mut w: World3) {
         w.stirred.truncate(0)
     }
     if w.resting == 0 {
+        w.still = false
         for i in 0..w.hot.len() { w.hot[i] = 1 }
         for c in 0..VOXELS * LISTS { for i in 0..w.colors[c].busy.len() { w.colors[c].busy[i] = 1 } }
         return
     }
+    w.still = true
     for b in 0..w.hot.len() {
         let any: u8 = 0
         for i in b * 8..b * 8 + 8 { any = any | w.awake[i] }
         w.hot[b] = any
+        if any != 0 { w.still = false }
     }
     for c in 0..VOXELS * LISTS {
         if c % LISTS == SPILL { mark_busy(mut w.colors[c], w.awake, mut w.hot.view_of_mut(), true) } else { mark_front(mut w.colors[c], mut w.hot.view_of_mut(), c % LISTS != WAITING) }
@@ -577,9 +591,7 @@ priv fn World3.plan(mut w: World3) {
 }
 // 第 2 段。重力を加え、箱と球の接触を作る。
 priv fn touch3(mut w: World3, dt: f32, refitted: bool) {
-    let felt = (w.gravity_x, w.gravity_y, w.gravity_z)
-    if w.resting > 0 && (!w.rest || w.felt.0 != felt.0 || w.felt.1 != felt.1 || w.felt.2 != felt.2) { w.rouse() }
-    w.felt = felt
+    w.obey()
     w.steps += 1
     if w.steps % 4096 == 0 { w.forget() }
     let h = dt / w.substeps.to_f32()

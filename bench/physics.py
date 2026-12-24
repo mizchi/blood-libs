@@ -93,7 +93,7 @@ def main():
     for name, src, suite in [("box2d", a.box2d, "rigid2"), ("box3d", a.box3d, "rigid3")]:
         if src and suite in suites:
             bench = build_c(name, src)
-            jobs += [(name, [bench, *scene, 600]) for scene in [("pyramid", 40), ("pyramid", 100), ("pile", 5000)]]
+            jobs += [(name, [bench, *scene, 600, *rest]) for rest in ([], ["rest"]) for scene in [("pyramid", 40), ("pyramid", 100), ("pile", 5000)]]
     if a.rapier and set(suites) & {"rigid2", "rigid3", "voxel"}:
         bins = build_rust("rapier", HARNESS / "Cargo.toml")
         for suite, name, scenes in [

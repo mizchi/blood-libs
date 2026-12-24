@@ -1,4 +1,5 @@
-// bench/physics.blood の pyramid2 と pile2 を Box2D v3 で動かす。使い方: box2d <pyramid|pile> <N> <STEPS>
+// bench/physics.blood の pyramid2 と pile2 を Box2D v3 で動かす。使い方: box2d <pyramid|pile> <N> <STEPS> [rest]
+// rest を付けると、止まった物体を休ませる (スリープ)。
 #include "box2d/box2d.h"
 #include "clock.h"
 #include <string.h>
@@ -27,11 +28,11 @@ static b2BodyId body(b2WorldId w, float x, float y, float angle, float hx, float
 
 int main(int argc, char** argv)
 {
-	if (argc != 4) return 2;
+	if (argc < 4 || argc > 5) return 2;
 	int n = atoi(argv[2]), steps = atoi(argv[3]);
 	b2WorldDef d = b2DefaultWorldDef();
 	d.gravity = (b2Vec2){0, -10};
-	d.enableSleep = false;
+	d.enableSleep = argc == 5;
 	d.workerCount = 1;
 	b2WorldId w = b2CreateWorld(&d);
 	b2BodyId last = b2_nullBodyId;
@@ -56,6 +57,6 @@ int main(int argc, char** argv)
 		ns[i] = now_ns() - t;
 	}
 	char name[64];
-	snprintf(name, sizeof name, "rigid2.%s%d", argv[1], n);
+	snprintf(name, sizeof name, "rigid2.%s%d%s", argv[1], n, argc == 5 ? "+rest" : "");
 	report(name, ns, steps, b2Body_GetPosition(last).y);
 }
