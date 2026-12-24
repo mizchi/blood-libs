@@ -490,10 +490,6 @@ priv fn World3.rouse_around(mut w: World3, i: u64) {
     }
 }
 
-// 休んでいる物体は、力積を受けてもこの分の 1 しか動かない。支えとしてはほぼ動かず、受けた力積の合計は速度から読み取れる。
-// 拘束の硬さが変わらないよう、有効質量は元の重さで計算する。
-priv const DOZE: f32 = 64.0
-
 // 起きたか休んだ物体の接触を、起きている物体に触れるものが前に来るよう並べ替える。
 priv fn World3.sort_contacts(mut w: World3) {
     for n in 0..w.stirred.len() {
@@ -566,46 +562,6 @@ priv fn World3.plan(mut w: World3) {
         if c % LISTS == SPILL { mark_busy(mut w.colors[c], w.awake, mut w.hot.view_of_mut(), true) } else { mark_front(mut w.colors[c], mut w.hot.view_of_mut(), c % LISTS != WAITING) }
     }
 }
-priv fn mark_front(mut c: Color, mut hot: [u8], touch: bool) {
-    let last = (c.stir + 7) / 8
-    for i in 0..c.busy.len() { c.busy[i] = if i < last { 1 } else { 0 } }
-    if !touch { return }
-    for i in 0..last { for k in 0..16u64 { hot[c.ids[i * 16 + k].to_u64() / 8] = 1 } }
-}
-// 待っている組を並べ替える。休んだ物体があれば前半を、起きた物体があれば後半を調べる。
-priv fn sort_waiting(mut c: Color, awake: [u8], slept: bool, woke: bool) {
-    if woke {
-        let old = c.stir
-        for i in old / 8..c.live.len() {
-            let on = awake_lanes(c.ids[i * 16..i * 16 + 16], awake)
-            while on != 0 {
-                let at = i * 8 + on.trailing_zeros()
-                on = on & (on - 1)
-                if at >= c.stir { let _ = sort_lane(mut c, at, true) }
-            }
-        }
-    }
-    if slept {
-        let i = (c.stir + 7) / 8
-        while i > 0 {
-            i -= 1
-            let off = awake_lanes(c.ids[i * 16..i * 16 + 16], awake) ^ 255
-            // 後ろから外せば、入れ替わりに来るのは調べ終えた組だけになる。
-            while off != 0 {
-                let lane = 63 - off.leading_zeros()
-                off = off ^ (1u64 << lane)
-                if i * 8 + lane < c.stir { let _ = sort_lane(mut c, i * 8 + lane, false) }
-            }
-        }
-    }
-}
-@inline(always)
-priv fn awake_lanes(ids: [u32], awake: [u8]) -> u64 {
-    let on: u64 = 0
-    for k in 0..8u64 { on = on | ((awake[ids[k].to_u64()] | awake[ids[k + 8].to_u64()]).to_u64() << k) }
-    on
-}
-
 // 第 2 段。重力を加え、箱と球の接触を作る。
 priv fn touch3(mut w: World3, dt: f32, refitted: bool) {
     let felt = (w.gravity_x, w.gravity_y, w.gravity_z)
@@ -737,6 +693,7 @@ priv fn solve3(mut w: World3, dt: f32) {
 
 // 待っている組から、触れそうなものと余白ごと離れたものを拾う。AABB が変わるのは取り直した物体だけなので、多くなければ束ごとに確かめる。
 // 前の判定からほとんど近づいていない組は飛ばし、残りだけを 8 組ずつ詰め直して調べる。
+@inline(never)
 priv fn wake3(
     mut c: Color, kind: u64, trace: [simd<f32, 4>], spun: [f32], base: [Duo], pose: [Duo], shape: [Duo], fat: [Duo], fresh: [u8], scene: Scene3, many: bool
     mut doubt: Vec<u32>, mut events: Vec<u64>
@@ -828,6 +785,7 @@ priv fn remake_balls3(mut c: Color, i: u64, mut vel: [Duo], base: [Duo], pose: [
 }
 
 // 1 色分の接触面をそろえる。離れた接触は待ち行列へ戻す。
+@inline(never)
 priv fn touch_color3(
     mut c: Color, list: u64, mut vel: [Duo], base: [Duo], pose: [Duo], shape: [Duo], fat: [Duo], turned: [u8], scene: Scene3, mut events: Vec<u64>, mut knocks: Vec<u64>
 ) {
@@ -848,6 +806,7 @@ priv fn touch_color3(
         }
     }
 }
+@inline(never)
 priv fn push_color3(mut c: Color, mut vel: [Duo], soft: Soft, inv_h: f32, capped: bool) {
     for q in 0..c.todo.len() {
         let i = c.todo[q].to_u64()
@@ -857,7 +816,10 @@ priv fn push_color3(mut c: Color, mut vel: [Duo], soft: Soft, inv_h: f32, capped
         if capped { push3(mut c.rows.slice_mut(from, to), ids, mut vel, soft, inv_h, true) } else { push3(mut c.rows.slice_mut(from, to), ids, mut vel, soft, inv_h, false) }
     }
 }
+@inline(never)
 priv fn settle_color3(mut c: Color, mut vel: [Duo], shift: [Duo], inv_h: f32, last: bool, capped: bool) {
+    // 長さをそろえ、同じ番号の範囲検査を 1 回で済ませる。
+    let shift = shift[0..vel.len()]
     for q in 0..c.todo.len() {
         let i = c.todo[q].to_u64()
         let from = i * ROWS3 * 8
@@ -876,6 +838,7 @@ priv fn peak_color3(mut c: Color) {
         }
     }
 }
+@inline(never)
 priv fn bounce_color3(mut c: Color, mut vel: [Duo]) {
     for q in 0..c.todo.len() {
         let i = c.todo[q].to_u64()
@@ -1024,6 +987,7 @@ priv fn advance3(
 
 // 接触が与えた速度の変化を hold に残し、止まったままの物体を休ませ、姿勢を進め、余白から出た物体を moved に集める。
 // 休んでいる物体は、支える力の合計が大きく変わったら起こす。休んだ数から起きた数を引いたものと、大きく回った物体があるかを返す。
+@inline(never)
 priv fn finish3(
     hot: [u8], mut awake: [u8], mut quiet: [u8], mut stirred: Vec<u32>, mut pose: [Duo], shape: [Duo], shift: [Duo], mut vel: [Duo], base: [Duo]
     mut hold: [Duo], mut kept: [Duo], bear: [f32], mut trace: [simd<f32, 4>], mut spun: [f32], mut faced: [simd<f32, 4>]

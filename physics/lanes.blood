@@ -41,11 +41,6 @@ priv struct Lanes {
     w: simd<f32, 8>
 }
 
-// 転置は 4 レーンずつ書いてから上下をつなぐ。8 レーンのまま書くと LLVM が転置と見抜けず、余計な命令を出す。
-@inline(always) priv fn low4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { quad(a.lane(0), b.lane(0), a.lane(1), b.lane(1)) }
-@inline(always) priv fn high4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { quad(a.lane(2), b.lane(2), a.lane(3), b.lane(3)) }
-@inline(always) priv fn front4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { quad(a.lane(0), a.lane(1), b.lane(0), b.lane(1)) }
-@inline(always) priv fn back4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { quad(a.lane(2), a.lane(3), b.lane(2), b.lane(3)) }
 @inline(always)
 priv fn join(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 8> {
     std.simd.f32x8.from_array([a.lane(0), a.lane(1), a.lane(2), a.lane(3), b.lane(0), b.lane(1), b.lane(2), b.lane(3)])
@@ -53,19 +48,91 @@ priv fn join(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 8> {
 @inline(always) priv fn lower(v: simd<f32, 8>) -> simd<f32, 4> { quad(v.lane(0), v.lane(1), v.lane(2), v.lane(3)) }
 @inline(always) priv fn upper(v: simd<f32, 8>) -> simd<f32, 4> { quad(v.lane(4), v.lane(5), v.lane(6), v.lane(7)) }
 
+// 物体ごとの 4 要素と、要素ごとの 8 レーンとの並べ替え。f32x8.from_array で書くと、LLVM が要素 1 つずつに分解して
+// 命令数が 3 倍になる。バイト列として並べ替えれば分解されず、2 本からの並べ替えが 1 命令になる。
+// 表は 16 バイトごとの番号で、255 の場所は 0 になる。A と B の結果を足し合わせて 1 本にする。
+priv const LOW_A: simd<u8, 32> = std.simd.u8x32.from_array([
+    0, 1, 2, 3, 255, 255, 255, 255, 4, 5, 6, 7, 255, 255, 255, 255
+    0, 1, 2, 3, 255, 255, 255, 255, 4, 5, 6, 7, 255, 255, 255, 255
+])
+priv const LOW_B: simd<u8, 32> = std.simd.u8x32.from_array([
+    255, 255, 255, 255, 0, 1, 2, 3, 255, 255, 255, 255, 4, 5, 6, 7
+    255, 255, 255, 255, 0, 1, 2, 3, 255, 255, 255, 255, 4, 5, 6, 7
+])
+priv const HIGH_A: simd<u8, 32> = std.simd.u8x32.from_array([
+    8, 9, 10, 11, 255, 255, 255, 255, 12, 13, 14, 15, 255, 255, 255, 255
+    8, 9, 10, 11, 255, 255, 255, 255, 12, 13, 14, 15, 255, 255, 255, 255
+])
+priv const HIGH_B: simd<u8, 32> = std.simd.u8x32.from_array([
+    255, 255, 255, 255, 8, 9, 10, 11, 255, 255, 255, 255, 12, 13, 14, 15
+    255, 255, 255, 255, 8, 9, 10, 11, 255, 255, 255, 255, 12, 13, 14, 15
+])
+priv const FRONT_A: simd<u8, 32> = std.simd.u8x32.from_array([
+    0, 1, 2, 3, 4, 5, 6, 7, 255, 255, 255, 255, 255, 255, 255, 255
+    0, 1, 2, 3, 4, 5, 6, 7, 255, 255, 255, 255, 255, 255, 255, 255
+])
+priv const FRONT_B: simd<u8, 32> = std.simd.u8x32.from_array([
+    255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 3, 4, 5, 6, 7
+    255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 3, 4, 5, 6, 7
+])
+priv const BACK_A: simd<u8, 32> = std.simd.u8x32.from_array([
+    8, 9, 10, 11, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255
+    8, 9, 10, 11, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255
+])
+priv const BACK_B: simd<u8, 32> = std.simd.u8x32.from_array([
+    255, 255, 255, 255, 255, 255, 255, 255, 8, 9, 10, 11, 12, 13, 14, 15
+    255, 255, 255, 255, 255, 255, 255, 255, 8, 9, 10, 11, 12, 13, 14, 15
+])
+priv const NO_BYTES: [u8; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 @inline(always)
-priv fn transpose(
+priv fn mix(a: simd<u8, 32>, by_a: simd<u8, 32>, b: simd<u8, 32>, by_b: simd<u8, 32>) -> simd<u8, 32> { std.simd.u8x32.swizzle(a, by_a) | std.simd.u8x32.swizzle(b, by_b) }
+@inline(always) priv fn bytes(v: simd<f32, 8>) -> simd<u8, 32> {
+    let b = NO_BYTES
+    std.simd.f32x8.store(v, mut b, 0)
+    std.simd.u8x32.load(b, 0)
+}
+@inline(always) priv fn floats(v: simd<u8, 32>) -> simd<f32, 8> {
+    let b = NO_BYTES
+    std.simd.u8x32.store(v, mut b, 0)
+    std.simd.f32x8.load(b, 0)
+}
+@inline(always) priv fn join_bytes(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<u8, 32> {
+    let x = NO_BYTES
+    std.simd.f32x4.store(a, mut x, 0)
+    std.simd.f32x4.store(b, mut x, 16)
+    std.simd.u8x32.load(x, 0)
+}
+
+// 先に下 4 物体と上 4 物体をつなぎ、8 レーンのまま転置する。
+@inline(always)
+priv fn weave(
     a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>, e: simd<f32, 4>, f: simd<f32, 4>, g: simd<f32, 4>, h: simd<f32, 4>
 ) -> Lanes {
-    let ab = low4(a, b)
-    let cd = low4(c, d)
-    let ef = low4(e, f)
-    let gh = low4(g, h)
-    let ab_ = high4(a, b)
-    let cd_ = high4(c, d)
-    let ef_ = high4(e, f)
-    let gh_ = high4(g, h)
-    Lanes { x: join(front4(ab, cd), front4(ef, gh)), y: join(back4(ab, cd), back4(ef, gh)), z: join(front4(ab_, cd_), front4(ef_, gh_)), w: join(back4(ab_, cd_), back4(ef_, gh_)) }
+    let ae = join_bytes(a, e)
+    let bf = join_bytes(b, f)
+    let cg = join_bytes(c, g)
+    let dh = join_bytes(d, h)
+    let ab = mix(ae, LOW_A, bf, LOW_B)
+    let cd = mix(cg, LOW_A, dh, LOW_B)
+    let ef = mix(ae, HIGH_A, bf, HIGH_B)
+    let gh = mix(cg, HIGH_A, dh, HIGH_B)
+    Lanes {
+        x: floats(mix(ab, FRONT_A, cd, FRONT_B)), y: floats(mix(ab, BACK_A, cd, BACK_B))
+        z: floats(mix(ef, FRONT_A, gh, FRONT_B)), w: floats(mix(ef, BACK_A, gh, BACK_B))
+    }
+}
+// weave の逆。物体 (0, 4), (1, 5), (2, 6), (3, 7) の 4 要素ずつを返す。
+@inline(always)
+priv fn unweave(v: Lanes) -> [simd<f32, 8>; 4] {
+    let x = bytes(v.x)
+    let y = bytes(v.y)
+    let z = bytes(v.z)
+    let w = bytes(v.w)
+    let ab = mix(x, LOW_A, y, LOW_B)
+    let cd = mix(z, LOW_A, w, LOW_B)
+    let ef = mix(x, HIGH_A, y, HIGH_B)
+    let gh = mix(z, HIGH_A, w, HIGH_B)
+    [floats(mix(ab, FRONT_A, cd, FRONT_B)), floats(mix(ab, BACK_A, cd, BACK_B)), floats(mix(ef, FRONT_A, gh, FRONT_B)), floats(mix(ef, BACK_A, gh, BACK_B))]
 }
 // 束の片側 8 物体の番号。読みと書きで同じ値を使い回し、範囲検査を 1 度で済ませる。
 @inline(always)
@@ -76,78 +143,33 @@ priv fn eight(ids: [u32], at: u64) -> [u64; 8] {
     ]
 }
 @inline(always)
-priv fn gather(t: [simd<f32, 4>], i: [u64; 8]) -> Lanes { transpose(t[i[0]], t[i[1]], t[i[2]], t[i[3]], t[i[4]], t[i[5]], t[i[6]], t[i[7]]) }
+priv fn gather(t: [simd<f32, 4>], i: [u64; 8]) -> Lanes { weave(t[i[0]], t[i[1]], t[i[2]], t[i[3]], t[i[4]], t[i[5]], t[i[6]], t[i[7]]) }
 // 連続する 8 物体分を読む。
 @inline(always)
-priv fn load_run(t: [simd<f32, 4>], at: u64) -> Lanes { transpose(t[at], t[at + 1], t[at + 2], t[at + 3], t[at + 4], t[at + 5], t[at + 6], t[at + 7]) }
+priv fn load_run(t: [simd<f32, 4>], at: u64) -> Lanes { weave(t[at], t[at + 1], t[at + 2], t[at + 3], t[at + 4], t[at + 5], t[at + 6], t[at + 7]) }
 
-@inline(always)
-priv fn low(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
-    std.simd.f32x8.from_array([a.lane(0), b.lane(0), a.lane(1), b.lane(1), a.lane(4), b.lane(4), a.lane(5), b.lane(5)])
-}
-@inline(always)
-priv fn high(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
-    std.simd.f32x8.from_array([a.lane(2), b.lane(2), a.lane(3), b.lane(3), a.lane(6), b.lane(6), a.lane(7), b.lane(7)])
-}
-@inline(always)
-priv fn front(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
-    std.simd.f32x8.from_array([a.lane(0), a.lane(1), b.lane(0), b.lane(1), a.lane(4), a.lane(5), b.lane(4), b.lane(5)])
-}
-@inline(always)
-priv fn back(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
-    std.simd.f32x8.from_array([a.lane(2), a.lane(3), b.lane(2), b.lane(3), a.lane(6), a.lane(7), b.lane(6), b.lane(7)])
-}
 @inline(always)
 priv fn store_two(v: simd<f32, 8>, mut t: [simd<f32, 4>], i: u64, j: u64) {
     t[i] = lower(v)
     t[j] = upper(v)
 }
-// 0 を足すのは、並べ替えの前後を LLVM に混ぜさせないため。
 @inline(always)
 priv fn scatter(v: Lanes, mut t: [simd<f32, 4>], i: [u64; 8]) {
-    let zero = splat(0.0)
-    let ab = low(v.x, v.y) + zero
-    let cd = low(v.z, v.w) + zero
-    let ef = high(v.x, v.y) + zero
-    let gh = high(v.z, v.w) + zero
-    store_two(front(ab, cd), mut t, i[0], i[4])
-    store_two(back(ab, cd), mut t, i[1], i[5])
-    store_two(front(ef, gh), mut t, i[2], i[6])
-    store_two(back(ef, gh), mut t, i[3], i[7])
+    let r = unweave(v)
+    for k in 0..4u64 { store_two(r[k], mut t, i[k], i[k + 4]) }
 }
 // 4 要素目を読まない版。物体ごとに変わらない値 (質量の逆数) を接触の側に持てば、速度の読み書きが軽くなる。
 @inline(always)
 priv fn gather3(t: [simd<f32, 4>], i: [u64; 8]) -> V3 {
-    let a = t[i[0]]
-    let b = t[i[1]]
-    let c = t[i[2]]
-    let d = t[i[3]]
-    let e = t[i[4]]
-    let f = t[i[5]]
-    let g = t[i[6]]
-    let h = t[i[7]]
-    let ab = low4(a, b)
-    let cd = low4(c, d)
-    let ef = low4(e, f)
-    let gh = low4(g, h)
-    V3 {
-        x: join(front4(ab, cd), front4(ef, gh)), y: join(back4(ab, cd), back4(ef, gh))
-        z: join(front4(high4(a, b), high4(c, d)), front4(high4(e, f), high4(g, h)))
-    }
+    let v = gather(t, i)
+    V3 { x: v.x, y: v.y, z: v.z }
 }
 @inline(always)
 priv fn scatter3(v: V3, w: simd<f32, 8>, mut t: [simd<f32, 4>], i: [u64; 8]) { scatter(Lanes { x: v.x, y: v.y, z: v.z, w }, mut t, i) }
 @inline(always)
 priv fn store_run(v: Lanes, mut t: [simd<f32, 4>], at: u64) {
-    let zero = splat(0.0)
-    let ab = low(v.x, v.y) + zero
-    let cd = low(v.z, v.w) + zero
-    let ef = high(v.x, v.y) + zero
-    let gh = high(v.z, v.w) + zero
-    store_two(front(ab, cd), mut t, at, at + 4)
-    store_two(back(ab, cd), mut t, at + 1, at + 5)
-    store_two(front(ef, gh), mut t, at + 2, at + 6)
-    store_two(back(ef, gh), mut t, at + 3, at + 7)
+    let r = unweave(v)
+    for k in 0..4u64 { store_two(r[k], mut t, at + k, at + k + 4) }
 }
 
 // 3D は 1 物体を 4 要素 2 本で持つ。p が前半 (位置や並進)、q が後半 (向きや回転)。
@@ -170,22 +192,6 @@ priv struct Twin {
     p: Lanes
     q: Lanes
 }
-// 先に下 4 物体と上 4 物体をつなぎ、8 レーンのまま転置する。0 を足す理由は scatter と同じ。
-@inline(always)
-priv fn weave(
-    a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>, e: simd<f32, 4>, f: simd<f32, 4>, g: simd<f32, 4>, h: simd<f32, 4>
-) -> Lanes {
-    let zero = splat(0.0)
-    let ae = join(a, e)
-    let bf = join(b, f)
-    let cg = join(c, g)
-    let dh = join(d, h)
-    let ab = low(ae, bf) + zero
-    let cd = low(cg, dh) + zero
-    let ef = high(ae, bf) + zero
-    let gh = high(cg, dh) + zero
-    Lanes { x: front(ab, cd), y: back(ab, cd), z: front(ef, gh), w: back(ef, gh) }
-}
 @inline(always)
 priv fn gather_twin(t: [Duo], i: [u64; 8]) -> Twin {
     let a = t[i[0]]
@@ -201,24 +207,12 @@ priv fn gather_twin(t: [Duo], i: [u64; 8]) -> Twin {
 @inline(always) priv fn run(at: u64) -> [u64; 8] { [at, at + 1, at + 2, at + 3, at + 4, at + 5, at + 6, at + 7] }
 @inline(always)
 priv fn scatter_twin(v: Twin, mut t: [Duo], i: [u64; 8]) {
-    let zero = splat(0.0)
-    let ab = low(v.p.x, v.p.y) + zero
-    let cd = low(v.p.z, v.p.w) + zero
-    let ef = high(v.p.x, v.p.y) + zero
-    let gh = high(v.p.z, v.p.w) + zero
-    let ab_ = low(v.q.x, v.q.y) + zero
-    let cd_ = low(v.q.z, v.q.w) + zero
-    let ef_ = high(v.q.x, v.q.y) + zero
-    let gh_ = high(v.q.z, v.q.w) + zero
-    store_duos(front(ab, cd), front(ab_, cd_), mut t, i[0], i[4])
-    store_duos(back(ab, cd), back(ab_, cd_), mut t, i[1], i[5])
-    store_duos(front(ef, gh), front(ef_, gh_), mut t, i[2], i[6])
-    store_duos(back(ef, gh), back(ef_, gh_), mut t, i[3], i[7])
-}
-@inline(always)
-priv fn store_duos(p: simd<f32, 8>, q: simd<f32, 8>, mut t: [Duo], i: u64, j: u64) {
-    t[i] = Duo { p: lower(p), q: lower(q) }
-    t[j] = Duo { p: upper(p), q: upper(q) }
+    let p = unweave(v.p)
+    let q = unweave(v.q)
+    for k in 0..4u64 {
+        t[i[k]] = Duo { p: lower(p[k]), q: lower(q[k]) }
+        t[i[k + 4]] = Duo { p: upper(p[k]), q: upper(q[k]) }
+    }
 }
 
 // 8 本の 3 次元ベクトル。
@@ -383,6 +377,61 @@ priv fn sort_lane(mut c: Color, at: u64, on: bool) -> u64 {
     c.live[at / 8] = live
     c.live[to / 8] = live
     to
+}
+
+// 起きている物体を含む束と、それが触る物体の塊に印を付ける。
+priv fn mark_busy(mut c: Color, awake: [u8], mut hot: [u8], touch: bool) {
+    for i in 0..c.busy.len() {
+        let ids = c.ids[i * 16..i * 16 + 16]
+        let any: u8 = 0
+        for k in 0..16u64 { any = any | awake[ids[k].to_u64()] }
+        c.busy[i] = any
+        if any != 0 && touch { for k in 0..16u64 { hot[ids[k].to_u64() / 8] = 1 } }
+    }
+}
+priv fn list_todo(mut c: Color) {
+    c.todo.truncate(0)
+    for i in 0..c.live.len() { if c.live[i] & c.busy[i] != 0 { c.todo.push(i.to_u32()) } }
+}
+// 並べ替え済みの色なら、前半の束に印を付けるだけでよい。
+priv fn mark_front(mut c: Color, mut hot: [u8], touch: bool) {
+    let last = (c.stir + 7) / 8
+    for i in 0..c.busy.len() { c.busy[i] = if i < last { 1 } else { 0 } }
+    if !touch { return }
+    for i in 0..last { for k in 0..16u64 { hot[c.ids[i * 16 + k].to_u64() / 8] = 1 } }
+}
+// 待っている組を並べ替える。休んだ物体があれば前半を、起きた物体があれば後半を調べる。
+priv fn sort_waiting(mut c: Color, awake: [u8], slept: bool, woke: bool) {
+    if woke {
+        let old = c.stir
+        for i in old / 8..c.live.len() {
+            let on = awake_lanes(c.ids[i * 16..i * 16 + 16], awake)
+            while on != 0 {
+                let at = i * 8 + on.trailing_zeros()
+                on = on & (on - 1)
+                if at >= c.stir { let _ = sort_lane(mut c, at, true) }
+            }
+        }
+    }
+    if slept {
+        let i = (c.stir + 7) / 8
+        while i > 0 {
+            i -= 1
+            let off = awake_lanes(c.ids[i * 16..i * 16 + 16], awake) ^ 255
+            // 後ろから外せば、入れ替わりに来るのは調べ終えた組だけになる。
+            while off != 0 {
+                let lane = 63 - off.leading_zeros()
+                off = off ^ (1u64 << lane)
+                if i * 8 + lane < c.stir { let _ = sort_lane(mut c, i * 8 + lane, false) }
+            }
+        }
+    }
+}
+@inline(always)
+priv fn awake_lanes(ids: [u32], awake: [u8]) -> u64 {
+    let on: u64 = 0
+    for k in 0..8u64 { on = on | ((awake[ids[k].to_u64()] | awake[ids[k + 8].to_u64()]).to_u64() << k) }
+    on
 }
 
 // from の接触を to へ移し、from を空ける。同じ場所なら空けるだけ。
