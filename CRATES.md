@@ -46,7 +46,7 @@ crates.io の上位を順に見て、Blood 0.0.22 の `std` にも公式の `pkg
 | `http`、`httparse`、`hyper`、`h2`、`axum`、`matchit`、`cookie`、`httpdate`、`reqwest`、`tungstenite`、`rustls`、`jsonwebtoken`、`tonic` | `pkg/http`、`std.ws`、`pkg/tls`、`pkg/jwt`、`pkg/grpc` |
 | `clap`、`getopts`、`pico-args`、`dotenvy`、`tracing`、`env_logger`、`opentelemetry`、`prometheus` | `std.cli`、`pkg/config`、`std.log`、`pkg/log`、`pkg/otel`、`pkg/metrics` |
 | `globset`、`ignore`、`walkdir`、`similar`、`diffy`、`semver`、`ipnet`、`notify` | `pkg/walk`、`pkg/diff`、`pkg/semver`、`pkg/trie`、`pkg/watch` |
-| `png`、`gif`、`image`、`image-webp`、`zune-jpeg`、`imagesize`、`qoi`、`hound` | `pkg/image`、`pkg/audio` |
+| `png`、`gif`、`image`、`image-webp`、`zune-jpeg`、`imagesize`、`qoi`、`hound`、`usvg`、`resvg` | `pkg/image`、`pkg/audio`、`pkg/svg` |
 | `pulldown-cmark`、`pest`、`logos`、`crossterm`、`termcolor`、`yansi`、`vte`、`ratatui` | `pkg/md`、`pkg/grammar`、`pkg/terminal`、`pkg/ansi`、`pkg/vt`、`pkg/tui` |
 | `rusqlite`、`tokio-postgres`、`sqlx`、`redis` | `pkg/bsqlite`、`pkg/pg`、`pkg/sql`、`pkg/redis` |
 | `gimli`、`object`、`addr2line` | `pkg/binfmt`(ELF と DWARF の行番号だけ) |
