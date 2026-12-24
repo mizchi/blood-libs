@@ -203,6 +203,83 @@ priv fn atlas(c: Case, mut out: str) {
     }
 }
 
+// 4 分の 1 刻みの座標にして、同じ値や接する辺を増やす。
+priv fn quarter(s: [u64], at: u64) -> f64 { s[at].to_f64() / 4.0 }
+
+priv fn place<P: playground.rtree.Point>(s: [u64]) -> playground.rtree.Bounds<P> {
+    playground.rtree.Bounds {
+        low: playground.rtree.Point.made() { k => quarter(s, k + 1) }
+        high: playground.rtree.Point.made() { k => quarter(s, k + 1) + quarter(s, k + 4) }
+    }
+}
+
+priv fn trees<P: playground.rtree.Point + Copy + Storable>(c: Case, mut out: str) {
+    let first: Vec<(playground.rtree.Bounds<P>, u64)> = []
+    for k in 0..c.n { first.push((place(c.xs[7 * k..7 * k + 7]), k)) }
+    let t = playground.rtree.RTree.bulk(move first)
+    // 番号は使い回されるので、値で比べる。
+    let live: Vec<u64> = [id for id in 0..c.n]
+    let made = c.n
+    for k in c.n..c.xs.len() / 7 {
+        let s = c.xs[7 * k..7 * k + 7]
+        let b = place<P>(s)
+        match s[0] {
+            0 | 1 | 2 => { live.push(t.insert(b, made)); made += 1 }
+            3 | 4 => {
+                if live.try_remove(s[1] * 31 % (live.len() + flag(live.is_empty()))) is .Some(id) {
+                    out.push(if t.bounds(id) is .Some(b2) { "held " } else { "lost " })
+                    put_row(mut out, [maybe(t.remove(id)), flag(t.remove(id).is_none())])
+                }
+            }
+            5 => put_values(mut out, t, t.overlapping(if s[4] + s[5] + s[6] == 0 { playground.rtree.Bounds.at(b.low) } else { b }))
+            6 => put_values(mut out, t, t.inside(b))
+            _ => {
+                let near = t.nearest(b.low, s[4], if s[5] == 0 { std.f64.INFINITY } else { quarter(s, 5) })
+                put_row(mut out, [d.to_bits() for (_, d) in near])
+                for (id, d) in near { if t.bounds(id) is .Some(b2) { if b2.distance2(b.low) != d { out.push("wrong") } } }
+            }
+        }
+        put_row(mut out, [t.len(), flag(t.is_empty())])
+    }
+}
+
+priv fn put_values<P: Copy>(mut out: str, t: playground.rtree.RTree<P, u64>, ids: [u64]) {
+    let values: Vec<u64> = [seen(t.value(id)) for id in ids]
+    values.sort()
+    put_row(mut out, values)
+}
+
+priv fn put_text(mut out: str, r: Result<str, playground.rope.OutOfRange>) {
+    match r { .Ok(s) => { out.push("<${text(s)}>") }, .Err(_) => out.push("error") }
+}
+
+priv fn ropes(c: Case, mut out: str) {
+    let r = playground.rope.Rope.new(c.ss[0])
+    let units: Vec<playground.rope.Unit> = [.Byte, .Char, .Utf16, .Line]
+    each_step(c, 4) { s =>
+        let piece = c.ss[s[3]]
+        match s[0] {
+            0 | 1 => if (try r.insert(s[1], piece)) is .Err(_) { out.push("error") }
+            2 => if (try r.remove(s[1], s[2])) is .Err(_) { out.push("error") }
+            3 => if (try r.replace(s[1], s[2], piece)) is .Err(_) { out.push("error") }
+            4 => match try r.split_off(s[1]) {
+                .Ok(tail) => {
+                    let other = playground.rope.Rope.new(piece)
+                    if s[2] % 2 == 0 { other.append(move tail); r.append(move other) } else { tail.append(move other); r.append(move tail) }
+                }
+                .Err(_) => out.push("error")
+            }
+            5 => put_text(mut out, try r.slice(s[1], s[2]))
+            _ => put_text(mut out, try r.line(s[1]))
+        }
+        put_row(mut out, [r.len(u) for u in units])
+        for from in units { put_row(mut out, [(r.convert(s[1], from, to) ?? 1 << 40) for to in units]) }
+    }
+    let all = ""
+    r.for_each_chunk { s => all.push(s) }
+    out.push(text(all))
+}
+
 priv fn data(c: Case, mut out: str) -> bool {
     match c.op {
         "primes" => primes(c, mut out)
@@ -217,6 +294,9 @@ priv fn data(c: Case, mut out: str) -> bool {
             .Err(_) => out.push("error")
         }
         "atlas" => atlas(c, mut out)
+        "rope" => ropes(c, mut out)
+        "rtree.2" => trees<[f64; 2]>(c, mut out)
+        "rtree.3" => trees<[f64; 3]>(c, mut out)
         _ => return false
     }
     true

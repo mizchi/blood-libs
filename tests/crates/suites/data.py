@@ -114,6 +114,29 @@ def atlas():
         yield {"op": "atlas", "xs": steps, "ys": [width, height, rng.choice((1, 1, 2, 4, 7)), rng.choice((1, 1, 2, 5)), rng.randrange(2), rng.choice((1, 1, 2, 3))]}
 
 
+def rtree():
+    for n in range(1200):
+        first = rng.choice((0, 1, 16, 17, rng.randrange(400)))
+        side, size = rng.choice((8, 40, 300)), rng.choice((1, 6, 60))
+        kinds = rng.choice(((0, 1, 2, 3, 5, 6, 7), (0, 1, 2, 5, 7), (3, 4, 3, 4, 5, 6, 7, 0), range(8)))
+        steps = [v for k in range(first + rng.randrange(rng.choice((30, 200)))) for v in [rng.choice(kinds), *(rng.randrange(side) for _ in range(3)), *(rng.randrange(size * (1 + (k >= first))) for _ in range(3))]]
+        yield {"op": f"rtree.{2 + n % 2}", "xs": steps, "n": first}
+
+
+def rope():
+    alphabet = ["a", "bc", " ", "é", "あ", "😀", "\n", "\r", "\r\n", "\n\r", "\v", "\f", "\x85", "\u2028", "\u2029"]
+    for _ in range(1200):
+        some = rng.sample(alphabet, rng.randrange(1, 9))
+        ss = [string(some, rng.choice((0, 5, 900, 3000, 9000)))] + [string(some, rng.choice((1, 2, 5, 40, 1500))) for _ in range(5)]
+        # 上限を長さの少し上に置き、範囲を外れるものも混ぜる。
+        most = len(ss[0]) + 60
+        steps = []
+        for _ in range(rng.randrange(1, 40)):
+            a = rng.randrange(rng.choice((most, most, 40)))
+            steps += [rng.randrange(7), a, a + rng.choice((0, 1, 3, 30, 1200, -1 if a else 0)), rng.randrange(1, 6)]
+        yield {"op": "rope", "ss": ss, "xs": steps}
+
+
 def _hdr_decode_same(case, rust, blood):
     if rust == blood or rust == "error":
         return rust == blood

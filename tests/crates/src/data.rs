@@ -255,6 +255,96 @@ fn atlas(c: &Case) -> String {
     out
 }
 
+macro_rules! trees {
+    ($name:ident, $d:literal) => {
+        fn $name(c: &Case) -> String {
+            use rstar::{primitives::{GeomWithData, Rectangle}, RTree, RTreeObject};
+            type Item = GeomWithData<Rectangle<[f64; $d]>, u64>;
+            let item = |s: &[u64], id: u64| -> Item {
+                let low = std::array::from_fn(|k| s[k + 1] as f64 / 4.0);
+                let high = std::array::from_fn(|k| low[k] + s[k + 4] as f64 / 4.0);
+                GeomWithData::new(Rectangle::from_corners(low, high), id)
+            };
+            let steps: Vec<&[u64]> = c.xs.chunks_exact(7).collect();
+            let mut live: Vec<Item> = (0..c.n).map(|k| item(steps[k], k as u64)).collect();
+            let mut t = RTree::bulk_load(live.clone());
+            let mut made = c.n as u64;
+            let mut out = String::new();
+            let values = |found: Vec<&Item>| {
+                let mut all: Vec<u64> = found.iter().map(|x| x.data).collect();
+                all.sort();
+                row(all)
+            };
+            for s in &steps[c.n..] {
+                let b = item(s, made);
+                match s[0] {
+                    0..=2 => {
+                        t.insert(b);
+                        live.push(b);
+                        made += 1;
+                    }
+                    3 | 4 => {
+                        if !live.is_empty() {
+                            let gone = live.remove(s[1] as usize * 31 % live.len());
+                            out += "held ";
+                            out += &row([t.remove(&gone).unwrap().data, t.remove(&gone).is_none() as u64]);
+                        }
+                    }
+                    5 => out += &values(t.locate_in_envelope_intersecting(b.envelope()).collect()),
+                    6 => out += &values(t.locate_in_envelope(b.envelope()).collect()),
+                    _ => {
+                        let limit = if s[5] == 0 { f64::INFINITY } else { (s[5] as f64 / 4.0).powi(2) };
+                        let near = t.nearest_neighbor_iter_with_distance_2(b.geom().lower()).take_while(|x| x.1 <= limit);
+                        out += &row(near.take(s[4] as usize).map(|x| x.1.to_bits()));
+                    }
+                }
+                out += &row([t.size() as u64, (t.size() == 0) as u64]);
+            }
+            out
+        }
+    };
+}
+trees!(trees2, 2);
+trees!(trees3, 3);
+
+fn ropes(c: &Case) -> String {
+    use ropey::Rope;
+    let mut r = Rope::from_str(&c.ss[0]);
+    let mut out = String::new();
+    for s in c.xs.chunks_exact(4) {
+        let (a, b, piece) = (s[1] as usize, s[2] as usize, &c.ss[s[3] as usize]);
+        let done = match s[0] {
+            0 | 1 => r.try_insert(a, piece).is_ok(),
+            2 => r.try_remove(a..b).is_ok(),
+            // replace は、消してから入れるのと同じ。
+            3 => r.try_remove(a..b).is_ok() && r.try_insert(a, piece).is_ok(),
+            4 => r.try_split_off(a).map(|mut tail| {
+                let mut other = Rope::from_str(piece);
+                if b % 2 == 0 {
+                    other.append(tail);
+                    r.append(other);
+                } else {
+                    tail.append(other);
+                    r.append(tail);
+                }
+            }).is_ok(),
+            5 => r.get_slice(a..b).map(|x| out += &format!("<{}>", text(&x.to_string()))).is_some(),
+            _ => r.get_line(a).map(|x| out += &format!("<{}>", text(&x.to_string()))).is_some(),
+        };
+        if !done { out += "error" }
+        out += &row([r.len_bytes(), r.len_chars(), r.len_utf16_cu(), r.len_lines()].map(|x| x as u64));
+        let chars = [r.try_byte_to_char(a), Ok(a), r.try_utf16_cu_to_char(a), r.try_line_to_char(a)];
+        for (from, k) in chars.into_iter().enumerate() {
+            let to = |k: usize| {
+                let line = if from == 0 { r.try_byte_to_line(a) } else { r.try_char_to_line(k) };
+                Ok::<_, ropey::Error>([r.try_char_to_byte(k)?, k, r.try_char_to_utf16_cu(k)?, line?])
+            };
+            out += &row(k.and_then(to).unwrap_or([1 << 40; 4]).map(|x| x as u64));
+        }
+    }
+    out + &text(&r.to_string())
+}
+
 pub fn run(c: &Case) -> Option<String> {
     Some(match c.op.as_str() {
         "primes" => primes(c),
@@ -269,6 +359,9 @@ pub fn run(c: &Case) -> Option<String> {
             Err(_) => "error".into(),
         },
         "atlas" => atlas(c),
+        "rope" => ropes(c),
+        "rtree.2" => trees2(c),
+        "rtree.3" => trees3(c),
         _ => return None,
     })
 }
