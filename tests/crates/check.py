@@ -42,7 +42,7 @@ def itertools():
             yield {"op": "itertools." + op, "xs": nums(20), "n": rng.randrange(1, 7)}
         for op in ("interleave", "zip_longest"):
             yield {"op": "itertools." + op, "xs": nums(9), "ys": nums(9)}
-        for op in ("chunk_by", "unique", "unique_by", "duplicates", "intersperse", "counts", "minmax"):
+        for op in ("chunk_by", "unique", "unique_by", "duplicates", "intersperse", "run_lengths", "counts", "partition", "minmax"):
             yield {"op": "itertools." + op, "xs": nums(16)}
         yield {"op": "itertools.all_equal", "xs": nums(4, 2)}
 
@@ -52,7 +52,13 @@ def shlex():
     for _ in range(4000):
         s = string("ab \t\n'\"\\#$`!^~*日", 14)
         yield {"op": "shlex.split", "a": re.sub(r"\\+\n", "\n", s)}
+        yield {"op": "shlex.join", "a": string("ab \"'$日", 6), "b": string("ab-_./\n\\!", 6)}
         yield {"op": "shlex.quote", "a": string("ab-_./ \n'\"\\#$`!^~*{}=日\0" if rng.random() < .1 else "ab-_./ \n'\"\\#$`!^~*{}=日", 9)}
+
+
+def smallvec():
+    for _ in range(3000):
+        yield {"op": "smallvec", "xs": [x for _ in range(rng.randrange(1, 14)) for x in (rng.choice((0, 0, 0, 1, 2, 2, 3, 4, 5, 6)), rng.randrange(8), rng.randrange(50))], "ys": nums(5)}
 
 
 def heck():
@@ -366,7 +372,7 @@ def same(case, want, got):
     return want == got
 
 
-SUITES = [itertools, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, bzip2, email, unit_prefix, half, humantime, encoding, winnow, complex_, bidi, linebreak, smawk, textwrap_]
+SUITES = [itertools, smallvec, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, bzip2, email, unit_prefix, half, humantime, encoding, winnow, complex_, bidi, linebreak, smawk, textwrap_]
 
 
 def rust():

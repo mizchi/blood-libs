@@ -93,6 +93,47 @@ fn crc_of(name: &str, data: &[u8]) -> String {
     }
 }
 
+/// xs を 3 つずつ、操作の番号、位置、値として読み、操作のたびに中身を書き出す。
+fn vectors(c: &Case) -> String {
+    let mut out = String::new();
+    let mut small: smallvec::SmallVec<[u64; 4]> = smallvec::SmallVec::from_slice(&c.ys);
+    let mut fixed: arrayvec::ArrayVec<u64, 4> = arrayvec::ArrayVec::new();
+    // Rust 版は空になってもヒープに留まり、こちらは配列へ戻る。空になるまでの間だけ比べる。
+    let mut emptied = false;
+    for op in c.xs.chunks_exact(3) {
+        let (n, m, x) = (small.len(), fixed.len(), op[2]);
+        let (i, j) = (op[1] as usize, op[1] as usize);
+        match op[0] {
+            0 => {
+                small.push(x);
+                if fixed.try_push(x).is_err() { out += "full" }
+            }
+            1 => out += &row([small.pop().unwrap_or(99), fixed.pop().unwrap_or(99)]),
+            2 => {
+                small.insert(i % (n + 1), x);
+                if fixed.try_insert(j % (m + 1), x).is_err() { out += "full" }
+            }
+            3 => {
+                if n > 0 { out += &row([small.remove(i % n)]) }
+                if m > 0 { out += &row([fixed.remove(j % m)]) }
+            }
+            4 => {
+                small.truncate(i);
+                fixed.truncate(j);
+            }
+            5 => small.extend_from_slice(&c.ys),
+            _ => {
+                small.sort();
+                fixed.sort();
+            }
+        }
+        emptied |= small.is_empty();
+        out += &rows([small.to_vec(), fixed.to_vec()].into_iter());
+        out += &row([small.len() as u64, fixed.len() as u64, fixed.capacity() as u64, fixed.is_full() as u64, (!emptied && small.spilled()) as u64]);
+    }
+    out
+}
+
 type Text<'a> = winnow::stream::LocatingSlice<&'a str>;
 type Modal<T> = winnow::ModalResult<T>;
 
@@ -105,11 +146,10 @@ fn expression(i: &mut Text) -> Modal<String> {
 }
 fn operand(i: &mut Text) -> Modal<String> {
     use winnow::ascii::{dec_uint, digit1, multispace0};
-    use winnow::combinator::{alt, cut_err, delimited, opt, preceded, separated};
-    use winnow::{prelude::*, token::{take_until, take_while}};
+    use winnow::combinator::{alt, cut_err, delimited, opt, peek, preceded, separated};
+    use winnow::{prelude::*, token::{one_of, take_until, take_while}};
     use winnow::error::StrContext::Label;
-    let digits = (dec_uint::<_, u64, _>, opt(preceded('.', digit1)))
-        .map(|(n, part): (u64, Option<&str>)| part.map_or(n.to_string(), |p| format!("{n}.{p}")));
+    let digits = (dec_uint::<_, u64, _>, opt(preceded('.', digit1)), peek(opt(one_of(']')))).take().map(str::to_string);
     let group = delimited('(', cut_err(expression), (multispace0, cut_err(')').context(Label("close"))));
     let call = (take_while(1.., char::is_alphabetic), delimited('[', separated(1.., expression, ','), ']'))
         .map(|(name, args): (&str, Vec<String>)| format!("({name} {})", args.join(" ")));
@@ -161,7 +201,12 @@ fn run(c: &Case) -> String {
         "itertools.duplicates" => rows([xs().duplicates()].into_iter()),
         "itertools.intersperse" => rows([Itertools::intersperse(xs(), 99)].into_iter()),
         "itertools.kmerge" => rows([lists().map(|r| r.into_iter().sorted()).kmerge()].into_iter()),
-        "itertools.counts" => rows(xs().dedup_with_count().map(|(n, x)| [n as u64, x])),
+        "itertools.run_lengths" => rows(xs().dedup_with_count().map(|(n, x)| [n as u64, x])),
+        "itertools.counts" => rows(xs().counts().into_iter().sorted().map(|(x, n)| [x, n as u64])),
+        "itertools.partition" => {
+            let (yes, no): (Vec<u64>, Vec<u64>) = xs().partition(|x| x % 3 == 0);
+            rows([yes, no].into_iter())
+        }
         "itertools.minmax" => match c.xs.iter().enumerate().minmax_by_key(|p| *p.1) {
             MinMaxResult::NoElements => String::new(),
             MinMaxResult::OneElement(a) => format!("[{},{}]", a.0, a.0),
@@ -178,6 +223,11 @@ fn run(c: &Case) -> String {
             Ok(q) => text(&q),
             Err(_) => text("error"),
         },
+        "shlex.join" => match shlex::try_join([c.a.as_str(), "", c.b.as_str()]) {
+            Ok(q) => text(&q),
+            Err(_) => text("error"),
+        },
+        "smallvec" => vectors(&c),
         "heck" => {
             let s = c.a.as_str();
             text(&[
@@ -269,7 +319,13 @@ fn run(c: &Case) -> String {
         "email" => {
             use email_address::{EmailAddress, Error::*};
             match c.b.parse::<EmailAddress>() {
-                Ok(a) => [a.display_part(), a.local_part(), &a.domain().to_ascii_lowercase()].map(text).concat(),
+                Ok(a) => {
+                    let parts = [a.display_part(), a.local_part(), &a.domain().to_ascii_lowercase()].map(text).concat();
+                    // Rust 版の to_uri は RFC 3986 で使えない文字の一部を残すので、差の出ない宛先だけ比べる。
+                    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._@+=&?/#$%,[]:".contains(&b);
+                    let short: Result<EmailAddress, _> = format!("{}@{}", a.local_part(), a.domain().to_ascii_lowercase()).parse();
+                    match short { Ok(a) if a.as_str().bytes().all(plain) => parts + &text(&a.to_uri()), _ => parts }
+                }
                 Err(MissingSeparator) => "Error.NoAt".into(),
                 Err(LocalPartEmpty | DomainEmpty | SubDomainEmpty) => "Error.Empty".into(),
                 Err(LocalPartTooLong | DomainTooLong | SubDomainTooLong) => "Error.TooLong".into(),
@@ -297,7 +353,7 @@ fn run(c: &Case) -> String {
                 vec![
                     z.fdiv(w), z.exp(), z.ln(), z.sqrt(), z.cbrt(), z.powi(c.xs[4] as i32 - 8), z.powf(w.re), z.powc(w),
                     z.sin(), z.cos(), z.tan(), z.sinh(), z.cosh(), z.tanh(), z.asin(), z.acos(), z.atan(), z.asinh(), y.acosh(), y.atanh(),
-                    Complex::from_polar(w.re, w.im), Complex::new(z.norm(), z.arg()),
+                    Complex::from_polar(w.re, w.im), Complex::cis(w.im), Complex::new(z.norm(), z.arg()),
                 ]
             };
             row(all.iter().flat_map(|r| [r.re.to_bits(), r.im.to_bits()]))
@@ -386,7 +442,9 @@ fn run(c: &Case) -> String {
             match (expression, winnow::combinator::eof).parse_next(&mut input) {
                 Ok((tree, _)) => tree,
                 Err(winnow::error::ErrMode::Cut(e)) if e.context().next().is_some() => {
-                    format!("open {}", winnow::stream::Location::current_token_start(&input))
+                    let before = &c.a[..winnow::stream::Location::current_token_start(&input)];
+                    let line = before.split('\n').next_back().unwrap();
+                    format!("line {}, column {}: expected `)`", before.matches('\n').count() + 1, line.chars().count() + 1)
                 }
                 Err(winnow::error::ErrMode::Cut(_)) => "cut".into(),
                 Err(_) => "error".into(),

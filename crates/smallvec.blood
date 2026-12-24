@@ -55,6 +55,7 @@ impl<T: std.Default> Slots<T> for [T; 32] {
 
 priv fn zero<T: std.Default>() -> T { std.Default.default<T>() }
 
+@derive(Copy)
 pub struct Full {}
 
 pub struct ArrayVec<T, A> { priv slots: A, priv len: u64 }
@@ -144,7 +145,7 @@ pub fn SmallVec.edit<T: std.Default + std.Storable, A: Slots<T>>(mut v: SmallVec
 priv fn spill<T: std.Default + std.Storable, A: Slots<T>>(mut v: SmallVec<T, A>, more: u64) {
     let heap = std.mem.take(mut v.heap)
     heap.reserve(std.num.max(v.inline.len + more, v.inline.len * 2))
-    v.inline.edit() { (mut s: [T]) -> () => for i in 0..s.len() { heap.push(std.mem.take(mut s[i])) } }
+    v.inline.edit() { (mut s: [T]) -> () => for x in mut s { heap.push(std.mem.take(mut x)) } }
     v.inline.len = 0
     v.heap = heap
 }
@@ -157,7 +158,8 @@ pub fn SmallVec.push<T: std.Default + std.Storable, A: Slots<T>>(mut v: SmallVec
 pub fn SmallVec.insert<T: std.Default + std.Storable, A: Slots<T>>(mut v: SmallVec<T, A>, i: u64, move x: T) requires i <= v.len() {
     if !v.spilled() && v.inline.is_full() { spill(mut v, 1) }
     // 失敗しうるのは満杯か範囲外で、どちらもここまでで除かれている。
-    if v.spilled() { let _ = try v.heap.insert(i, move x) } else { let _ = try v.inline.insert(i, move x) }
+    let done = if v.spilled() { (try v.heap.insert(i, move x)) is .Ok(_) } else { (try v.inline.insert(i, move x)) is .Ok(_) }
+    assert done
 }
 
 pub fn SmallVec.extend<T: std.Default + std.Storable + Clone, A: Slots<T>>(mut v: SmallVec<T, A>, xs: [T]) {

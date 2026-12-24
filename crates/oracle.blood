@@ -55,7 +55,18 @@ priv fn itertools(c: Case, mut out: str) -> bool {
             for row in mut sorted { row.sort() }
             put_row(mut out, playground.itertools.kmerge(sorted))
         }
-        "itertools.counts" => for (n, x) in playground.itertools.run_lengths(xs) { put_row(mut out, [n, x]) }
+        "itertools.run_lengths" => for (n, x) in playground.itertools.run_lengths(xs) { put_row(mut out, [n, x]) }
+        "itertools.counts" => {
+            let counts = playground.itertools.counts(xs)
+            let keys = counts.keys()
+            keys.sort()
+            for x in keys { put_row(mut out, [x, counts.get(x) ?? 0]) }
+        }
+        "itertools.partition" => {
+            let (yes, no) = playground.itertools.partition(xs) { x => x % 3 == 0 }
+            put_row(mut out, yes)
+            put_row(mut out, no)
+        }
         "itertools.minmax" => if playground.itertools.minmax(xs) is .Some(at) { put_row(mut out, [at.0, at.1]) }
         "itertools.all_equal" => out.push(if playground.itertools.all_equal(xs) { "true" } else { "false" })
         "itertools.zip_longest" => {
@@ -80,6 +91,7 @@ priv fn strings(c: Case, mut out: str) -> bool {
                 .Err(_) => out.push("null")
             }
         }
+        "shlex.join" => out.push(text(playground.shlex.join([c.a.clone(), "", c.b.clone()]) ?? "error"))
         "shlex.quote" => out.push(text(playground.shlex.quote(c.a) ?? "error"))
         "heck" => {
             let s = c.a.clone()
@@ -133,13 +145,54 @@ priv fn strings(c: Case, mut out: str) -> bool {
             match try playground.winnow.parse(c.a, { mut i => try expression(mut i) }) {
                 .Ok(tree) => out.push(tree)
                 // 選択肢が全て外れたときの位置は Rust と違う(こちらは最も奥)ので、閉じ括弧の失敗だけ位置まで比べる。
-                .Err(e) => out.push(if !e.cut { "error" } else if e.expected == "`)`" { "open ${e.at}" } else { "cut" })
+                .Err(e) => out.push(if !e.cut { "error" } else if e.expected == "`)`" { e.describe(c.a) } else { "cut" })
             }
         }
         "strsim.dice" => out.push_hex_u64(playground.strsim.sorensen_dice(c.a, c.b).to_bits(), 16)
         _ => return false
     }
     true
+}
+
+// 操作の番号、位置、値の 3 つ組を順に実行し、そのたびに中身を書き出す(main.rs の vectors)。
+priv fn vectors(c: Case, mut out: str) {
+    let small: playground.smallvec.SmallVec<u64, [u64; 4]> = playground.smallvec.SmallVec.from_slice(c.ys)
+    let fixed: playground.smallvec.ArrayVec<u64, [u64; 4]> = playground.smallvec.ArrayVec.new()
+    let emptied = false
+    for k in 0..c.xs.len() / 3 {
+        let n = small.len()
+        let m = fixed.len()
+        let i = c.xs[3 * k + 1]
+        let x = c.xs[3 * k + 2]
+        match c.xs[3 * k] {
+            0 => {
+                small.push(x)
+                if (try fixed.push(x)) is .Err(_) { out.push("full") }
+            }
+            1 => put_row(mut out, [small.pop() ?? 99, fixed.pop() ?? 99])
+            2 => {
+                small.insert(i % (n + 1), x)
+                if (try fixed.insert(i % (m + 1), x)) is .Err(_) { out.push("full") }
+            }
+            3 => {
+                if n > 0 { put_row(mut out, [small.remove(i % n)]) }
+                if m > 0 { put_row(mut out, [fixed.remove(i % m)]) }
+            }
+            4 => {
+                small.truncate(i)
+                fixed.truncate(i)
+            }
+            5 => small.extend(c.ys)
+            _ => {
+                small.edit() { (mut s: [u64]) -> () => s.sort() }
+                fixed.edit() { (mut s: [u64]) -> () => s.sort() }
+            }
+        }
+        if small.is_empty() { emptied = true }
+        put_row(mut out, small.view_of())
+        put_row(mut out, fixed.view_of())
+        put_row(mut out, [small.len(), fixed.len(), fixed.cap(), if fixed.is_full() { 1 } else { 0 }, if !emptied && small.spilled() { 1 } else { 0 }])
+    }
 }
 
 // main.rs の同名の関数と同じ文法。結果は括弧の木にする。
@@ -160,12 +213,16 @@ priv fn operand(mut i: playground.winnow.Input) -> str fails { playground.winnow
     } }?
 }
 priv fn digits(mut i: playground.winnow.Input) -> str fails { playground.winnow.Miss } {
-    let n = playground.winnow.uint(mut i)?
-    let part = playground.winnow.opt(mut i) { mut i => try {
-        playground.winnow.literal(mut i, ".")?
-        playground.winnow.take_while(mut i, 1, "digit", { c => c >= '0' && c <= '9' })?.to_owned()
-    } }?
-    if part is .Some(p) { "$n.$p" } else { "$n" }
+    playground.winnow.taken(mut i) { mut i => try {
+        let _ = playground.winnow.uint(mut i)?
+        let _ = playground.winnow.opt(mut i) { mut i => try {
+            playground.winnow.literal(mut i, ".")?
+            let _ = playground.winnow.take_while(mut i, 1, "digit", { c => c >= '0' && c <= '9' })?
+        } }?
+        let left = i.rest().len()
+        let _ = playground.winnow.peek(mut i) { mut i => try playground.winnow.opt(mut i) { mut i => try playground.winnow.literal(mut i, "]") } }?
+        assert i.rest().len() == left
+    } }?.to_owned()
 }
 priv fn group(mut i: playground.winnow.Input) -> str fails { playground.winnow.Miss } {
     playground.winnow.literal(mut i, "(")?
@@ -257,7 +314,13 @@ priv fn bytes(c: Case, mut out: str) -> bool {
         "cobs.decode" => { if (try playground.cobs.decode(data)) is .Ok(d) { put_bytes(mut out, d) } else { out.push("error") } }
         "email" => {
             match try playground.email.parse_mailbox(c.b) {
-                .Ok((name, a)) => { out.push(text(name)); out.push(text(a.local().to_owned())); out.push(text(a.domain().to_owned())) }
+                .Ok((name, a)) => {
+                    for part in [move name, a.local().to_owned(), a.domain().to_owned()] { out.push(text(part)) }
+                    let whole: [u8] = "${a}"
+                    let plain = true
+                    for b in whole { if !std.text.is_ascii_alnum(b) && std.bytes.find_byte(b"-._@+=&?/#$%,[]:", 0, 16, b) == 16 { plain = false } }
+                    if plain { out.push(text(a.uri())) }
+                }
                 .Err(e) => out.push("${e}")
             }
         }
@@ -295,7 +358,7 @@ priv fn bytes(c: Case, mut out: str) -> bool {
             for r in [
                 z.fdiv(w), z.exp(), z.ln(), z.sqrt(), z.cbrt(), z.powi(c.xs[4].to_i64().to_i32() - 8), z.powf(w.re), z.powc(w)
                 z.sin(), z.cos(), z.tan(), z.sinh(), z.cosh(), z.tanh(), z.asin(), z.acos(), z.atan(), z.asinh(), y.acosh(), y.atanh()
-                playground.complex.Complex.from_polar(w.re, w.im), playground.complex.Complex.new(z.norm(), z.arg())
+                playground.complex.Complex.from_polar(w.re, w.im), playground.complex.Complex.cis(w.im), playground.complex.Complex.new(z.norm(), z.arg())
             ] {
                 bits.push(r.re.to_bits())
                 bits.push(r.im.to_bits())
@@ -326,6 +389,7 @@ priv fn bytes(c: Case, mut out: str) -> bool {
         "linebreak" => {
             for b in playground.linebreak.linebreaks(c.b) { put_row(mut out, [b.at, if b.hard { 1 } else { 0 }]) }
         }
+        "smallvec" => vectors(c, mut out)
         "smawk" => {
             // xs と ys は昇順。差の平方は全単調な行列になる。
             let gap = c.n
