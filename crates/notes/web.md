@@ -1,4 +1,4 @@
-# CSS・GraphQL・ドメイン・シンボル名
+# CSS・GraphQL・JSON の差分・ドメイン・シンボル名
 
 ### rustc-demangle
 
@@ -23,6 +23,28 @@ playground.css.parse_nth("odd") // => .Some((2, 1))
 ```
 
 違い: 数は書かれた綴りのまま持ち、`number` で `f64` にする(実物は `f32`)。読み取り器を継承する形ではなく、木を返す。
+
+### json-patch
+
+`playground.json_patch` · #799 · JSON の差分を作り、当てる(RFC 6902 と、Merge Patch の RFC 7396)。
+
+```blood
+let (a, b) = (std.json.decode<std.json.Value>("{\"k\": [1, 2]}")?, std.json.decode<std.json.Value>("{\"k\": [1, 9, 2]}")?)
+let patch = playground.json_patch.diff(a, b)
+"${playground.json_patch.to_value(patch)}" // => "[{\"op\":\"add\",\"path\":\"/k/1\",\"value\":9}]"
+playground.json_patch.apply(a, patch)? // => b
+```
+
+違い: `test` は数を値で比べ、`1` と `1.0` を同じとみなす(RFC の決まり)。失敗すると文書は元のまま。実物は、巻き戻しで異常終了することがある。
+
+### jsonptr
+
+`playground.json_patch` · #817 · JSON の中の場所を `/a/0/b` の形で指す(RFC 6901)。
+
+```blood
+let doc = std.json.decode<std.json.Value>("{\"a\": [1, {\"b/c\": 2}]}")?
+"${playground.json_patch.find(doc, "/a/1/b~1c")? ?? .Null}" // => "2"
+```
 
 ### selectors
 

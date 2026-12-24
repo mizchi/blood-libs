@@ -69,8 +69,33 @@ pub fn run(c: &Case) -> Option<String> {
         "css.sheet" => css::sheet(&c.a),
         "css.items" => css::items(&c.a),
         "css.nth" => css::nth(&c.a),
+        "json.point" => match jsonptr::Pointer::parse(&c.b) {
+            Ok(p) => p.resolve(&json(&c.a)).map_or("none".into(), |v| v.to_string()),
+            Err(_) => "error".into(),
+        },
+        "json.patch" => match serde_json::from_value::<json_patch::Patch>(json(&c.b)) {
+            Ok(patch) => {
+                // 途中で失敗した操作を巻き戻すところで、異常終了することがある。
+                std::panic::catch_unwind(|| {
+                    let mut value = json(&c.a);
+                    json_patch::patch(&mut value, &patch).map_or("error".into(), |_| value.to_string())
+                })
+                .unwrap_or("error".into())
+            }
+            Err(_) => "parse".into(),
+        },
+        "json.merge" => {
+            let mut value = json(&c.a);
+            json_patch::merge(&mut value, &json(&c.b));
+            value.to_string()
+        }
+        "json.diff" => "ok".into(),
         "select" => select::select(c),
         "css.number" => css::number(&c.a),
         _ => return None,
     })
+}
+
+fn json(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).unwrap()
 }

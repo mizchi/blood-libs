@@ -47,6 +47,26 @@ priv fn web(c: Case, mut out: str) -> bool {
             }
             .Err(_) => out.push("error")
         }
+        "json.point" => match try playground.json_patch.find(json(c.a), c.b) {
+            .Ok(.Some(v)) => out.push("$v")
+            .Ok(.None) => out.push("none")
+            .Err(_) => out.push("error")
+        }
+        "json.patch" => match try playground.json_patch.parse(json(c.b)) {
+            .Ok(patch) => match try playground.json_patch.apply(json(c.a), patch) { .Ok(v) => out.push("$v"), .Err(_) => out.push("error") }
+            .Err(_) => out.push("parse")
+        }
+        "json.merge" => out.push("${playground.json_patch.merge(json(c.a), json(c.b))}")
+        "json.diff" => {
+            // 差分の出し方は一つに決まらないので、JSON の形を経て当て直すと b に戻ることだけを見る。
+            let (a, b) = (json(c.a), json(c.b))
+            let patch = playground.json_patch.diff(a, b)
+            let back = match try playground.json_patch.parse(playground.json_patch.to_value(patch)) {
+                .Ok(read) => match try playground.json_patch.apply(a, read) { .Ok(v) => playground.json_patch.same(v, b), .Err(_) => false }
+                .Err(_) => false
+            }
+            out.push(if back { "ok" } else { "${playground.json_patch.to_value(patch)}" })
+        }
         _ => return false
     }
     true
@@ -144,3 +164,5 @@ impl playground.selectors.Tree for Page {
     fn previous(t: Page, node: u64) -> Option<u64> { t.nodes[node].previous }
     fn has_text(t: Page, node: u64) -> bool { t.nodes[node].text }
 }
+
+priv fn json(text: str) -> std.json.Value { std.json.decode<std.json.Value>(text) ?? .Null }

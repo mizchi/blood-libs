@@ -1,4 +1,5 @@
 """CSS・問い合わせ言語・シンボル名"""
+import json
 import re
 
 from cases import mutated, rng, string
@@ -546,6 +547,74 @@ def _selectors(d=0):
         rng.choice((" ", " > ", "+", " ~ ", ">")).join(_compound(d) for _ in range(rng.choice((1, 1, 2, 2, 3)))) for _ in range(rng.choice((1, 1, 1, 2, 3))))
 
 
+KEYS = ["a", "b", "/", "~", "", "0", "-", "a/b", "日"]
+
+
+def _json(d=0):
+    k = rng.random()
+    if d < 3 and k < .35:
+        return {rng.choice(KEYS): _json(d + 1) for _ in range(rng.randrange(4))}
+    if d < 3 and k < .6:
+        return [_json(d + 1) for _ in range(rng.randrange(5))]
+    return rng.choice((None, True, False, 0, 1, 2, -1, "", "a", "x~y"))
+
+
+def _edited(value, d=0):
+    """少しだけ変えた写し。"""
+    if rng.random() < .15:
+        return _json(d)
+    if isinstance(value, dict):
+        out = {k: _edited(v, d + 1) for k, v in value.items() if rng.random() > .15}
+        return {**out, rng.choice(KEYS): _json(d + 1)} if rng.random() < .3 else out
+    if isinstance(value, list):
+        out = [_edited(v, d + 1) for v in value if rng.random() > .1]
+        if rng.random() < .3:
+            out.insert(rng.randrange(len(out) + 1), _json(d + 1))
+        return out
+    return value
+
+
+def _pointer(value):
+    out = ""
+    while isinstance(value, (dict, list)) and rng.random() < .8:
+        if isinstance(value, dict):
+            key = rng.choice([*value, rng.choice(KEYS)])
+            value = value.get(key)
+        else:
+            key = rng.choice((*range(len(value)), len(value), "-", "01", "+1", "x")[-9:])
+            value = value[key] if isinstance(key, int) and key < len(value) else None
+        out += "/" + str(key).replace("~", "~0").replace("/", "~1")
+    return mutated(out, "/~01a", 1) if rng.random() < .05 else out
+
+
+def json_point():
+    for _ in range(4000):
+        value = _json()
+        yield {"op": "json.point", "a": json.dumps(value), "b": _pointer(value)}
+
+
+def json_patch():
+    for _ in range(6000):
+        value = _json()
+        patch = []
+        for _ in range(rng.randrange(1, 4)):
+            step = {"op": rng.choice(("add", "add", "remove", "replace", "move", "copy", "test")), "path": _pointer(value)}
+            if step["op"] in ("move", "copy"):
+                step["from"] = _pointer(value)
+            if step["op"] in ("add", "replace", "test"):
+                step["value"] = _json(2)
+            if rng.random() < .02:
+                step.pop(rng.choice(list(step)))
+            patch.append(step)
+        yield {"op": "json.patch", "a": json.dumps(value), "b": json.dumps(patch)}
+
+
+def json_merge():
+    for i in range(6000):
+        value = _json()
+        yield {"op": ("json.merge", "json.diff")[i % 2], "a": json.dumps(value), "b": json.dumps(_edited(value))}
+
+
 def _crossed(selector):
     """閉じ括弧が、開いている括弧と食い違うか。"""
     open_ = []
@@ -567,6 +636,9 @@ def select():
 
 # 実物が壊れた名前を途中まで展開したものは、比べようがない。
 SAME = {
+    # 実物は、文書全体をその場所へ移す(RFC 6902 では何も起きない)操作を拒む。
+    "json.patch": lambda case, rust, blood: rust == blood or rust == "error" and any(
+        s.get("op") == "move" and s.get("from") == s.get("path") == "" for s in json.loads(case["b"])),
     # :is と :where の捨てる枝に食い違う括弧があると、仕様では全体が無効になるが、実物は見落とすことがある。
     "select": lambda case, rust, blood: blood == "error" and (_crossed(case["a"])
                                                               # |a は「名前空間のない a」。木に名前空間がないので読まない。
