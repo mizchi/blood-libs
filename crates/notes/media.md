@@ -139,7 +139,7 @@ let image = file.image(0, 1000)?
 image.samples // => [7, 0, 0, 0, 0, 9]
 ```
 
-違い: 本物が詰めたまま返す 8 ビット未満の画素や、面ごとに返す色は、1 画素ずつ並べた数にそろえる。パレットの画像も色に直す(本物は断る)。読めるのは 16 ビットまでの整数で、色は灰色・RGB・パレット・CMYK、圧縮は PackBits・LZW・Deflate。JPEG・ZSTD・WebP・CCITT の圧縮、小数、YCbCr、Lab と、書き込みはない。同じ番号の値が 2 つあれば、後ではなく先のものを使う。
+違い: 本物が詰めたまま返す 8 ビット未満の画素や、面ごとに返す色は、1 画素ずつ並べた数にそろえる。パレットの画像も色に直す(本物は断る)。読めるのは 16 ビットまでの整数で、色は灰色・RGB・パレット・CMYK、圧縮は PackBits・LZW・Deflate・CCITT の Group 4。JPEG・ZSTD・WebP の圧縮、小数、YCbCr、Lab と、書き込みはない。同じ番号の値が 2 つあれば、後ではなく先のものを使う。
 
 ### zopfli
 
@@ -154,3 +154,16 @@ std.compress.deflate.inflate_raw(packed, 1000)?.len() // => 1000
 ```
 
 違い: 出力は本物と 1 バイトも違わない。一致の探索は区間ごとに 1 度で済ませて使い回す。少しずつ書き込む形はなく、全部を渡して全部を受け取る。1 つの型だけを強制する設定(`BlockType`)もない。
+
+### fax
+
+`playground.fax` · #735 · ファクスの白黒画像(CCITT Group 3 と Group 4)を読み書きする。
+
+```blood
+let pixels: [u8] = [0b00011000, 0b00111100, 0b00111100, 0b00011000]
+let packed = playground.fax.encode_g4(pixels, 8)
+std.text.to_hex(packed) // => "31d3f6a0020020"
+playground.fax.decode_g4(packed, 8, 100)? == pixels // => true
+```
+
+違い: 行ごとに色の変わる位置を渡すのではなく、1 画素を 1 ビットに詰めた画像を受け渡す。幅に合わない行と、行の途中の終わりの印は誤り。Group 4 を包む TIFF は作らない(読むのは `playground.tiff`)。Group 3 は、本物と同じく 1 次元の行だけで、読むだけ。

@@ -515,7 +515,7 @@ def _lzw(data):
             width += 1
     # 本物は、最後の符号の後ろに余りがないと、終わりを見落とすことがある。
     bits += f"{257:0{width}b}" + "0" * 64
-    return int(bits.ljust(-len(bits) // 8 * -8, "0"), 2).to_bytes(-len(bits) // 8 * -1, "big")
+    return _bits(bits)
 
 
 def _pack_bits(data):
@@ -544,7 +544,7 @@ def _tiff_page(order, big):
     predictor = 2 if bits > 4 and rng.random() < .4 and 0 not in extra else 1
     count = colors + len(extra)
     planar = count > 1 and rng.random() < .3
-    compression = rng.choice((1, 5, 8, 32946, 32773))
+    compression = rng.choice((1, 5, 8, 32946, 32773) + (4, 4) * (bits * count == 1))
     # 本物は、標本を捨てるとタイルの右の余りを次の行に書き、画像を壊す。
     tile = 0 not in extra and rng.random() < .4
     cw, ch = (rng.choice((8, 16, 32)), rng.choice((16, rng.randrange(1, 9)))) if tile else (w, rng.randrange(1, h + 3))
@@ -556,7 +556,7 @@ def _tiff_page(order, big):
     for _ in range(count if planar else 1):
         for top in range(0, h, ch):
             for _ in range(0, w, cw):
-                data = b""
+                data, rows = b"", []
                 # 最後の帯は短くてよい。
                 for _ in range(ch if tile else min(ch, h - top)):
                     row = [min(rng.randrange(noise), (1 << bits) - 1) for _ in range(cw * (1 if planar else count))]
@@ -565,7 +565,8 @@ def _tiff_page(order, big):
                     else:
                         s = "".join(f"{v:0{bits}b}" for v in row)
                         data += int(s.ljust(-(-len(s) // 8) * 8, "0"), 2).to_bytes(-(-len(s) // 8), "big")
-                chunks.append({1: bytes, 5: _lzw, 32773: _pack_bits}.get(compression, zlib.compress)(data))
+                    rows.append([x for x in range(cw) if bits == 1 and row[x] != (x and row[x - 1])])
+                chunks.append({1: bytes, 4: lambda _: _bits(_fax_g4(rows, cw)), 5: _lzw, 32773: _pack_bits}.get(compression, zlib.compress)(data))
     word = 16 if big and rng.random() < .5 else 4
     entries = [(256, rng.choice((3, 4)), [w]), (257, rng.choice((3, 4)), [h]), (258, 3, [bits] * rng.choice((1, count))), (259, 3, [compression]), (262, 3, [photometric]),
                (274, 3, [rng.randrange(1, 9)]), (277, 3, [count]), (282, 5, [rng.randrange(99), rng.randrange(9)]), (305, 2, [*b"a name\0"[-rng.randrange(1, 8):]]),
@@ -640,6 +641,84 @@ def zopfli():
         yield {"op": "zopfli", "a": rng.choice(("", "gzip", "zlib")), "p": [*_packable()], "n": rng.choice((1, 2, 5, 15)), "xs": [rng.choice((1, 3, 1 << 40)), rng.choice((1, 2, 15))]}
 
 
+def _fax_codes(name):
+    """移植が持っている符号の表。正しいかどうかは、本物が読めるかどうかでわかる。"""
+    source = (Path(__file__).parents[3] / "crates/fax.blood").read_text()
+    return " ".join(re.findall(r'"([01 ]+)"', source.split(f"const {name}:")[1].split("]\n")[0])).split()
+
+
+def _fax_run(black, n):
+    codes = _fax_codes("BLACK" if black else "WHITE") + _fax_codes("BOTH")
+    out = ""
+    # 64 の倍数は、何回に分けてもよい。
+    while n >= 64:
+        k = rng.randrange(1, min(n // 64, 40) + 1) if rng.random() < .1 else min(n // 64, 40)
+        out += codes[63 + k]
+        n -= 64 * k
+    return out + codes[n]
+
+
+def _fax_rows(width):
+    """行ごとの、色の変わる位置。前の行と似ていることが多い。"""
+    row = []
+    for _ in range(rng.randrange(1, 12)):
+        kind = rng.random()
+        if kind < .2:
+            row = sorted(rng.sample(range(width), min(width, rng.choice((0, 1, 2, 3, 8, 30)))))
+        elif kind < .8:
+            row = sorted({x + rng.choice((0, 0, 1, -1, 2, -3, 4)) for x in row if rng.random() < .95} & {*range(width)})
+        yield row
+
+
+def _fax_g4(rows, width):
+    bits, above = "", []
+    for row in rows:
+        at, done, start = 0, 0, True
+        while at < width:
+            later = [k for k, x in enumerate(above) if (x > at or start) and k % 2 == done % 2]
+            turn, end = (*above[later[0]:later[0] + 2], width, width)[:2] if later else (width, width)
+            now, then = [*row[done:done + 2], width, width][:2]
+            if end < now and rng.random() < .97:
+                bits, at = bits + "0001", end
+            elif abs(now - turn) <= 3 and rng.random() < .97:
+                bits, at, done = bits + {0: "1", 1: "011", -1: "010", 2: "000011", -2: "000010", 3: "0000011", -3: "0000010"}[now - turn], now, done + 1
+            else:
+                bits, at, done = bits + "001" + _fax_run(done % 2 == 1, now - at) + _fax_run(done % 2 == 0, then - now), then, done + 2
+            start = False
+        above = row
+    return bits + "000000000001" * 2
+
+
+def _fax_width():
+    return rng.choice((rng.randrange(1, 40), rng.randrange(1, 40), 1728, rng.randrange(40, 6000)))
+
+
+def _bits(bits):
+    return int(bits.ljust(-len(bits) // 8 * -8, "0"), 2).to_bytes(-len(bits) // 8 * -1, "big")
+
+
+def fax():
+    for _ in range(3000):
+        width, op = _fax_width(), rng.choice(("fax.g3", "fax.g4", "fax.encode"))
+        rows = [*_fax_rows(width)]
+        if op == "fax.encode":
+            pixels = b"".join(_bits("".join(str(sum(x <= i for x in row) % 2) for i in range(width))) for row in rows)
+            yield {"op": op, "p": [*pixels], "n": width}
+            continue
+        if op == "fax.g4":
+            data = _bits(_fax_g4(rows, width))
+        else:
+            bits = ""
+            for row in rows:
+                ends = [*row, width]
+                bits += "0" * rng.choice((11, 11, 11, 15, 40)) + "1" + "".join(_fax_run(k % 2 == 1, b - a) for k, (a, b) in enumerate(zip([0, *ends], ends)))
+            data = _bits(bits + "000000000001" * 6)
+        case = {"op": op, "p": [*data], "xs": [width], "n": 65535 if op == "fax.g3" else rng.choice((65535, len(rows), rng.randrange(1, len(rows) + 1)))}
+        if rng.random() < .3:
+            case |= {"p": [*_damaged(data)], "b": "damaged"}
+        yield case
+
+
 def _same_bytes(case, rust, blood):
     """本物の "%c" は、127 より大きい数を 1 バイトではなく UTF-8 で書く。"""
     return rust == blood or "error" not in (rust, blood) and bytes(rust).decode().encode("latin1", "replace") == bytes(blood)
@@ -671,4 +750,9 @@ def _same_image(case, rust, blood):
     return rust == blood or "b" in case and "error" in (rust, blood)
 
 
-SAME = {"tiff": _same_image, "terminfo.expand": _same_bytes, "ixdtf": _same_moment, "iso8601.time": _same_time, "iso8601.duration": _same_duration, "sourcemap": _same_map}
+def _same_fax(case, rust, blood):
+    """本物は、行の途中の終わりの印、短すぎる行の終わり、幅を越える並びを見逃し、終わりの印がないと最後の数ビットを読めない。"""
+    return rust == blood or "b" in case and "error" in (rust, blood)
+
+
+SAME = {"fax.g3": _same_fax, "fax.g4": _same_fax, "tiff": _same_image, "terminfo.expand": _same_bytes, "ixdtf": _same_moment, "iso8601.time": _same_time, "iso8601.duration": _same_duration, "sourcemap": _same_map}

@@ -360,6 +360,30 @@ fn sourcemap_url(c: &Case) -> Result<String, sourcemap::Error> {
     Ok(String::from_utf8(out).unwrap())
 }
 
+fn fax(c: &Case) -> Option<Vec<u8>> {
+    let width = c.xs[0] as u16;
+    let (mut out, mut good) = (Vec::new(), true);
+    let mut row = |changes: &[u16]| {
+        let mut line = vec![0; width.div_ceil(8) as usize];
+        for (x, color) in fax::decoder::pels(changes, width).enumerate() {
+            line[x / 8] |= ((color == fax::Color::Black) as u8) << (7 - x % 8);
+        }
+        out.extend(line);
+        // 本物は、行の長さが幅と合うかどうかを、呼び出し側に任せる。
+        good &= changes.is_sorted() && (c.op == "fax.g4" || changes.last() == Some(&width));
+    };
+    if c.op == "fax.g3" {
+        fax::decoder::decode_g3(c.p.iter().copied(), &mut row)?;
+    } else {
+        let mut d = fax::decoder::Group4Decoder::new(c.p.iter().copied().map(Ok::<u8, ()>), width).ok()?;
+        for _ in 0..c.n {
+            if d.advance().ok()? == fax::decoder::DecodeStatus::End { break }
+            row(d.transition());
+        }
+    }
+    good.then_some(out)
+}
+
 fn tiff_value(v: &tiff::decoder::ifd::Value) -> String {
     use tiff::decoder::ifd::Value::*;
     match v {
@@ -479,6 +503,15 @@ pub fn run(c: &Case) -> Option<String> {
             let mut out = Vec::new();
             zopfli::compress(options, format, &c.p[..], &mut out).unwrap();
             bytes(&out)
+        }
+        "fax.g3" | "fax.g4" => fax(c).map_or("error".into(), |v| bytes(&v)),
+        "fax.encode" => {
+            let mut encoder = fax::encoder::Encoder::new(fax::VecWriter::new());
+            for row in c.p.chunks(c.n.div_ceil(8)) {
+                let color = |black| if black { fax::Color::Black } else { fax::Color::White };
+                encoder.encode_line(fax::slice_bits(row).map(color).take(c.n), c.n as u16).unwrap();
+            }
+            bytes(&encoder.finish().unwrap().finish())
         }
         _ => return None,
     })
