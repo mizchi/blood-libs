@@ -1,0 +1,289 @@
+/// Solves linear constraints of different strengths, for laying things out. Works step by step as constraints come and go.
+namespace playground.cassowary
+
+@derive(Copy, Eq)
+pub struct Variable { priv symbol: u64 }
+@derive(Copy, Eq)
+pub struct Constraint { priv id: u64 }
+
+@derive(Copy, Eq)
+pub enum Relation { AtMost, Equal, AtLeast }
+
+@derive(Copy)
+pub enum Error {
+    /// Clashes with the required constraints already there. The solver is left as it was.
+    Unsatisfiable,
+    /// A number is not finite, a strength is negative, or a suggestion is as strong as `REQUIRED`.
+    BadNumber,
+}
+
+/// Must hold. Weaker constraints are broken where needed, those with the smallest strength first.
+pub const REQUIRED: f64 = 1001001000.0
+pub const STRONG: f64 = 1000000.0
+pub const MEDIUM: f64 = 1000.0
+pub const WEAK: f64 = 1.0
+
+// 記号は番号と種類を 1 つの数に詰めたもの。負にならない記号(余り・誤差)と、軸の対象にしない印を区別する。
+priv const EXTERNAL: u64 = 0
+priv const SLACK: u64 = 1
+priv const ERROR: u64 = 2
+priv const DUMMY: u64 = 3
+priv fn kind(symbol: u64) -> u64 { symbol & 3 }
+
+priv const TINY: f64 = 0.00000001
+
+// 記号の一次式。基底の記号 1 つが、この式に等しい。
+priv struct Row { constant: f64, cells: Map<u64, f64> }
+
+priv fn Row.new(constant: f64) -> Row { Row { constant, cells: Map.new() } }
+priv fn Row.at(r: Row, s: u64) -> f64 { r.cells.get(s) ?? 0.0 }
+
+priv fn Row.add(mut r: Row, s: u64, by: f64) {
+    let v = r.at(s) + by
+    if v.abs() < TINY { let _ = r.cells.remove(s) } else { r.cells.insert(s, v) }
+}
+
+priv fn Row.add_row(mut r: Row, other: Row, by: f64) {
+    r.constant += other.constant * by
+    other.cells.for_each { s, v => r.add(s, v * by) }
+}
+
+priv fn Row.scale(mut r: Row, by: f64) {
+    r.constant *= by
+    r.cells.for_each_mut { _s, mut v => v *= by }
+}
+
+// 0 = 式 を、s = 式 に直す。
+priv fn Row.solve(mut r: Row, s: u64) {
+    let v = r.cells.remove(s) ?? 1.0
+    r.scale(-1.0 / v)
+}
+
+priv fn Row.substitute(mut r: Row, s: u64, by: Row) { if r.cells.remove(s) is .Some(v) { r.add_row(by, v) } }
+
+// 当てはまる記号のうち番号の最も小さいもの。いつも最小を選ぶと、単体法が巡回しない(ブランドの規則)。
+priv fn Row.first(r: Row, wanted: |u64, f64| -> bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    r.cells.for_each { s, v => if wanted(s, v) && s < (best ?? std.u64.MAX) { best = .Some(s) } }
+    best
+}
+
+@derive(Copy)
+priv struct Held { marker: u64, other: Option<u64>, strength: f64 }
+@derive(Copy)
+priv struct Edit { constraint: Constraint, value: f64 }
+
+pub struct Solver {
+    priv rows: Map<u64, Row>,
+    // 破った制約の、強さをかけた和。最小にする。
+    priv objective: Row,
+    priv held: Map<u64, Held>,
+    priv edits: Map<u64, Edit>,
+    priv infeasible: Vec<u64>,
+    priv next: u64,
+    priv told: Map<u64, f64>,
+}
+
+pub fn Solver.new() -> Solver {
+    Solver { rows: Map.new(), objective: Row.new(0.0), held: Map.new(), edits: Map.new(), infeasible: [], next: 1, told: Map.new() }
+}
+
+priv fn Solver.symbol(mut s: Solver, kind: u64) -> u64 { s.next += 1; (s.next - 1) * 4 + kind }
+
+/// A new unknown. It is 0 until a constraint says otherwise.
+pub fn Solver.variable(mut s: Solver) -> Variable {
+    let symbol = s.symbol(EXTERNAL)
+    s.told.insert(symbol, 0.0)
+    Variable { symbol }
+}
+
+pub fn Solver.value(s: Solver, v: Variable) -> f64 { if s.rows.get_view(v.symbol) is .Some(row) { row.constant } else { 0.0 } }
+
+/// The variables whose values changed since the last call, with the new values.
+pub fn Solver.changes(mut s: Solver) -> Vec<(Variable, f64)> {
+    let out: Vec<(Variable, f64)> = []
+    for symbol in s.told.keys() {
+        let v = Variable { symbol }
+        let now = s.value(v)
+        if (s.told.get(symbol) ?? 0.0) != now { out.push((v, now)); s.told.insert(symbol, now) }
+    }
+    out
+}
+
+/// Adds the constraint that the sum of the terms (a variable and its factor) is at most, equal to or at least `bound`.
+pub fn Solver.add(mut s: Solver, terms: [(Variable, f64)], relation: Relation, bound: f64, strength: f64 = REQUIRED) -> Constraint fails { Error } {
+    let sound = bound.is_finite() && strength >= 0.0 && strength.is_finite()
+    for t in terms { sound = sound && t.1.is_finite() }
+    if !sound { fail .BadNumber }
+    let row = Row.new(-bound)
+    for t in terms { if s.rows.get_view(t.0.symbol) is .Some(held) { row.add_row(held, t.1) } else { row.add(t.0.symbol, t.1) } }
+    let soft = strength < REQUIRED
+    let sign: f64 = if relation == .AtLeast { -1.0 } else { 1.0 }
+    let marker = s.symbol(if relation != .Equal { SLACK } else if soft { ERROR } else { DUMMY })
+    let other: Option<u64> = if soft { .Some(s.symbol(ERROR)) } else { .None }
+    // 等式の誤差は、上へのずれと下へのずれの差で表す。
+    if relation == .Equal && soft { row.add(marker, -1.0); s.objective.add(marker, strength) } else { row.add(marker, sign) }
+    if other is .Some(error) { row.add(error, if relation == .Equal { 1.0 } else { -sign }); s.objective.add(error, strength) }
+    if row.constant < 0.0 { row.scale(-1.0) }
+
+    if row.subject(marker, other) is .Some(chosen) {
+        row.solve(chosen)
+        s.enter(chosen, move row)
+    } else if row.first({ x, _v => kind(x) != DUMMY }) is .None {
+        if row.constant.abs() >= TINY { fail .Unsatisfiable }
+        row.solve(marker)
+        s.enter(marker, move row)
+    } else {
+        s.settle(move row, marker)?
+    }
+    s.held.insert(marker, Held { marker, other, strength })
+    s.optimise()
+    Constraint { id: marker }
+}
+
+// 新しい式の、初めから基底にできる記号。
+priv fn Row.subject(row: Row, marker: u64, other: Option<u64>) -> Option<u64> {
+    if row.first({ x, _v => kind(x) == EXTERNAL }) is .Some(x) { return .Some(x) }
+    if kind(marker) != DUMMY && row.at(marker) < 0.0 { return .Some(marker) }
+    if other is .Some(x) { if row.at(x) < 0.0 { return .Some(x) } }
+    .None
+}
+
+// 基底に入った記号を、ほかの式から消す。
+priv fn Solver.enter(mut s: Solver, symbol: u64, move row: Row) {
+    s.replace(symbol, row)
+    s.rows.insert(symbol, move row)
+}
+
+priv fn Solver.replace(mut s: Solver, symbol: u64, row: Row) {
+    let below = std.mem.take(mut s.infeasible)
+    s.rows.for_each_mut { x, mut other =>
+        other.substitute(symbol, row)
+        if kind(x) != EXTERNAL && other.constant < 0.0 { below.push(x) }
+    }
+    s.infeasible = move below
+    s.objective.substitute(symbol, row)
+}
+
+priv fn Solver.pivot(mut s: Solver, leaving: u64, entering: u64) {
+    let .Some(row) = s.rows.remove(leaving) else { return }
+    row.add(leaving, -1.0)
+    row.solve(entering)
+    s.enter(entering, move row)
+}
+
+// すぐに基底にできる記号がない必須の制約。仮の記号を置き、それを 0 にできるかどうかで、満たせるかを見る。
+priv fn Solver.settle(mut s: Solver, move row: Row, marker: u64) fails { Error } {
+    let rows = s.rows.clone()
+    let art = s.symbol(SLACK)
+    s.rows.insert(art, row.clone())
+    let objective = std.mem.replace(mut s.objective, move row)
+    s.optimise()
+    let gap = s.objective.constant.abs()
+    if gap >= TINY {
+        s.rows = move rows
+        s.objective = move objective
+        fail .Unsatisfiable
+    }
+    s.rows.for_each { x, held => objective.substitute(x, held) }
+    s.objective = move objective
+    let left = if s.rows.get_view(art) is .Some(held) { held.first({ x, _v => kind(x) == SLACK || kind(x) == ERROR }) ?? marker } else { art }
+    if left != art { s.pivot(art, left) }
+    s.rows.for_each_mut { _x, mut held => let _ = held.cells.remove(art) }
+    let _ = s.objective.cells.remove(art)
+}
+
+priv fn Solver.optimise(mut s: Solver) {
+    while s.objective.first({ x, v => kind(x) != DUMMY && v < 0.0 }) is .Some(entering) {
+        let best: (f64, u64) = (std.f64.INFINITY, 0)
+        s.rows.for_each { x, row =>
+            let v = row.at(entering)
+            if kind(x) != EXTERNAL && v < 0.0 {
+                let ratio = -row.constant / v
+                if ratio < best.0 || (ratio == best.0 && x < best.1) { best = (ratio, x) }
+            }
+        }
+        if best.1 == 0 { return }
+        s.pivot(best.1, entering)
+    }
+}
+
+// 目的の値は最小のまま、負になった式だけを直す。
+priv fn Solver.repair(mut s: Solver) {
+    while s.infeasible.try_pop() is .Some(leaving) {
+        let best: (f64, u64) = (std.f64.INFINITY, 0)
+        if s.rows.get_view(leaving) is .Some(row) {
+            if row.constant < 0.0 {
+                row.cells.for_each { x, v =>
+                    let ratio = s.objective.at(x) / v
+                    if v > 0.0 && kind(x) != DUMMY && (ratio < best.0 || (ratio == best.0 && x < best.1)) { best = (ratio, x) }
+                }
+            }
+        }
+        if best.1 != 0 { s.pivot(leaving, best.1) }
+    }
+}
+
+/// Takes a constraint away. Returns whether it was there.
+pub fn Solver.remove(mut s: Solver, c: Constraint) -> bool {
+    let .Some(held) = s.held.remove(c.id) else { return false }
+    for x in [held.marker, held.other ?? held.marker] {
+        if kind(x) != ERROR { continue }
+        if s.rows.get_view(x) is .Some(row) { s.objective.add_row(row, -held.strength) } else { s.objective.add(x, -held.strength) }
+    }
+    if s.rows.remove(held.marker) is .None {
+        let leaving = s.anchor(held.marker)
+        if s.rows.remove(leaving) is .Some(row) {
+            row.add(leaving, -1.0)
+            row.solve(held.marker)
+            s.replace(held.marker, row)
+        }
+    }
+    s.optimise()
+    true
+}
+
+// 印を基底に入れるとき、入れ替えても負になる式が出ない相手。
+priv fn Solver.anchor(s: Solver, marker: u64) -> u64 {
+    let best: (u64, f64, u64) = (3, std.f64.INFINITY, 0)
+    s.rows.for_each { x, row =>
+        let v = row.at(marker)
+        if v != 0.0 {
+            let group: u64 = if kind(x) == EXTERNAL { 2 } else if v < 0.0 { 0 } else { 1 }
+            let ratio = if group == 2 { 0.0 } else { row.constant / v.abs() }
+            if group < best.0 || (group == best.0 && (ratio < best.1 || (ratio == best.1 && x < best.2))) { best = (group, ratio, x) }
+        }
+    }
+    best.2
+}
+
+/// Pulls a variable towards a value, as when the user drags an edge. Cheap to repeat; the strength counts from the first call until `release`.
+pub fn Solver.suggest(mut s: Solver, v: Variable, value: f64, strength: f64 = STRONG) fails { Error } {
+    if !value.is_finite() || !(strength < REQUIRED) { fail .BadNumber }
+    let edit = s.edits.get(v.symbol) catch { NotFound { .. } => Edit { constraint: s.add([(v, 1.0)], .Equal, 0.0, strength)?, value: 0.0 } }
+    s.edits.insert(v.symbol, Edit { constraint: edit.constraint, value })
+    let (delta, marker) = (value - edit.value, edit.constraint.id)
+    if s.shift(marker, -delta) { s.repair(); return }
+    if (s.held.get(marker) ?? Held { marker, other: .None, strength }).other is .Some(other) { if s.shift(other, delta) { s.repair(); return } }
+    let below = std.mem.take(mut s.infeasible)
+    s.rows.for_each_mut { x, mut row =>
+        row.constant += delta * row.at(marker)
+        if kind(x) != EXTERNAL && row.constant < 0.0 { below.push(x) }
+    }
+    s.infeasible = move below
+    s.repair()
+}
+
+priv fn Solver.shift(mut s: Solver, symbol: u64, by: f64) -> bool {
+    let .Some(at) = s.rows.index_of_opt(symbol) else { return false }
+    let now = 0.0
+    s.rows.with_value_mut(at) { mut row => row.constant += by; now = row.constant }
+    if now < 0.0 { s.infeasible.push(symbol) }
+    true
+}
+
+/// Ends the suggestions for a variable. Returns whether there were any.
+pub fn Solver.release(mut s: Solver, v: Variable) -> bool {
+    let .Some(edit) = s.edits.remove(v.symbol) else { return false }
+    s.remove(edit.constraint)
+}

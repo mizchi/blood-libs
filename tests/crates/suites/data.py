@@ -1,4 +1,8 @@
 """データ構造・統計・幾何・言語タグ"""
+import math
+import re
+import struct
+
 from cases import mutated, rng, string
 
 
@@ -137,6 +141,107 @@ def rope():
         yield {"op": "rope", "ss": ss, "xs": steps}
 
 
+def cassowary():
+    for n in range(2500):
+        fixed = n % 2
+        count = rng.randrange(1, 8)
+        most = rng.choice((10, 100, 1000))
+        def number():
+            return float(rng.randrange(-most, most + 1)) if rng.random() < .8 else rng.uniform(-most, most)
+        def strength():
+            # 強さがどれも違えば、最もよい置き方は 1 つに決まる。
+            top = rng.choice((1.0, 1000.0, 1e6))
+            return top * rng.uniform(.5, 5) if fixed else top
+        xs, fs = [], []
+        if fixed:
+            for v in range(count):
+                xs += [0, 2, v, 0, 0]
+                fs += [1.0, 0.0, 0.0, number(), rng.uniform(.001, .1)]
+        for _ in range(rng.randrange(1, 30)):
+            op, some = rng.choice((0, 0, 1, 2, 3, 4, 5, 6, 7)), rng.choices(range(count), k=3)
+            if fixed and op == 4 and some[0] * 7 + some[1] < count:
+                op = 0
+            required = rng.random() < .4
+            xs += [op, rng.choice((0, 1, 2)), *some]
+            fs += [rng.choice((1.0, -1.0, 1.0, 2.0, 0.5)), rng.choice((0.0, 1.0, -1.0, -1.0, 3.0)), rng.choice((0.0, 0.0, 1.0, -1.0)), number(), 1001001000.0 if required and (op < 5 or rng.random() < .05) else strength()]
+        yield {"op": "cassowary.fixed" if fixed else "cassowary", "xs": xs, "fs": fs, "n": count}
+
+
+def bm25():
+    for _ in range(1500):
+        words = ["あ", "the", "cat", *"abcdefghijklm"][:rng.randrange(1, 17)]
+        xs, ss = [], []
+        for _ in range(rng.randrange(60)):
+            op = rng.choice((0, 0, 1, 2, 3, 3))
+            xs += [op, rng.randrange(20)]
+            ss.append(" ".join(rng.choices(words, weights=range(1, len(words) + 1), k=rng.randrange(rng.choice((2, 8, 40))))))
+        yield {"op": "bm25", "xs": xs, "ss": ss, "fs": [rng.choice((1.2, 1.2, 0.0, 2.5)), rng.choice((.75, .75, 0.0, 1.0)), rng.choice((0.0, 0.0, 5.0, 256.0))]}
+
+
+def _bits(x):
+    """serde_json は f64 を 1 ビットずらして読むことがあるので、正確に渡したい値はビット列にする。"""
+    return struct.unpack("Q", struct.pack("d", x))[0]
+
+
+def robust():
+    # 半径 25 の円周や、半径 9 の球面の上にある整数の点。丸めのない値では行列式がちょうど 0 になる。
+    ring = [(x, y) for x in range(-25, 26) for y in range(-25, 26) if x * x + y * y == 625]
+    ball = [(x, y, z) for x in range(-9, 10) for y in range(-9, 10) for z in range(-9, 10) if x * x + y * y + z * z == 81]
+    for k in range(6000):
+        n = 2 + k % 2
+        kind = rng.randrange(5)
+        if kind == 0:
+            points = [[rng.uniform(-1, 1) for _ in range(n)] for _ in range(n + 2)]
+        elif kind == 1:
+            points = [[*p] for p in rng.choices(ring if n == 2 else ball, k=n + 2)]
+        elif kind == 2:
+            points = [[rng.randrange(-3, 4) for _ in range(n)] for _ in range(n + 2)]
+        else:
+            # 初めの点と次の点の間を内分した点。ほぼ一直線、またはほぼ同じ平面に並ぶ。
+            points = [[rng.uniform(-9, 9) for _ in range(n)] for _ in range(n)]
+            while len(points) < n + 2:
+                t = [rng.random() for _ in points[:n]]
+                points.append([sum(w * p[i] for w, p in zip(t, points)) / sum(t) for i in range(n)])
+        scale, shift = 2.0 ** rng.choice((0, 0, -30, 40)), rng.choice((0, 0, 1000, 1e9))
+        points = [[(v + shift) * scale for v in p] for p in points]
+        for p in points:
+            for i in range(n):
+                # 0 の隣は非正規化数で、掛けると消える。
+                if p[i] and rng.random() < .1:
+                    p[i] = math.nextafter(p[i], rng.choice((-math.inf, math.inf)))
+        rng.shuffle(points)
+        yield {"op": "robust", "n": n, "xs": [_bits(v) for p in points for v in p]}
+
+
+def _parts(out):
+    """[…] の並びを、括弧の外の文字と、数の表に分ける。"""
+    return re.sub(r"\[[^][]*\]", "[]", out), [[int(x) for x in row.split(",") if x] for row in re.findall(r"\[([^][]*)\]", out)]
+
+
+def _near(rel, least=0.0):
+    """f64 のビット列は小さな差を許し、2^52 未満の整数は等しいことを求める。"""
+    def close(x, y):
+        if x == y:
+            return True
+        if max(x, y) < 1 << 52:
+            return False
+        a, b = (struct.unpack("d", struct.pack("Q", v))[0] for v in (x, y))
+        return a == b or math.isnan(a) and math.isnan(b) or abs(a - b) <= max(rel * max(abs(a), abs(b)), least)
+
+    def same(case, rust, blood):
+        (words, a), (others, b) = _parts(rust), _parts(blood)
+        return words == others and [*map(len, a)] == [*map(len, b)] and all(close(x, y) for r, s in zip(a, b) for x, y in zip(r, s))
+    return same
+
+
+def _layout_same(case, rust, blood):
+    """最もよい置き方がいくつもありうるので、破った分の和だけを比べる。"""
+    def totals(out):
+        words, rows = _parts(out)
+        return words + "".join(str(r) for r in rows[::2])
+    return _near(1e-6, 1e-3)(case, totals(rust), totals(blood))
+
+
 def _hdr_decode_same(case, rust, blood):
     if rust == blood or rust == "error":
         return rust == blood
@@ -152,4 +257,12 @@ def _hdr_decode_same(case, rust, blood):
     return False
 
 
-SAME = {"hdr.decode": _hdr_decode_same}
+SAME = {
+    "hdr.decode": _hdr_decode_same,
+    # Rust 版の点数は f32。
+    "bm25": _near(1e-5),
+    # 符号は別の列で正確に比べる。大きさは、決めた所での丸めの誤差に近いので、桁が合えばよい。
+    "robust": _near(.5),
+    "cassowary": _layout_same,
+    "cassowary.fixed": _near(1e-6, 1e-3),
+}

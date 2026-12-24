@@ -345,6 +345,135 @@ fn ropes(c: &Case) -> String {
     out + &text(&r.to_string())
 }
 
+fn layout(c: &Case) -> String {
+    use cassowary::{strength::REQUIRED, Constraint, Expression, RelationalOperator::*, Solver, Term, Variable};
+    struct Asked { constraint: Constraint, edit: Option<Variable>, bound: f64 }
+    fn again(asked: &[Asked]) -> Solver {
+        let mut s = Solver::new();
+        for a in asked {
+            match a.edit {
+                Some(v) => {
+                    s.add_edit_variable(v, a.constraint.strength()).unwrap();
+                    s.suggest_value(v, a.bound).unwrap();
+                }
+                None => s.add_constraint(a.constraint.clone()).unwrap(),
+            }
+        }
+        s
+    }
+    let mut s = Solver::new();
+    let vars: Vec<Variable> = (0..c.n).map(|_| Variable::new()).collect();
+    let mut told: std::collections::HashMap<Variable, f64> = Default::default();
+    let mut asked: Vec<Asked> = vec![];
+    let mut out = String::new();
+    let new = |v: Variable, k: f64| Term { variable: v, coefficient: k };
+    for (x, f) in c.xs.chunks_exact(5).zip(c.fs.chunks_exact(5)) {
+        let v = vars[x[2] as usize];
+        match x[0] {
+            0..=3 => {
+                let terms = (0..3).filter(|&k| f[k] != 0.0).map(|k| new(vars[x[2 + k] as usize], f[k])).collect();
+                let relation = [LessOrEqual, GreaterOrEqual, Equal][x[1] as usize];
+                let constraint = Constraint::new(Expression::new(terms, -f[3]), relation, f[4]);
+                if s.add_constraint(constraint.clone()).is_ok() {
+                    out += "ok";
+                    asked.push(Asked { constraint, edit: None, bound: f[3] });
+                } else {
+                    out += "clash";
+                    // Rust 版は、断った制約の跡を残す。残った制約だけで作り直す。
+                    s = again(&asked);
+                }
+            }
+            4 => {
+                let at = (x[2] * 7 + x[3]) as usize;
+                if at < asked.len() && asked[at].edit.is_none() {
+                    let gone = asked.remove(at).constraint;
+                    out += &format!("{} {}", s.remove_constraint(&gone).is_ok(), s.remove_constraint(&gone).is_ok());
+                }
+            }
+            5 | 6 => {
+                if f[4] < REQUIRED {
+                    let old = asked.iter().position(|a| a.edit == Some(v)).map(|at| asked.remove(at));
+                    let strength = old.map_or(f[4], |a| a.constraint.strength());
+                    if !s.has_edit_variable(&v) { s.add_edit_variable(v, strength).unwrap() }
+                    let constraint = Constraint::new(Expression::from_term(new(v, 1.0)), Equal, strength);
+                    asked.push(Asked { constraint, edit: Some(v), bound: f[3] });
+                    // Rust 版は、満たせるのに失敗することがある。
+                    if s.suggest_value(v, f[3]).is_err() { s = again(&asked) }
+                    out += "suggested";
+                } else {
+                    out += "bad";
+                }
+            }
+            _ => {
+                out += &s.remove_edit_variable(v).is_ok().to_string();
+                asked.retain(|a| a.edit != Some(v));
+            }
+        }
+        // 作り直すと変化の記録が途切れるので、値は直に読む。
+        s.fetch_changes();
+        for &v in &vars { told.insert(v, s.get_value(v)); }
+        let (mut soft, mut hard) = (0.0, 0.0f64);
+        for a in &asked {
+            let e = a.constraint.expr();
+            let bound = if a.edit.is_some() { -a.bound } else { e.constant };
+            let sum: f64 = bound + e.terms.iter().map(|t| told[&t.variable] * t.coefficient).sum::<f64>();
+            let off = match a.constraint.op() { LessOrEqual => sum.max(0.0), Equal => sum.abs(), GreaterOrEqual => (-sum).max(0.0) };
+            if a.constraint.strength() < REQUIRED { soft += off * a.constraint.strength() } else { hard = hard.max(off) }
+        }
+        out += &row([soft.to_bits(), (hard < 0.000001) as u64]);
+        out += &row(vars.iter().map(|v| told[v].to_bits()));
+    }
+    out
+}
+
+struct Words;
+impl bm25::Tokenizer for Words {
+    fn tokenize(&self, text: &str) -> Vec<String> { text.split(' ').filter(|w| !w.is_empty()).map(String::from).collect() }
+}
+
+fn ranked(c: &Case) -> String {
+    use bm25::{Document, SearchEngineBuilder, Tokenizer};
+    let mut held: std::collections::BTreeMap<u64, String> = Default::default();
+    let mut made = 0;
+    let mut out = String::new();
+    for (x, text) in c.xs.chunks_exact(2).zip(&c.ss) {
+        match x[0] {
+            0 | 1 => {
+                held.insert(made, text.clone());
+                out += &row([made]);
+                made += 1;
+            }
+            2 => out += &held.remove(&x[1]).is_some().to_string(),
+            _ => {
+                // Rust 版は平均の長さを途中で変えられないので、探すたびに作り直す。
+                let documents: Vec<_> = held.iter().map(|(id, text)| Document::new(*id, text)).collect();
+                let builder = SearchEngineBuilder::<u64, u64, Words>::with_tokenizer_and_documents(Words, documents);
+                let builder = builder.k1(c.fs[0] as f32).b(c.fs[1] as f32);
+                let engine = if c.fs[2] > 0.0 { builder.avgdl(c.fs[2] as f32) } else { builder }.build();
+                let mut hits: Vec<(u64, f64)> = engine.search(text, x[1] as usize * 9).into_iter().map(|h| (h.document.id, h.score as f64)).collect();
+                assert!(hits.is_empty() || !Words.tokenize(text).is_empty());
+                if x[1] > 9 { hits.sort_by_key(|h| h.0) }
+                for h in hits { out += &if x[1] > 9 { row([h.0, h.1.to_bits()]) } else { row([h.1.to_bits()]) } }
+            }
+        }
+        out += &row([held.len() as u64]);
+    }
+    out
+}
+
+fn signs(c: &Case) -> String {
+    use robust::*;
+    let f: Vec<f64> = c.xs.iter().map(|&x| f64::from_bits(x)).collect();
+    let p = |k: usize| Coord { x: f[2 * k], y: f[2 * k + 1] };
+    let q = |k: usize| Coord3D { x: f[3 * k], y: f[3 * k + 1], z: f[3 * k + 2] };
+    let found = if c.n == 2 {
+        [orient2d(p(0), p(1), p(2)), incircle(p(0), p(1), p(2), p(3))]
+    } else {
+        [orient3d(q(0), q(1), q(2), q(3)), insphere(q(0), q(1), q(2), q(3), q(4))]
+    };
+    found.iter().map(|x| row([(*x > 0.0) as u64, (*x < 0.0) as u64, x.to_bits()])).collect()
+}
+
 pub fn run(c: &Case) -> Option<String> {
     Some(match c.op.as_str() {
         "primes" => primes(c),
@@ -360,6 +489,9 @@ pub fn run(c: &Case) -> Option<String> {
         },
         "atlas" => atlas(c),
         "rope" => ropes(c),
+        "cassowary" | "cassowary.fixed" => layout(c),
+        "bm25" => ranked(c),
+        "robust" => signs(c),
         "rtree.2" => trees2(c),
         "rtree.3" => trees3(c),
         _ => return None,

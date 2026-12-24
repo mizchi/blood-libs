@@ -280,6 +280,99 @@ priv fn ropes(c: Case, mut out: str) {
     out.push(text(all))
 }
 
+priv struct Asked { id: Option<playground.cassowary.Constraint>, terms: Vec<(playground.cassowary.Variable, f64)>, relation: playground.cassowary.Relation, bound: f64, strength: f64 }
+
+// 破った分に強さをかけた和と、必須の制約を破った分の最大。
+priv fn broken(s: playground.cassowary.Solver, asked: [Asked]) -> (f64, f64) {
+    let (soft, hard) = (0.0f64, 0.0f64)
+    for a in asked {
+        let sum = -a.bound
+        for (v, factor) in a.terms { sum += s.value(v) * factor }
+        let off = match a.relation { .AtMost => sum.max(0.0), .Equal => sum.abs(), .AtLeast => (-sum).max(0.0) }
+        if a.strength < playground.cassowary.REQUIRED { soft += off * a.strength } else { hard = hard.max(off) }
+    }
+    (soft, hard)
+}
+
+priv fn layout(c: Case, mut out: str) {
+    let s = playground.cassowary.Solver.new()
+    let vars: Vec<playground.cassowary.Variable> = [s.variable() for _ in 0..c.n]
+    let told: Vec<f64> = Vec.filled(c.n, 0.0)
+    let asked: Vec<Asked> = []
+    for step in 0..c.xs.len() / 5 {
+        let x = c.xs[5 * step..5 * step + 5]
+        let f = c.fs[5 * step..5 * step + 5]
+        let v = vars[x[2]]
+        match x[0] {
+            0 | 1 | 2 | 3 => {
+                let terms: Vec<(playground.cassowary.Variable, f64)> = [(vars[x[2 + k]], f[k]) for k in 0..3 if f[k] != 0.0]
+                let relation: playground.cassowary.Relation = match x[1] { 0 => .AtMost, 1 => .AtLeast, _ => .Equal }
+                let got = try s.add(terms, relation, f[3], f[4])
+                if got is .Ok(id) {
+                    out.push("ok")
+                    asked.push(Asked { id: .Some(id), terms: move terms, relation, bound: f[3], strength: f[4] })
+                } else {
+                    out.push("clash")
+                }
+            }
+            4 => {
+                let at = x[2] * 7 + x[3]
+                if at < asked.len() { if asked[at].id is .Some(id) { let _ = asked.try_remove(at); out.push("${s.remove(id)} ${s.remove(id)}") } }
+            }
+            5 | 6 => {
+                out.push(if (try s.suggest(v, f[3], f[4])) is .Ok(_) { "suggested" } else { "bad" })
+                if f[4] < playground.cassowary.REQUIRED {
+                    let strength = f[4]
+                    for a in asked { if a.id is .None { if a.terms[0].0 == v { strength = a.strength } } }
+                    asked.retain { a => a.id is .Some(_) || a.terms[0].0 != v }
+                    asked.push(Asked { id: .None, terms: [(v, 1.0)], relation: .Equal, bound: f[3], strength })
+                }
+            }
+            _ => {
+                out.push("${s.release(v)}")
+                asked.retain { a => a.id is .Some(_) || a.terms[0].0 != v }
+            }
+        }
+        for (changed, now) in s.changes() { for k in 0..c.n { if vars[k] == changed { told[k] = now } } }
+        let (soft, hard) = broken(s, asked)
+        put_row(mut out, [soft.to_bits(), flag(hard < 0.000001)])
+        put_row(mut out, [x.to_bits() for x in told])
+    }
+}
+
+priv fn ranked(c: Case, mut out: str) {
+    let fixed: Option<f64> = if c.fs[2] > 0.0 { .Some(c.fs[2]) } else { .None }
+    let index = playground.bm25.Index.new(c.fs[0], c.fs[1], fixed)
+    for k in 0..c.xs.len() / 2 {
+        let terms = [w.clone() for w in c.ss[k].split(" ") if w != ""]
+        match c.xs[2 * k] {
+            0 | 1 => put_row(mut out, [index.add(terms)])
+            2 => out.push("${index.remove(c.xs[2 * k + 1])}")
+            _ => {
+                let hits = index.search(terms, c.xs[2 * k + 1] * 9)
+                for i in 1..hits.len() { if hits[i].1 > hits[i - 1].1 { out.push("wrong order") } }
+                // 同じ点数の文書の順は決まっていないので、番号の順に直して比べる。
+                if c.xs[2 * k + 1] > 9 { hits.sort_by { a, b => a.0.cmp(b.0) } }
+                for hit in hits { if c.xs[2 * k + 1] > 9 { put_row(mut out, [hit.0, hit.1.to_bits()]) } else { put_row(mut out, [hit.1.to_bits()]) } }
+            }
+        }
+        put_row(mut out, [index.len()])
+    }
+}
+
+priv fn flat(f: [f64], k: u64) -> [f64; 2] { [f[2 * k], f[2 * k + 1]] }
+priv fn solid(f: [f64], k: u64) -> [f64; 3] { [f[3 * k], f[3 * k + 1], f[3 * k + 2]] }
+
+priv fn signs(c: Case, mut out: str) {
+    let f = [std.f64.from_bits(x) for x in c.xs]
+    let found = if c.n == 2 {
+        [playground.robust.orient2d(flat(f, 0), flat(f, 1), flat(f, 2)), playground.robust.in_circle(flat(f, 0), flat(f, 1), flat(f, 2), flat(f, 3))]
+    } else {
+        [playground.robust.orient3d(solid(f, 0), solid(f, 1), solid(f, 2), solid(f, 3)), playground.robust.in_sphere(solid(f, 0), solid(f, 1), solid(f, 2), solid(f, 3), solid(f, 4))]
+    }
+    for x in found { put_row(mut out, [flag(x > 0.0), flag(x < 0.0), x.to_bits()]) }
+}
+
 priv fn data(c: Case, mut out: str) -> bool {
     match c.op {
         "primes" => primes(c, mut out)
@@ -295,6 +388,9 @@ priv fn data(c: Case, mut out: str) -> bool {
         }
         "atlas" => atlas(c, mut out)
         "rope" => ropes(c, mut out)
+        "cassowary" | "cassowary.fixed" => layout(c, mut out)
+        "bm25" => ranked(c, mut out)
+        "robust" => signs(c, mut out)
         "rtree.2" => trees<[f64; 2]>(c, mut out)
         "rtree.3" => trees<[f64; 3]>(c, mut out)
         _ => return false

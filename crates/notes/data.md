@@ -136,3 +136,44 @@ r.slice(5, 8)? // => "two"
 ```
 
 違い: 位置の変換は `convert` 1 つにまとめた。部分は `str` で返し、借りたままの `RopeSlice` はない。複製は全体を写す。
+
+### cassowary
+
+`playground.cassowary` · #1416 · 強さの違う一次の制約を解く。窓の部品の配置に向き、制約の出し入れや値の変更に少ない手間で追いつく。
+
+```blood
+let s = playground.cassowary.Solver.new()
+let (window, side, main) = (s.variable(), s.variable(), s.variable())
+s.add([(side, 1.0), (main, 1.0), (window, -1.0)], .Equal, 0.0)?
+s.add([(side, 1.0)], .AtLeast, 100.0)?
+s.suggest(window, 800.0)?
+s.value(side) + s.value(main) // => 800.0
+```
+
+違い: 満たせない制約を断ったとき、解は元のまま(Rust 版は跡が残り、その後の答えが狂うことがある)。解がいくつもあるときの選び方はいつも同じ。
+編集用の変数は `suggest` が兼ねる。式を演算子で組み立てる書き方はない。
+
+### bm25
+
+`playground.bm25` · #2763 · 文書を、問い合わせの語との合い具合で並べる(Okapi BM25)。
+
+```blood
+let index = playground.bm25.Index.new()
+let _ = index.add("the cat sat on the mat".split(" "))
+let short = index.add("the cat slept".split(" "))
+let best = index.search(["cat", "slept"])[0]
+best.0 // => short
+```
+
+違い: 語への切り分けは呼び出し側で行う。文書の長さの平均は、出し入れのたびに今ある文書から取る(固定もできる)。点数は f64。
+
+### robust
+
+`playground.robust` · #1993 · 点の並びの向きや、円・球の内外を、丸めの誤差で間違えずに判定する(Shewchuk の述語)。
+
+```blood
+playground.robust.orient2d([0.0, 0.0], [1.0, 1.0], [2.0, 2.0]) // => 0.0
+assert playground.robust.in_circle([1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -0.9999999999999999]) > 0.0
+```
+
+違い: 段階を「速い見積もり」と「誤差のない計算」の 2 つに減らした。符号は同じ。大きさはどちらもおよその値で、一致しないことがある。
