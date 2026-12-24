@@ -93,10 +93,29 @@ priv fn answer_line(mut d: Db, line: str) -> str needs { std.sys.Fs } fails { st
     if c.bool_or("new", false)? {
         let made = try Db.open(c.str_or("path", "")?)
         match move made {
-            .Ok(x) => d = move x
+            .Ok(x) => {
+                let batch = d.batch
+                let chunk = d.chunk
+                let notes = d.notes.clone()
+                d = move x
+                d.batch = batch
+                d.chunk = chunk
+                d.notes = move notes
+            }
             .Err(e) => return "{\"error\":${std.json.encode(e.message)},\"code\":${e.code}}\n"
         }
         return "{}\n"
+    }
+    if c.bool_or("notes", false)? {
+        // 一括実行の成否の内訳
+        let out: Vec<u8> = []
+        for (why, n) in d.notes.entries() {
+            put(mut out, if out.is_empty() { "{" } else { "," })
+            push_text_json(mut out, why)
+            put(mut out, ":$n")
+        }
+        put(mut out, if out.is_empty() { "{}\n" } else { "}\n" })
+        return std.text.from_utf8_lossy(out)
     }
     let sql = c.str_or("sql", "")?
     d.now = c.i64_or("now", d.now)?
@@ -108,7 +127,10 @@ priv fn answer_line(mut d: Db, line: str) -> str needs { std.sys.Fs } fails { st
         }
     }
     let out: Vec<u8> = []
-    match try d.execute(sql, params) {
+    let began = std.perf.now_ns()
+    let done = try d.execute(sql, params)
+    let took = std.perf.now_ns() - began
+    match done {
         .Ok(a) => {
             put(mut out, "{\"names\":")
             push_text_json_list(mut out, a.names)
@@ -134,12 +156,13 @@ priv fn answer_line(mut d: Db, line: str) -> str needs { std.sys.Fs } fails { st
             put(mut out, ",\"code\":${e.code}")
         }
     }
-    put(mut out, ",\"changes\":${d.changes},\"total\":${d.total},\"last\":${d.last_rowid}}\n")
+    put(mut out, ",\"changes\":${d.changes},\"total\":${d.total},\"last\":${d.last_rowid},\"ns\":$took}\n")
     std.text.from_utf8_lossy(out)
 }
 
-priv fn serve() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn serve(option: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let d = Db.new()
+    d.batch_option(option)
     let r = std.io.StdinLineReader.new(std.io.Options.bounded(1 << 26))
     loop {
         let line = try { r.next_line()? } catch {
@@ -214,15 +237,28 @@ priv fn run_script(path: str, sql: str, header: bool) -> u8
     0
 }
 
-priv const USAGE: str = "just sqlite [--header] [DB [SQL]]\n  DB を省くか :memory: とするとメモリー上で動く。SQL を省くと標準入力から読む。\njust sqlite --lines\n  1 行 1 要求の JSON を読み、1 行ずつ JSON で答える。"
+priv const USAGE: str = "just sqlite [--header] [DB [SQL]]\n  DB を省くか :memory: とするとメモリー上で動く。SQL を省くと標準入力から読む。\njust sqlite --lines [--batch N]\n  1 行 1 要求の JSON を読み、1 行ずつ JSON で答える。N は一括実行を試みる行数の下限で、0 なら必ず試み、off なら使わない。N:K とすると K 行ずつ処理する。"
+
+/// --batch の値 N[:一度に扱う行数]
+pub fn Db.batch_option(mut d: Db, s: str) {
+    if s == "off" {
+        d.batch = std.u64.MAX
+    } else if !s.is_empty() {
+        let parts = s.split(":")
+        d.batch = std.num.max(scan_int(std.bytes.of_str(parts[0])).value, 0).to_u64()
+        if parts.len() > 1 {
+            d.chunk = std.num.clamp(scan_int(std.bytes.of_str(parts[1])).value, 1, CHUNK.to_i64()).to_u64()
+        }
+    }
+}
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let args = std.os.args()
     let header = false
     let rest: Vec<str> = []
     for a in args {
-        if a == "--lines" && args.len() == 1 {
-            return serve()?
+        if a == "--lines" && (args.len() == 1 || (args.len() == 3 && args[1] == "--batch")) {
+            return serve(if args.len() == 1 { "" } else { args[2] })?
         }
         if a == "--help" {
             std.sys.Stdio.write_out("$USAGE\n")?

@@ -310,10 +310,12 @@ def main():
     ap.add_argument("--start", type=int, default=0)
     ap.add_argument("--steps", type=int, default=40)
     ap.add_argument("--bin")
+    ap.add_argument("--batch", help="一括実行を試みる行数の下限 (0 なら必ず試みる)")
     ap.add_argument("-n", type=int, default=5)
     ap.add_argument("--order", action="store_true", help="順序だけの違いも表示する")
     args = ap.parse_args()
     print_oracle()
+    Blood.batch = args.batch
     native, blood = Native(), Blood(args.bin or build())
     kinds, shown, total, errors, began = Counter(), 0, 0, 0, time.monotonic()
     for seed in range(args.start, args.start + args.seeds):

@@ -123,13 +123,16 @@ class Crash(Exception):
 
 
 class Blood:
+    # 一括実行を試みる行数の下限。0 なら必ず試み、off なら使わない。
+    batch = None
+
     def __init__(self, binary):
         self.binary = binary
         self.start()
 
     def start(self):
         self.proc = subprocess.Popen(
-            [self.binary, "--lines"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            [self.binary, "--lines", *(["--batch", self.batch] if self.batch else [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
         )
         self.poll = selectors.DefaultSelector()
         self.poll.register(self.proc.stdout, selectors.EVENT_READ)
@@ -342,12 +345,14 @@ def main():
     parser.add_argument("-k", default="", help="識別子か SQL に含まれる文字列で絞る")
     parser.add_argument("-n", type=int, default=10, help="表示する相違の数")
     parser.add_argument("--bin", help="ビルド済みの実行ファイル")
+    parser.add_argument("--batch", help="一括実行を試みる行数の下限 (0 なら必ず試みる)")
     parser.add_argument("--report", help="結果を書く JSON ファイル")
     args = parser.parse_args()
     unknown = set(args.suites) - set(SUITES)
     if unknown:
         parser.error(f"知らないスイート: {', '.join(sorted(unknown))}")
     source = print_oracle()
+    Blood.batch = args.batch
     blood = Blood(args.bin or build())
     native = Native()
     pick = lambda id, case: args.k in id or args.k in (case if isinstance(case, str) else json.dumps(case, ensure_ascii=False))
@@ -381,6 +386,9 @@ def main():
             "error_messages": {"compared": errors, "identical": same},
             "differences": [{"id": r.id, "kind": r.kind, "sql": r.sql} for r in bad],
         }
+    if args.batch == "0":
+        notes = blood.ask({"notes": True})
+        print("\n一括実行の内訳: " + "、".join(f"{k} {n}" for k, n in sorted(notes.items(), key=lambda x: -x[1])))
     if args.report:
         Path(args.report).write_text(json.dumps(report, ensure_ascii=False, indent=1) + "\n")
     return 1 if failed else 0

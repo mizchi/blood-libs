@@ -136,7 +136,7 @@ pub fn Script.sql(mut s: Script, stop: bool) -> str {
 }
 
 /// 一つのファイルを流す。
-priv fn run_file(path: str) -> Tally needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn run_file(path: str, batch: str) -> Tally needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = lossy(std.sys.Fs.read(path)?)
     let s = Script { lines: [], at: 0 }
     for l in text.split("\n") {
@@ -149,6 +149,7 @@ priv fn run_file(path: str) -> Tally needs { std.sys.Fs } fails { std.sys.IoErro
     }
     let t = Tally { path: path.clone(), records: 0, errors: 0, skipped: 0, labels: Map.new(), notes: [] }
     let d = Db.new()
+    d.batch_option(batch)
     let threshold: u64 = 8
     while s.at < s.lines.len() {
         if s.lines[s.at].is_empty() || s.lines[s.at].starts_with("#") {
@@ -297,9 +298,18 @@ priv fn answer_of(mut d: Db, sql: str, kinds: [u8], order: str) -> Vec<Vec<u8>> 
 
 pub fn run_logic_files(paths: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let bad = false
-    for path in paths {
+    let batch = ""
+    for i in 0..paths.len() {
+        let path = paths[i]
+        if path == "--batch" {
+            batch = paths[i + 1].clone()
+            continue
+        }
+        if i > 0 && paths[i - 1] == "--batch" {
+            continue
+        }
         let began = std.perf.now_ns()
-        let t = run_file(path)?
+        let t = run_file(path, batch)?
         for n in t.notes {
             std.sys.Stdio.write_out("$n\n")?
         }

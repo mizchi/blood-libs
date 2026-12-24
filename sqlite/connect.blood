@@ -48,10 +48,24 @@ pub fn Db.statement(mut d: Db, mut c: Comp, move s: Stmt, params: [Value], sql: 
 }
 
 pub fn Db.dispatch(mut d: Db, mut c: Comp, move s: Stmt, params: [Value], sql: str) -> Answer needs { std.sys.Fs } fails { Error } {
+    let paged = match s {
+        .Empty | .Select(_) | .Insert(_) | .Update(_) | .Delete(_) => false
+        // 表を作るだけなら、ほかの表のページは読まない。
+        .CreateTable(t) => t.sel != NONE
+        .CreateIndex(ci) => d.has_loose() && (try d.order_ahead(ci)).is_err()
+        _ => true
+    }
+    if paged {
+        d.settle()?
+    }
     match s {
         .Select(sel) => {
             c.select(d, sel)?
             c.plan_all(d)?
+            if d.batch_rows(c.q, sel, params) is .Some(rows) {
+                return Answer { names: c.first_core(sel).names.clone(), rows }
+            }
+            d.settle()?
             let x = Exec.new(c.q, d, params.to_vec())
             let rows = run_select(c.q, d, mut x, sel, std.u64.MAX)?
             d.random = x.random

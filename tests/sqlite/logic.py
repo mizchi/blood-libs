@@ -40,6 +40,7 @@ def fetch():
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bin", help="作成済みの実行ファイル")
+    ap.add_argument("--batch", help="一括実行を試みる行数の下限 (0 なら必ず試みる)")
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("-k", default="", help="ファイル名の一部で絞る")
     args = ap.parse_args()
@@ -53,7 +54,7 @@ def main():
     records = errors = skipped = 0
 
     def run(path):
-        return subprocess.run([binary, str(path.relative_to(tests))], cwd=tests, capture_output=True, text=True)
+        return subprocess.run([binary, *(["--batch", args.batch] if args.batch else []), str(path.relative_to(tests))], cwd=tests, capture_output=True, text=True)
 
     with ThreadPoolExecutor(args.jobs) as pool:
         for path, done in zip(files, pool.map(run, files)):
