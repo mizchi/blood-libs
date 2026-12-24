@@ -29,14 +29,14 @@ pub fn run(c: &Case) -> Option<String> {
     let mut out = String::new();
     match c.op.as_str() {
         "ucd" => {
-            use unicode_properties::UnicodeGeneralCategory;
+            use icu_properties::{props::GeneralCategory, CodePointMapData};
             use unicode_script::UnicodeScript;
             for ch in c.a.chars() {
                 let mut names: Vec<_> = ch.script_extension().iter().map(|s| s.full_name()).collect();
                 names.sort();
                 let s = ch.script();
-                let kind = ch.general_category();
-                write!(out, "{kind:?} {} {} {} {} {};", s.full_name(), s.short_name(), unicode_ident::is_xid_start(ch), unicode_ident::is_xid_continue(ch), names.join(",")).unwrap();
+                let code = icu_properties::PropertyNamesShort::<GeneralCategory>::new().get(CodePointMapData::<GeneralCategory>::new().get(ch)).unwrap();
+                write!(out, "{code} {} {} {} {} {};", s.full_name(), s.short_name(), unicode_ident::is_xid_start(ch), unicode_ident::is_xid_continue(ch), names.join(",")).unwrap();
             }
         }
         "stringprep.sasl" => out = prepared(stringprep::saslprep(&c.a)),

@@ -1,0 +1,190 @@
+namespace playground.crates.oracle
+
+priv fn bytes_or<E>(mut out: str, r: std.Result<Vec<u8>, E>) {
+    match r { .Ok(v) => put_bytes(mut out, v), .Err(_) => out.push("error") }
+}
+
+priv fn flipped(data: [u8], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = data.to_vec()
+    // n が 0 ならそのまま、そうでなければ n - 1 番目のビットを反転する。
+    if n > 0 { let at = (n - 1) % (8 * out.len()); out[at / 8] = out[at / 8] ^ 1 << (at % 8).to_u8() }
+    out
+}
+
+priv fn moded<C: playground.cipher.Block>(cipher: C, c: Case) -> Vec<u8> fails { playground.cipher.Error } {
+    match c.b {
+        "ecb" => playground.cipher.ecb_encrypt<C>(cipher, c.r)
+        "ecb-open" => playground.cipher.ecb_decrypt<C>(cipher, c.r)?
+        "cbc" => playground.cipher.cbc_encrypt<C>(cipher, c.q, c.r)?
+        "cbc-open" => playground.cipher.cbc_decrypt<C>(cipher, c.q, c.r)?
+        "cbc-pair" => playground.cipher.cbc_decrypt<C>(cipher, c.q, playground.cipher.cbc_encrypt<C>(cipher, c.q, c.r)?)?
+        "ctr" => playground.cipher.ctr<C>(cipher, c.q, c.r)?
+        "cfb" => playground.cipher.cfb_encrypt<C>(cipher, c.q, c.r)?
+        "cfb-open" => playground.cipher.cfb_decrypt<C>(cipher, c.q, c.r)?
+        _ => playground.cipher.cmac<C>(cipher, c.r)
+    }
+}
+
+priv fn ciphered(c: Case) -> Vec<u8> fails { playground.cipher.Error } {
+    match c.a {
+        "aes" => moded(playground.aes.Aes.new(c.p)?, c)?
+        "des" => moded(playground.des.Des.new(c.p)?, c)?
+        "tdes" => moded(playground.des.TripleDes.new(c.p)?, c)?
+        "twofish" => moded(playground.twofish.Twofish.new(c.p)?, c)?
+        _ => moded(playground.blowfish.Blowfish.new(c.p)?, c)?
+    }
+}
+
+priv fn sealed(c: Case, mut out: str) -> Vec<u8> fails { playground.cipher.Error } {
+    match c.op {
+        "kw" => {
+            let aes = playground.aes.Aes.new(c.p)?
+            let w = playground.cipher.wrap<playground.aes.Aes>(aes, c.r)?
+            put_bytes(mut out, w)
+            playground.cipher.unwrap<playground.aes.Aes>(aes, flipped(w, c.n))?
+        }
+        "kwp" => {
+            let aes = playground.aes.Aes.new(c.p)?
+            let w = playground.cipher.wrap_padded<playground.aes.Aes>(aes, c.r)?
+            put_bytes(mut out, w)
+            playground.cipher.unwrap_padded<playground.aes.Aes>(aes, flipped(w, c.n))?
+        }
+        "ccm" => {
+            let aes = playground.aes.Aes.new(c.p)?
+            let w = playground.cipher.ccm_seal<playground.aes.Aes>(aes, c.q, c.s, c.r, c.xs[0])?
+            put_bytes(mut out, w)
+            playground.cipher.ccm_open<playground.aes.Aes>(aes, c.q, c.s, flipped(w, c.n), c.xs[0])?
+        }
+        _ => {
+            let w = playground.gcm_siv.seal(c.p, c.q, c.s, c.r)?
+            put_bytes(mut out, w)
+            playground.gcm_siv.open(c.p, c.q, c.s, flipped(w, c.n))?
+        }
+    }
+}
+
+priv fn boxed(c: Case, mut out: str) -> Vec<u8> fails { playground.salsa20.Error } {
+    let w = playground.salsa20.seal(c.p, c.q, c.r)?
+    put_bytes(mut out, w)
+    playground.salsa20.open(c.p, c.q, flipped(w, c.n))?
+}
+
+priv fn segwit(c: Case) -> str fails { playground.bech32.Error } {
+    if c.p.is_empty() {
+        let a = playground.bech32.decode_segwit(c.a)?
+        let out = "${a.prefix}:${a.version}:"
+        put_bytes(mut out, a.program)
+        out
+    } else {
+        playground.bech32.encode_segwit(c.a, c.n.to_u8(), c.p)?
+    }
+}
+
+priv fn bech(c: Case) -> str fails { playground.bech32.Error } {
+    if c.op == "bech32.encode" { return playground.bech32.encode(c.a, c.p, if c.n == 0 { .Bech32 } else { .Bech32m })? }
+    let d = playground.bech32.decode(c.a)?
+    let out = "${d.prefix}:"
+    put_bytes(mut out, d.data)
+    out
+}
+
+priv fn based(c: Case) -> str fails { playground.multibase.Error } {
+    if c.op == "multibase.decode" {
+        let out = ""
+        put_bytes(mut out, playground.multibase.decode(c.a)?.data)
+        return out
+    }
+    let b = playground.multibase.decode(c.a)?.base
+    playground.multibase.encode(c.p, b)
+}
+
+priv fn put_str<E>(mut out: str, r: std.Result<str, E>) {
+    match r { .Ok(s) => out.push(text(s)), .Err(_) => out.push("error") }
+}
+
+priv fn crypto(c: Case, mut out: str) -> bool {
+    match c.op {
+        "cipher" => bytes_or(mut out, try ciphered(c))
+        "kw" | "kwp" | "ccm" | "gcm_siv" => {
+            let r = try sealed(c, mut out)
+            bytes_or(mut out, r)
+        }
+        "secretbox" => {
+            let r = try boxed(c, mut out)
+            bytes_or(mut out, r)
+        }
+        "salsa20" => bytes_or(mut out, try playground.salsa20.salsa20(c.p, c.q, c.r))
+        "hashes" => {
+            put_bytes(mut out, playground.ripemd.ripemd160(c.p))
+            let seed = c.n.to_u32()
+            let (low, high) = playground.murmur3.hash128(c.p, seed)
+            put_row(mut out, [playground.murmur3.hash32(c.p, seed).to_u64(), low, high])
+            for v in [playground.cityhash.Version.V102, .V103, .V110] {
+                let (a, b) = playground.cityhash.hash128(c.p, v)
+                put_row(mut out, [a, b])
+            }
+        }
+        "bcrypt" => {
+            let salt: [u8; 16] = [0; 16]
+            for i in 0..16 { salt[i] = c.q[i] }
+            put_str(mut out, try playground.blowfish.bcrypt(c.p, salt, c.n))
+        }
+        "bcrypt.verify" => match try playground.blowfish.bcrypt_verify(c.p, c.a) {
+            .Ok(good) => out.push("${good}")
+            .Err(_) => out.push("error")
+        }
+        "bech32.encode" | "bech32.decode" => put_str(mut out, try bech(c))
+        "bech32.segwit" => put_str(mut out, try segwit(c))
+        "z85" => out.push(text(playground.z85.encode(c.p)))
+        "z85.decode" => bytes_or(mut out, try playground.z85.decode(c.a))
+        "multibase" | "multibase.decode" => put_str(mut out, try based(c))
+        "varint" => {
+            let data: Vec<u8> = []
+            for x in c.xs { playground.multibase.push_varint(mut data, x) }
+            put_bytes(mut out, data)
+            match try playground.multibase.read_varint(c.p) {
+                .Ok(r) => put_row(mut out, [r.0, r.1])
+                .Err(_) => out.push("error")
+            }
+        }
+        "multihash" => match try playground.multibase.Multihash.from_bytes(c.p) {
+            .Ok(m) => { out.push("${m.code}:"); put_bytes(mut out, m.digest); put_bytes(mut out, m.to_bytes()) }
+            .Err(_) => out.push("error")
+        }
+        "base62" => {
+            for x in c.xs { out.push("${playground.multibase.base62(x)} ") }
+            match try playground.multibase.from_base62(c.a) { .Ok(n) => out.push("${n}"), .Err(_) => out.push("error") }
+        }
+        "totp" => {
+            let hash: playground.otp.Hash = match c.xs[0] { 0 => .Sha1, 1 => .Sha256, _ => .Sha512 }
+            let t = playground.otp.Totp { secret: c.p.clone(), hash, digits: c.xs[1], step: c.xs[2] }
+            out.push("${t.code(c.n)} ")
+            let code = t.code(c.n + c.xs[3])
+            match t.check(code, c.n, c.xs[4]) { .Some(k) => out.push("${k} "), .None => out.push("none ") }
+            out.push(text(t.uri(c.a, c.b)))
+        }
+        "ulid" => {
+            let whole = playground.ulid.Ulid { high: c.xs[0], low: c.xs[1] }
+            let u = playground.ulid.Ulid.new(whole.millis(), ((c.xs[0] & 0xffff).to_u16(), c.xs[1]))
+            out.push("${u} ${u.millis()} ")
+            match u.next() { .Some(v) => out.push("${v} "), .None => out.push("none ") }
+            match try playground.ulid.parse(c.a) { .Ok(v) => put_row(mut out, [v.high, v.low]), .Err(_) => out.push("error") }
+        }
+        "nanoid" => {
+            let at: u64 = 0
+            out.push(text(playground.nanoid.generate(c.n, c.a) { mut buffer => for i in 0..buffer.len() { buffer[i] = c.p[at % c.p.len()]; at += 1 } }))
+        }
+        "bip39" => {
+            let phrase = try playground.bip39.encode(c.p)
+            put_str(mut out, phrase)
+            bytes_or(mut out, try playground.bip39.decode(c.a))
+        }
+        "bip39.seed" => put_bytes(mut out, playground.bip39.seed(c.a, c.b))
+        "quoted_printable" => out.push(text(playground.quoted_printable.encode(c.p, c.n == 1)))
+        "quoted_printable.decode" => bytes_or(mut out, try playground.quoted_printable.decode(c.p, true))
+        "mail_word" => out.push(text(playground.mail_word.encode(c.a, c.n + 1)))
+        "mail_word.pair" => out.push(text(playground.mail_word.decode(playground.mail_word.encode(c.a, c.n)).trim_start()))
+        _ => return false
+    }
+    true
+}

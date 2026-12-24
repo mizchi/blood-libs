@@ -11,25 +11,18 @@ import hashlib
 import json
 import math
 import os
-import random
 import re
 import struct
 import subprocess
 import sys
 import unicodedata
 
+from cases import nums, rng, string
+import suites
+
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 OUT = ROOT / ".blood/oracle"
-rng = random.Random()
-
-
-def nums(most, top=9):
-    return [rng.randrange(top) for _ in range(rng.randrange(most + 1))]
-
-
-def string(alphabet, most):
-    return "".join(rng.choice(alphabet) for _ in range(rng.randrange(most + 1)))
 
 
 def itertools():
@@ -253,6 +246,8 @@ def distr():
         "zeta": lambda: [rng.choice((1.1, 2, rng.uniform(1.05, 6)))],
         "on_circle": lambda: [], "in_disc": lambda: [], "on_sphere": lambda: [], "in_ball": lambda: [],
     }
+    for n in range(40):
+        yield {"op": "distr.weighted", "n": n, "fs": [rng.choice((0, 1, 1, rng.uniform(0, 9))) for _ in range(rng.randrange(1, 9))] + [2.5]}
     names = "normal log_normal gamma fisher_f beta pert triangular cauchy gumbel frechet weibull pareto inverse_gaussian skew_normal"
     for name in [*params, *names.split()]:
         for _ in range(250):
@@ -515,6 +510,8 @@ def same(case, want, got):
     if want == got:
         return True
     want, got = parsed(want), parsed(got)
+    if case["op"] in suites.SAME:
+        return suites.SAME[case["op"]](case, want, got)
     if case["op"] in ("complex", "complex.near"):
         return near(want, got, 0 if case["op"] == "complex" else 1e-11)
     if case["op"] == "ddsketch":
@@ -527,7 +524,7 @@ def same(case, want, got):
     return want == got
 
 
-SUITES = [itertools, smallvec, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, bzip2, lzw, ucd, stringprep, truncate, rng_, distr, seahash, approx, js_number, color_quant, ddsketch, ndarray_, email, unit_prefix, half, humantime, encoding, winnow, complex_, bidi, linebreak, smawk, textwrap_]
+SUITES = [itertools, smallvec, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, bzip2, lzw, ucd, stringprep, truncate, rng_, distr, seahash, approx, js_number, color_quant, ddsketch, ndarray_, email, unit_prefix, half, humantime, encoding, winnow, complex_, bidi, linebreak, smawk, textwrap_, *suites.ALL]
 
 
 def rust():

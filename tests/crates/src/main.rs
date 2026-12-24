@@ -1,6 +1,12 @@
 //! crates/oracle.blood と同じ入力を本物の crate で処理し、同じ書式で書き出す。
+mod crypto;
+mod data;
+mod formats;
 mod math;
+mod media;
+mod strings;
 mod text;
+mod web;
 
 use heck::*;
 use itertools::{EitherOrBoth, Itertools, MinMaxResult};
@@ -23,6 +29,18 @@ struct Case {
     ys: Vec<u64>,
     #[serde(default)]
     n: usize,
+    #[serde(default)]
+    p: Vec<u8>,
+    #[serde(default)]
+    q: Vec<u8>,
+    #[serde(default)]
+    r: Vec<u8>,
+    #[serde(default)]
+    s: Vec<u8>,
+    #[serde(default)]
+    fs: Vec<f64>,
+    #[serde(default)]
+    ss: Vec<String>,
 }
 
 fn bzip(data: &[u8], level: usize) -> Vec<u8> {
@@ -464,7 +482,10 @@ fn run(c: &Case) -> String {
             }
         }
         "strsim.dice" => bits(strsim::sorensen_dice(&c.a, &c.b)),
-        other => text::run(&c).or_else(|| math::run(&c)).unwrap_or_else(|| panic!("unknown op {other}")),
+        other => {
+            let groups: &[fn(&Case) -> Option<String>] = &[text::run, math::run, crypto::run, formats::run, strings::run, data::run, media::run, web::run];
+            groups.iter().find_map(|run| run(c)).unwrap_or_else(|| panic!("unknown op {other}"))
+        }
     }
 }
 

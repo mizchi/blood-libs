@@ -63,6 +63,7 @@ priv fn numbers(c: Case, mut out: str) -> bool {
             draws(move playground.rng.Pcg64.new((x[0], x[1]), (x[2], x[3])), mut out)
             draws(move playground.rng.Pcg64Mcg.new((x[0], x[1])), mut out)
             draws(move playground.rng.Pcg64Dxsm.new((x[0], x[1]), (x[2], x[3])), mut out)
+            draws(move playground.rng.Xoshiro256.new([x[0] | 1, x[1], x[2], x[3]]), mut out)
         }
         "distr" => {
             let r = playground.rng.Xoshiro256.seeded(c.n)
@@ -70,6 +71,20 @@ priv fn numbers(c: Case, mut out: str) -> bool {
             let bits: Vec<u64> = []
             for _ in 0..12 { bits.push(draw(c.a, mut r, params).to_bits()) }
             put_row(mut out, bits)
+        }
+        "distr.weighted" => {
+            // 引く順は実装ごとに違うので、割合が重みに合うかだけを見る。
+            let r = playground.rng.Xoshiro256.seeded(c.n)
+            let w = playground.distr.Weighted.new(c.fs)
+            let counts: Vec<u64> = [0 for _ in c.fs]
+            for _ in 0..40000 { counts[w.pick(mut r)] += 1 }
+            let sum: f64 = 0.0
+            for x in c.fs { sum += x }
+            for i in 0..counts.len() {
+                let p = c.fs[i] / sum
+                let off = counts[i].to_f64() - 40000.0 * p
+                out.push(if off * off <= 40.0 * 40000.0 * p * (1.0 - p) { "ok " } else { "off " })
+            }
         }
         "seahash" => {
             let data: Vec<u8> = [x.to_u8() for x in c.xs]
@@ -86,7 +101,7 @@ priv fn numbers(c: Case, mut out: str) -> bool {
                 playground.approx.near(a, b, .{ absolute: limit, relative: 0.0, ulps: 0 }),
                 playground.approx.near(a, b, .{ absolute: 0.0, relative: limit, ulps: 0 }),
                 playground.approx.near(a, b, .{ absolute: 0.0, relative: 0.0, ulps: c.n }),
-                playground.approx.near(a, b, playground.approx.F64), playground.approx.near(a, b, exact),
+                playground.approx.all_near([a, b], [b, a], playground.approx.F64), playground.approx.near(a, b, exact),
                 playground.approx.near32(x, y, .{ absolute: 0.0, relative: 0.0, ulps: c.n }), playground.approx.near32(x, y, playground.approx.F32)
             ] { out.push(if ok { " 1" } else { " 0" }) }
         }
@@ -152,6 +167,11 @@ priv fn arrays(c: Case, mut out: str) {
         let n: u64 = 7
         for x in at { n = n * 10 + x }
         n
+    }
+    if !base.elements().is_empty() {
+        let last: Vec<u64> = [x - 1 for x in c.xs]
+        let x: u64 = base.at(last).to_owned()
+        put_row(mut out, [x])
     }
     // ビューから作ったビューは関数の外へ返せないので、操作の数の上限だけ並べる。
     let v0 = base.view()

@@ -67,11 +67,24 @@ pub fn run(c: &Case) -> Option<String> {
             out += &draws(rand_pcg::Pcg64::new(wide(0), wide(2)));
             out += &draws(rand_pcg::Pcg64Mcg::new(wide(0)));
             out += &draws(rand_pcg::Pcg64Dxsm::new(wide(0), wide(2)));
+            let state: Vec<u8> = [c.xs[0] | 1, c.xs[1], c.xs[2], c.xs[3]].iter().flat_map(|x| x.to_le_bytes()).collect();
+            out += &draws(Xoshiro256PlusPlus::from_seed(state.try_into().unwrap()));
         }
         "distr" => {
             let mut r = Xoshiro256PlusPlus::seed_from_u64(c.n as u64);
             let params: Vec<f64> = c.xs.iter().map(|&x| f64::from_bits(x)).collect();
             out = row((0..12).map(|_| draw(&c.a, &mut r, &params).to_bits()));
+        }
+        "distr.weighted" => {
+            let mut r = Xoshiro256PlusPlus::seed_from_u64(c.n as u64);
+            let w = weighted::WeightedAliasIndex::new(c.fs.clone()).unwrap();
+            let mut counts = vec![0u64; c.fs.len()];
+            (0..40000).for_each(|_| counts[w.sample(&mut r)] += 1);
+            let sum: f64 = c.fs.iter().sum();
+            out = counts.iter().zip(&c.fs).map(|(&n, x)| {
+                let p = x / sum;
+                if (n as f64 - 40000.0 * p).powi(2) <= 40.0 * 40000.0 * p * (1.0 - p) { "ok " } else { "off " }
+            }).collect();
         }
         "seahash" => {
             let data: Vec<u8> = c.xs.iter().map(|&x| x as u8).collect();
@@ -156,6 +169,10 @@ fn arrays(c: &Case) -> String {
     use ndarray::*;
     let shape: Vec<usize> = c.xs.iter().map(|&x| x as usize).collect();
     let base = ArrayD::from_shape_fn(shape, |at| (0..at.ndim()).fold(7u64, |n, k| n * 10 + at[k] as u64));
+    let mut out = String::new();
+    if !base.is_empty() {
+        out += &row([base[c.xs.iter().map(|&x| x as usize - 1).collect::<Vec<_>>().as_slice()]]);
+    }
     let mut v = base.view();
     for op in c.ys.chunks(3) {
         let (axis, k) = (Axis(op[1] as usize), op[2] as usize);
@@ -169,7 +186,6 @@ fn arrays(c: &Case) -> String {
             _ => v.swap_axes(axis.0, k % v.ndim()),
         }
     }
-    let mut out = String::new();
     put_array(&mut out, v.view());
     let axis = Axis(c.n % v.ndim());
     put_array(&mut out, v.fold_axis(axis, 1, |a, x| (a * 3 + x) % 1000003).view());

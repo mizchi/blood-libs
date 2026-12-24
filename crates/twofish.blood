@@ -1,0 +1,126 @@
+/// Twofish: a 128-bit block cipher that some disk and archive formats still use.
+/// Table lookups depend on the key, so do not run this where an attacker can time it.
+namespace playground.twofish
+
+priv const Q: [[u8; 64]; 2] = [
+    [
+        8, 1, 7, 13, 6, 15, 3, 2, 0, 11, 5, 9, 14, 12, 10, 4, 14, 12, 11, 8, 1, 2, 3, 5, 15, 4, 10, 6, 7, 0, 9, 13,
+        11, 10, 5, 14, 6, 13, 9, 0, 12, 8, 15, 3, 2, 4, 7, 1, 13, 7, 15, 4, 1, 2, 6, 14, 9, 11, 3, 0, 8, 5, 12, 10,
+    ],
+    [
+        2, 8, 11, 13, 15, 7, 6, 14, 3, 1, 9, 4, 0, 10, 12, 5, 1, 14, 2, 11, 4, 12, 3, 7, 6, 13, 10, 5, 15, 9, 0, 8,
+        4, 12, 7, 5, 1, 6, 9, 10, 0, 14, 13, 8, 2, 11, 3, 15, 11, 9, 5, 1, 12, 3, 13, 14, 6, 4, 7, 15, 2, 0, 8, 10,
+    ],
+]
+// 各バイトが通る置換の番号。最後の列は鍵の長さによらず通る。
+priv const ORDER: [[u64; 5]; 4] = [[1, 1, 0, 0, 1], [0, 1, 1, 0, 0], [0, 0, 0, 1, 1], [1, 0, 1, 1, 0]]
+priv const RS: [[u8; 8]; 4] = [
+    [0x01, 0xa4, 0x55, 0x87, 0x5a, 0x58, 0xdb, 0x9e], [0xa4, 0x56, 0x82, 0xf3, 0x1e, 0xc6, 0x68, 0xe5],
+    [0x02, 0xa1, 0xfc, 0xc1, 0x47, 0xae, 0x3d, 0x19], [0xa4, 0x55, 0x87, 0x5a, 0x58, 0xdb, 0x9e, 0x03],
+]
+priv const MDS: [[u8; 4]; 4] = [[1, 0x5b, 0xef, 0xef], [0xef, 0xef, 0x5b, 1], [0x5b, 0xef, 1, 0xef], [0x5b, 1, 0xef, 0x5b]]
+
+priv fn times(a: u8, b: u8, poly: u8) -> u8 {
+    let out: u8 = 0
+    let x = b
+    for i: u8 in 0..8 {
+        if a >> i & 1 == 1 { out ^= x }
+        x = (x & 0x7f) << 1 ^ (if x >> 7 == 1 { poly } else { 0 })
+    }
+    out
+}
+
+priv fn swap(which: u64, x: u8) -> u8 {
+    let q = Q[which]
+    let a = x >> 4
+    let b = x & 15
+    for k in 0..2 {
+        let c = a ^ b
+        let d = (a ^ (b << 3 | b >> 1) ^ a << 3) & 15
+        a = q[32 * k + c.to_u64()]
+        b = q[32 * k + 16 + d.to_u64()]
+    }
+    b << 4 | a
+}
+
+priv fn column(x: u8, k: u64) -> u32 {
+    let out: u32 = 0
+    for i in 0..4 { out |= times(x, MDS[k][i], 0x69).to_u32() << 8 * i.to_u32() }
+    out
+}
+
+pub struct Twofish { priv keys: [u32; 40], priv boxes: Vec<u32> }
+
+/// The key has 16, 24 or 32 bytes.
+@overflow(wrap)
+pub fn Twofish.new(key: [u8]) -> Twofish fails { playground.cipher.Error } {
+    if key.len() != 16 && key.len() != 24 && key.len() != 32 { fail .Length }
+    let n = key.len() / 8
+    let keys: [u32; 40] = [0; 40]
+    for i in 0..20 {
+        let words: [u32; 2] = [0; 2]
+        for half in 0..2 {
+            for y in 0..4 {
+                let x = (2 * i + half).to_u8()
+                for k in 0..n { x = swap(ORDER[y][4 - n + k], x) ^ key[8 * (n - 1 - k) + 4 * half + y] }
+                words[half] ^= column(swap(ORDER[y][4], x), y)
+            }
+        }
+        let b = words[1].rotate_left(8)
+        keys[2 * i] = words[0] + b
+        keys[2 * i + 1] = (words[0] + b + b).rotate_left(9)
+    }
+    // 鍵で決まる 4 つの表を先に作っておく。
+    let secret: [u8; 16] = [0; 16]
+    for i in 0..n {
+        for r in 0..4 { for j in 0..8 { secret[4 * i + r] ^= times(key[8 * i + j], RS[r][j], 0x4d) } }
+    }
+    let boxes: Vec<u32> = []
+    for y in 0..4 {
+        for v in 0..256 {
+            let x = v.to_u8()
+            for k in 0..n { x = swap(ORDER[y][4 - n + k], x) ^ secret[4 * k + y] }
+            boxes.push(column(swap(ORDER[y][4], x), y))
+        }
+    }
+    Twofish { keys, boxes }
+}
+
+priv fn Twofish.g(c: Twofish, x: u32) -> u32 {
+    c.boxes[(x & 255).to_u64()] ^ c.boxes[256 + (x >> 8 & 255).to_u64()] ^ c.boxes[512 + (x >> 16 & 255).to_u64()] ^ c.boxes[768 + (x >> 24).to_u64()]
+}
+
+priv fn load(block: [u8], keys: [u32]) -> [u32; 4] {
+    let out: [u32; 4] = [0; 4]
+    for i in 0..4 { out[i] = std.bytes.load_u32_le(block, 4 * i) ^ keys[i] }
+    out
+}
+
+impl playground.cipher.Block for Twofish {
+    fn size() -> u64 { 16 }
+
+    @overflow(wrap)
+    fn encrypt(c: Twofish, mut block: [u8]) {
+        let x = load(block, c.keys[0..4])
+        for r in 0..16 {
+            let a = c.g(x[0])
+            let b = c.g(x[1].rotate_left(8))
+            let next = (x[2] ^ (a + b + c.keys[2 * r + 8])).rotate_right(1)
+            x = [next, x[3].rotate_left(1) ^ (a + b + b + c.keys[2 * r + 9]), x[0], x[1]]
+        }
+        for i in 0..4 { std.bytes.store_u32_le_slice(mut block, 4 * i, x[i ^ 2] ^ c.keys[4 + i]) }
+    }
+
+    @overflow(wrap)
+    fn decrypt(c: Twofish, mut block: [u8]) {
+        let y = load(block, c.keys[4..8])
+        let x: [u32; 4] = [y[2], y[3], y[0], y[1]]
+        for k in 0..16 {
+            let r = 15 - k
+            let a = c.g(x[2])
+            let b = c.g(x[3].rotate_left(8))
+            x = [x[2], x[3], x[0].rotate_left(1) ^ (a + b + c.keys[2 * r + 8]), (x[1] ^ (a + b + b + c.keys[2 * r + 9])).rotate_right(1)]
+        }
+        for i in 0..4 { std.bytes.store_u32_le_slice(mut block, 4 * i, x[i] ^ c.keys[i]) }
+    }
+}
