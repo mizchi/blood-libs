@@ -63,8 +63,8 @@ impl File {
 }
 
 /// 末尾の、値が 0 の文字を切り落とす。
-fn per_char(f: impl Fn(char) -> u64) -> Vec<u64> {
-    let mut xs: Vec<u64> = (0..0x110000).map(|c| char::from_u32(c).map_or(0, &f)).collect();
+fn per_char(mut f: impl FnMut(char) -> u64) -> Vec<u64> {
+    let mut xs: Vec<u64> = (0..0x110000).map(|c| char::from_u32(c).map_or(0, &mut f)).collect();
     xs.truncate(xs.iter().rposition(|&x| x != 0).unwrap() + 1);
     xs
 }
@@ -303,8 +303,80 @@ fn encodings() {
     f.save("encoding");
 }
 
+/// 文字の性質。分類は unicode-properties、識別子は unicode-ident、用字系は unicode-script から。
+fn ucd() {
+    use unicode_properties::{GeneralCategory::*, UnicodeGeneralCategory};
+    use unicode_script::{Script, UnicodeScript};
+    const CATEGORIES: [unicode_properties::GeneralCategory; 30] = [
+        Unassigned, UppercaseLetter, LowercaseLetter, TitlecaseLetter, ModifierLetter, OtherLetter, NonspacingMark, SpacingMark,
+        EnclosingMark, DecimalNumber, LetterNumber, OtherNumber, ConnectorPunctuation, DashPunctuation, OpenPunctuation, ClosePunctuation,
+        InitialPunctuation, FinalPunctuation, OtherPunctuation, MathSymbol, CurrencySymbol, ModifierSymbol, OtherSymbol, SpaceSeparator,
+        LineSeparator, ParagraphSeparator, Control, Format, Surrogate, PrivateUse,
+    ];
+    let mut scripts: Vec<Script> = ('\0'..=char::MAX).map(|c| c.script()).collect();
+    scripts.sort_by_key(|s| (*s != Script::Unknown, s.full_name()));
+    scripts.dedup();
+    let id = |s: Script| scripts.iter().position(|x| *x == s).unwrap() as u64;
+    let (mut lists, mut seen) = (vec![0u64], HashMap::new());
+    let mut f = File::new("playground.ucd", "unicode-properties・unicode-ident・unicode-script");
+    let mut chars = per_char(|c| {
+        let mut set: Vec<u64> = c.script_extension().iter().map(id).collect();
+        set.sort();
+        let at = if set == [id(c.script())] { 0 } else {
+            *seen.entry(set.clone()).or_insert_with(|| { let at = lists.len() as u64; lists.push(set.len() as u64); lists.extend(&set); at })
+        };
+        let kind = CATEGORIES.iter().position(|k| *k == c.general_category()).unwrap() as u64;
+        kind | u64::from(unicode_ident::is_xid_start(c)) << 5 | u64::from(unicode_ident::is_xid_continue(c)) << 6 | id(c.script()) << 7 | at << 16
+    });
+    // サロゲートは char にならない。
+    chars[0xd800..0xe000].fill(28);
+    f.trie("CHARS", "u32", &chars);
+    f.table("EXTENSIONS", "u8", &lists);
+    let n = scripts.len();
+    let variant = |s: &Script| s.full_name().replace('_', "");
+    let list = |g: &dyn Fn(&Script) -> String| scripts.iter().map(g).collect::<Vec<_>>().join(", ");
+    writeln!(f.0, "\n@derive(Copy, Eq, Show)\npub enum Script {{ {} }}", list(&variant)).unwrap();
+    writeln!(f.0, "\npriv const SCRIPTS: [Script; {n}] = [{}]", list(&|s| format!(".{}", variant(s)))).unwrap();
+    writeln!(f.0, "\npriv const SCRIPT_NAMES: [str; {n}] = [{}]", list(&|s| format!("\"{}\"", s.full_name()))).unwrap();
+    writeln!(f.0, "\npriv const SCRIPT_CODES: [str; {n}] = [{}]", list(&|s| format!("\"{}\"", s.short_name()))).unwrap();
+    println!("  Unicode {:?}, {n} scripts", unicode_script::UNICODE_VERSION);
+    f.save("ucd");
+}
+
+fn stringprep() {
+    use stringprep::tables::*;
+    let mut folds = vec![];
+    let chars = per_char(|c| {
+        let flags = [
+            unassigned_code_point(c),
+            commonly_mapped_to_nothing(c),
+            non_ascii_space_character(c),
+            non_ascii_control_character(c) || private_use(c) || non_character_code_point(c) || surrogate_code(c) || inappropriate_for_plain_text(c)
+                || inappropriate_for_canonical_representation(c) || change_display_properties_or_deprecated(c) || tagging_character(c),
+            private_use(c) || non_character_code_point(c) || surrogate_code(c),
+            bidi_r_or_al(c),
+            bidi_l(c),
+            x520_mapped_to_nothing(c),
+            x520_mapped_to_space(c),
+        ];
+        let folded: Vec<u64> = case_fold_for_nfkc(c).map(u64::from).collect();
+        let fold = if folded == [c as u64] { 0 } else {
+            // 位置 0 は「変わらない」と区別できないので使わない。
+            if folds.is_empty() { folds.push(0) }
+            let at = folds.len();
+            folds.extend(&folded);
+            (at as u64) << 2 | (folded.len() as u64 - 1)
+        };
+        flags.iter().enumerate().fold(fold << 9, |x, (i, &on)| x | u64::from(on) << i)
+    });
+    let mut f = File::new("playground.stringprep", "stringprep");
+    f.trie("CHARS", "u32", &chars);
+    f.table("FOLDS", "u32", &folds);
+    f.save("stringprep");
+}
+
 fn main() {
-    let all: [(&str, fn()); 6] = [("encoding", encodings), ("crc", crc), ("bidi", bidi), ("linebreak", linebreak), ("segmentation", segmentation), ("normalization", normalization)];
+    let all: [(&str, fn()); 8] = [("ucd", ucd), ("stringprep", stringprep), ("encoding", encodings), ("crc", crc), ("bidi", bidi), ("linebreak", linebreak), ("segmentation", segmentation), ("normalization", normalization)];
     let only: Vec<String> = std::env::args().skip(1).collect();
     let picked = all.iter().filter(|(name, _)| only.is_empty() || only.iter().any(|o| o == name));
     std::thread::scope(|s| picked.for_each(|(_, make)| { s.spawn(make); }));

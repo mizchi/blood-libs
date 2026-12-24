@@ -177,6 +177,65 @@ def bzip2():
         yield {"op": "bzip2.big", "xs": [rng.getrandbits(63), kinds, size], "n": level}
 
 
+def lzw():
+    for n in range(1200):
+        size = rng.randrange(2, 9)
+        flags = size * 4 + n % 4
+        most = rng.choice((n % 40, n, 9000 if n % 40 == 0 else 99))
+        # weezl は 1 つの項目に付く 17 個目の子を登録し損ねて長くなるので、文字は 16 種までにする。
+        symbols = rng.sample(range(1 << size), rng.choice((2, min(16, 1 << size))))
+        yield {"op": "lzw", "xs": rng.choices(symbols, k=most), "n": flags}
+        # 読む側には、書く側が出さない並びも与える。
+        yield {"op": "lzw.decode", "xs": [rng.randrange(rng.choice((4, 256))) for _ in range(rng.randrange(40))], "n": flags}
+        yield {"op": "lzw.decode", "xs": [*lzw_codes(size, n % 4)], "n": flags}
+
+
+def lzw_codes(size, flags):
+    """表の範囲にだいたい収まる符号の列。約 4100 語まで続け、表が埋まった後も通す。"""
+    clear, held, count, out = 1 << size, 0, 0, bytearray()
+    width, entries, fresh = size + 1, clear + 2, True
+    for left in reversed(range(rng.choice((5, 60, 4500 if rng.random() < .1 else 200)))):
+        code = clear + 1 if left == 0 else clear if rng.random() < .002 else rng.randrange(clear) if fresh else rng.randrange(min(entries + 1, 4096))
+        while not fresh and left and code == clear + 1:
+            code = rng.randrange(clear)
+        held = held << width | code if flags & 1 == 0 else held | code << count
+        count += width
+        if code == clear:
+            width, entries, fresh = size + 1, clear + 2, True
+        elif fresh:
+            fresh = False
+        elif entries < 4096:
+            entries += 1
+            width += entries + (flags >> 1) >= 1 << width and width < 12
+    pad = -count % 8
+    return (held << pad if flags & 1 == 0 else held).to_bytes((count + pad) // 8, "big" if flags & 1 == 0 else "little")
+
+
+def ucd():
+    for s in scalars():
+        yield {"op": "ucd", "a": s}
+
+
+def stringprep():
+    ops = ("sasl", "name", "node", "resource", "x520")
+    letters = "aZß1 @/\u00aa\u00a0\u00ad\u0301\u0627\u05d0\u0661\u0221\u2168\ufb01\u0130\u3000"
+    for c in range(0x110000):
+        if not 0xD800 <= c < 0xE000 and (c < 0x3400 or c % 97 == 0 or 0xF900 <= c < 0x10000 or 0x1D400 <= c < 0x1D800):
+            yield {"op": "stringprep." + ops[c % 5], "a": chr(c) + rng.choice(("", "a", "\u05d0")), "n": rng.randrange(2)}
+    for op in ops:
+        for _ in range(2000):
+            yield {"op": "stringprep." + op, "a": string(letters, 5), "n": rng.randrange(2)}
+
+
+def truncate():
+    for _ in range(4000):
+        s = string("abc 日本e\u0301", rng.choice((8, 40)))
+        n = rng.randrange(20)
+        # 先頭の半角 1 文字だけを落とせば済むのに末尾が全角だと、Rust 版の中央寄せは panic する。
+        if not (s.rstrip("\u0301")[-1:] in set("日本") and s[0] not in "日本" and sum(1 + (c in "日本") - (c == "\u0301") for c in s) == n + 1):
+            yield {"op": "truncate", "a": s, "n": n}
+
+
 def email():
     words = ["a", "b.c", "joe", "José", "用户", ".", "@", "@", "@", "\"", "\\", " ", "<", ">", " <", "example.com", "Example.COM", "-", "[127.0.0.1]", "[", "]", "+tag",
              "x" * 60, "..", "!#$%&'*/=?^_`{|}~", "(", ",", "\t", "\x7f", "é.jp", "\"a@b\"", "\\\""]
@@ -372,7 +431,7 @@ def same(case, want, got):
     return want == got
 
 
-SUITES = [itertools, smallvec, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, bzip2, email, unit_prefix, half, humantime, encoding, winnow, complex_, bidi, linebreak, smawk, textwrap_]
+SUITES = [itertools, smallvec, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, bzip2, lzw, ucd, stringprep, truncate, email, unit_prefix, half, humantime, encoding, winnow, complex_, bidi, linebreak, smawk, textwrap_]
 
 
 def rust():

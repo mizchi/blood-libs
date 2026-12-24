@@ -1,4 +1,6 @@
 //! crates/oracle.blood と同じ入力を本物の crate で処理し、同じ書式で書き出す。
+mod text;
+
 use heck::*;
 use itertools::{EitherOrBoth, Itertools, MinMaxResult};
 use serde::Deserialize;
@@ -316,6 +318,16 @@ fn run(c: &Case) -> String {
             let packed = bzip(&noise(c.xs[0], c.xs[1], c.xs[2] as usize), c.n);
             row([packed.len() as u64, u64::from(crc::Crc::<u32>::new(&crc::CRC_32_BZIP2).checksum(&packed)), 1])
         }
+        "lzw" | "lzw.decode" => {
+            use weezl::{decode, encode, BitOrder};
+            let (order, size) = (if c.n & 1 == 0 { BitOrder::Msb } else { BitOrder::Lsb }, (c.n / 4) as u8);
+            put_bytes(match (c.op.as_str(), c.n & 2 != 0) {
+                ("lzw", false) => encode::Encoder::new(order, size).encode(&bytes).ok(),
+                ("lzw", true) => encode::Encoder::with_tiff_size_switch(order, size).encode(&bytes).ok(),
+                (_, false) => decode::Decoder::new(order, size).decode(&bytes).ok(),
+                (_, true) => decode::Decoder::with_tiff_size_switch(order, size).decode(&bytes).ok(),
+            })
+        }
         "email" => {
             use email_address::{EmailAddress, Error::*};
             match c.b.parse::<EmailAddress>() {
@@ -451,7 +463,7 @@ fn run(c: &Case) -> String {
             }
         }
         "strsim.dice" => bits(strsim::sorensen_dice(&c.a, &c.b)),
-        other => panic!("unknown op {other}"),
+        other => text::run(&c).unwrap_or_else(|| panic!("unknown op {other}")),
     }
 }
 
