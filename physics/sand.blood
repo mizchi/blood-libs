@@ -369,9 +369,10 @@ priv fn react(mut cells: [u8], g: Grid, noise: [u8], x: u64, first: u64, last: u
         out = pick(caught, blaze, out)
         out = pick((c == splat(AIR)) & (kind(down) == splat(EMBER)) & (r < splat(50)), splat(0x60 | FIRE), out)
         let steam = splat(0xf0 | STEAM)
-        out = pick((k == splat(WATER)) & hot, steam, out)
-        // 上の行は処理済みなので、触れた水がもう蒸気に変わっている場合も見る。
-        out = pick((k == splat(LAVA)) & (wet | (up == steam)), splat(0x80 | STONE), out)
+        let boiled = (k == splat(WATER)) & hot
+        let quenched = (k == splat(LAVA)) & wet
+        out = pick(boiled, steam, out)
+        out = pick(quenched, splat(0x80 | STONE), out)
         // 火と気体の寿命を減らし、尽きたら煙、水、空気へ変える。
         let gas = has(c, GAS)
         let spent = c < splat(16)
@@ -384,10 +385,25 @@ priv fn react(mut cells: [u8], g: Grid, noise: [u8], x: u64, first: u64, last: u
         out = pick(has(c, SOLUBLE) & sour & (r < splat(30)), splat(AIR), out)
         out = pick((k == splat(ACID)) & ((near & splat(SOLUBLE)) != splat(0)) & (r < splat(12)), splat(AIR), out)
         store(out, mut cells, here)
+        // 溶岩と水は、先に調べた側が相手も変える。後から調べる側には、もう相手が見えない。
+        if (boiled | quenched).any() {
+            answer(mut cells, here - 1, k)
+            answer(mut cells, here + 1, k)
+            if y > 0 { answer(mut cells, here - g.stride, k) }
+            if y + 1 < total { answer(mut cells, here + g.stride, k) }
+        }
         changed = changed | (out != c)
         y += 1
     }
     changed.any()
+}
+
+// at から始まる 32 セルのうち、溶岩に触れた水を蒸気に、水に触れた溶岩を石に変える。k は触れている側の元の物質。
+@inline(always)
+priv fn answer(mut cells: [u8], at: u64, k: simd<u8, 32>) {
+    let c = load(cells, at)
+    let steam = pick((kind(c) == splat(WATER)) & (k == splat(LAVA)), splat(0xf0 | STEAM), c)
+    store(pick((kind(c) == splat(LAVA)) & (k == splat(WATER)), splat(0x80 | STONE), steam), mut cells, at)
 }
 
 // 1 チャンクの反応と落下。
@@ -527,7 +543,16 @@ priv fn step_seam(mut cells: [u8], g: Grid, active: [u8], changed: [std.sync.Ato
         let one = if (g.key >> 3) & 1 == 0 { 1u64 } else { std.u64.MAX }
         drop_run(mut cells, g, active, changed, loose, x, row)
         let rows = candidates(cells, g, x, row, load(cells, row * g.stride + x), load(cells, (row + 1) * g.stride + x), std.simd.boolx32.splat(false))
-        if rows & 1 != 0 && slide(mut cells, g, x, row, 1, one) { let _ = changed[base + cx].fetch_or(1, .Relaxed) }
+        let moved = false
+        if rows & 1 != 0 {
+            moved = slide(mut cells, g, x, row, 1, one)
+            moved = slide(mut cells, g, x, row, 1, 0 - one) || moved
+        }
+        if rows >> 32 != 0 {
+            let (went, open) = flow(mut cells, g, x, row, 1, (g.key >> 4) & 1 == 0)
+            moved = moved || open || went != 0
+        }
+        if moved { let _ = changed[base + cx].fetch_or(1, .Relaxed) }
         // 帯の処理では下の行を読めないので、この行の印は消しておく。
         let _ = loose[base + cx].fetch_and(0x7fff_ffff_7fff_ffff, .Relaxed)
     }
@@ -559,8 +584,9 @@ pub fn World.step(mut w: World) needs { std.tasks.Tasks } {
         }
         sweep(mut w.cells.slice_mut(offset * g.stride, len), g, noise, active, agents, changed, loose, offset, false, parallel)
     }
-    w.step_debris()
     spread(w.changed.view_of(), mut w.active.view_of_mut(), mut w.agents.view_of_mut(), w.stride / CHUNK)
+    // 地面に戻った破片は次の tick の対象に加わるので、印を作り直した後で進める。
+    w.step_debris()
     w.tick += 1
 }
 

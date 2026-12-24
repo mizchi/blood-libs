@@ -79,6 +79,8 @@ pub struct World3 {
     // 取り除いた物体の番号。接触が消える次の step の後で使い回す。
     priv gone: Vec<u32>
     priv free: Vec<u32>
+    // 直前の step の時間の刻み。
+    priv last: f32
 }
 
 priv const NOTHING3: simd<f32, 8> = std.simd.f32x8.from_array([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0])
@@ -90,7 +92,7 @@ pub fn World3.new(gravity_x: f32, gravity_y: f32, gravity_z: f32) -> World3 {
         vel: [], shift: [], base: [], pose: [], shape: [], fat: [], friction: [], restitution: [], used: []
         count: 1, colors: color_list(ROWS3, EXTRA3, 0, KINDS), pairs: Pairs { slots: [], len: 0 }, moved: [], events: [], hits: [], faced: [], turned: [], turned_any: true
         grid: Grid3 { inv: 1.0, bits_x: 0, bits_y: 0, bits_z: 0, start: [], cell: [], boxes: [], span: 0, id: [] }
-        links: [], bouncy: false, gone: [], free: []
+        links: [], bouncy: false, gone: [], free: [], last: 0.0
     }
     w.grow()
     w
@@ -151,14 +153,15 @@ priv fn place3(mut w: World3, i: u64, b: Body3, mass: f32, kx: f32, ky: f32, kz:
     w.set_velocity(i, (b.vx, b.vy, b.vz), (b.wx, b.wy, b.wz))
     // 最初の step で必ず組を探すよう、点だけの AABB にしておく。
     w.fat[i] = eights(b.x, b.y, b.z, 0.0, b.x, b.y, b.z, 0.0)
-    w.moved.push(i.to_u32())
     w.friction[i] = b.friction
     w.restitution[i] = b.restitution
     if b.restitution > 0.0 { w.bouncy = true }
 }
 
 // 物体を取り除く。番号は次の step の後で使い回される。
-pub fn World3.remove(mut w: World3, i: u64) requires i > 0 && i <= w.count {
+// もう取り除いてある番号なら何もしない。
+pub fn World3.remove(mut w: World3, i: u64) requires i > 0 && i < w.count {
+    if w.shape[i].lane(0) == 0.0 && w.shape[i].lane(3) == 0.0 { return }
     // 遠くへ移して接触を切り、AABB を無効にして次の step で組を外す。
     w.vel[i] = splat(0.0)
     w.pose[i] = eights(0.0, -1.0e6, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
@@ -169,7 +172,7 @@ pub fn World3.remove(mut w: World3, i: u64) requires i > 0 && i <= w.count {
     w.turned_any = true
 }
 
-@inline priv fn eights(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32) -> simd<f32, 8> { std.simd.f32x8.from_array([a, b, c, d, e, f, g, h]) }
+@inline(always) priv fn eights(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32) -> simd<f32, 8> { std.simd.f32x8.from_array([a, b, c, d, e, f, g, h]) }
 
 // 余白つき AABB を取り直す。進む向きには 4 step 分だけ伸ばし、毎回作り直さずに済ませる。
 priv fn World3.refit(mut w: World3, i: u64, dt: f32) {
@@ -281,8 +284,26 @@ pub fn World3.step(mut w: World3, dt: f32) requires dt > 0.0 {
     solve3(mut w, dt)
 }
 
+// 時間の刻みが延びたとき、余白から出てしまう物体を moved に加える。
+priv fn World3.foresee(mut w: World3, dt: f32) {
+    for i in 1..w.count {
+        let p = w.pose[i]
+        let h = w.shape[i]
+        let m = axes(p)
+        let inside = true
+        for k in 0..3u64 {
+            let e = m[0][k].abs() * h.lane(0) + m[1][k].abs() * h.lane(1) + m[2][k].abs() * h.lane(2) + h.lane(3)
+            let s = w.vel[i].lane(k) * dt
+            inside = inside && p.lane(k) - e + std.num.min(s, 0.0) >= w.fat[i].lane(k) && p.lane(k) + e + std.num.max(s, 0.0) <= w.fat[i].lane(k + 4)
+        }
+        if !inside { w.moved.push(i.to_u32()) }
+    }
+}
+
 // step の第 1 段。余白から出た物体の組を探し直す。探したら true。
 priv fn pair3(mut w: World3, dt: f32) -> bool {
+    if dt > w.last { w.foresee(dt) }
+    w.last = dt
     let refitted = w.moved.len() > 0
     if refitted { w.find_pairs(dt) }
     w.moved.truncate(0)
@@ -459,6 +480,13 @@ priv fn advance3(mut pose: [simd<f32, 8>], shape: [simd<f32, 8>], shift: [simd<f
     let sq = dot(half_turn, half_turn)
     let t = scale3(fma(sq, fma(sq, splat(0.008333333), splat(-0.16666667)), one), half_turn)
     let c = fma(sq, fma(sq, splat(0.041666667), splat(-0.5)), one)
+    // 1 step で大きく回る物体には、級数の打ち切りでは足りない。
+    if (sq > splat(0.25)).any() {
+        let half = sqrt(sq)
+        let (c_, s_) = turn_of(half)
+        t = scale3(s_ / max(half, splat(1.0e-6)), half_turn)
+        c = c_
+    }
     let q = p.q
     let x = fma(q.w, t.x, fma(q.x, c, fnma(q.z, t.y, q.y * t.z)))
     let y = fma(q.w, t.y, fma(q.y, c, fnma(q.x, t.z, q.z * t.x)))
@@ -679,6 +707,8 @@ pub fn World3.set_velocity(mut w: World3, i: u64, v: (f32, f32, f32), spin: (f32
     let u: [f32; 3] = [0.0, 0.0, 0.0]
     for j in 0..3u64 { u[j] = (m[j][0] * spin.0 + m[j][1] * spin.1 + m[j][2] * spin.2) / w.shape[i].lane(4 + j) }
     w.vel[i] = eights(v.0, v.1, v.2, w.vel[i].lane(3), u[0], u[1], u[2], 0.0)
+    // 新しい速さで届く範囲の組を、次の step の前に探しておく。
+    w.moved.push(i.to_u32())
 }
 
 pub fn World3.stats(w: World3) -> Stats {

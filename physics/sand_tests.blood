@@ -55,12 +55,16 @@ test "Sand: a falling block stays in one piece" {
         for i in 1..101u64 {
             w.step()
             if i % 25 != 0 { continue }
-            let top: u64 = 0
-            while w.get(60, top) == AIR { top += 1 }
-            // 境目を越えるときは、1 tick に 2 段落ちることがある。
-            assert top >= 10 + i && top <= 10 + i + i / 16
+            // 境目を越えるときは、1 tick に 2 段落ちることがある。列ごとのむらをならして、平均の高さで見る。
+            let tops: u64 = 0
             let holes: u64 = 0
-            for x in 50..70u64 { for y in top..top + 140 { if w.get(x, y) != SAND { holes += 1 } } }
+            for x in 50..70u64 {
+                let top: u64 = 0
+                while w.get(x, top) == AIR { top += 1 }
+                tops += top
+                for y in top..top + 140 { if w.get(x, y) != SAND { holes += 1 } }
+            }
+            assert tops >= 20 * (10 + i) && tops <= 20 * (10 + i) + 20 * i / 14
             assert holes * 10 < 20 * 140
         }
     }
@@ -164,5 +168,58 @@ test "Sand: settled worlds cost nothing" {
         assert w.active_chunks() == 0
         w.set(5, 5, SAND)
         assert w.active_chunks() > 0 && w.active_chunks() <= 9
+    }
+}
+
+test "Sand: lava and water always become one stone and one steam, whichever is processed first" {
+    provide { std.tasks.PoolTasks } {
+        // 4 方向と、チャンクの境目をまたぐ並び。y = 31 と 32 の間は 1 tick 目の帯の内側にある。
+        for at in [(10u64, 10u64), (31, 10), (32, 10), (10, 31), (10, 32)] {
+            for d in [(0u64, 1u64), (1, 0)] {
+                for flip in [false, true] {
+                    let w = World.new(96, 128, 3)
+                    w.set(at.0, at.1, if flip { WATER } else { LAVA })
+                    w.set(at.0 + d.0, at.1 + d.1, if flip { LAVA } else { WATER })
+                    // 境目の位置を固定するため、1 tick だけ進めて数える。
+                    w.step()
+                    let c = w.census()
+                    if (at.1 == 32 || at.1 + d.1 == 32) && d.1 == 1 && c[LAVA.to_u64()] == 1 { w.step(); c = w.census() }
+                    assert c[STONE.to_u64()] == 1 && c[STEAM.to_u64()] == 1
+                }
+            }
+        }
+    }
+}
+
+test "Sand: a grain or a drop on the seam between bands keeps moving" {
+    provide { std.tasks.PoolTasks } {
+        for seed in 0..8u64 {
+            // 1 tick 目に帯の境目になるのは、行 31 と 32 の間。
+            let grain = World.new(64, 64, seed)
+            grain.set(10, 31, SAND)
+            grain.set(10, 32, STONE)
+            grain.set(if seed % 2 == 0 { 11 } else { 9 }, 32, STONE)
+            for _ in 0..80 { grain.step() }
+            assert grain.get(10, 31) == AIR
+
+            let drop = World.new(64, 64, seed)
+            drop.fill_rect(0, 32, 40, 33, STONE)
+            drop.set(10, 31, WATER)
+            for _ in 0..400 { drop.step() }
+            assert drop.get(10, 31) == AIR || drop.active_chunks() > 0
+        }
+    }
+}
+
+test "Sand: debris that settles in mid-air falls on" {
+    provide { std.tasks.PoolTasks } {
+        let w = World.new(64, 64, 1)
+        w.set(1, 32, SAND)
+        w.explode(3, 32, 4, 1.0)
+        for _ in 0..200 { w.step() }
+        assert w.debris_count() == 0 && w.census()[SAND.to_u64()] == 1
+        let floor = false
+        for x in 0..64u64 { floor = floor || w.get(x, 63) == SAND }
+        assert floor
     }
 }

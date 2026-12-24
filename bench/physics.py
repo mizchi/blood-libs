@@ -1,5 +1,6 @@
 """物理エンジン 4 種を計測し、指定した既存エンジンと同じ場面で比べる。"""
 import argparse
+import fcntl
 import json
 import os
 import shutil
@@ -74,7 +75,15 @@ def main():
     suites = a.suites or SUITES
     if set(suites) - set(SUITES):
         p.error(f"種類は {', '.join(SUITES)} から選ぶ")
+    if a.rounds < 1:
+        p.error("--rounds は 1 以上")
     OUT.mkdir(parents=True, exist_ok=True)
+    # 同時に走らせると、ビルド結果を上書きし合い、時間も正しく測れない。
+    lock = open(OUT / ".lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        p.error("別の計測が実行中")
     node = os.environ.get("NODE", "node")
 
     # ビルドをすべて終えてから計測する。
@@ -119,7 +128,10 @@ def main():
                 if key not in best or r["mean_ns"] < best[key]["mean_ns"]:
                     best[key] = r
     out = list(best.values())
-    (ROOT / "dist/physics-bench.json").write_text(json.dumps(out, ensure_ascii=False, indent=1) + "\n")
+    # 途中で止まっても、前の結果が壊れないようにする。
+    report = OUT / "physics-bench.json.tmp"
+    report.write_text(json.dumps(out, ensure_ascii=False, indent=1) + "\n")
+    report.replace(ROOT / "dist/physics-bench.json")
 
     ours = {r["name"]: r for r in out if r["engine"] == "Blood"}
     print(f"\n{'場面':<24}{'エンジン':<14}{'平均 ms':>10}{'中央値 ms':>10}{'Blood 比':>10}{'高さ m':>10}")

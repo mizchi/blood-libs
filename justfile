@@ -37,6 +37,7 @@ physics-demo *args:
 physics-test:
     BLOOD_NO_VERDICT_CACHE=1 blood test physics/sand_tests.blood --engine native
     BLOOD_NO_VERDICT_CACHE=1 blood test physics/rigid2d_tests.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/rigid2d_inner_tests.blood --engine native
     BLOOD_NO_VERDICT_CACHE=1 blood test physics/rigid3d_tests.blood --engine native
     BLOOD_NO_VERDICT_CACHE=1 blood test physics/voxel_tests.blood --engine native
 

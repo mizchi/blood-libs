@@ -16,6 +16,7 @@ pub struct Voxels {
     pub wx: f32 = 0.0
     pub wy: f32 = 0.0
     pub wz: f32 = 0.0
+    // 0 なら固定物になり、壊れない。
     pub density: f32 = 1.0
     pub friction: f32 = 0.6
     pub restitution: f32 = 0.0
@@ -41,7 +42,7 @@ priv struct Shard {
 }
 priv fn no_shard() -> Shard {
     Shard {
-        model: Model { nx: 0, ny: 0, nz: 0, solid: [] }, edge: []
+        model: Model { nx: 2, ny: 2, nz: 2, solid: [0, 0, 0, 0] }, edge: []
         heft: Heft { count: 0, mid: point(0.0, 0.0, 0.0), main: [point(1.0, 0.0, 0.0), point(0.0, 1.0, 0.0), point(0.0, 0.0, 1.0)], gyration: point(1.0, 1.0, 1.0) }
         ax: point(1.0, 0.0, 0.0), ay: point(0.0, 1.0, 0.0), az: point(0.0, 0.0, 1.0), density: 0.0, strength: 0.0, root: 0
     }
@@ -135,7 +136,7 @@ pub fn VoxelWorld.add_body(mut v: VoxelWorld, b: Body3) -> u64 {
 
 // ボクセル物体を加える。位置は、詰まっているかどうかに関係なく model 全体の中心で与える。
 pub fn VoxelWorld.add(mut v: VoxelWorld, move model: Model, b: Voxels) -> u64 requires model.count() > 0 {
-    let s = shard_of(move model, b.density, b.strength, if b.rooted { 1 } else { 0 })
+    let s = shard_of(move model, b.density, if b.density > 0.0 { b.strength } else { 0.0 }, if b.rooted { 1 } else { 0 })
     let m = axes(eights(0.0, 0.0, 0.0, 0.0, b.qx, b.qy, b.qz, b.qw))
     let f = Frame { o: point(0.0, 0.0, 0.0), x: point(m[0][0], m[0][1], m[0][2]), y: point(m[1][0], m[1][1], m[1][2]), z: point(m[2][0], m[2][1], m[2][2]) }
     let half = point(s.model.nx.to_f32() * 0.5, s.model.ny.to_f32() * 0.5, s.model.nz.to_f32() * 0.5)
@@ -282,11 +283,23 @@ priv fn find_hits(shards: [Shard], pose: [simd<f32, 8>], shape: [simd<f32, 8>], 
     let apart = parted(sa, fa, shards[b], fb, half, voxel, ball, shape[b].lane(3), size)
     if apart > travel + REACH * size { return apart }
 
-    let steps = if travel > REACH * size { std.num.min((travel / (size * 0.5)).ceil(), 64.0).to_u64() } else { 0 }
-    for k in 0..steps + 1 {
+    let steps = if travel > REACH * size { std.num.min((travel / (size * 0.5)).ceil(), 1.0e6).to_u64() } else { 0 }
+    let k: u64 = 0
+    let next: u64 = 0
+    while next <= steps {
+        k = next
+        next += 1
         let t = if k == 0 { 0.0 } else { dt * k.to_f32() / steps.to_f32() }
         let ahead = times(t, dv)
         let at = Frame { o: plus(fb.o, ahead), x: fb.x, y: fb.y, z: fb.z }
+        if k > 0 {
+            // まだ離れているうちは、届くはずのない位置を飛ばす。
+            let room = parted(sa, fa, shards[b], at, half, voxel, ball, shape[b].lane(3), size) - REACH * size
+            if room > 0.0 {
+                next += (room / travel * steps.to_f32()).to_u64()
+                continue
+            }
+        }
         let before = hits.len()
         if voxel {
             probe(sa, fa, Wall.Cells, shards[b], at, size, false, mut hits)

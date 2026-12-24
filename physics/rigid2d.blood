@@ -77,6 +77,8 @@ pub struct World2 {
     priv was: Vec<simd<f32, 4>>
     priv fresh: Vec<u8>
     priv steps: u64
+    // 直前の step の時間の刻み。
+    priv last: f32
 }
 
 // 休止の条件。Box2D のスリープと同じ速さと時間を、島ではなく物体ごとに使う。
@@ -504,7 +506,7 @@ priv fn collide2(
     let old2 = row(r, L2)
     let l1 = keep * e1 * pick(e2 > zero, old1, old1 + old2)
     let l2 = keep * e2 * old2
-    let lt = keep * row(r, LT)
+    let lt = pick(same & live_t, row(r, LT), zero)
     put(mut r, NX, wx)
     put(mut r, NY, wy)
     put(mut r, NA1, na1)
@@ -618,6 +620,12 @@ priv fn advance2(mut pose: [simd<f32, 4>], shape: [simd<f32, 4>], shift: [simd<f
     let sq = turn * turn
     let s = turn * (one - sq * splat(0.16666667))
     let c = fma(sq, fma(sq, splat(0.041666667), splat(-0.5)), one)
+    // 1 step で大きく回る物体には、級数の打ち切りでは足りない。
+    if (sq > splat(0.25)).any() {
+        let (c_, s_) = turn_of(turn)
+        c = c_
+        s = s_
+    }
     let nc = p.z * c - p.w * s
     let ns = fma(p.w, c, p.z * s)
     let len = sqrt(fma(nc, nc, ns * ns))
@@ -917,7 +925,7 @@ pub fn World2.new(gravity_x: f32, gravity_y: f32) -> World2 {
         pins: [], bouncy: false
         rest: true, awake: std.Vec.filled<u8>(8, 0), quiet: std.Vec.filled<u8>(8, CALM_STEPS), resting: 0, slot: std.Vec.filled<u32>(8 * SLOTS, 0), knocks: [], queue: [], felt: (gravity_x, gravity_y)
         hot: [1], force: std.Vec.filled<simd<f32, 4>>(8, zero), trace: std.Vec.filled<simd<f32, 4>>(8, zero)
-        was: std.Vec.filled<simd<f32, 4>>(8, std.simd.f32x4.splat(std.f32.NAN)), fresh: std.Vec.filled<u8>(8, 0), steps: 0
+        was: std.Vec.filled<simd<f32, 4>>(8, std.simd.f32x4.splat(std.f32.NAN)), fresh: std.Vec.filled<u8>(8, 0), steps: 0, last: 0.0
     }
 }
 
@@ -1095,6 +1103,8 @@ priv fn World2.settle_events(mut w: World2) {
 pub fn World2.step(mut w: World2, dt: f32) requires dt > 0.0 {
     if w.resting > 0 && (!w.rest || w.felt.0 != w.gravity_x || w.felt.1 != w.gravity_y) { w.rouse() }
     w.felt = (w.gravity_x, w.gravity_y)
+    if dt > w.last { w.foresee(dt) }
+    w.last = dt
     let refitted = w.moved.len() > 0
     if refitted { w.find_pairs(dt) }
     // 回った量の合計は増え続けるので、桁が落ちる前に 0 へ戻す。
@@ -1133,6 +1143,29 @@ pub fn World2.step(mut w: World2, dt: f32) requires dt > 0.0 {
         w.hot, mut w.awake.view_of_mut(), mut w.quiet.view_of_mut(), mut w.pose.view_of_mut(), w.shape, mut w.shift.view_of_mut(), mut w.vel.view_of_mut(), w.fat, mut w.trace.view_of_mut(), dt, w.rest, mut w.moved
     )
     w.resting = (w.resting.to_i64() + asleep).to_u64()
+}
+
+// 今の速さで dt だけ進んだ先を trace に書く。
+priv fn World2.aim(mut w: World2, i: u64, dt: f32) {
+    let v = w.vel[i]
+    let turned = w.trace[i].lane(3)
+    w.trace[i] = quad(w.pose[i].lane(0) + v.lane(0) * dt, w.pose[i].lane(1) + v.lane(1) * dt, turned + v.lane(2).abs() * 1.7320508 * dt, turned)
+}
+
+// 時間の刻みが延びたとき、前の刻みで立てた予測を直し、余白から出てしまう物体を moved に加える。
+priv fn World2.foresee(mut w: World2, dt: f32) {
+    for i in 1..w.count {
+        w.aim(i, dt)
+        let p = w.pose[i]
+        let h = w.shape[i]
+        let f = w.fat[i]
+        let ex = p.lane(2).abs() * h.lane(0) + p.lane(3).abs() * h.lane(1) + h.lane(2)
+        let ey = p.lane(3).abs() * h.lane(0) + p.lane(2).abs() * h.lane(1) + h.lane(2)
+        let ahead = w.trace[i]
+        let inside = std.num.min(p.lane(0), ahead.lane(0)) - ex >= f.lane(0) && std.num.min(p.lane(1), ahead.lane(1)) - ey >= f.lane(1)
+            && std.num.max(p.lane(0), ahead.lane(0)) + ex <= f.lane(2) && std.num.max(p.lane(1), ahead.lane(1)) + ey <= f.lane(3)
+        if !inside { w.moved.push(i.to_u32()) }
+    }
 }
 
 // 使い回しの基準をすべて捨て、次の step で判定し直す。
@@ -1216,7 +1249,6 @@ priv fn World2.spread_knocks(mut w: World2, dt: f32, gravity: simd<f32, 4>) {
         from = to
     }
     for q in 0..w.queue.len() { w.join_in(w.queue[q].to_u64(), dt, gravity) }
-    let zero = std.simd.f32x4.splat(0.0)
     for b in 0..w.hot.len() {
         if w.hot[b] == 0 { continue }
         for i in b * 8..b * 8 + 8 {
@@ -1426,6 +1458,15 @@ pub fn World2.pin(mut w: World2, a: u64, b: u64, x: f32, y: f32) {
     }
     w.pins.push(Pin2 { a: a.to_u32(), b: b.to_u32(), ax: pa.0, ay: pa.1, bx: pb.0, by: pb.1 })
     let _ = insert_pair(mut w.pairs, pair_key(a.to_u32(), b.to_u32()))
+    // すでに触れているか待っている組なら、その接触を外す。
+    let first = std.num.min(a, b).to_u32()
+    let second = std.num.max(a, b).to_u32()
+    for c in 0..LISTS {
+        for k in 0..w.colors[c].ids.len() {
+            if k % 16 < 8 && w.colors[c].ids[k] == first && w.colors[c].ids[k + 8] == second { w.events.push(event(c, k / 16 * 8 + k % 16, LEAVE)) }
+        }
+    }
+    w.settle_events()
 }
 
 priv fn World2.to_local(w: World2, i: u64, x: f32, y: f32) -> (f32, f32) {
@@ -1506,6 +1547,7 @@ pub fn World2.set_velocity(mut w: World2, i: u64, vx: f32, vy: f32, spin: f32) {
     w.vel[i] = quad(vx, vy, spin / w.shape[i].lane(3), w.vel[i].lane(3))
     w.wake_up(i)
     // 新しい速さで届く範囲の組を、次の step の前に探しておく。
+    w.aim(i, w.last)
     w.moved.push(i.to_u32())
 }
 // 休んでいる物体の数。
