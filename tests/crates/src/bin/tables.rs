@@ -158,6 +158,20 @@ fn segmentation() {
 }
 
 /// crc-catalog の名前と定義。幅が 64 ビットを超える 1 件は u64 で計算できないので除く。
+/// unicode-bidi の分類(L を 0 とする番号)と、対になる括弧(文字 << 32 | 正規化した開き括弧 << 1 | 開きなら 1)。
+fn bidi() {
+    use unicode_bidi::{BidiClass::*, BidiDataSource, HardcodedBidiData};
+    const CLASSES: [unicode_bidi::BidiClass; 23] = [L, R, AL, EN, ES, ET, AN, CS, NSM, BN, B, S, WS, ON, LRE, LRO, RLE, RLO, PDF, LRI, RLI, FSI, PDI];
+    let mut f = File::new("playground.bidi", "unicode-bidi");
+    f.trie("CLASSES", "u8", &per_char(|c| CLASSES.iter().position(|k| *k == unicode_bidi::bidi_class(c)).unwrap() as u64));
+    let brackets: Vec<u64> = ('\0'..=char::MAX).filter_map(|c| {
+        let found = HardcodedBidiData.bidi_matched_opening_bracket(c)?;
+        Some((c as u64) << 32 | (found.opening as u64) << 1 | u64::from(found.is_open))
+    }).collect();
+    f.table("BRACKETS", "u64", &brackets);
+    f.save("bidi");
+}
+
 fn crc() {
     let source = std::fs::read_to_string(source_of("crc-catalog").with_file_name("algorithm.rs")).unwrap();
     let mut f = File::new("playground.crc", "crc-catalog");
@@ -255,8 +269,8 @@ fn encodings() {
 }
 
 fn main() {
-    encodings();
-    crc();
-    segmentation();
-    normalization();
+    let all: [(&str, fn()); 5] = [("encoding", encodings), ("crc", crc), ("bidi", bidi), ("segmentation", segmentation), ("normalization", normalization)];
+    let only: Vec<String> = std::env::args().skip(1).collect();
+    let picked = all.iter().filter(|(name, _)| only.is_empty() || only.iter().any(|o| o == name));
+    std::thread::scope(|s| picked.for_each(|(_, make)| { s.spawn(make); }));
 }

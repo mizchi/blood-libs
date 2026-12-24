@@ -191,6 +191,13 @@ priv fn quoted(mut i: playground.winnow.Input) -> str fails { playground.winnow.
     "<$text>"
 }
 
+// start と end の中ほどの、文字の切れ目。
+priv fn middle(s: str, start: u64, end: u64) -> u64 {
+    let at = start + (end - start) / 2
+    while !s.is_char_boundary(at) { at -= 1 }
+    at
+}
+
 // xs をバイト列として使う。
 priv fn bytes(c: Case, mut out: str) -> bool {
     let data: Vec<u8> = [x.to_u8() for x in c.xs]
@@ -215,6 +222,53 @@ priv fn bytes(c: Case, mut out: str) -> bool {
         "bs58.decode_check" => { if (try playground.bs58.decode_check(c.a)) is .Ok(d) { put_bytes(mut out, d) } else { out.push("error") } }
         "cobs" => put_bytes(mut out, playground.cobs.encode(data))
         "cobs.decode" => { if (try playground.cobs.decode(data)) is .Ok(d) { put_bytes(mut out, d) } else { out.push("error") } }
+        "complex" => {
+            let z = playground.complex.Complex.new(std.f64.from_bits(c.xs[0]), std.f64.from_bits(c.xs[1]))
+            let w = playground.complex.Complex.new(std.f64.from_bits(c.xs[2]), std.f64.from_bits(c.xs[3]))
+            let bits: Vec<u64> = []
+            for r in [z.add(w), z.sub(w), z.mul(w), z.div(w), z.neg(), z.conj(), z.inv(), z.scale(w.re), z.unscale(w.re)] {
+                bits.push(r.re.to_bits())
+                bits.push(r.im.to_bits())
+            }
+            put_row(mut out, bits)
+        }
+        "complex.near" => {
+            let z = playground.complex.Complex.new(std.f64.from_bits(c.xs[0]), std.f64.from_bits(c.xs[1]))
+            let w = playground.complex.Complex.new(std.f64.from_bits(c.xs[2]), std.f64.from_bits(c.xs[3]))
+            // Rust 版は、無限大の入力に複素数の 2 を掛けて NaN にする。こちらは実数の 2 なので無限大のまま。
+            let y = if z.is_finite() { z } else { playground.complex.Complex.ONE }
+            let bits: Vec<u64> = []
+            for r in [
+                z.fdiv(w), z.exp(), z.ln(), z.sqrt(), z.cbrt(), z.powi(c.xs[4].to_i64().to_i32() - 8), z.powf(w.re), z.powc(w)
+                z.sin(), z.cos(), z.tan(), z.sinh(), z.cosh(), z.tanh(), z.asin(), z.acos(), z.atan(), z.asinh(), y.acosh(), y.atanh()
+                playground.complex.Complex.from_polar(w.re, w.im), playground.complex.Complex.new(z.norm(), z.arg())
+            ] {
+                bits.push(r.re.to_bits())
+                bits.push(r.im.to_bits())
+            }
+            put_row(mut out, bits)
+        }
+        "complex.parse" => {
+            match try playground.complex.parse(c.a) {
+                .Ok(z) => put_row(mut out, [(z.re + 0.0).to_bits(), (z.im + 0.0).to_bits()])
+                .Err(_) => out.push("error")
+            }
+        }
+        "bidi" => {
+            let b = playground.bidi.analyze(c.b, if c.n == 0 { .None } else { .Some((c.n - 1).to_u8()) })
+            put_row(mut out, [l.to_u64() for l in b.levels])
+            for p in b.paragraphs {
+                // 段落全体と、その途中からの行。
+                for from in [p.start, middle(c.b, p.start, p.end)] {
+                    put_row(mut out, [from, p.end, p.level.to_u64()])
+                    for r in b.visual_runs(c.b, from, p.end) { put_row(mut out, [r.start, r.end, r.level.to_u64()]) }
+                    // Rust 版は、行末の空白だけが右から左になる行を並べ替えずに返す。規則 L1 と L2 では並べ替わる。
+                    let mixed = false
+                    for l in b.levels[from..p.end] { if l & 1 == 1 { mixed = true } }
+                    if mixed { out.push(text(b.reorder_line(c.b, from, p.end))) }
+                }
+            }
+        }
         "half.widen" => {
             for x in c.xs {
                 let f = playground.half.F16 { bits: x.to_u16() }

@@ -8,9 +8,11 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 import hashlib
 import json
+import math
 import os
 import random
 import re
+import struct
 import subprocess
 import sys
 import unicodedata
@@ -218,7 +220,58 @@ def winnow():
         yield {"op": "winnow", "a": s}
 
 
-SUITES = [itertools, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, half, humantime, encoding, winnow]
+def bits(x):
+    return struct.unpack("<Q", struct.pack("<d", x))[0]
+
+
+def complex_():
+    edge = (0.0, -0.0, 1.0, -1.0, 2.0, 1e-300, 1e200, math.inf, -math.inf, math.nan, 0.5, math.pi)
+    for n in range(6000):
+        xs = [rng.uniform(-5, 5) if rng.random() < .8 else rng.choice(edge) for _ in range(4)]
+        yield {"op": "complex", "xs": [*map(bits, xs)]}
+        yield {"op": "complex.near", "xs": [*map(bits, xs), rng.randrange(17)]}
+    for _ in range(4000):
+        part = lambda: rng.choice(("", "1", "2.5", "-3", "1e3", "2e-2", "4E+1", ".5", "7.", "x")) + rng.choice(("", "i", "j"))
+        yield {"op": "complex.parse", "a": part() + rng.choice(("+", "-", " + ", " - ", "", "+-")) + part()}
+
+
+def bidi():
+    marks = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200b\u200f\u061c"
+    pools = ("ab אב 12", "aא1(b)[ב] 〈〉⟨⟩", "aאع1٢+,%$ \u0300\t\n", marks + "aא1(ع) ", marks + "aאع1٢+,%\u0300 (]\t\n", "\u202b\u2067\u202e\u2068א")
+    for n in range(24000):
+        yield {"op": "bidi", "b": string(pools[n % 6], (8, 20, 60)[n % 3]), "n": n % 7 % 3}
+    for depth in (59, 60, 61, 62, 63, 64, 123, 124, 125, 126, 130):  # 入れ子の上限
+        for opener, closer in ("()", "\u202b\u202c", "\u2067\u2069", "\u202a\u202c", "\u2068\u2069"):
+            for n in range(3):
+                yield {"op": "bidi", "b": "a" + (opener + "א") * depth + "1" + (closer + "b") * depth, "n": n}
+    for s in scalars():
+        yield {"op": "bidi", "b": "".join(f"א1{c}1a{c}(\n" for c in s if ord(c) < 0x20000 or ord(c) > 0xDFFFF or ord(c) % 97 == 0)}
+
+
+def floats(xs):
+    return [struct.unpack("<d", struct.pack("<Q", x))[0] for x in xs]
+
+
+# 三角関数などの最後の桁は、数学ライブラリごとに違う。許す幅は複素数の大きさに対して取る。
+def near(want, got, width):
+    for i in range(0, len(want), 2):
+        pairs = [*zip(floats(want[i:i + 2]), floats(got[i:i + 2]))]
+        size = max((abs(x) for p in pairs for x in p if math.isfinite(x)), default=0)
+        if not all(repr(a) == repr(b) or abs(a - b) <= width * size for a, b in pairs):
+            return False
+    return True
+
+
+def same(case, want, got):
+    if want == got:
+        return True
+    want, got = parsed(want), parsed(got)
+    if case["op"] in ("complex", "complex.near"):
+        return near(want, got, 0 if case["op"] == "complex" else 1e-11)
+    return want == got
+
+
+SUITES = [itertools, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, half, humantime, encoding, winnow, complex_, bidi]
 
 
 def rust():
@@ -253,7 +306,7 @@ def compare(suite, exes):
         want, got = pool.map(lambda run: run.communicate()[0].decode().split("\n"), runs)
     if any(run.returncode for run in runs) or not len(cases) + 1 == len(want) == len(got):
         raise RuntimeError(f"{suite.__name__}: {len(cases)} cases, rust {len(want)} lines, blood {len(got)} lines")
-    bad = [(c, w, g) for c, w, g in zip(cases, want, got) if w != g and parsed(w) != parsed(g)]
+    bad = [(c, w, g) for c, w, g in zip(cases, want, got) if not same(c, w, g)]
     return Counter(c["op"] for c in cases), bad
 
 

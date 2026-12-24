@@ -21,6 +21,10 @@ struct Case {
     n: usize,
 }
 
+fn row(it: impl IntoIterator<Item = u64>) -> String {
+    rows([it].into_iter())
+}
+
 fn rows<R: IntoIterator<Item = u64>>(it: impl Iterator<Item = R>) -> String {
     it.map(|r| format!("[{}]", r.into_iter().join(","))).collect()
 }
@@ -208,6 +212,48 @@ fn run(c: &Case) -> String {
         "bs58.decode_check" => put_bytes(bs58::decode(&c.a).with_check(None).into_vec().ok()),
         "cobs" => put_bytes(Some(cobs::encode_vec(&bytes))),
         "cobs.decode" => put_bytes(if bytes.contains(&0) { None } else { cobs::decode_vec(&bytes).ok() }),
+        "complex" | "complex.near" => {
+            use num_complex::Complex;
+            let f: Vec<f64> = c.xs.iter().map(|&x| f64::from_bits(x)).collect();
+            let (z, w) = (Complex::new(f[0], f[1]), Complex::new(f[2], f[3]));
+            let y = if z.is_finite() { z } else { Complex::ONE };
+            let all = if c.op == "complex" {
+                vec![z + w, z - w, z * w, z / w, -z, z.conj(), z.inv(), z.scale(w.re), z.unscale(w.re)]
+            } else {
+                vec![
+                    z.fdiv(w), z.exp(), z.ln(), z.sqrt(), z.cbrt(), z.powi(c.xs[4] as i32 - 8), z.powf(w.re), z.powc(w),
+                    z.sin(), z.cos(), z.tan(), z.sinh(), z.cosh(), z.tanh(), z.asin(), z.acos(), z.atan(), z.asinh(), y.acosh(), y.atanh(),
+                    Complex::from_polar(w.re, w.im), Complex::new(z.norm(), z.arg()),
+                ]
+            };
+            row(all.iter().flat_map(|r| [r.re.to_bits(), r.im.to_bits()]))
+        }
+        "complex.parse" => c.a.parse::<num_complex::Complex<f64>>().map_or("error".into(), |z| row([(z.re + 0.0).to_bits(), (z.im + 0.0).to_bits()])),
+        "bidi" => {
+            let base = c.n.checked_sub(1).map(|n| unicode_bidi::Level::new(n as u8).unwrap());
+            let b = unicode_bidi::BidiInfo::new(&c.b, base);
+            let mut out = row(b.levels.iter().map(|l| l.number() as u64));
+            for p in &b.paragraphs {
+                let (start, end) = (p.range.start, p.range.end);
+                let mut middle = start + (end - start) / 2;
+                while !c.b.is_char_boundary(middle) {
+                    middle -= 1;
+                }
+                for from in [start, middle] {
+                    out += &row([from as u64, end as u64, p.level.number() as u64]);
+                    if from < end {
+                        let (levels, runs) = b.visual_runs(p, from..end);
+                        for r in runs {
+                            out += &row([r.start as u64, r.end as u64, levels[r.start].number() as u64]);
+                        }
+                    }
+                    if b.levels[from..end].iter().any(|l| l.is_rtl()) {
+                        out += &text(&b.reorder_line(p, from..end));
+                    }
+                }
+            }
+            out
+        }
         "half.widen" => rows(c.xs.iter().map(|&x| {
             let (f, b) = (half::f16::from_bits(x as u16), half::bf16::from_bits(x as u16));
             [f.to_f32().to_bits() as u64, f.to_f64().to_bits(), b.to_f32().to_bits() as u64, b.to_f64().to_bits()]
