@@ -266,6 +266,26 @@ fn run(c: &Case) -> String {
             let packed = bzip(&noise(c.xs[0], c.xs[1], c.xs[2] as usize), c.n);
             row([packed.len() as u64, u64::from(crc::Crc::<u32>::new(&crc::CRC_32_BZIP2).checksum(&packed)), 1])
         }
+        "email" => {
+            use email_address::{EmailAddress, Error::*};
+            match c.b.parse::<EmailAddress>() {
+                Ok(a) => [a.display_part(), a.local_part(), &a.domain().to_ascii_lowercase()].map(text).concat(),
+                Err(MissingSeparator) => "Error.NoAt".into(),
+                Err(LocalPartEmpty | DomainEmpty | SubDomainEmpty) => "Error.Empty".into(),
+                Err(LocalPartTooLong | DomainTooLong | SubDomainTooLong) => "Error.TooLong".into(),
+                Err(InvalidCharacter | MissingDisplayName) => "Error.Character".into(),
+                Err(MissingEndBracket) => "Error.NoBrackets".into(),
+                Err(e) => format!("{e:?}"),
+            }
+        }
+        "unit_prefix" => {
+            use unit_prefix::NumberPrefix::{self, *};
+            let x = f64::from_bits(c.xs[0]);
+            [NumberPrefix::decimal(x), NumberPrefix::binary(x)].map(|p| match p {
+                Standalone(x) => format!("[{}] ", x.to_bits()),
+                Prefixed(p, x) => format!("[{}]{} {}", x.to_bits(), p.symbol(), p.lower()),
+            }).concat()
+        }
         "complex" | "complex.near" => {
             use num_complex::Complex;
             let f: Vec<f64> = c.xs.iter().map(|&x| f64::from_bits(x)).collect();

@@ -171,6 +171,22 @@ def bzip2():
         yield {"op": "bzip2.big", "xs": [rng.getrandbits(63), kinds, size], "n": level}
 
 
+def email():
+    words = ["a", "b.c", "joe", "José", "用户", ".", "@", "@", "@", "\"", "\\", " ", "<", ">", " <", "example.com", "Example.COM", "-", "[127.0.0.1]", "[", "]", "+tag",
+             "x" * 60, "..", "!#$%&'*/=?^_`{|}~", "(", ",", "\t", "\x7f", "é.jp", "\"a@b\"", "\\\""]
+    for _ in range(12000):
+        s = "".join(rng.choices(words, k=rng.randrange(8)))
+        if len(s) < 60 or s[0] != "<":  # 誤りが 2 つあるとき、どちらを先に言うかが違う
+            yield {"op": "email", "b": s}
+        local, host = (".".join(rng.choices(["a", "José", "x+y", "用户", "-", "Q9"], k=rng.randrange(1, 4))) for _ in range(2))
+        yield {"op": "email", "b": rng.choice(("%s@%s", "Joe <%s@%s>", '"J. <Q> \\" x" <%s@%s> ', "<%s@%s>", "%s@[%s]", '"%s"@%s')) % (local, host.replace("x+y", "x-y"))}
+
+
+def unit_prefix():
+    for _ in range(4000):
+        yield {"op": "unit_prefix", "xs": [bits(rng.choice((-1, 1)) * rng.choice((rng.random() * 10 ** rng.randrange(-5, 32), 1000.0 ** rng.randrange(10), 1024.0 ** rng.randrange(10), 0.0, math.inf)))]}
+
+
 def half():
     for at in range(0, 65536, 256):
         yield {"op": "half.widen", "xs": [*range(at, at + 256)]}
@@ -350,7 +366,7 @@ def same(case, want, got):
     return want == got
 
 
-SUITES = [itertools, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, bzip2, half, humantime, encoding, winnow, complex_, bidi, linebreak, smawk, textwrap_]
+SUITES = [itertools, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, bzip2, email, unit_prefix, half, humantime, encoding, winnow, complex_, bidi, linebreak, smawk, textwrap_]
 
 
 def rust():
