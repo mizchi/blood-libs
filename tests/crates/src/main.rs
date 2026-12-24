@@ -33,9 +33,46 @@ fn bits(x: f64) -> String {
     format!("{:016x}", x.to_bits())
 }
 
+fn put_bytes(data: Option<Vec<u8>>) -> String {
+    data.map_or("error".into(), |d| rows([d.into_iter().map(u64::from)].into_iter()))
+}
+
+/// crc は方式を型と定数で選ぶので、名前から引ける表をここで作る。
+fn crc_of(name: &str, data: &[u8]) -> String {
+    macro_rules! table {
+        ($($width:ty: $($id:ident)*;)*) => {
+            match name.replace(['-', '/'], "_").as_str() { $($(stringify!($id) => crc::Crc::<$width>::new(&crc_catalog::$id).checksum(data).to_string(),)*)* _ => panic!("{name}") }
+        };
+    }
+    table! {
+        u8:
+            CRC_3_GSM CRC_3_ROHC CRC_4_G_704 CRC_4_INTERLAKEN CRC_5_EPC_C1G2 CRC_5_G_704 CRC_5_USB
+            CRC_6_CDMA2000_A CRC_6_CDMA2000_B CRC_6_DARC CRC_6_G_704 CRC_6_GSM CRC_7_MMC CRC_7_ROHC CRC_7_UMTS
+            CRC_8_AUTOSAR CRC_8_BLUETOOTH CRC_8_CDMA2000 CRC_8_DARC CRC_8_DVB_S2 CRC_8_GSM_A CRC_8_GSM_B
+            CRC_8_HITAG CRC_8_I_432_1 CRC_8_I_CODE CRC_8_LTE CRC_8_MAXIM_DOW CRC_8_MIFARE_MAD CRC_8_NRSC_5
+            CRC_8_OPENSAFETY CRC_8_ROHC CRC_8_SAE_J1850 CRC_8_SMBUS CRC_8_TECH_3250 CRC_8_WCDMA;
+        u16:
+            CRC_10_ATM CRC_10_CDMA2000 CRC_10_GSM CRC_11_FLEXRAY CRC_11_UMTS CRC_12_CDMA2000 CRC_12_DECT
+            CRC_12_GSM CRC_12_UMTS CRC_13_BBC CRC_14_DARC CRC_14_GSM CRC_15_CAN CRC_15_MPT1327 CRC_16_ARC
+            CRC_16_CDMA2000 CRC_16_CMS CRC_16_DDS_110 CRC_16_DECT_R CRC_16_DECT_X CRC_16_DNP CRC_16_EN_13757
+            CRC_16_GENIBUS CRC_16_GSM CRC_16_IBM_3740 CRC_16_IBM_SDLC CRC_16_ISO_IEC_14443_3_A CRC_16_KERMIT
+            CRC_16_LJ1200 CRC_16_M17 CRC_16_MAXIM_DOW CRC_16_MCRF4XX CRC_16_MODBUS CRC_16_NRSC_5
+            CRC_16_OPENSAFETY_A CRC_16_OPENSAFETY_B CRC_16_PROFIBUS CRC_16_RIELLO CRC_16_SPI_FUJITSU
+            CRC_16_T10_DIF CRC_16_TELEDISK CRC_16_TMS37157 CRC_16_UMTS CRC_16_USB CRC_16_XMODEM;
+        u32:
+            CRC_17_CAN_FD CRC_21_CAN_FD CRC_24_BLE CRC_24_FLEXRAY_A CRC_24_FLEXRAY_B CRC_24_INTERLAKEN
+            CRC_24_LTE_A CRC_24_LTE_B CRC_24_OPENPGP CRC_24_OS_9 CRC_30_CDMA CRC_31_PHILIPS CRC_32_AIXM
+            CRC_32_AUTOSAR CRC_32_BASE91_D CRC_32_BZIP2 CRC_32_CD_ROM_EDC CRC_32_CKSUM CRC_32_ISCSI
+            CRC_32_ISO_HDLC CRC_32_JAMCRC CRC_32_MEF CRC_32_MPEG_2 CRC_32_XFER;
+        u64:
+            CRC_40_GSM CRC_64_ECMA_182 CRC_64_GO_ISO CRC_64_MS CRC_64_NVME CRC_64_REDIS CRC_64_WE CRC_64_XZ;
+    }
+}
+
 fn run(c: &Case) -> String {
     let xs = || c.xs.iter().copied();
     let ys = || c.ys.iter().copied();
+    let bytes: Vec<u8> = if c.op.starts_with("half") { vec![] } else { c.xs.iter().map(|&x| x as u8).collect() };
     let lists = || c.xs.chunks(c.n).map(|r| r.to_vec());
     match c.op.as_str() {
         "itertools.combinations" => rows(xs().combinations(c.n)),
@@ -115,6 +152,37 @@ fn run(c: &Case) -> String {
                 sizes(s.unicode_sentences()),
             ].into_iter())
         }
+        "humantime.parse" => {
+            use humantime::DurationError as E;
+            match humantime::parse_duration(&c.a) {
+                Ok(d) if d.as_nanos() <= i64::MAX as u128 => d.as_nanos().to_string(),
+                Ok(_) | Err(E::NumberOverflow) => "overflow".into(),
+                Err(E::Empty) => "empty".into(),
+                // Rust 版は手前の空白の位置を返す。
+                Err(E::NumberExpected(at)) => format!("number {}", c.a.len() - c.a[at..].trim_start().len()),
+                Err(E::InvalidCharacter(at)) => format!("invalid {at}"),
+                Err(E::UnknownUnit { start, end, .. }) => format!("unit {start} {end}"),
+            }
+        }
+        "humantime.format" => humantime::format_duration(std::time::Duration::from_nanos(c.n as u64)).to_string(),
+        "crc" => crc_of(&c.a, &bytes),
+        "bs58" => {
+            use bs58::Alphabet;
+            let plain = [Alphabet::BITCOIN, Alphabet::RIPPLE, Alphabet::FLICKR].map(|a| bs58::encode(&bytes).with_alphabet(a).into_string());
+            format!("{} {}", plain.join(" "), bs58::encode(&bytes).with_check().into_string())
+        }
+        "bs58.decode" => put_bytes(bs58::decode(&c.a).into_vec().ok()),
+        "bs58.decode_check" => put_bytes(bs58::decode(&c.a).with_check(None).into_vec().ok()),
+        "cobs" => put_bytes(Some(cobs::encode_vec(&bytes))),
+        "cobs.decode" => put_bytes(if bytes.contains(&0) { None } else { cobs::decode_vec(&bytes).ok() }),
+        "half.widen" => rows(c.xs.iter().map(|&x| {
+            let (f, b) = (half::f16::from_bits(x as u16), half::bf16::from_bits(x as u16));
+            [f.to_f32().to_bits() as u64, f.to_f64().to_bits(), b.to_f32().to_bits() as u64, b.to_f64().to_bits()]
+        })),
+        "half.narrow" => rows(c.xs.iter().map(|&x| {
+            let (d, s) = (f64::from_bits(x), f32::from_bits((x >> 32) as u32));
+            [half::f16::from_f32(s).to_bits(), half::f16::from_f64(d).to_bits(), half::bf16::from_f32(s).to_bits(), half::bf16::from_f64(d).to_bits()].map(u64::from)
+        })),
         "strsim.dice" => bits(strsim::sorensen_dice(&c.a, &c.b)),
         other => panic!("unknown op {other}"),
     }

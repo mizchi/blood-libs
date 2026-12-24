@@ -118,12 +118,15 @@ fn normalization() {
 }
 
 /// 表を公開していない crate からは、ソースの `(開始, 終了, 種別)` の並びを読む。
-fn ranges(krate: &str, table: &str) -> Vec<(usize, usize, String)> {
+fn source_of(krate: &str) -> std::path::PathBuf {
     let meta = std::process::Command::new(env!("CARGO")).args(["metadata", "--format-version", "1"]).output().unwrap();
     let meta: serde_json::Value = serde_json::from_slice(&meta.stdout).unwrap();
     let package = meta["packages"].as_array().unwrap().iter().find(|p| p["name"] == krate).unwrap();
-    let source = std::path::Path::new(package["manifest_path"].as_str().unwrap()).with_file_name("src/tables.rs");
-    let source: String = std::fs::read_to_string(source).unwrap().split_whitespace().collect();
+    std::path::Path::new(package["manifest_path"].as_str().unwrap()).with_file_name("src").join("lib.rs")
+}
+
+fn ranges(krate: &str, table: &str) -> Vec<(usize, usize, String)> {
+    let source: String = std::fs::read_to_string(source_of(krate).with_file_name("tables.rs")).unwrap().split_whitespace().collect();
     let body = source.split_once(&format!("const{table}:")).unwrap().1.split_once("=&[").unwrap().1.split_once("];").unwrap().0;
     body.split("),").filter(|entry| !entry.is_empty()).map(|entry| {
         let mut parts = entry.trim_start_matches('(').trim_end_matches(')').split(',');
@@ -154,7 +157,24 @@ fn segmentation() {
     f.save("segmentation");
 }
 
+/// crc-catalog の名前と定義。幅が 64 ビットを超える 1 件は u64 で計算できないので除く。
+fn crc() {
+    let source = std::fs::read_to_string(source_of("crc-catalog").with_file_name("algorithm.rs")).unwrap();
+    let mut f = File::new("playground.crc", "crc-catalog");
+    f.0 += "\n/// The algorithm registered under a RevEng catalogue name.\npub fn catalogue(name: str) -> Option<Algorithm> {\n    match name {\n";
+    for entry in source.split("/// # [`").skip(1) {
+        let name = entry.split('`').next().unwrap();
+        let field = |key: &str| entry.rsplit_once(&format!("    {key}: ")).unwrap().1.split(',').next().unwrap().to_string();
+        if field("width").parse::<u32>().unwrap() > 64 { continue }
+        let fields: Vec<String> = ["width", "poly", "init", "refin", "refout", "xorout"].iter().map(|k| format!("{k}: {}", field(k))).collect();
+        writeln!(f.0, "        \"{name}\" => .Some(Algorithm {{ {} }})", fields.join(", ")).unwrap();
+    }
+    f.0 += "        _ => .None\n    }\n}\n";
+    f.save("crc");
+}
+
 fn main() {
+    crc();
     segmentation();
     normalization();
 }

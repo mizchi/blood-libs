@@ -118,10 +118,59 @@ priv fn strings(c: Case, mut out: str) -> bool {
             put_pieces(mut out, playground.segmentation.split_sentences(c.a))
             put_pieces(mut out, playground.segmentation.sentences(c.a))
         }
+        "humantime.parse" => {
+            match try playground.humantime.parse(c.a) {
+                .Ok(d) => out.push("${d.ns}")
+                .Err(.Empty) => out.push("empty")
+                .Err(.NumberExpected { at }) => out.push("number $at")
+                .Err(.InvalidCharacter { at }) => out.push("invalid $at")
+                .Err(.UnknownUnit { start, end }) => out.push("unit $start $end")
+                .Err(.Overflow) => out.push("overflow")
+            }
+        }
+        "humantime.format" => out.push(playground.humantime.format(std.time.nanos(c.n)))
         "strsim.dice" => out.push_hex_u64(playground.strsim.sorensen_dice(c.a, c.b).to_bits(), 16)
         _ => return false
     }
     true
+}
+
+// xs をバイト列として使う。
+priv fn bytes(c: Case, mut out: str) -> bool {
+    let data: Vec<u8> = [x.to_u8() for x in c.xs]
+    match c.op {
+        "crc" => out.push_u64(playground.crc.Crc.named(c.a).checksum(data))
+        "bs58" => {
+            for a in [playground.bs58.Alphabet.Bitcoin, .Ripple, .Flickr] { out.push(playground.bs58.encode(data, a)); out.push(" ") }
+            out.push(playground.bs58.encode_check(data))
+        }
+        "bs58.decode" => { if (try playground.bs58.decode(c.a)) is .Ok(d) { put_bytes(mut out, d) } else { out.push("error") } }
+        "bs58.decode_check" => { if (try playground.bs58.decode_check(c.a)) is .Ok(d) { put_bytes(mut out, d) } else { out.push("error") } }
+        "cobs" => put_bytes(mut out, playground.cobs.encode(data))
+        "cobs.decode" => { if (try playground.cobs.decode(data)) is .Ok(d) { put_bytes(mut out, d) } else { out.push("error") } }
+        "half.widen" => {
+            for x in c.xs {
+                let f = playground.half.F16 { bits: x.to_u16() }
+                let b = playground.half.Bf16 { bits: x.to_u16() }
+                put_row(mut out, [f.to_f32().to_bits().to_u64(), f.to_f64().to_bits(), b.to_f32().to_bits().to_u64(), b.to_f64().to_bits()])
+            }
+        }
+        "half.narrow" => {
+            for x in c.xs {
+                let d = std.f64.from_bits(x)
+                let s = std.f32.from_bits((x >> 32).to_u32())
+                put_row(mut out, [playground.half.F16.from_f32(s).bits.to_u64(), playground.half.F16.from_f64(d).bits.to_u64(),
+                    playground.half.Bf16.from_f32(s).bits.to_u64(), playground.half.Bf16.from_f64(d).bits.to_u64()])
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn put_bytes(mut out: str, data: [u8]) {
+    let xs: Vec<u64> = [b.to_u64() for b in data]
+    put_row(mut out, xs)
 }
 
 pub fn main() -> u8 {
@@ -130,7 +179,7 @@ pub fn main() -> u8 {
             let out = ""
             for line in std.sys.Fs.read_text(std.os.args()[0])?.lines_views() {
                 let c = std.json.decode<Case>(line)?
-                if !itertools(c, mut out) && !strings(c, mut out) { out.push("unknown op") }
+                if !itertools(c, mut out) && !strings(c, mut out) && !bytes(c, mut out) { out.push("unknown op") }
                 out.push("\n")
             }
             std.sys.Stdio.write_out(out)?

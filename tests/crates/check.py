@@ -6,6 +6,7 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import hashlib
 import json
 import os
 import random
@@ -108,7 +109,63 @@ def segmentation():
         yield {"op": "segmentation", "a": "a. ".join(s)}
 
 
-SUITES = [itertools, shlex, heck, strsim, normalization, segmentation]
+def crc():
+    names = re.findall(r'"(CRC-.*?)" =>', (ROOT / "crates/crc_data.blood").read_text())
+    assert len(names) == 112
+    for name in names:
+        for data in (b"", b"123456789", rng.randbytes(1), rng.randbytes(300)):
+            yield {"op": "crc", "a": name, "xs": [*data]}
+
+
+def bs58():
+    digits = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    for n in range(1500):
+        data = bytes(rng.randrange(4)) + rng.randbytes(n % 70)
+        yield {"op": "bs58", "xs": [*data]}
+        yield {"op": "bs58.decode", "a": string(digits, 60) + ("0" if n % 50 == 0 else "")}
+        full = data + hashlib.sha256(hashlib.sha256(data).digest()).digest()[:4]
+        if n % 7 == 0:
+            full = full[:-1]
+        x, text = int.from_bytes(full), ""
+        while x:
+            x, d = divmod(x, 58)
+            text = digits[d] + text
+        yield {"op": "bs58.decode_check", "a": "1" * (len(full) - len(full.lstrip(b"\0"))) + text}
+
+
+def cobs():
+    for n in range(1200):
+        data = [rng.choice((0, 1, 7, 255)) if n % 2 else rng.randrange(1, 256) for _ in range(rng.choice((n % 20, n)))]
+        yield {"op": "cobs", "xs": data}
+        yield {"op": "cobs.decode", "xs": [min(x, 5) for x in data[:12]]}
+
+
+def half():
+    for at in range(0, 65536, 256):
+        yield {"op": "half.widen", "xs": [*range(at, at + 256)]}
+    for _ in range(3000):
+        # 半精度の範囲とその境目、丸めの同点を多めに引く。Rust 版は f64 の下位 32 ビットを
+        # 捨ててから丸めるので、同点からのずれはそれより上で作る。
+        x = rng.getrandbits(64)
+        e = rng.choice((0, rng.randrange(990, 1050), rng.randrange(870, 905), rng.randrange(2048)))
+        x = x & ~(0x7FF << 52) | e << 52
+        yield {"op": "half.narrow", "xs": [x, x >> 41 << 41, (x >> 42 << 42) + (1 << 32), x >> 60 << 60 | 0x47EFFE0 << 32, x >> 45 << 45]}
+
+
+def humantime():
+    units = "ns us µs ms s sec secs m min mins hour hr h days d wk w months M y yrs parsec q".split()
+    for n in range(4000):
+        text = "".join(str(rng.randrange(1, 30)) + rng.choice(("", "", ".5", ".125", ".0", ".")) + rng.choice(("", " "))
+                       + rng.choice(units) + rng.choice(("", " ", "  ")) for _ in range(rng.randrange(1, 4)))
+        if n % 3 == 0:
+            text = string("0123.. msdhy-", 8)
+        # 数字が続かない小数点では、Rust 版の報告する位置が次の文字に左右される。小数の付いた ns は .0 でも拒まれる。
+        text = re.sub(r"\.[ .-]+", ".", text).replace(".0ns", "ns").replace(".0 ns", "ns")
+        yield {"op": "humantime.parse", "a": text}
+        yield {"op": "humantime.format", "n": rng.getrandbits(rng.randrange(1, 64))}
+
+
+SUITES = [itertools, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, half, humantime]
 
 
 def rust():
