@@ -425,9 +425,59 @@ pub fn Pager.insert_in_page(mut p: Pager, pg: u32, i: u64, cell: [u8]) -> bool {
     true
 }
 
+/// 空きが先頭の隙間だけにまとまっているページなら、セル領域の始まりを返す。
+priv fn packed_top(d: [u8], base: u64) -> Option<u64> {
+    if d.load_u16_be(base + 1) != 0 || d[base + 7] != 0 {
+        return .None
+    }
+    let top = d.load_u16_be(base + 5).to_u64()
+    .Some(if top == 0 { 65536 } else { top })
+}
+
+/// セルとその位置表が占めるバイト数
+priv fn page_used(d: [u8], base: u64, usable: u64) -> u64 {
+    let n = cell_count(d, base)
+    if packed_top(d, base) is .Some(top) {
+        return 2 * n + usable - top
+    }
+    let used = 2 * n
+    for i in 0..n {
+        used += parse_cell(d, cell_at(d, base, i), d[base], usable).size
+    }
+    used
+}
+
 pub fn Pager.remove_in_page(mut p: Pager, pg: u32, i: u64) {
     let base = base_of(pg)
     let kind = p.page(pg)[base]
+    let old = cell_at(p.page(pg), base, i)
+    let size = parse_cell(p.page(pg), old, kind, p.usable).size
+    if packed_top(p.page(pg), base) is .Some(top) {
+        if top <= old && old + size <= p.usable {
+            // 前にあるセルを後ろへずらして、空きを一か所に保つ。
+            p.touch(pg)
+            let at = pg.to_u64() - 1
+            let n = cell_count(p.pages[at], base)
+            let ptrs = pointers_at(p.pages[at], base)
+            let front = p.pages[at][top..old].to_vec()
+            p.pages[at].copy_from_slice(top + size, front, 0, front.len())
+            for k in top..top + size {
+                p.pages[at][k] = 0
+            }
+            let to: u64 = 0
+            for k in 0..n {
+                if k != i {
+                    let c = cell_at(p.pages[at], base, k)
+                    p.pages[at].put_u16_be(ptrs + 2 * to, (if c < old { c + size } else { c }).to_u16())
+                    to += 1
+                }
+            }
+            p.pages[at].put_u16_be(ptrs + 2 * to, 0)
+            p.pages[at].put_u16_be(base + 3, to.to_u16())
+            p.pages[at].put_u16_be(base + 5, ((top + size) & 0xffff).to_u16())
+            return
+        }
+    }
     let cells = p.cells(pg)
     let _ = cells.remove(i) ?? []
     let right = if is_leaf(kind) { 0 } else { right_child(p.page(pg), base) }
@@ -721,10 +771,9 @@ pub fn Pager.balance(mut p: Pager, path: [Step], level: u64) {
     let pg = path[level].page
     let base = base_of(pg)
     let kind = p.page(pg)[base]
-    let cells = p.cells(pg)
     if level == 0 {
         // 子が 1 つだけになった根は、子の中身を引き上げる。
-        if !is_leaf(kind) && cells.is_empty() {
+        if !is_leaf(kind) && cell_count(p.page(pg), base) == 0 {
             let child = right_child(p.page(pg), base)
             let ck = p.page(child)[0]
             let inner = p.cells(child)
@@ -739,7 +788,7 @@ pub fn Pager.balance(mut p: Pager, path: [Step], level: u64) {
         }
         return
     }
-    if cells_size(cells) * 3 >= page_room(p.usable, base, kind) {
+    if page_used(p.page(pg), base, p.usable) * 3 >= page_room(p.usable, base, kind) {
         return
     }
     let up = path[level - 1]

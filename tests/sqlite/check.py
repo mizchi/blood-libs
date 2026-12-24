@@ -29,6 +29,8 @@ CORPUS = HERE / "corpus"
 GATES = ["differential", "expression", "float", "scalar", "select1", "local"]
 SUITES = GATES + ["features"]
 TIMEOUT = 60
+# Blood 版が合わせている本家の版。行の順序や丸めは版によって変わる。
+BASELINE = "3.55.0"
 
 CATEGORIES = [
     (r"datatype|cannot store|type mismatch", "datatype"),
@@ -318,6 +320,14 @@ def logic_suite(native, blood, pick):
         yield result
 
 
+def print_oracle():
+    source = sqlite3.connect(":memory:").execute("SELECT sqlite_source_id()").fetchone()[0]
+    print(f"本家 SQLite {sqlite3.sqlite_version} ({source[:40]})", flush=True)
+    if sqlite3.sqlite_version != BASELINE:
+        print(f"注意: 基準は {BASELINE} です。版の違いによる差が出ることがあります", file=sys.stderr)
+    return source
+
+
 def build():
     out = ROOT / "dist" / "sqlite"
     out.parent.mkdir(exist_ok=True)
@@ -337,8 +347,7 @@ def main():
     unknown = set(args.suites) - set(SUITES)
     if unknown:
         parser.error(f"知らないスイート: {', '.join(sorted(unknown))}")
-    source = sqlite3.connect(":memory:").execute("SELECT sqlite_source_id()").fetchone()[0]
-    print(f"本家 SQLite {sqlite3.sqlite_version} ({source[:40]})")
+    source = print_oracle()
     blood = Blood(args.bin or build())
     native = Native()
     pick = lambda id, case: args.k in id or args.k in (case if isinstance(case, str) else json.dumps(case, ensure_ascii=False))
