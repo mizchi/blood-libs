@@ -218,4 +218,18 @@ playground.pretty.render(call) // => "f(alpha, beta)"
 playground.pretty.render(call, 10) // => "f(\n  alpha,\n  beta\n)"
 ```
 
-違い: 文書は列挙型の値として書く。空の行に字下げの空白を残さない。その場の桁から文書を作る関数(`column`、`width`)は無く、`Align` だけがある。
+違い: 文書は列挙型の値として書く。空の行に字下げの空白を残さない。何も描かない `Align` は、前の改行の字下げを変えない。その場の桁から文書を作る関数(`column`、`width`)は無く、`Align` だけがある。
+
+### annotate-snippets
+
+`playground.diagnostic` · #833 · 原文の位置を指すエラー表示。rustc と同じ形で描く。
+
+```blood
+let source = "let a: u8 = \"x\";\n"
+let label = playground.diagnostic.Label { start: 12, end: 15, text: "expected `u8`" }
+let code = playground.diagnostic.Excerpt { source: source, labels: [label], path: "a.rs", line: 7 }
+let error = playground.diagnostic.Group { level: .Error, code: "E0308", title: "mismatched types", parts: [.Code(code)] }
+playground.diagnostic.render([error]) // => "error[E0308]: mismatched types\n --> a.rs:7:13\n  |\n7 | let a: u8 = \"x\";\n  |             ^^^ expected `u8`"
+```
+
+違い: 修正案の差分(`Patch`)、1 行だけの短い表示、図を使わない表示、段階の名前の差し替えは無い。範囲外や文字の途中の位置は、落ちずに手前へ寄せる。題、印、注の制御文字は、どれも見える記号に変える。重なる範囲には必ず別の深さを付け、行番号の桁は、表示する最後の行に合わせる。長い下線の中を省くのは、その行に印が 1 つのときだけ。

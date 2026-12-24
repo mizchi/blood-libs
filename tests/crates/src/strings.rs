@@ -39,6 +39,48 @@ fn variable(name: &str) -> Option<&'static str> {
     })
 }
 
+fn diagnostic(c: &Case) -> String {
+    use annotate_snippets::{renderer::DecorStyle, Annotation, AnnotationKind, Element, Group, Level, Origin, Renderer, Snippet};
+    let levels = [Level::ERROR, Level::WARNING, Level::INFO, Level::NOTE, Level::HELP];
+    let (mut ss, mut xs) = (c.ss.iter(), c.xs.iter().map(|x| *x as usize));
+    let renderer = if c.n & 2 == 2 { Renderer::styled() } else { Renderer::plain() }
+        .decor_style(if c.n & 1 == 1 { DecorStyle::Unicode } else { DecorStyle::Ascii })
+        .term_width(xs.next().unwrap());
+    let mut groups: Vec<Group> = vec![];
+    for op in c.a.chars() {
+        let (s, x) = (ss.next().unwrap(), xs.next().unwrap());
+        if op == 'g' {
+            let level = levels[x].clone();
+            let title = if groups.is_empty() { level.primary_title(s) } else { level.secondary_title(s) };
+            let code = ss.next().unwrap();
+            groups.push(Group::with_title(if code.is_empty() { title } else { title.id(code) }));
+            continue;
+        }
+        let part: Element = match op {
+            'n' => levels[x].clone().message(s).into(),
+            '@' => Origin::path(s).line(x).char_column(xs.next().unwrap()).into(),
+            _ => {
+                let mut code: Snippet<Annotation> = Snippet::source(s).line_start(x).fold(xs.next().unwrap() == 0);
+                let path = ss.next().unwrap();
+                if !path.is_empty() {
+                    code = code.path(path);
+                }
+                for _ in 0..xs.next().unwrap() {
+                    let (from, to) = (xs.next().unwrap(), xs.next().unwrap());
+                    let kind = [AnnotationKind::Primary, AnnotationKind::Context, AnnotationKind::Visible][xs.next().unwrap()];
+                    let label = ss.next().unwrap();
+                    let mark = kind.span(from..to);
+                    code = code.annotation(if label.is_empty() { mark } else { mark.label(label) });
+                }
+                code.into()
+            }
+        };
+        let group = groups.pop().unwrap();
+        groups.push(group.element(part));
+    }
+    text(&renderer.render(&groups))
+}
+
 pub fn run(c: &Case) -> Option<String> {
     Some(match c.op.as_str() {
         "natord" => format!("{}{}", order(natord::compare(&c.a, &c.b)), order(natord::compare_ignore_case(&c.a, &c.b))),
@@ -137,6 +179,7 @@ pub fn run(c: &Case) -> Option<String> {
         },
         "handlebars" => hands(c),
         "pretty" => pretty_text(c),
+        "diagnostic" => diagnostic(c),
         _ => return None,
     })
 }
@@ -181,6 +224,7 @@ fn pretty_text(c: &Case) -> String {
             b'm' => last.annotate(rest.to_string()),
             b'e' => stack.pop().unwrap().flat_alt(last),
             b'y' => stack.pop().unwrap().union(last),
+            b'j' => RcDoc::intersperse(stack.split_off(stack.len() - rest.parse::<usize>().unwrap()), last),
             _ => RcDoc::concat(stack.split_off(stack.len() - rest.parse::<usize>().unwrap())),
         };
         stack.push(doc);

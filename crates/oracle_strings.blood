@@ -104,9 +104,52 @@ priv fn strings_more(c: Case, mut out: str) -> bool {
             if all != playground.pretty.render(pretty_doc(c.ss), c.n) { out.push("differs ") }
             out.push(text(with_marks(all, spans)))
         }
+        "diagnostic" => {
+            let style = playground.diagnostic.Style { unicode: c.n & 1 == 1, color: c.n & 2 == 2, width: c.xs[0] }
+            out.push(text(playground.diagnostic.render(report(c), style)))
+        }
         _ => return false
     }
     true
+}
+
+// a の 1 文字ごとに、題、抜粋、印、注、場所を足す。中身は ss と xs に順に並ぶ。
+priv fn report(c: Case) -> Vec<playground.diagnostic.Group> {
+    let groups: Vec<playground.diagnostic.Group> = []
+    let levels: Vec<playground.diagnostic.Level> = [.Error, .Warning, .Info, .Note, .Help]
+    let (i, k): (u64, u64) = (0, 1)
+    let ops: [u8] = c.a
+    for op in ops {
+        let (s, x) = (c.ss[i].clone(), c.xs[k])
+        i += 1
+        k += 1
+        if op == 'g' {
+            groups.push(playground.diagnostic.Group { level: levels[x], title: s, code: c.ss[i].clone() })
+            i += 1
+            continue
+        }
+        let g = groups.len() - 1
+        match op {
+            'n' => groups[g].parts.push(.Note(levels[x], s))
+            '@' => { groups[g].parts.push(.At(s, x, c.xs[k])); k += 1 }
+            _ => {
+                let labels: Vec<playground.diagnostic.Label> = []
+                let whole = c.xs[k] == 1
+                let path = c.ss[i].clone()
+                let count = c.xs[k + 1]
+                i += 1
+                k += 2
+                for _ in 0..count {
+                    let kind: playground.diagnostic.Kind = match c.xs[k + 2] { 0 => .Primary, 1 => .Context, _ => .Shown }
+                    labels.push(playground.diagnostic.Label { start: c.xs[k], end: c.xs[k + 1], text: c.ss[i].clone(), kind: kind })
+                    i += 1
+                    k += 3
+                }
+                groups[g].parts.push(.Code(playground.diagnostic.Excerpt { source: s, labels: labels, path: path, line: x, whole: whole }))
+            }
+        }
+    }
+    groups
 }
 
 priv fn show_words(mut out: str, words: [str]) { for w in words { out.push(text(w)) } }
@@ -177,7 +220,7 @@ priv fn pretty_doc(ss: Vec<str>) -> playground.pretty.Doc {
                 let from = stack.len() - number.to_u64()
                 for i in from..stack.len() { docs.push(.Concat(stack[i].clone())) }
                 stack.truncate(from)
-                .Concat(docs)
+                .Concat(if op.byte(0) == 'j' { playground.pretty.join(docs, .Concat(last)) } else { docs })
             }
         }
         stack.push([doc])
