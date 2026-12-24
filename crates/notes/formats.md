@@ -214,3 +214,17 @@ playground.ron.to_str(v) // => "Scene(name:\"家\",size:(3,4),color:Some(Red))"
 ```
 
 違い: 本物の `Value` と違い、構造体や列挙型の名前、組と一覧の区別、順序も残す。`1..5` のような範囲は読まない。
+
+### jsonpath-rust
+
+`playground.jsonpath` · #1065 · JSONPath(RFC 9535)で、JSON の中から値やその場所を選び出す
+
+```blood
+let shop = std.json.Value.parse("{\"items\": [{\"name\": \"茶\", \"price\": 300}, {\"name\": \"菓子\", \"price\": 900}]}")?
+let cheap = playground.jsonpath.parse("$.items[?@.price < 500].name")?
+let names = cheap.query(shop)?
+names[0].as_str() // => .Some("茶")
+cheap.locate(shop)? // => ["$['items'][0]['name']"]
+```
+
+違い: 選ぶだけで、書き換えや削除はしない。`count` に空の並びを渡すと 0、`[a, b]` は値ごとに並べるなど、本物が RFC と違うところは RFC に合わせた。本物が足した `in`・`any_of` などの関数は無い。
