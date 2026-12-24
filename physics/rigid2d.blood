@@ -369,6 +369,14 @@ priv fn kick2(r: [f32], ids: [u32], mut vel: [simd<f32, 4>], p: Lanes) {
     scatter3(v3(fma(wb, p.x, b.x), fma(wb, p.y, b.y), fma(wb, p.w, b.z)), wb, mut vel, ib)
 }
 
+// 行に残っている力積をまとめて加える (sign = 1) か、取り除く (sign = -1)。
+@inline(never)
+priv fn apply_held2(r: [f32], ids: [u32], mut vel: [simd<f32, 4>], sign: f32) {
+    let l = held2(r)
+    let s = splat(sign)
+    kick2(r, ids, mut vel, Lanes { x: l.x * s, y: l.y * s, z: l.z * s, w: l.w * s })
+}
+
 // 8 組の丸めた箱を同時に判定し、接触の行を書き直す。前回の力積は、whole なら全部を、そうでなければ変わった分だけを速度に加える。
 // 触れているレーンのビット集合を返す。8 ビット目からは強く当たったレーン、16 ビット目からは前回の力積を失ったレーン。
 // scout なら待っている組の判定だけをする。r には接触ではなく待ち行列の行が入っていて、隙間と位置関係を書き残す。
@@ -505,8 +513,7 @@ priv fn collide2(
     if any == 0 {
         let lost = ((row(r, L1) + row(r, L2)) > zero).bitmask().to_u64()
         if lost != 0 && !whole {
-            let old = held2(r)
-            kick2(r, ids, mut vel, Lanes { x: zero - old.x, y: zero - old.y, z: zero - old.z, w: zero - old.w })
+            apply_held2(r, ids, mut vel, -1.0)
         }
         put(mut r, L1, zero)
         put(mut r, L2, zero)
@@ -1566,7 +1573,7 @@ priv fn meet2(
         let s2 = row(r, S2)
         put(mut r, Z1, s1)
         put(mut r, Z2, s2)
-        if scene.whole { kick2(r, ids, mut vel, held2(r)) }
+        if scene.whole { apply_held2(r, ids, mut vel, 1.0) }
         return 255
     }
     collide2(mut r, mut e, ids, mut vel, trace, base, pose, shape, scene.dt, scene.bouncy, scene.whole, false)
