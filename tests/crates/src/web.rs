@@ -1,6 +1,5 @@
 //! CSS・問い合わせ言語・シンボル名
-use crate::{css, html, select, text, Case};
-use publicsuffix::Psl;
+use crate::{css, html, put_bytes, select, text, Case};
 
 // 途中で壊れた参照に当たると、実物は {invalid syntax} や ? を混ぜた文字列を返す。Blood 側は名前と認めない。
 fn demangled(name: &str, hash: bool) -> String {
@@ -12,6 +11,37 @@ fn demangled(name: &str, hash: bool) -> String {
         }
         Err(_) => "-".into(),
     }
+}
+
+fn resolv(c: &Case) -> String {
+    use resolv_conf::{Config, ParseError::*};
+    let bytes: Vec<u8> = c.xs.iter().map(|&x| x as u8).collect();
+    let (mut config, problems) = Config::parse_with_errors(&bytes);
+    let mut out = String::new();
+    for p in &problems {
+        let (line, reason) = match p {
+            InvalidUtf8(line, _) => (line, "utf8"),
+            InvalidValue(line) => (line, "value"),
+            InvalidOptionValue(line) => (line, "option-value"),
+            InvalidOption(line) => (line, "option"),
+            InvalidDirective(line) => (line, "directive"),
+            InvalidIp(line, _) => (line, "address"),
+            ExtraData(line) => (line, "extra"),
+        };
+        out += &format!("{}:{reason} ", line + 1);
+    }
+    // 数の設定を、有無だけの設定より先に書く。行の順番に意味はない。
+    let show = |config: &Config| {
+        let all = config.to_string();
+        let (flags, rest): (Vec<_>, Vec<_>) = all.split_inclusive('\n').partition(|l| l.starts_with("options ") && !l.contains(':'));
+        text(&(rest.concat() + &flags.concat()))
+    };
+    out += &show(&config);
+    config.get_last_search_or_domain().for_each(|s| out += &format!(" {}", text(s)));
+    config.glibc_normalize();
+    out += &show(&config);
+    config.get_nameservers_or_local().iter().for_each(|s| out += &format!(" {}", std::net::IpAddr::from(s)));
+    out + if Config::parse(&bytes).is_ok() { " ok" } else { " bad" }
 }
 
 fn suffixed(c: &Case, rules: impl publicsuffix::Psl) -> String {
@@ -90,6 +120,12 @@ pub fn run(c: &Case) -> Option<String> {
             value.to_string()
         }
         "json.diff" => "ok".into(),
+        "cesu8" => put_bytes(Some(if c.n == 1 { cesu8::to_java_cesu8(&c.a) } else { cesu8::to_cesu8(&c.a) }.into_owned())),
+        "cesu8.decode" => {
+            let bytes: Vec<u8> = c.xs.iter().map(|&x| x as u8).collect();
+            if c.n == 1 { cesu8::from_java_cesu8(&bytes) } else { cesu8::from_cesu8(&bytes) }.map_or("error".into(), |s| text(&s))
+        }
+        "resolv" => resolv(c),
         "html.find" => html::find(c),
         "html" | "html.fragment" => html::parse(c),
         "select" => select::select(c),

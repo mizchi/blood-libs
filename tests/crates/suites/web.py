@@ -746,3 +746,31 @@ def html_find():
     for _ in range(2000):
         # scraper の木は <template> の中身を分けないので、入れない。
         yield {"op": "html.find", "a": _html([n for n in HTML if n != "template"], [n for n in rng.choice(GROUPS) if n != "template"]) + "x</p>", "b": rng.choice(lists), "n": 0}
+
+
+def cesu8():
+    for _ in range(2000):
+        yield {"op": "cesu8", "a": string(["a", "\0", "é", "日", "😀", "\U00010000", "\U0010ffff", "\uffff", "\ud7ff"], 8), "n": rng.choice([0, 1])}
+
+
+def cesu8_decode():
+    parts = [b"a", b"\0", b"\xc0\x80", "é日".encode(), "😀".encode(), b"\xed\xa0\x81", b"\xed\xb0\x81", b"\xed\xaf\xbf\xed\xbf\xbf", b"\xed\xa0\x80\xed\xb0\x80", b"\xed\x9f\xbf", b"\xed", b"\xa0", b"\xe0\x80\x80", b"\xc1\x81"]
+    for _ in range(6000):
+        data = b"".join(rng.choice(parts[:10] if rng.random() < .9 else parts) for _ in range(rng.randrange(6)))
+        yield {"op": "cesu8.decode", "xs": [*data], "n": rng.choice([0, 1])}
+
+
+def resolv():
+    ips = ["1.1.1.1", "10.0.0.0", "10.1.0.0", "10.1.2.0", "0.0.0.0", "1.2.3", "01.2.3.4", "::1", "fe80::1%eth0", "fe80::1%", "1.1.1.1%eth0", "::ffff:1.2.3.4", "2001:db8::", "::", "x", "10.0.0.0/255.0.0.0", "10.0.0.0/::", "2001:db8::/ffff::", "1.1.1.1/", "0.0.0.0/1.1.1.1"]
+    names = ["example.com", "a.b,c", "local", "日本", ","]
+    options = ["debug", "ndots:3", "ndots:x", "ndots", "timeout:1", "timeout:99999999999", "attempts:4", "rotate", "rotate:1", "no-check-names", "inet6", "ip6-bytestring", "ip6-dotint", "no-ip6-dotint", "edns0", "single-request",
+               "single-request-reopen", "no-reload", "trust-ad", "no-tld-query", "use-vc", "no-aaaa", "what", ":", "ndots:1:2", "ndots:"]
+    words = {"nameserver": ips, "domain": names, "search": names, "sortlist": ips, "options": options, "lookup": ["file", "bind", "yp"], "family": ["inet4", "inet6", "x"], "nope": names, "": names}
+    for _ in range(4000):
+        lines = []
+        for _ in range(rng.randrange(9)):
+            key = rng.choice(list(words))
+            line = rng.choice(["", "", " ", "\t"]) + key + "".join(rng.choice([" ", "\t", "  "]) + rng.choice(words[key]) for _ in range(rng.choice([0, 1, 1, 1, 2, 3, 8])))
+            line = (line + rng.choice(["", "", "", " # x", ";x", "#", "\r"])).encode()
+            lines.append(line + rng.choice([b""] * 9 + [b"\xff", b"#\xff"]) if rng.random() < .95 else b" ;\xff")
+        yield {"op": "resolv", "xs": [*b"\n".join(lines)]}

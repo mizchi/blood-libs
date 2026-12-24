@@ -1,4 +1,4 @@
-# HTML・CSS・GraphQL・JSON の差分・ドメイン・シンボル名
+# HTML・CSS・GraphQL・JSON の差分・名前解決・シンボル名
 
 ### rustc-demangle
 
@@ -110,3 +110,27 @@ playground.graphql.minify("{ user { name, age } }")? // => "{user{name age}}"
 ```
 
 違い: 数は書かれた綴りのまま持つ。仕様にあって実物が読まない形(`extend schema`、変数のディレクティブなど)を読み、`on` という名前のフラグメントは拒む。入れ子は 100 段まで。
+
+### resolv-conf
+
+`playground.resolv_conf` · #940 · `/etc/resolv.conf` を読む。どのネームサーバーに、どう尋ねるか。
+
+```blood
+let config = playground.resolv_conf.parse("nameserver 1.1.1.1\nsearch corp.example\noptions ndots:2 rotate")?
+config.servers[0].address.text() // => "1.1.1.1"
+config.suffixes() // => ["corp.example"]
+(config.ndots, config.has(.Rotate)) // => (2, true)
+let (_, problems) = playground.resolv_conf.read("nameserver x")
+problems[0].line // => 1
+```
+
+違い: 行番号は 1 から数える(実物は 0 から)。`fe80::1%br-lan` のように、英数字でない文字を含む接続名も受け取る。ホスト名からドメインを求める機能はない。
+
+### cesu8
+
+`playground.cesu8` · #933 · CESU-8 と、Java のクラスファイルや JNI が使う変則 UTF-8。
+
+```blood
+playground.cesu8.encode("\0é", true) // => [0xc0, 0x80, 0xc3, 0xa9]
+playground.cesu8.decode([0xed, 0xa0, 0x81, 0xed, 0xb0, 0x81])? // => "\u{10401}"
+```
