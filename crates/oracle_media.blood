@@ -116,6 +116,32 @@ priv fn media_cfb_write(c: Case, mut out: str) fails { playground.cfb.Error } {
     media_cfb(w.finish(c.n == 1), mut out)?
 }
 
+priv fn media_ttf(c: Case, mut out: str) fails { playground.ttf.Error } {
+    let f = playground.ttf.read(c.p.clone(), c.n)?
+    out.push("${f.units_per_em} ${f.glyphs} ${f.ascender} ${f.descender} ${f.line_gap} ${f.weight} ${f.width} ${f.italic} ${f.bold} ")
+    out.push("${f.monospaced} ${(f.italic_angle * 65536.0).to_i64()} ${f.x_height ?? 0} ${f.capital_height ?? 0} ")
+    if f.underline is .Some((middle, thickness)) { out.push("$middle $thickness") }
+    for n in f.names() { out.push("; ${n.id} ${n.platform} ${n.language} "); out.push(text(n.text)) }
+    for x in c.xs { out.push(" $x=${f.glyph(x.to_u32()) ?? 0}") }
+    for i in 0..c.ys.len() / 2 { out.push(" ${f.glyph_variant(c.ys[2 * i].to_u32(), c.ys[2 * i + 1].to_u32()) ?? 0}") }
+    for g in 0..f.glyphs + 1 {
+        out.push("; ${(try f.advance(g)).ok() ?? 0} ${(try f.bearing(g)).ok() ?? 0} ${f.kerning(g, g * 7 % f.glyphs)} ")
+        let segments = (try f.outline(g)).ok() ?? []
+        for s in segments {
+            let (name, points): (str, Vec<f32>) = match s {
+                .Move { x, y } => ("M", [x, y])
+                .Line { x, y } => ("L", [x, y])
+                .Quad { x1, y1, x, y } => ("Q", [x1, y1, x, y])
+                .Curve { x1, y1, x2, y2, x, y } => ("C", [x1, y1, x2, y2, x, y])
+                .Close => ("Z", [])
+            }
+            out.push(name)
+            for x in points { out.push("${std.text.fmt_hex_u64((x + 0.0).to_bits().to_u64(), 0)} ") }
+        }
+        if playground.outline.bounds(segments) is .Some(b) { out.push("${b.left.to_i64()} ${b.bottom.to_i64()} ${b.right.to_i64()} ${b.top.to_i64()}") }
+    }
+}
+
 priv fn media_or<E>(mut out: str, body: str, r: std.Result<(), E>) { out.push(if r is .Ok(_) { body } else { "error" }) }
 
 priv fn media(c: Case, mut out: str) -> bool {
@@ -177,6 +203,7 @@ priv fn media(c: Case, mut out: str) -> bool {
         }
         "cfb" => { let r = try media_cfb(c.p.clone(), mut body); media_or(mut out, body, r) }
         "cfb.write" => { let r = try media_cfb_write(c, mut body); media_or(mut out, body, r) }
+        "ttf" => { let r = try media_ttf(c, mut body); media_or(mut out, body, r) }
         "fax.encode" => { let packed = playground.fax.encode_g4(c.p, c.n); put_bytes(mut out, packed) }
         _ => return false
     }

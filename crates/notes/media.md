@@ -181,3 +181,17 @@ f.entries.len() // => 3
 ```
 
 違い: 全体を受け取り、全体を作る。開いたファイルの一部だけを書き換える形と、消す操作はない。見落としても読める誤り(兄弟の順、色など)は通すので、本物の `open_strict` にあたる調べ方もない。置き場の深さは 100 まで。
+
+### ttf-parser
+
+`playground.ttf` · #717 · TrueType と OpenType のフォントから、寸法・名前・文字のグリフ・グリフの線を読む。
+
+```blood
+let packed = std.enc.base64_decode_vec(b"Y2BkYGBgZwCD5NzEAgiLoQaIpdJzKtOg/GlAbJORmpgC5V8CYrMMoACEy8gBJFQycksqoHwdIMGRk58MkzcB8XMTK6DmM9oACTYQg4GZAeQCHiCPD0g7MjAB+UxgMQhgYmAwNDY9kcLw/z9cjIuBIYVBAVlECaQOiJkYsAAWBuIAM35pRrDhrODQ4mIQZpBjYAgAagIA", .Standard)?
+let font = playground.ttf.read(std.compress.deflate.inflate_raw(packed, 1000)?, 0)?
+let glyph = font.glyph('A') ?? 0
+font.advance(glyph)? // => 512
+font.outline(glyph)?[1] // => playground.outline.Segment.Line { x: 200.0, y: 0.0 }
+```
+
+違い: 読むのは、cmap・glyf・CFF・kern・name と寸法の表。可変フォントは既定の形で読み、CFF2 は読まない。GSUB・GPOS・色付きや画像のグリフ・グリフの名前・縦書きの寸法はない。空白のグリフの線は、失敗ではなく空。壊れた表は、読める所まで使う。部品を何重にも使って膨らむグリフは、途中で誤りにする。手元の 114 個のフォント(TrueType と CFF、最大 5 万字)の全グリフで、本物と同じ線になることを確かめた。線の型は `playground.outline`、CFF の表だけを読むのは `playground.cff`。

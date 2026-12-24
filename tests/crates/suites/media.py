@@ -851,6 +851,290 @@ def cfb_write():
         yield {"op": "cfb.write", "ss": paths, "xs": xs, "n": int(rng.random() < .2)}
 
 
+def _font_simple():
+    """1 つから 3 つの輪からなる glyf のグリフ。"""
+    ends, flags, xs, ys = [], [], [], []
+    for _ in range(rng.randrange(1, 4)):
+        # 線の外の 1 点だけの輪を、本物は始まりのない輪として返す。
+        count = rng.choice((2, 3, 4, 5, 9))
+        ends.append((ends[-1] + 1 if ends else 0) + count - 1)
+        for _ in range(count):
+            flags.append(int(rng.random() < .6))
+            for out, short, same in ((xs, 2, 16), (ys, 4, 32)):
+                kind = rng.randrange(4)
+                if kind == 0:
+                    flags[-1] |= same
+                elif kind == 1:
+                    out.append(struct.pack(">h", rng.randrange(-900, 900)))
+                else:
+                    flags[-1] |= short | (same if kind == 3 else 0)
+                    out.append(bytes([rng.randrange(256)]))
+    packed, i = b"", 0
+    while i < len(flags):
+        run = 1
+        while i + run < len(flags) and flags[i + run] == flags[i]:
+            run += 1
+        packed += bytes([flags[i] | 8, run - 1]) if run > 1 else bytes([flags[i]])
+        i += run
+    hints = rng.randbytes(rng.randrange(3))
+    return struct.pack(f">h8x{len(ends)}HH", len(ends), *ends, len(hints)) + hints + packed + b"".join(xs) + b"".join(ys)
+
+
+def _font_glyf(count):
+    glyphs = []
+    for i in range(count):
+        if rng.random() < .15:
+            glyphs.append(b"")
+        elif i and rng.random() < .3:
+            parts = b""
+            uses = rng.randrange(1, 4)
+            for k in range(uses):
+                wide, scale = rng.random() < .5, rng.choice((0, 0, 8, 64, 128))
+                flags = 2 | wide | scale | (32 if k + 1 < uses else 0) | rng.choice((0, 4, 0x200))
+                parts += struct.pack(">HH", flags, rng.randrange(i)) + struct.pack(">hh" if wide else ">bb", rng.randrange(-120, 120), rng.randrange(-120, 120))
+                parts += b"".join(struct.pack(">h", rng.randrange(-20000, 20000)) for _ in range({0: 0, 8: 1, 64: 2, 128: 4}[scale]))
+            glyphs.append(struct.pack(">h8x", -1) + parts)
+        else:
+            glyphs.append(_font_simple())
+    long = rng.randrange(2)
+    data, at = b"", [0]
+    for g in glyphs:
+        data += g + b"\0" * (len(g) % 2)
+        at.append(len(data))
+    return long, struct.pack(f">{count + 1}{'I' if long else 'H'}", *(at if long else [n // 2 for n in at])), data
+
+
+def _cff_number(n):
+    if n == int(n):
+        n = int(n)
+        if -107 <= n <= 107 and rng.random() < .9:
+            return bytes([n + 139])
+        if 108 <= abs(n) <= 1131 and rng.random() < .8:
+            return bytes([(247 if n > 0 else 251) + (abs(n) - 108 >> 8), abs(n) - 108 & 255])
+        return struct.pack(">Bh", 28, n)
+    return struct.pack(">Bi", 255, int(n * 65536))
+
+
+def _cff_index(items):
+    if not items:
+        return b"\0\0"
+    at, size = 1, rng.choice((2, 3, 4))
+    out = struct.pack(">HB", len(items), size)
+    for x in (b"", *items):
+        at += len(x)
+        out += at.to_bytes(size, "big")
+    return out + b"".join(items)
+
+
+def _cff_glyph(local, shared, ending, hinted):
+    """線を引く命令の並び。一部は手続きにして local か shared に加える。"""
+    n = lambda: rng.choice((rng.randrange(-200, 200), rng.randrange(-60, 60), rng.randrange(-60, 60) + .5, rng.randrange(-1200, 1200)))
+    say = lambda count, op: b"".join(_cff_number(n()) for _ in range(count)) + bytes(op)
+    parts = [b""]
+    wide = rng.random() < .5
+    if hinted and rng.random() < .3:
+        stems = rng.randrange(1, 9)
+        parts.append(say(2 * stems + wide, [rng.choice((1, 18))]))
+        if rng.random() < .5:
+            more = rng.randrange(3)
+            stems += more
+            parts.append(say(2 * more, [rng.choice((19, 20))]) + rng.randbytes((stems + 7) // 8))
+        wide = False
+    for _ in range(rng.randrange(1, 4)):
+        kind = rng.choice((4, 21, 22))
+        parts.append(say((2 if kind == 21 else 1) + wide, [kind]))
+        wide = False
+        for _ in range(rng.randrange(1, 5)):
+            k = rng.randrange(1, 4)
+            count, op = rng.choice(((2 * k, [5]), (k, [6]), (k, [7]), (6 * k, [8]), (6 * k + 2, [24]), (6 + 2 * k, [25]), (4 * k + k % 2, [26]), (4 * k + k % 2, [27]),
+                                    (4 * k + rng.randrange(2), [30]), (4 * k + rng.randrange(2), [31]), (7, [12, 34]), (13, [12, 35]), (9, [12, 36]), (11, [12, 37])))
+            parts.append(say(count, op))
+    parts.append(ending)
+    if rng.random() < .5:
+        k = rng.randrange(1, len(parts))
+        to, op = rng.choice(((local, 10), (shared, 29)))
+        to.append(b"".join(parts[k:k + 2]) + rng.choice((b"", b"\x0b") if k + 2 < len(parts) else (b"",)))
+        parts[k:k + 2] = [_cff_number(len(to) - 108) + bytes([op])]
+    return b"".join(parts)
+
+
+def _font_cff(count):
+    parts = rng.choice((1, 1, 2, 3))
+    owner = [rng.randrange(parts) for _ in range(count)]
+    # 標準の符号が 65 から 90 の字の名前は 34 から 59。
+    names = sorted(rng.sample(range(34, 60), count - 1))
+    local, shared, glyphs = [[] for _ in range(parts)], [], []
+    for i in range(count):
+        ending = b"\x0e"
+        if parts == 1 and i > 2 and rng.random() < .4:
+            ending = b"".join(map(_cff_number, (rng.randrange(-300, 300), rng.randrange(-300, 300), *(names[rng.randrange(2)] + 31 for _ in range(2))))) + ending
+        # 重ねる字の側にヒントがあると、本物は前の字のヒントの数を引き継いで読み誤る。
+        glyphs.append(_cff_glyph(local[owner[i]], shared, ending, i not in (1, 2)))
+    offset = lambda n: struct.pack(">Bi", 29, n)
+    kind = rng.randrange(3)
+    charset = bytes([kind]) + b"".join(struct.pack(">H", x) + bytes(kind) for x in names)
+    ids = [min(i, 255) for i in owner]
+    select = b"\0" + bytes(ids)
+    if rng.random() < .5:
+        runs = [(i, x) for i, x in enumerate(ids) if i == 0 or ids[i - 1] != x]
+        select = struct.pack(">BH", 3, len(runs)) + b"".join(struct.pack(">HB", *r) for r in runs) + struct.pack(">H", count)
+
+    def build(at):
+        top = offset(at.get("charset", 0)) + b"\x0f" + offset(at.get("chars", 0)) + b"\x11"
+        if parts > 1:
+            top = _cff_number(391) * 2 + b"\x8b\x0c\x1e" + top + offset(at.get("fonts", 0)) + b"\x0c\x24" + offset(at.get("select", 0)) + b"\x0c\x25"
+        else:
+            top += offset(at.get("size0", 0)) + offset(at.get("private0", 0)) + b"\x12"
+        # 小数は、文字の行列にしか使わない。
+        top += b"\x1e\x0a\x00\x1f\x8b\x8b\x1e\x0a\x00\x1f\x8b\x8b\x0c\x07"
+        rng.setstate(state)
+        out = b"\1\0\4\2" + _cff_index([b"Name"]) + _cff_index([top]) + _cff_index([b"Adobe", b"Identity"]) + _cff_index(shared)
+        for name, piece in (("charset", charset), ("select", select), ("chars", _cff_index(glyphs)),
+                            ("fonts", _cff_index([offset(at.get(f"size{i}", 0)) + offset(at.get(f"private{i}", 0)) + b"\x12" for i in range(parts)]))):
+            at[name] = len(out)
+            out += piece
+        for i in range(parts):
+            at[f"private{i}"] = len(out)
+            private = _cff_number(500) + b"\x14"
+            if local[i]:
+                private += offset(len(private) + 6) + b"\x13"
+            at[f"size{i}"] = len(private)
+            out += private + (_cff_index(local[i]) if local[i] else b"")
+        return out
+
+    state, at = rng.getstate(), {}
+    build(at)
+    return build(at)
+
+
+def _font_cmap(count):
+    def table():
+        kind = rng.choice((0, 4, 4, 4, 6, 10, 12, 12, 13, 14, 2))
+        glyph = lambda: rng.randrange(1, count + 1)
+        if kind == 0:
+            return kind, struct.pack(">3H", 0, 262, 0) + bytes(rng.choice((0, glyph())) for _ in range(256))
+        if kind == 6 or kind == 10:
+            first, glyphs = rng.randrange(32, 100), [glyph() for _ in range(rng.randrange(30))]
+            head = struct.pack(">5H", 6, 10 + 2 * len(glyphs), 0, first, len(glyphs)) if kind == 6 else struct.pack(">HHIIII", 10, 0, 20 + 2 * len(glyphs), 0, first, len(glyphs))
+            return kind, head + struct.pack(f">{len(glyphs)}H", *glyphs)
+        marks = sorted(rng.sample(range(32, 160), 2 * rng.randrange(1, 6)))
+        ranges = [*zip(marks[::2], marks[1::2])]
+        if kind == 4:
+            ranges.append((0xffff, 0xffff))
+            n, extra, deltas, offsets = len(ranges), [], [], []
+            for i, (a, b) in enumerate(ranges):
+                if a < 0xffff and rng.random() < .4:
+                    offsets.append(2 * (n - i + len(extra)))
+                    extra += [rng.choice((0, glyph())) for _ in range(b - a + 1)]
+                    deltas.append(rng.randrange(2))
+                else:
+                    offsets.append(rng.choice((0, 0, 0xffff)))
+                    deltas.append(glyph() - a & 0xffff if a < 0xffff else 1)
+            body = struct.pack(f">4H{n}HH{n}H{n}H{n}H{len(extra)}H", 2 * n, 0, 0, 0, *(b for _, b in ranges), 0, *(a for a, _ in ranges), *deltas, *offsets, *extra)
+            return kind, struct.pack(">3H", 4, 6 + len(body), 0) + body
+        if kind == 14:
+            plain = b"".join(struct.pack(">I", a << 8 | b - a) for a, b in ranges)
+            special = b"".join(struct.pack(">IH", c, glyph())[1:] for c in sorted(rng.sample(range(32, 160), 9)))
+            at = 10 + 22
+            out = struct.pack(">HII", 14, at + 8 + len(plain) + len(special), 2)
+            out += struct.pack(">I", 0xfe00)[1:] + struct.pack(">II", rng.choice((0, at)), at + 4 + len(plain)) + struct.pack(">I", 0xe0100)[1:] + struct.pack(">II", at, 0)
+            return kind, out + struct.pack(">I", len(ranges)) + plain + struct.pack(">I", 9) + special
+        if kind in (12, 13):
+            if rng.random() < .5:
+                ranges.append((0x1f600, 0x1f610))
+            return kind, struct.pack(">HHIII", kind, 0, 16 + 12 * len(ranges), 0, len(ranges)) + b"".join(struct.pack(">3I", a, b, glyph()) for a, b in ranges)
+        return kind, struct.pack(">3H", kind, 6, 0) + bytes(520)
+
+    tables = [table() for _ in range(rng.randrange(1, 5))]
+    head, body = struct.pack(">HH", 0, len(tables)), b""
+    for kind, t in tables:
+        platform, encoding = (0, 5) if kind == 14 else rng.choice(((0, 3), (0, 4), (3, 1), (3, 10), (1, 0), (3, 0)))
+        head += struct.pack(">HHI", platform, encoding, 4 + 8 * len(tables) + len(body))
+        body += t
+    return head + body
+
+
+def _font_kern(count):
+    apple = rng.random() < .3
+    tables = []
+    for _ in range(rng.randrange(1, 4)):
+        head = 8 if apple else 6
+        if rng.random() < .6:
+            kind = 0
+            pairs = sorted({(rng.randrange(count), rng.randrange(count)) for _ in range(rng.randrange(1, 12))})
+            body = struct.pack(">4H", len(pairs), 0, 0, 0) + b"".join(struct.pack(">HHh", *p, rng.randrange(-90, 90)) for p in pairs)
+        else:
+            kind = 2
+            rows, columns = rng.randrange(1, 4), rng.randrange(1, 4)
+            values = head + 8
+            left = values + 2 * rows * columns
+            right = left + 4 + 2 * count
+            body = struct.pack(">4H", 2 * columns, left, right, values) + struct.pack(f">{rows * columns}h", *(rng.randrange(-90, 90) for _ in range(rows * columns)))
+            body += struct.pack(f">HH{count}H", 0, count, *(values + 2 * columns * rng.randrange(rows) for _ in range(count)))
+            body += struct.pack(f">HH{count}H", 0, count, *(2 * rng.randrange(columns) for _ in range(count)))
+        # 横書きの印と、字を上下に動かす印。
+        flags = rng.choice((0, 0, 0, 0x80, 0x40)) if apple else rng.choice((1, 1, 1, 0, 5))
+        tables.append((struct.pack(">IBBH", 8 + len(body), flags, kind, 0) if apple else struct.pack(">HHBB", 0, 6 + len(body), kind, flags)) + body)
+    return (struct.pack(">HHI", 1, 0, len(tables)) if apple else struct.pack(">HH", 0, len(tables))) + b"".join(tables)
+
+
+def _font_name():
+    records, texts = b"", b""
+    count = rng.randrange(5)
+    for _ in range(count):
+        platform, encoding = rng.choice(((3, 1), (3, 0), (0, 3), (1, 0), (3, 10)))
+        text = rng.choice(("Name", "Bold", "名前", "𝒳y", "")).encode("utf-16-be") if platform != 1 else b"Name"
+        if rng.random() < .1:
+            text = rng.choice((b"\xd8\x00", b"\0a\0", b"\xdc\x00\0a"))
+        records += struct.pack(">6H", platform, encoding, rng.choice((0x409, 0x411, 0)), rng.randrange(20), len(text), len(texts))
+        texts += text
+    return struct.pack(">3H", 0, count, 6 + 12 * count) + records + texts
+
+
+def ttf():
+    for _ in range(1500):
+        count = rng.randrange(2, 9)
+        small = lambda: rng.choice((0, rng.randrange(-900, 900)))
+        metrics = rng.randrange(1, count + 1)
+        tables = {
+            b"hhea": struct.pack(">4x3h24xH", small(), small(), small(), metrics),
+            b"maxp": struct.pack(">IH", 0x5000, count),
+            b"hmtx": b"".join(struct.pack(">Hh", rng.randrange(2000), small()) for _ in range(metrics)) + struct.pack(f">{count - metrics}h", *(small() for _ in range(count - metrics))),
+            b"cmap": _font_cmap(count), b"name": _font_name(), b"kern": _font_kern(count),
+            b"post": struct.pack(">IihhI16x", 0x30000, rng.choice((0, -12 << 16, 0x18000)), small(), small(), rng.randrange(2)),
+        }
+        version = rng.randrange(6)
+        os2 = bytearray(rng.randbytes((78, 86, 96, 96, 96, 100)[version]))
+        struct.pack_into(">H2xHH", os2, 0, version, rng.choice((400, 700, 350)), rng.randrange(11))
+        struct.pack_into(">H", os2, 62, rng.choice((0, 1, 32, 64, 128, 161)))
+        struct.pack_into(">5h", os2, 68, *(small() for _ in range(5)))
+        tables[b"OS/2"] = bytes(os2)
+        long, kind = 0, rng.choice((b"\0\1\0\0", b"true"))
+        if rng.random() < .5:
+            long, tables[b"loca"], tables[b"glyf"] = _font_glyf(count)
+        else:
+            tables[b"CFF "], kind = _font_cff(count), b"OTTO"
+        tables[b"head"] = struct.pack(">18xH30xHH", rng.choice((16, 1000, 2048, 16384)), long, 0)
+        for name in rng.sample((b"name", b"kern", b"post", b"OS/2", b"hmtx", b"cmap"), rng.choice((0, 0, 1, 2))):
+            del tables[name]
+        names = [*tables]
+        rng.shuffle(names)
+        group = rng.random() < .1
+        start = 16 if group else 0
+        data = (struct.pack(">4sIII", b"ttcf", 0x10000, 1, start) if group else b"") + kind + struct.pack(">4H", len(names), 0, 0, 0)
+        at = start + 12 + 16 * len(names)
+        for name in names:
+            data += struct.pack(">4sIII", name, 0, at, len(tables[name]))
+            at += len(tables[name])
+        data += b"".join(tables[name] for name in names)
+        case = {"op": "ttf", "p": [*data], "n": int(rng.random() < .03), "xs": [*range(30, 165, 2), 0xffff, 0x1f605], "ys": [40, 0xfe00, 41, 0xfe00, 80, 0xe0100, 81, 0xe0100, 90, 0xfe01]}
+        if rng.random() < .25:
+            # 自分を部品として 2 度使うグリフを、本物は 2 の 32 乗回たどるので、glyf と loca は変えない。
+            spare = {i for name in (b"glyf", b"loca") if name in tables for i in range(data.index(tables[name]), data.index(tables[name]) + len(tables[name]))}
+            case |= {"b": "damaged", "p": _damaged(data, spare)}
+        yield case
+
+
 def _same_bytes(case, rust, blood):
     """本物の "%c" は、127 より大きい数を 1 バイトではなく UTF-8 で書く。"""
     return rust == blood or "error" not in (rust, blood) and bytes(rust).decode().encode("latin1", "replace") == bytes(blood)
@@ -892,4 +1176,13 @@ def _same_storage(case, rust, blood):
     return rust == blood or "b" in case and "error" in (rust, blood)
 
 
-SAME = {"cfb": _same_storage, "fax.g3": _same_fax, "fax.g4": _same_fax, "tiff": _same_image, "terminfo.expand": _same_bytes, "ixdtf": _same_moment, "iso8601.time": _same_time, "iso8601.duration": _same_duration, "sourcemap": _same_map}
+def _same_font(case, rust, blood):
+    """壊れた表を、本物はまるごと、ときには後ろの表も一緒に捨てる。こちらは読める所まで読むので、線だけを比べる。"""
+    if rust == blood or "b" not in case or "error" in (rust, blood):
+        return rust == blood or "b" in case
+    count = int(rust.split()[1]) + 1
+    paths = [[part.split(" ", 4)[4] for part in out.split(";")[-count:]] for out in (rust, blood)]
+    return all(a == b or not a or not b for a, b in zip(*paths))
+
+
+SAME = {"ttf": _same_font, "cfb": _same_storage, "fax.g3": _same_fax, "fax.g4": _same_fax, "tiff": _same_image, "terminfo.expand": _same_bytes, "ixdtf": _same_moment, "iso8601.time": _same_time, "iso8601.duration": _same_duration, "sourcemap": _same_map}
