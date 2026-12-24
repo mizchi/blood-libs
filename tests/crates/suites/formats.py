@@ -207,8 +207,8 @@ def nested_query():
             # 本物は、壊れた % の後の文字を調べずに飛ばす。名前の無い値は、最初に来たときだけ誤りにする。
             # 007 のような名前は、本物では 7 と同じ番号になる。
             a = re.sub(r"%(?=[0-9a-fA-F]?[%+])", "", re.sub(r"(^|[&\[])0+(?=\d)", r"\1", a))
-            # 6 つ目の [ のすぐ後の文字は、本物では & でも名前の一部になる。
-            yield {"op": "nested_query", "a": re.sub(r"\[(?=&)", "", re.sub(r"(^|&)(?==)", r"\1a", a))}
+            # 6 つ目の [ のすぐ後の文字は、本物では & や = でも名前の一部になる。
+            yield {"op": "nested_query", "a": re.sub(r"((?:\[[^\[&]*){5}\[)(?=[&=])", r"\1x", re.sub(r"(^|&)(?==)", r"\1a", a))}
         yield {"op": "nested_query.print", "a": _json((dict, [*zip(rng.sample(names, 3), [_tree(rng.randrange(6), names, ["0", "-7", "42", "18446744073709551615"]) for _ in range(3)])]))}
 
 
@@ -348,6 +348,202 @@ def bson():
         if rng.random() < .7:
             bad[:4] = len(bad).to_bytes(4, "little")
         yield {"op": "bson", "p": bad}
+
+
+def _whole(line):
+    """引用符が閉じていて、UTF-8 で書いてある Content-Disposition か。本物は filename* の後の filename を読まない。"""
+    try:
+        return b"*=" not in line.rpartition(b"filename=")[0] and bool(re.fullmatch(r'(?i)disposition: form-data(; +([\w*]+=("(\\.|[^"\\])*"|[^\s;"]*))?)*(; name="open)?\s*', line.decode()))
+    except UnicodeDecodeError:
+        return False
+
+
+def multipart():
+    params = ['name="a"', 'name="a"', "name=b", 'name="q\\"q"', 'name="é名"', ' filename="C:\\x\\y.txt"', 'filename="a;b.txt"', "filename=x.png", "filename*=utf-8''x", 'filename=""', 'x="name=z"', "", 'name="%22"']
+    kinds = ["text/plain", "text/plain; charset=shift_jis", "text/plain;charset=UTF-8", "image/png", "application/octet-stream", "x"]
+    for _ in range(4000):
+        mark = rng.choice(("b", "----WebKitFormBoundaryA1", "x'y"))
+        data = rng.choice((b"", b"", b"preamble\r\n"))
+        for _ in range(rng.randrange(4)):
+            head = [rng.choice(("Content-Disposition", "content-disposition")) + ": form-data; " + "; ".join(rng.choice(params) for _ in range(rng.randrange(1, 4))) + rng.choice(("",) * 9 + ('; name="open',))]
+            head += [f"Content-Type: {rng.choice(kinds)}"] * (rng.random() < .5) + rng.choice(([], [], [], ["X-Y:  z "], ["bad header: 1"], ["none"], [": x"]))
+            body = rng.choice((b"", b"value", "日本 é".encode(), "表示".encode("shift_jis"), b"\r\n--\r\n", b"\xef\xbb\xbfx", b"\r\n-" + mark.encode(), bytes(octets(9))))
+            data += f"--{mark}{rng.choice(('', '', ' ', chr(9)))}\r\n".encode() + "\r\n".join(head).encode() + b"\r\n\r\n" + body + b"\r\n"
+        data += rng.choice((f"--{mark}--", f"--{mark}--\r\n", f"--{mark}-- x")).encode()
+        for p in ([*data], _damaged(data), [*data[:rng.randrange(len(data))]]):
+            # 本物は最初の境界を行の途中でも認めるが、RFC 2046 では行の頭にしか置けない。
+            # また、壊れた Content-Disposition では、引用符の中の filename= も拾い、UTF-8 でない名前は捨てる。
+            lines = re.findall(rb"(?i)disposition.*", bytes(p))
+            if re.match(rb"(?s)(?:|(?:(?!--%b).)*\r\n)--%b|(?!.*--%b)" % ((mark.encode(),) * 3), bytes(p)) and all(map(_whole, lines)):
+                yield {"op": "multipart", "a": mark, "p": p}
+        yield {"op": "multipart.boundary", "a": rng.choice(("multipart/form-data", "Multipart/Form-Data", "multipart/mixed", "text")) + rng.choice(("; ", ";")) + rng.choice(("boundary=b", 'boundary="a b"', "charset=x; Boundary=--c", "", "x"))}
+
+
+MAIL_TEXTS = ["Hello", "a  b", "=?utf-8?B?44GT44KT?=", "=?UTF-8?q?caf=C3=A9_x?=", "=?iso-2022-jp?B?GyRCRnxLXBsoQg==?=", "x =?utf-8?b?w6k=?= =?utf-8?b?w6k=?= y", "=?utf-8?Q?a?= b", "=?x-none?Q?a?=", "=?utf-8?X?a?=", "é名", "1 =? 2 ?= 3", "", "a: b"]
+
+
+def _param(name):
+    """普通の値、文字コード付きの値、分けて書いた値のどれか。"""
+    text = rng.choice(("a.txt", "é 名.txt", "it's; x", 'say "x"', "100%", ""))
+    kind = rng.randrange(5)
+    if kind < 2:
+        return [name + rng.choice(("=", " = ")) + (text if re.fullmatch(r"[a-z.]+", text) and kind else '"' + text.replace('"', '\\"') + '"')]
+    coded = "".join(chr(b) if chr(b).isalnum() and b < 128 else f"%{b:02X}" for b in text.encode())
+    if kind == 2:
+        return [f"{name}*=utf-8'{rng.choice(('', 'en'))}'{coded}"]
+    if kind == 3:
+        return [f'{name}*{i}="{x}"' for i, x in enumerate(("ab", " c;d", "é"))]
+    cut = rng.randrange(len(coded) + 1) // 3 * 3
+    return [f"{name}*0*=UTF-8''{coded[:cut] if '%' in coded else ''}", f"{name}*1*={coded[cut:] if '%' in coded else coded}", f'{name}*2="%41 z"']
+
+
+def _content(name, value, params):
+    pieces = [x for p in params for x in _param(p)]
+    rng.shuffle(pieces)
+    return f"{name}: " + rng.choice(("; ", ";", ";\n ")).join([value, *pieces])
+
+
+def _message(depth=3, digest=False):
+    """改行が \\n のメール。行ごとに分けて、後で \\r\\n に変える。"""
+    head = [rng.choice(("Subject: ", "subject:", "X-A:  ", "To:")) + rng.choice(MAIL_TEXTS) + rng.choice(("", "", "\n " + rng.choice(MAIL_TEXTS[:7]))) for _ in range(rng.randrange(3))]
+    if rng.random() < .4:
+        head.append(_content("Content-Disposition", rng.choice(("attachment", "Inline", "form-data", "x")), ["filename"] * rng.randrange(2) + ["size"] * rng.randrange(2)))
+    if depth and rng.random() < .5:
+        mark = f"{'zyx='[depth]}{rng.randrange(9)}"
+        kind = rng.choice(("mixed", "Alternative", "digest"))
+        head.append(f'Content-Type: multipart/{kind}; boundary="{mark}"')
+        parts = [_message(depth - 1, kind == "digest") for _ in range(rng.randrange(1, 4))]
+        body = rng.choice(("", "pre\namble\n")) + "".join(f"--{mark}{rng.choice(('', ' '))}\n{p}\n" for p in parts) + rng.choice((f"--{mark}--", f"--{mark}--\nepilogue\n", f"--{mark}-- \n", ""))
+    else:
+        body = rng.choice(("", "plain\ntext\n", "caf\u00e9 名\n", "a=E9=\nb =\t\n", "=C3=A9=3D=\n x", "w6k=", "w6 nDqQ==\n", "YQ==YWI=", "YQ!=", "Y", "-- not a mark\n--\n", "\x01\x7f"))
+        charset = rng.choice(("", "", "; charset=utf-8", '; Charset="ISO-8859-1"', "; charset=shift_jis", "; charset=x-none"))
+        head += [f"Content-Type: {rng.choice(('text/plain', 'Text/HTML'))}{charset}"] * (rng.random() < .7)
+        # 本物は quoted-printable の中の ASCII でないバイトを捨て、行末の == を読まない。
+        plain = body.isprintable() and body.isascii() or body.startswith(("plain", "a=E9", "=C3", "--"))
+        coding = rng.choice(("base64", "Base64", "7bit", "8bit", "x") + ("quoted-printable", "Quoted-Printable") * plain)
+        head += [f"Content-Transfer-Encoding: {coding}"] * (rng.random() < .7)
+    rng.shuffle(head)
+    return "\n".join(head) + "\n" * bool(head) + "\n" + body
+
+
+def mail():
+    for _ in range(6000):
+        message = _message()
+        # 本物は quoted-printable の改行を \r\n にそろえる。
+        if "uoted-" in message or rng.random() < .5:
+            message = message.replace("\n", "\r\n")
+        if rng.random() < .1:
+            message = rng.choice((" x\n", "no colon\n", "\r", "a\n b: c\n", "X: \xe9\xa0\xe9\n")) + message
+        yield {"op": "mail", "p": [*message.encode("latin1" if max(message, default="") < "\u0100" else "utf-8")]}
+
+    def number(most):
+        return rng.choice(("0", "00", "1", "9", "09", str(most), str(most + 1), str(rng.randrange(1, most + 1)), str(rng.randrange(1, most + 1))))
+    for _ in range(8000):
+        zone = rng.choice(("+0000", "-0600", "+0930", "GMT", "edt", "PST", "UT", "Z", "+900", "-0130 (comment)", "XYZ", "+0000 (a (b) c)"))
+        clock = f"{rng.randrange(24):02}:{rng.randrange(60):02}" + rng.choice(("", f":{rng.randrange(61):02}"))
+        # 本物は無い日付も計算し、1970 年より前を読まない。
+        s = rng.choice(("", "Fri, ", "Mon ")) + f"{number(27)} {rng.choice(('Jan', 'feb', 'MAR', 'April', 'May', 'Nov', 'December', 'Xyz'))} {rng.choice(('1997', '2024', '1970', '2100', '99', '05', '3000'))} {clock} {zone}"
+        yield {"op": "mail.date", "a": s}
+    names = ["", "", "Ann ", '"Ann B" ', '"a, b" ', '"say \\"x\\"" ', "=?utf-8?B?44GT44KT?= ", "=?utf-8?Q?Doe,_J?= x ", "J. R. ", "名前 ", "(note) Ann "]
+    for _ in range(8000):
+        def one():
+            name = rng.choice(names)
+            address = rng.choice(("a@b.c", "a.b+c@例え.jp", "x@y", "no-at") if rng.random() < .1 else ("a@b.c", "a.b+c@例え.jp", "x@y"))
+            return name + f"<{address}>" + rng.choice(("", "", " ", " (c)")) if name or rng.random() < .3 else address + rng.choice(("", "", " (Ann \\) B)"))
+        items = [rng.choice(("Team", '"My team"', "=?utf-8?B?44GT44KT?= ")) + ": " + ", ".join(one() for _ in range(rng.randrange(3))) + ";" if rng.random() < .15 else one() + "," for _ in range(rng.randrange(1, 5))]
+        s = (" " if "=?" in str(items) else rng.choice((" ", ""))).join(items)
+        for a in (s[:-1] if s.endswith(",") else s, mutated(s, "<>@,;:\" a")):
+            # 空の要素は RFC 5322 の obs-addr-list では読み飛ばすが、本物は誤りにする。名前の途中の引用符と二重の : は、本物ではただの文字になる。
+            # 本物は < > の内側の空白を残し、( ) が入れ子になることを知らない。
+            quotes = r'([^"]|(^|(?<=[,:;])|(?<=[,:;] ))"(?! )(\\.|[^"\\])*(?<! )"(?=\s*[,:<(]|$))*'
+            if (a in s or "=?" not in a) and re.fullmatch(quotes, a) and not re.search(r"(^|[,:;])\s*[,;:]|[,:]$|<\s|\s>|\([^)]*\(", a):
+                yield {"op": "mail.addresses", "a": a}
+
+
+def iri():
+    hosts = ["a", "example.com", "EXAMPLE.com", "127.0.0.1", "[::1]", "[2001:DB8::7:1.2.3.4]", "[v1F.a:b]", "例え.jp", "%E4%BE%8B.jp", "a%2Db%41", "", "[1::2::3]", "[1:2]", "[v.a]", "a b"]
+    parts = ["a", "b", "A", ".", "..", "", "%2e", ".%2E", "a:b", "é", "%c3%a9", "%41", "%7e", "%2F", "%E3%81%82", "%E3%81", "%ff", "@", "...", "~", "\u200f"]
+    odd = ["%", "%4", "a b", "\\", "[", "\ue000", "\ufdd0", "|"]
+
+    def path(rooted):
+        s = "/".join(rng.choice(parts[:rng.choice((6, 21))]) for _ in range(rng.randrange(7)))
+        return "/" + s if rooted else s
+
+    def address(schemes):
+        s = rng.choice(schemes)
+        hosted = rng.random() < .6
+        if hosted:
+            s += "//" + rng.choice(("", "", "", "u@", "U:p%41%c3%a9@")) + rng.choice(hosts[:rng.choice((7, 10, 15))]) + rng.choice(("", "", ":80", ":"))
+        s += rng.choice(("", path(hosted or rng.random() < .5)))
+        s += rng.choice(("", "", "?" + rng.choice(("", "a=b&c=/?", "%7E%2f\ue000", "é")))) + rng.choice(("", "", "#" + rng.choice(("", "x%41?/", "é"))))
+        return s if rng.random() < .97 else s + rng.choice(odd)
+    schemes = ["http:", "Http:", "x:", "a+b-1.c:"]
+    for _ in range(6000):
+        a, base, b = address(schemes + ["", "", "1:"]), address(schemes), address(["", "", "", "", "y:"])
+        yield {"op": "iri", "a": a}
+        yield {"op": "iri", "a": mutated(a, ":/?#[]@%a")}
+        yield {"op": "iri.resolve", "a": base, "b": b}
+        yield {"op": "iri.resolve", "a": a, "b": b}
+        for n in range(2):
+            yield {"op": "iri.normalize", "a": base, "n": n}
+            yield {"op": "iri.normalize", "a": a, "n": n}
+
+
+RON_NUMBERS = ["0", "1", "-1", "+7", "007", "1_000", "1_", "_1", "0xfF", "0b101", "0o17", "-0x10", "0b12", "0x", "255u8", "256u8", "-1u8", "-0u8", "-128i8", "-129i8", "7i64", "18446744073709551615", "18446744073709551616", "-9223372036854775808",
+               "-9223372036854775809", "1.5", ".5", "1.", "-.25", "1e3", "1e-7", "2.5E+2", "1._5", "1.5_0", "0.1f32", "1f32", "3f64", "16777217f32", "1.5u8", "inf", "-inf", "+NaN", "NaNf32", "-inff64", "1.2.3", "1e", "1x", "b'a'", "b'\\xff'", "b'é'", "b'\\''", "0.1", "1e400"]
+RON_TEXTS = ['""', '"a b"', '"é日"', '"\\n\\t\\\\\\"\\\'\\0"', '"\\x41\\u{65e5}"', '"\\xe6\\x97\\xa5"', 'r"a\\b"', 'r#"a"b"#', '"a\\\n   b"', '"two\nlines"', "'a'", "'\\''", "'é'", "'\\u{1F600}'", 'b"ab\\xff\\n"', 'br#"x"y"#', 'b"\\u{41}"',
+             '"\\xff"', '"\\u{d800}"', '"\\q"', "'ab'", "''", '"open', 'r#"open"', 'b"\\u{e9}"', 'b"é"']
+
+
+def _ron(depth=3):
+    if not depth or rng.random() < .5:
+        good = rng.random() < .97
+        return rng.choice((rng.choice(RON_NUMBERS if not good else [x for x in RON_NUMBERS if re.fullmatch(r"[-+]?(\d[\d_]*(\.\d*)?|\.\d+)([eE][-+]?\d+)?|0[xob][1-9a-fF]+|-?inf|b'a'|0\.1f32", x) and x != "0b12"]),
+                           rng.choice(RON_TEXTS if not good else RON_TEXTS[:17]), rng.choice(("true", "false", "()", "None", "Red", "r#type", "r#a-b", "名", "truest", "_x"))))
+
+    def items(make):
+        gap = rng.choice(("", " ", "\n  ", " /* a /* b */ */ ", "// c\n"))
+        many = [make() for _ in range(rng.randrange(4))]
+        return (gap + ("," + gap).join(many) + rng.choice(("", "", "", ","))) * bool(many)
+    kind = rng.randrange(6)
+    if kind == 0:
+        return f"[{items(lambda: _ron(depth - 1))}]"
+    if kind == 1:
+        return f"{{{items(lambda: _ron(0) + rng.choice((':', ' : ')) + _ron(depth - 1))}}}"
+    if kind == 2:
+        return f"Some({rng.choice(('', ' '))}{_ron(depth - 1)}{rng.choice(('', '', ','))})"
+    name = rng.choice(("", "", "Foo", "Foo ", "r#a.b"))
+    if kind == 3:
+        return name + f"({items(lambda: _ron(depth - 1))})"
+    return name + f"({items(lambda: rng.choice(('a', 'b', 'type', 'r#x-y', 'Some')) + rng.choice((':', ': ', ' :')) + _ron(depth - 1))})"
+
+
+def _plain_ron(depth=3):
+    kind = rng.randrange(4) if depth else 3
+    if kind == 0:
+        return "[" + ",".join(_plain_ron(depth - 1) for _ in range(rng.randrange(4))) + "]"
+    if kind == 1:
+        return "{" + ",".join(f"{x}:{_plain_ron(depth - 1)}" for x in rng.sample(['"a"', "1", "'b'", "None", "()", "2.5", "[1,2]"], rng.randrange(4))) + "}"
+    if kind == 2:
+        return f"Some({_plain_ron(depth - 1)})"
+    return rng.choice(("1", "-7", "1.0", "0.25", "1e300", "18446744073709551615", "inf", "-inf", "NaN", '"a\\"b\\\\"', '"é\\n\\t\\0"', "'\\''", "'x'", "true", "()", "None", 'b"a\\xff\\\\"'))
+
+
+def ron():
+    heads = ["#![enable(implicit_some)]\n", '#![type = "a::B"]', "#![enable(unwrap_newtypes, unwrap_variant_newtypes,)] #![schema=\"x\"]", "#![enable(x)]", "#![a]", "#![enable()]", "#"]
+    for _ in range(7000):
+        s = _ron(4)
+        for a in (rng.choice(("", " ", "// x\n")) + s, mutated(s, "()[]{},:\"'#r1 a.")):
+            # 1..2 のような範囲は移植していない。本物は、間に空白のある ( ) だけを、() ではなく空の組と読む。
+            if ".." not in a:
+                yield {"op": "ron", "a": re.sub(r"\((\s|//.*\n)+\)", "()", a)}
+        yield {"op": "ron.print", "a": _plain_ron()}
+    for n in range(300):
+        yield {"op": "ron", "a": rng.choice(heads) + _ron(1)}
+        # 本物は、Some( より [ や ( を 2 倍深く数えて 128 で止める。
+        depth = rng.choice((60, 63, 129, 200))
+        opening, closing = rng.choice((("[", "]"), ("Some(", ")"), ("(", ")"), ("{1:", "}"), ("(a:", ")")))
+        yield {"op": "ron", "a": opening * depth + "1" + closing * depth}
 
 
 def _wider_challenges(c, rust, blood):

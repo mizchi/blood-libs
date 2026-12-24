@@ -1,0 +1,511 @@
+/// Mail messages (RFC 5322 and MIME): headers, the tree of parts, bodies, dates and lists of addresses.
+namespace playground.mail
+
+/// How many multiparts may be inside one another.
+priv const MAX_DEPTH: u64 = 100
+
+/// `raw` is unfolded into one line but keeps its encoded words. Text that is not UTF-8 is read as Windows-1252.
+pub struct Header { name: str, raw: str }
+
+/// One part of a message, or the whole message.
+pub struct Part {
+    headers: Vec<Header>
+    /// From `Content-Type`; without one, `text/plain`, or `message/rfc822` in a digest.
+    kind: Content
+    /// As it is in the message. In a multipart, what comes before the first part.
+    raw: Vec<u8>
+    parts: Vec<Part>
+}
+
+/// The value of a `Content-Type` or `Content-Disposition`, in lower case, with its parameters.
+pub struct Content { value: str, params: Vec<(str, str)> }
+
+pub struct Mailbox { name: Option<str>, address: str }
+
+pub enum Address { One { mailbox: Mailbox }, Group { name: str, members: Vec<Mailbox> } }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A line that continues a header, but there is none before it, or a lone CR in place of an empty line.
+    Header { at: u64 }
+    /// Over 100 multiparts inside one another.
+    TooDeep
+    /// A Base64 body with something else in it.
+    Base64
+    /// Not a date, or one that does not exist.
+    Date
+    /// An address without `@` or a quote, comment, bracket or group without its end.
+    Address { at: u64 }
+}
+
+pub fn parse(message: [u8]) -> Part fails { Error } { read_part(message, false, 0)? }
+
+/// The text of a header, with encoded words decoded.
+pub fn Header.value(h: Header) -> str { decode_words(h.raw) }
+
+// mail_word.decode は、=?x? や =?x?q で終わる値で止まるので、空白を 2 つ足して渡し、後で除く。
+// また、続く ISO-2022-JP の語の間に U+FFFD をはさむので、切れ目で分けて渡す。
+priv fn decode_words(raw: str) -> str {
+    let out: str = ""
+    let lower = playground.http_text.lower(raw)
+    let start: u64 = 0
+    let next: u64 = 0
+    while true {
+        next = lower.find_from("=?iso-2022-jp", next + 1) ?? raw.len()
+        let end = next
+        while end > start && (raw.byte(end - 1) == ' ' || raw.byte(end - 1) == '\t') { end -= 1 }
+        if next < raw.len() && (end == next || !raw[start..end].ends_with("?=")) { continue }
+        let text = playground.mail_word.decode("${raw[start..next]}  ")
+        // 前が語でなかったなら、間の空白も残す。
+        let kept = text.len() - 2 - (if next < raw.len() && !text[..text.len() - 2].trim_end().ends_with("?=") { next - end } else { 0 })
+        out.push(text[..kept])
+        if next == raw.len() { return out }
+        start = next
+    }
+    out
+}
+
+/// The text of the first header with this name, in any case.
+pub fn Part.header(p: Part, name: str) -> Option<str> {
+    for h in p.headers { if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value()) } }
+    .None
+}
+
+/// `inline` if there is no such header.
+pub fn Part.disposition(p: Part) -> Content { parse_content(p.header("Content-Disposition") ?? "inline") }
+
+/// The body without its transfer encoding, such as the content of an attached file.
+pub fn Part.bytes(p: Part) -> Vec<u8> fails { Error } {
+    let coding = p.header("Content-Transfer-Encoding") ?? ""
+    match playground.http_text.lower(coding) {
+        "base64" => read_base64(p.raw)?
+        "quoted-printable" => playground.quoted_printable.decode(p.raw, true) ?? p.raw.clone()
+        _ => p.raw.clone()
+    }
+}
+
+/// The body as text in the `charset` of the part. Bytes that make no sense become U+FFFD.
+pub fn Part.text(p: Part) -> str fails { Error } {
+    let data = p.bytes()?
+    match playground.encoding.for_label(p.kind.param("charset") ?? "us-ascii") {
+        .Some(e) => playground.encoding.decode(data, e).text
+        .None => {
+            let out: str = ""
+            for b in data { out.push_char(if b < 128 { std.text.Char(b.to_u32()) } else { '\u{fffd}' }) }
+            out
+        }
+    }
+}
+
+pub fn Content.param(c: Content, name: str) -> Option<str> {
+    for p in c.params { if std.text.eq_ignore_ascii_case(p.0, name) { return .Some(p.1.clone()) } }
+    .None
+}
+
+// = で終わる塊が続いていても読む。最後の = は足りなくてもよい。
+priv fn read_base64(raw: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let held: Vec<u8> = []
+    let padded = false
+    for b in raw {
+        if b == ' ' || (b >= 9 && b <= 13) { continue }
+        if b == '=' {
+            if held.len() % 4 < 2 && !padded { fail .Base64 }
+            padded = true
+            continue
+        }
+        if padded {
+            out.append_copy(playground.http_text.base64_decode(held) ?? fail Error.Base64)
+            held.clear()
+            padded = false
+        }
+        held.push(b)
+    }
+    out.append_copy(playground.http_text.base64_decode(held) ?? fail Error.Base64)
+    out
+}
+
+priv fn read_part(data: [u8], digest: bool, depth: u64) -> Part fails { Error } {
+    if depth > MAX_DEPTH { fail .TooDeep }
+    let at: u64 = 0
+    let headers = read_headers(data, mut at)?
+    let p = Part { headers, kind: Content { value: if digest { "message/rfc822" } else { "text/plain" }, params: [] }, raw: [], parts: [] }
+    if p.header("Content-Type") is .Some(s) { p.kind = parse_content(s) }
+    if p.kind.value.starts_with("multipart/") && p.kind.param("boundary") is .Some(boundary) {
+        let line = find_delimiter(data, at, boundary)
+        p.raw = data[at..line.before].to_vec()
+        while line.found && !line.last {
+            let next = find_delimiter(data, line.after, boundary)
+            p.parts.push(read_part(data[line.after..next.before], p.kind.value == "multipart/digest", depth + 1)?)
+            line = next
+        }
+    } else {
+        p.raw = data[at..].to_vec()
+    }
+    p
+}
+
+// before は、その前の改行を除いた位置。見つからなければデータの終わり。
+@derive(Copy)
+priv struct Delimiter { found: bool, last: bool, before: u64, after: u64 }
+
+/// Finds the next line that is `--boundary`, or `--boundary--` for the last one. Blanks may follow.
+priv fn find_delimiter(data: [u8], from: u64, boundary: str) -> Delimiter {
+    let at = from
+    while at < data.len() {
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        let stop = end
+        while stop > at && (data[stop - 1] == ' ' || data[stop - 1] == '\t' || data[stop - 1] == '\r') { stop -= 1 }
+        let marked = stop - at >= boundary.len() + 2 && data[at] == '-' && data[at + 1] == '-' && data[at + 2..at + 2 + boundary.len()] == std.bytes.of_str(boundary)
+        let rest = stop - at - (if marked { boundary.len() + 2 } else { 0 })
+        if marked && (rest == 0 || (rest == 2 && data[stop - 1] == '-' && data[stop - 2] == '-')) {
+            let before = at
+            if before > from { before -= 1 }
+            if before > from && data[before - 1] == '\r' { before -= 1 }
+            return Delimiter { found: end < data.len() || rest == 2, last: rest == 2, before, after: std.num.min(end + 1, data.len()) }
+        }
+        at = end + 1
+    }
+    Delimiter { found: false, last: false, before: data.len(), after: data.len() }
+}
+
+/// Reads up to the empty line, and past it.
+priv fn read_headers(data: [u8], mut at: u64) -> Vec<Header> fails { Error } {
+    let out: Vec<Header> = []
+    while at < data.len() {
+        let c = data[at]
+        if c == '\n' { at += 1; break }
+        if c == '\r' {
+            if at + 1 == data.len() || data[at + 1] != '\n' { fail .Header { at } }
+            at += 2
+            break
+        }
+        if c == ' ' || c == '\t' { fail .Header { at } }
+        let value: Vec<u8> = []
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        let colon = std.bytes.find_byte(data, at, end, ':')
+        let name = colon
+        while name > at && (data[name - 1] == ' ' || data[name - 1] == '\t' || data[name - 1] == '\r') { name -= 1 }
+        let label = as_text(data[at..name].to_vec())
+        at = colon
+        if colon < end { at += 1 }
+        while at < end && data[at] == ' ' { at += 1 }
+        // 折り返した行は、改行だけを取り除いてつなぐ(RFC 5322 の 2.2.3)。: の無い行には続きもない。
+        let named = colon < end
+        while true {
+            let stop = end
+            while stop > at && data[stop - 1] == '\r' { stop -= 1 }
+            value.append_copy(data[at..stop].to_vec())
+            at = std.num.min(end + 1, data.len())
+            if !named || at == data.len() || (data[at] != ' ' && data[at] != '\t') { break }
+            end = std.bytes.find_byte(data, at, data.len(), '\n')
+        }
+        out.push(Header { name: label, raw: as_text(value) })
+    }
+    out
+}
+
+priv fn as_text(move data: Vec<u8>) -> str {
+    let (text, bad) = (std.text.from_utf8_lossy(data), (try std.bytes.validate_utf8(data)) is .Err(_))
+    if bad && playground.encoding.for_label("windows-1252") is .Some(e) { playground.encoding.decode_all(data, e).text } else { text }
+}
+
+/// Reads `value; name=x; name="y"`. Long values in pieces and values with a character encoding (RFC 2231) are put together.
+pub fn parse_content(text: str) -> Content {
+    let pieces: Vec<Piece> = []
+    let value: str = ""
+    let at: u64 = 0
+    let first = true
+    while at <= text.len() {
+        let end = piece_end(text, at)
+        let part = std.text.trim(text[at..end]).clone()
+        at = end + 1
+        if first { value = playground.http_text.lower(part); first = false; continue }
+        let equals = part.find("=") ?? continue
+        let name = playground.http_text.lower(std.text.trim(part[..equals]).clone())
+        pieces.push(read_piece(name, unquoted(std.text.trim(part[equals + 1..]).clone())))
+    }
+    Content { value, params: joined(pieces) }
+}
+
+priv fn piece_end(text: str, from: u64) -> u64 {
+    let quoted = false
+    let at = from
+    while at < text.len() && (quoted || text.byte(at) != ';') {
+        if text.byte(at) == '"' { quoted = !quoted } else if quoted && text.byte(at) == '\\' { at += 1 }
+        at += 1
+    }
+    std.num.min(at, text.len())
+}
+
+priv fn unquoted(s: str) -> str {
+    if s.len() < 2 || s.byte(0) != '"' || s.byte(s.len() - 1) != '"' { return s.clone() }
+    let out: str = ""
+    let escaped = false
+    for c in s[1..s.len() - 1].clone().chars() {
+        if !escaped && c == '\\' { escaped = true; continue }
+        escaped = false
+        out.push_char(c)
+    }
+    out
+}
+
+/// `name*2*=...` is piece 2 of `name`, with `%41` in it.
+priv struct Piece { name: str, number: Option<u64>, encoded: bool, value: str }
+
+priv fn read_piece(name: str, move value: str) -> Piece {
+    let end = name.len()
+    let encoded = end > 0 && name.byte(end - 1) == '*'
+    if encoded { end -= 1 }
+    let star = end
+    while star > 0 && std.text.is_ascii_digit(name.byte(star - 1)) { star -= 1 }
+    if star > 0 && star < end && name.byte(star - 1) == '*' && small_number(name[star..end].clone(), 9) is .Some(n) {
+        return Piece { name: name[..star - 1].clone(), number: .Some(n), encoded, value }
+    }
+    Piece { name: name[..end].clone(), number: .None, encoded, value }
+}
+
+priv fn joined(pieces: Vec<Piece>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in pieces {
+        if out.any(|o| o.0 == p.name) { continue }
+        // 同じ名前のものが何通りもあれば、文字コードを名乗るもの、普通のもの、分けて書いたものの順に選ぶ。
+        let whole: Option<Piece> = .None
+        let plain: Option<Piece> = .None
+        for q in pieces {
+            if q.name == p.name && q.number is .None { if q.encoded { whole = .Some(q.clone()) } else { plain = .Some(q.clone()) } }
+        }
+        let value: Option<str> = .None
+        if whole is .Some(q) { value = decoded(charset_of(q.value), after_charset(q.value)) }
+        if value is .None && plain is .Some(q) { value = .Some(q.value.clone()) }
+        if value is .None { value = continued(pieces, p.name) }
+        if value is .Some(v) { out.push((p.name.clone(), v)) }
+    }
+    out
+}
+
+priv fn continued(pieces: Vec<Piece>, name: str) -> Option<str> {
+    let out: str = ""
+    let label: str = ""
+    let held: Vec<u8> = []
+    for n in 0..pieces.len() {
+        let q = pieces.find(|q| q.name == name && q.number == .Some(n)) ?? break
+        if n == 0 && q.encoded { label = charset_of(q.value) }
+        // 1 文字が 2 つにまたがることもあるので、% で書いた部分はバイトのままつなぐ。
+        if q.encoded {
+            held.append_copy(playground.http_text.percent_decode(if n == 0 { after_charset(q.value) } else { q.value.clone() }))
+        } else {
+            out.push(decode_bytes(label, held)?)
+            held.clear()
+            out.push(q.value)
+        }
+    }
+    out.push(decode_bytes(label, held)?)
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// `utf-8'en'%41` names the encoding and the language first.
+priv fn charset_of(s: str) -> str { s[..s.find("'") ?? s.len()].clone() }
+
+priv fn after_charset(s: str) -> str {
+    let first = s.find("'") ?? return ""
+    let second = s.find_from("'", first + 1) ?? return ""
+    s[second + 1..].clone()
+}
+
+priv fn decoded(label: str, s: str) -> Option<str> { decode_bytes(label, playground.http_text.percent_decode(s)) }
+
+priv fn decode_bytes(label: str, data: [u8]) -> Option<str> {
+    if data.is_empty() { return .Some("") }
+    let e = playground.encoding.for_label(label)?
+    .Some(playground.encoding.decode_all(data, e).text)
+}
+
+/// The seconds since 1970 of a `Date` header, such as `Fri, 21 Nov 1997 09:55:06 -0600`.
+/// The old names of time zones and years with two digits are read too; without a time zone it is UTC.
+pub fn parse_date(text: str) -> i64 fails { Error } {
+    let comma = text.find(",") ?? 0
+    let at = if comma > 0 { comma + 1 } else { 0 }
+    let word = read_date_word(text, mut at)
+    if !word.is_empty() && std.text.is_ascii_alpha(word.byte(0)) { word = read_date_word(text, mut at) }
+    let day = small_number(word, 2) ?? fail Error.Date
+    let month = month_of(read_date_word(text, mut at)) ?? fail Error.Date
+    let digits = read_date_word(text, mut at)
+    let year = small_number(digits, 4) ?? fail Error.Date
+    if digits.len() < 4 { year += if digits.len() == 2 && year < 50 { 2000 } else { 1900 } }
+    if day < 1 || day > 31 || year < 1900 { fail .Date }
+    let date = std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8())) catch { std.Malformed { .. } => fail .Date }
+    let clock: Vec<u64> = []
+    for part in read_date_word(text, mut at).split(":") { clock.push(small_number(part, 2) ?? fail Error.Date) }
+    if clock.len() < 2 || clock.len() > 3 || clock[0] > 23 || clock[1] > 59 || (clock.len() == 3 && clock[2] > 60) { fail .Date }
+    let seconds = clock[0] * 3600 + clock[1] * 60 + (if clock.len() == 3 { clock[2] } else { 0 })
+    std.time.days_from_civil(date) * 86400 + seconds.to_i64() - (zone_of(read_date_word(text, mut at)) ?? fail Error.Date)
+}
+
+/// The next run of characters without blanks and comments; empty at the end.
+priv fn read_date_word(text: str, mut at: u64) -> str {
+    let depth: u64 = 0
+    while at < text.len() && (depth > 0 || text.byte(at) <= ' ' || text.byte(at) == '(') {
+        if text.byte(at) == '(' { depth += 1 } else if text.byte(at) == ')' { depth -= 1 }
+        at += 1
+    }
+    let from = at
+    while at < text.len() && text.byte(at) > ' ' && text.byte(at) != '(' { at += 1 }
+    text[from..at].clone()
+}
+
+priv fn small_number(s: str, most: u64) -> Option<u64> {
+    if s.is_empty() || s.len() > most { return .None }
+    let n: u64 = 0
+    for b in std.bytes.of_str(s) {
+        if !std.text.is_ascii_digit(b) { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+priv fn month_of(s: str) -> Option<u64> {
+    for m: u64 in 1..13 {
+        let month = std.time.Month(m.to_u8())
+        if std.text.eq_ignore_ascii_case(s, std.time.month_short(month)) || std.text.eq_ignore_ascii_case(s, std.time.month_long(month)) { return .Some(m) }
+    }
+    .None
+}
+
+// 1 文字の軍用の名前は、RFC 822 の誤りで向きがはっきりしないので、UTC と読む(RFC 5322 の 4.3)。
+priv fn zone_of(s: str) -> Option<i64> {
+    let upper = std.text.ascii_upper_str(s).clone()
+    let hours: i64 = match upper {
+        "" | "UT" | "UTC" | "GMT" => 0
+        "EDT" => -4
+        "EST" | "CDT" => -5
+        "CST" | "MDT" => -6
+        "MST" | "PDT" => -7
+        "PST" => -8
+        _ => {
+            if s.len() == 1 && std.text.is_ascii_alpha(s.byte(0)) { return .Some(0) }
+            if s.len() < 4 || (s.byte(0) != '+' && s.byte(0) != '-') { return .None }
+            let n = small_number(s[1..].clone(), 4)?
+            if n % 100 > 59 { return .None }
+            let seconds = (n / 100 * 3600 + n % 100 * 60).to_i64()
+            return .Some(if s.byte(0) == '-' { -seconds } else { seconds })
+        }
+    }
+    .Some(hours * 3600)
+}
+
+/// Reads the value of `From`, `To` and the like. Pass [[Header]]`.raw`, so that a comma inside an encoded word does no harm.
+/// Commas or semicolons go between the addresses; comments are dropped.
+pub fn parse_addresses(text: str) -> Vec<Address> fails { Error } {
+    let at: u64 = 0
+    let out: Vec<Address> = []
+    while at < text.len() {
+        if is_gap(text.byte(at)) || text.byte(at) == ';' { at += 1; continue }
+        let from = at
+        let phrase = read_phrase(text, mut at)?
+        if at < text.len() && text.byte(at) == ':' {
+            at += 1
+            let members: Vec<Mailbox> = []
+            while at < text.len() && text.byte(at) != ';' {
+                if is_gap(text.byte(at)) { at += 1; continue }
+                let start = at
+                let inner = read_phrase(text, mut at)?
+                if read_mailbox(text, mut at, start, inner)? is .Some(m) { members.push(m) }
+            }
+            if at == text.len() { fail .Address { at: from } }
+            at += 1
+            out.push(.Group { name: phrase.name, members })
+        } else if read_mailbox(text, mut at, from, phrase)? is .Some(mailbox) {
+            out.push(.One { mailbox })
+        }
+    }
+    out
+}
+
+priv fn is_gap(b: u8) -> bool { b == ',' || b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+/// Words up to a character that ends them: as a name to show, and as they are written.
+priv struct Phrase { name: str, written: str }
+
+priv fn read_phrase(text: str, mut at: u64) -> Phrase fails { Error } {
+    let from = at
+    let name: str = ""
+    let written: str = ""
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == ',' || c == ';' || c == '<' || (c == ':' && !has_host(written)) { break }
+        let start = at
+        if c == '(' {
+            skip_comment(text, mut at)?
+            continue
+        }
+        if c == '"' {
+            at += 1
+            while at < text.len() && text.byte(at) != '"' { at += if text.byte(at) == '\\' { 2 } else { 1 } }
+            if at >= text.len() { fail .Address { at: start } }
+            at += 1
+            name.push(unquoted(text[start..at].clone()))
+        } else {
+            at = word_end(text, at)
+            name.push(text[start..at])
+        }
+        written.push(text[start..at])
+    }
+    if at == from && text.byte(at) != '<' { fail .Address { at } }
+    Phrase { name: std.text.trim(decode_words(name)).clone(), written: std.text.trim(written).clone() }
+}
+
+/// Whether there is an `@` that is not inside quotes.
+priv fn has_host(address: str) -> bool {
+    let b = std.bytes.of_str(address)
+    let i = b.len()
+    while i > 0 && b[i - 1] != '"' { i -= 1; if b[i] == '@' { return true } }
+    false
+}
+
+/// The end of one character, or of an encoded word, which may hold commas although it should not.
+priv fn word_end(text: str, at: u64) -> u64 {
+    if text[at..].starts_with("=?") {
+        let marks: u64 = 0
+        let end = at + 2
+        while end < text.len() && text.byte(end) > ' ' && marks < 3 {
+            if text.byte(end) == '?' { marks += 1 }
+            end += 1
+        }
+        if marks == 3 && end < text.len() && text.byte(end) == '=' { return end + 1 }
+    }
+    at + text.decode_char(at).len
+}
+
+priv fn skip_comment(text: str, mut at: u64) fails { Error } {
+    let from = at
+    let depth: u64 = 0
+    while at < text.len() {
+        match text.byte(at) {
+            '(' => depth += 1
+            ')' => depth -= 1
+            '\\' => at += 1
+            _ => {}
+        }
+        at += 1
+        if depth == 0 { return }
+    }
+    fail .Address { at: from }
+}
+
+/// The address after `phrase`, or `phrase` itself. `.None` where there are only comments.
+priv fn read_mailbox(text: str, mut at: u64, from: u64, phrase: Phrase) -> Option<Mailbox> fails { Error } {
+    if at == text.len() || text.byte(at) != '<' {
+        if phrase.written.is_empty() { return .None }
+        if !has_host(phrase.written) || (at < text.len() && text.byte(at) == ':') { fail .Address { at: from } }
+        return .Some(Mailbox { name: .None, address: phrase.written.clone() })
+    }
+    let end = std.bytes.find_byte(text, at, text.len(), '>')
+    let address = std.text.trim(text[at + 1..end]).clone()
+    if end == text.len() || !address.contains("@") { fail .Address { at } }
+    at = end + 1
+    while at < text.len() && text.byte(at) != ',' && text.byte(at) != ';' {
+        if text.byte(at) == '(' { skip_comment(text, mut at)? } else if is_gap(text.byte(at)) { at += 1 } else { fail .Address { at } }
+    }
+    .Some(Mailbox { name: if phrase.name.is_empty() { .None } else { .Some(phrase.name.clone()) }, address })
+}

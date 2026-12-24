@@ -1,0 +1,121 @@
+/// Form data in several parts (`multipart/form-data`, RFC 7578), as browsers send files.
+namespace playground.multipart
+
+pub struct Field {
+    /// Names are in lower case.
+    headers: Vec<(str, str)>
+    name: Option<str>
+    /// As the browser wrote it: do not use it as a path.
+    file_name: Option<str>
+    data: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The data ends before the last boundary, `--boundary--`.
+    End
+    /// Something other than a line end after a boundary.
+    Boundary { at: u64 }
+    /// A header without `:` or with a character that may not be in one, or over 32 of them.
+    Header { at: u64 }
+}
+
+priv const MAX_HEADERS: u64 = 32
+
+/// The boundary in a `Content-Type` header, if it is `multipart/form-data` and has one.
+pub fn boundary(content_type: str) -> Option<str> {
+    let m = playground.data_url.parse_mime(content_type)?
+    if m.kind != "multipart" || m.subtype != "form-data" { return .None }
+    .Some((m.param("boundary")?).to_owned())
+}
+
+/// The first header with this name, in any case.
+pub fn Field.header(f: Field, name: str) -> Option<str> {
+    for h in f.headers { if std.text.eq_ignore_ascii_case(h.0, name) { return .Some(h.1.clone()) } }
+    .None
+}
+
+/// The data as text, in the `charset` of the field or else in UTF-8. Bytes that make no sense become U+FFFD.
+pub fn Field.text(f: Field) -> str {
+    let label: str = "utf-8"
+    if playground.data_url.parse_mime(f.header("content-type") ?? "") is .Some(m) && m.param("charset") is .Some(c) { label = c.to_owned() }
+    playground.encoding.decode(f.data, playground.encoding.for_label(label) ?? .Utf8).text
+}
+
+pub fn parse(data: [u8], boundary: str) -> Vec<Field> fails { Error } {
+    let out: Vec<Field> = []
+    let line = std.bytes.of_str("\r\n--$boundary")
+    // 最初の境界の前に改行はなくてもよい。
+    let at = if data.len() >= line.len() - 2 && data[..line.len() - 2] == line[2..] { line.len() - 2 } else { past(data, 0, line)? }
+    while true {
+        if at + 2 <= data.len() && data[at] == '-' && data[at + 1] == '-' { return out }
+        while at < data.len() && (data[at] == ' ' || data[at] == '\t') { at += 1 }
+        if at + 2 > data.len() { fail .End }
+        if data[at] != '\r' || data[at + 1] != '\n' { fail .Boundary { at } }
+        at += 2
+        let headers = read_headers(data, mut at)?
+        let from = at
+        at = past(data, at, line)?
+        let shown = find_header(headers, "content-disposition")
+        out.push(Field { name: read_param(shown, "name"), file_name: read_param(shown, "filename"), headers, data: data[from..at - line.len()].to_vec() })
+    }
+    out
+}
+
+priv fn past(data: [u8], from: u64, mark: [u8]) -> u64 fails { Error } {
+    let at = std.bytes.find(data, from, data.len(), mark)
+    if at == data.len() { fail .End }
+    at + mark.len()
+}
+
+priv fn find_header(headers: Vec<(str, str)>, name: str) -> str {
+    for h in headers { if h.0 == name { return h.1.clone() } }
+    ""
+}
+
+/// Reads up to the empty line, and past it.
+priv fn read_headers(data: [u8], mut at: u64) -> Vec<(str, str)> fails { Error } {
+    let out: Vec<(str, str)> = []
+    let stop = past(data, at, b"\r\n\r\n")? - 2
+    let next = at
+    at = stop + 2
+    while next < stop {
+        let from = next
+        let end = std.bytes.find_byte(data, from, stop, '\n')
+        next = end + 1
+        if end > from && data[end - 1] == '\r' { end -= 1 }
+        if end == from { break }
+        let colon = std.bytes.find_byte(data, from, end, ':')
+        if colon == from || colon == end || out.len() == MAX_HEADERS { fail .Header { at: from } }
+        for i in from..colon { if !playground.http_text.is_token_byte(data[i]) { fail .Header { at: i } } }
+        for i in colon..end { if (data[i] < 32 && data[i] != '\t') || data[i] == 127 { fail .Header { at: i } } }
+        let name = std.text.from_utf8_lossy(data[from..colon])
+        out.push((playground.http_text.lower(name), std.text.trim(std.text.from_utf8_lossy(data[colon + 1..end])).clone()))
+    }
+    out
+}
+
+// ブラウザーは " を %22 と書き、\ はそのまま送る。古い実装の \" だけを " に戻す。
+priv fn read_param(header: str, name: str) -> Option<str> {
+    let at = header.find(";") ?? return .None
+    while at < header.len() {
+        at += 1
+        playground.http_text.skip_blank(header, mut at)
+        let from = at
+        while at < header.len() && header.byte(at) != ';' && header.byte(at) != '=' { at += 1 }
+        let found = std.text.eq_ignore_ascii_case(std.text.trim(header[from..at]), name)
+        if at == header.len() || header.byte(at) == ';' { continue }
+        at += 1
+        playground.http_text.skip_blank(header, mut at)
+        let start = at
+        if at < header.len() && header.byte(at) == '"' {
+            at += 1
+            while at < header.len() && (header.byte(at) != '"' || header.byte(at - 1) == '\\') { at += 1 }
+            if at == header.len() { return .None }
+            if found { let value = header[start + 1..at].clone(); return .Some(value.replace("\\\"", "\"")) }
+        }
+        at = header.find_from(";", at) ?? header.len()
+        if found { return .Some(std.text.trim(header[start..at]).clone()) }
+    }
+    .None
+}

@@ -156,3 +156,61 @@ let priority = playground.structured_fields.parse_dictionary("u=2, i;q=0.50")?
 priority[0].1 is .One { item } && item.value is .Integer { value: 2 } // => true
 playground.structured_fields.dictionary_to_str(priority)? // => "u=2, i;q=0.5"
 ```
+
+### multer
+
+`playground.multipart` · #845 · ブラウザーがファイルを送る multipart/form-data を読む
+
+```blood
+playground.multipart.boundary("multipart/form-data; boundary=x") // => .Some("x")
+let form = "--x\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nこんにちは\r\n--x--"
+let field = playground.multipart.parse(form, "x")?[0]
+field.file_name // => .Some("a.txt")
+field.text() // => "こんにちは"
+```
+
+違い: 全体をまとめて読む(少しずつ読む API は無い)。最初の境界は行の頭にあるものだけを認め、引用符の中の `filename=` は拾わない。
+
+### mailparse
+
+`playground.mail` · #2834 · メールのヘッダー、MIME の木、本文、日付、宛先の一覧を読む
+
+```blood
+let m = playground.mail.parse("Subject: =?utf-8?B?44GT44KT?=\nContent-Transfer-Encoding: base64\n\nSGk=")?
+m.header("subject") // => .Some("こん")
+m.text()? // => "Hi"
+playground.mail.parse_date("Fri, 21 Nov 1997 09:55:06 -0600")? // => 880127706
+```
+
+```blood
+let to = playground.mail.parse_addresses("\"B, A\" <a@b.c>, x@y")?
+to.len() // => 2
+```
+
+違い: 無い日付は誤りにし、1970 年より前も読む。quoted-printable の本文の改行と ASCII でないバイトは、そのまま残す。宛先の空の要素は読み飛ばす。
+
+### iri-string
+
+`playground.iri` · #730 · RFC 3986 の URI と RFC 3987 の IRI を読み、相対参照の解決と正規化をする
+
+```blood
+let base = playground.iri.parse("http://例え.jp/a/b?q")?
+let i = playground.iri.resolve(base, playground.iri.parse("../c#d")?)?
+"$i" // => "http://例え.jp/c#d"
+i.host() // => .Some("例え.jp")
+"${playground.iri.normalize(playground.iri.parse("HTTP://A.com/%7Eb/./c")?)}" // => "http://a.com/~b/c"
+```
+
+違い: URI Template(RFC 6570)は無い。ASCII でない文字を含むホストでも、英字は小文字にする。Web ページのアドレスには、WHATWG の規則で読む `std.url` を使う。
+
+### ron
+
+`playground.ron` · #1154 · Rust のデータの書き方 RON を、名前の付いた値の木として読み書きする
+
+```blood
+let v = playground.ron.parse("Scene(name: \"家\", size: (3, 4), color: Some(Red))")?
+v.get("size") is .Some(.Tuple { items, .. }) && items[1].as_i64() == .Some(4) // => true
+playground.ron.to_str(v) // => "Scene(name:\"家\",size:(3,4),color:Some(Red))"
+```
+
+違い: 本物の `Value` と違い、構造体や列挙型の名前、組と一覧の区別、順序も残す。`1..5` のような範囲は読まない。

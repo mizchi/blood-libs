@@ -47,7 +47,7 @@ pub fn parse(url: str) -> DataUrl fails { Error } {
     let comma = std.bytes.find_byte(b, 5, hash, ',')
     if comma == hash { fail .NoComma }
     let (kind, base64) = split_marker(b[5..comma])
-    let data = unescaped(b[comma + 1..hash])
+    let data = playground.http_text.percent_decode(b[comma + 1..hash])
     if base64 { data = forgiving_base64(data)? }
     let fragment: Option<str> = .None
     if hash < b.len() {
@@ -82,39 +82,12 @@ priv fn split_marker(head: [u8]) -> (str, bool) {
     (out, base64)
 }
 
-priv fn unescaped(s: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let i: u64 = 0
-    while i < s.len() {
-        if s[i] == '%' && i + 2 < s.len() && std.text.is_ascii_hexdigit(s[i + 1]) && std.text.is_ascii_hexdigit(s[i + 2]) {
-            out.push(digit(s[i + 1]) << 4 | digit(s[i + 2]))
-            i += 3
-        } else {
-            out.push(s[i])
-            i += 1
-        }
-    }
-    out
-}
-
-priv fn digit(c: u8) -> u8 { if c <= '9' { c - '0' } else { (c | 32) - 'a' + 10 } }
-
 // 空白を飛ばし、末尾の = は揃っていなくても省いてあってもよい。余ったビットは捨てる。
 priv fn forgiving_base64(s: [u8]) -> Vec<u8> fails { Error } {
     let kept: Vec<u8> = [c for c in s if c != ' ' && (c < 9 || c > 13 || c == 11)]
     let n = kept.len()
     if n % 4 == 0 { for _ in 0..2 { if n > 0 && kept[n - 1] == '=' { n -= 1 } } }
-    if n % 4 == 1 { fail .Base64 }
-    let out: Vec<u8> = []
-    let held: u32 = 0
-    for i in 0..n {
-        let c = kept[i]
-        let v: u8 = if c >= 'A' && c <= 'Z' { c - 'A' } else if c >= 'a' && c <= 'z' { c - 'a' + 26 } else if c >= '0' && c <= '9' { c - '0' + 52 }
-            else if c == '+' { 62 } else if c == '/' { 63 } else { fail .Base64 }
-        held = (held << 6 | v.to_u32()) & 0xffffff
-        if i % 4 > 0 { out.push((held >> 6 - 2 * (i % 4).to_u32() & 255).to_u8()) }
-    }
-    out
+    playground.http_text.base64_decode(kept[..n]) ?? fail Error.Base64
 }
 
 /// Reads a media type as browsers do: parameters that make no sense and repeated ones are dropped.

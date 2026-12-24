@@ -129,9 +129,109 @@ priv fn formats(c: Case, mut out: str) -> bool {
             }
             .Err(_) => out.push("error")
         }
+        "multipart" => match try playground.multipart.parse(c.p, c.a) {
+            .Ok(all) => for f in all {
+                out.push("${text(f.name ?? "-")}${text(f.file_name ?? "-")}${text(f.header("Content-Type") ?? "-")}${text(f.text())}")
+                put_bytes(mut out, f.data)
+            }
+            .Err(_) => out.push("error")
+        }
+        "multipart.boundary" => out.push(text(playground.multipart.boundary(c.a) ?? "error"))
+        "mail" => match try playground.mail.parse(c.p) { .Ok(p) => formats_mail(mut out, p), .Err(_) => out.push("error") }
+        "mail.date" => match try playground.mail.parse_date(c.a) { .Ok(t) => out.push("$t"), .Err(_) => out.push("error") }
+        "mail.addresses" => match try playground.mail.parse_addresses(c.a) {
+            .Ok(all) => for x in all {
+                match x {
+                    .One { mailbox } => out.push(formats_mailbox(mailbox))
+                    .Group { name, members } => {
+                        out.push("${text(name)}{")
+                        for m in members { out.push(formats_mailbox(m)) }
+                        out.push("}")
+                    }
+                }
+            }
+            .Err(_) => out.push("error")
+        }
+        "iri" => match try playground.iri.parse(c.a) {
+            .Ok(i) => {
+                for x in [i.scheme.clone(), i.authority.clone(), .Some(i.path.clone()), i.query.clone(), i.fragment.clone(), i.user(), i.host(), i.port()] {
+                    out.push(text(x ?? "-"))
+                }
+                out.push("${playground.iri.to_uri(i)} ${i.is_uri()}")
+            }
+            .Err(_) => out.push("error")
+        }
+        "iri.resolve" => match try formats_resolved(c.a, c.b) { .Ok(i) => out.push("$i"), .Err(_) => out.push("error") }
+        "iri.normalize" => match try playground.iri.parse(c.a) {
+            .Ok(i) => if i.scheme is .None || (c.n == 0 && !i.is_uri()) { out.push("error") } else { out.push("${playground.iri.normalize(i, c.n == 1)}") }
+            .Err(_) => out.push("error")
+        }
+        "ron" => match try playground.ron.parse(c.a) {
+            .Ok(v) => {
+                formats_ron(mut out, v)
+                for pretty in [false, true] {
+                    let again: str = ""
+                    match try playground.ron.parse(playground.ron.to_str(v, pretty)) { .Ok(x) => formats_ron(mut again, x), .Err(_) => {} }
+                    let first: str = ""
+                    formats_ron(mut first, v)
+                    out.push(" ${again == first}")
+                }
+            }
+            .Err(_) => out.push("error")
+        }
+        "ron.print" => match try playground.ron.parse(c.a) {
+            .Ok(v) => {
+                let a = if v.get("a") is .Some(x) { playground.ron.to_str(x) } else { "-" }
+                out.push(text("${playground.ron.to_str(v)} ${playground.ron.to_str(v, true)} $a"))
+            }
+            .Err(_) => out.push("error")
+        }
         _ => return false
     }
     true
+}
+
+priv fn formats_ron(mut out: str, v: playground.ron.Value) {
+    match v {
+        .Unit | .Name { .. } => out.push("()")
+        .Bool { value } => out.push("$value")
+        .Int { negative, size } => match v.as_i64() {
+            .Some(n) => out.push(if playground.ron.int(n).as_i64() == .Some(n) { "$n" } else { "int" })
+            .None => out.push("${if negative { "-" } else { "" }}$size")
+        }
+        .Float { value } => out.push(if value.is_nan() { "NaN" } else { "#${std.text.fmt_hex_u64(value.to_bits(), 16)}" })
+        .Char { value } => { let one: str = ""; one.push_char(value); out.push("'${text(one)}") }
+        .Str { value } => out.push(text(value))
+        .Bytes { data } => { out.push("b"); put_bytes(mut out, data) }
+        .None => out.push("~")
+        .Some { value } => { out.push("?"); formats_ron(mut out, value.view()) }
+        .List { items } | .Tuple { items, .. } => { out.push("["); for x in items { formats_ron(mut out, x); out.push(",") }; out.push("]") }
+        .Map { entries } => { out.push("{"); for e in entries { formats_ron(mut out, e.0); out.push(":"); formats_ron(mut out, e.1); out.push(",") }; out.push("}") }
+        .Struct { fields, .. } => { out.push("{"); for f in fields { out.push("${text(f.0)}:"); formats_ron(mut out, f.1); out.push(",") }; out.push("}") }
+    }
+}
+
+priv fn formats_resolved(base: str, reference: str) -> playground.iri.Iri fails { playground.iri.Error } {
+    playground.iri.resolve(playground.iri.parse(base)?, playground.iri.parse(reference)?)?
+}
+
+priv fn formats_mailbox(m: playground.mail.Mailbox) -> str { "${text(m.name ?? "-")}<${text(m.address)}>" }
+
+priv fn formats_content(c: playground.mail.Content) -> str {
+    let params: Vec<str> = [";${text(p.0)}=${text(p.1)}" for p in c.params]
+    params.sort()
+    "${text(c.value)}${std.text.join(params, "")}"
+}
+
+priv fn formats_mail(mut out: str, p: playground.mail.Part) {
+    out.push("{")
+    for h in p.headers { out.push("${text(h.name)}:${text(h.value())},") }
+    out.push("${formats_content(p.kind)}|${formats_content(p.disposition())}")
+    put_bytes(mut out, p.raw)
+    bytes_or(mut out, try p.bytes())
+    put_str(mut out, try p.text())
+    for x in p.parts { formats_mail(mut out, x) }
+    out.push("}")
 }
 
 priv fn formats_bare(v: playground.structured_fields.Value) -> str {

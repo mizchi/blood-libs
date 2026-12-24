@@ -1,6 +1,7 @@
 //! データ形式と HTTP・メールの見出し
 use crate::crypto::bytes;
 use crate::{row, text, Case};
+use iri_string::types::{IriReferenceStr, IriStr, UriStr};
 use parity_scale_codec::{Compact, DecodeAll, Encode};
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, Serializer};
@@ -235,8 +236,146 @@ pub fn run(c: &Case) -> Option<String> {
             }
             Err(_) => "error".into(),
         },
+        "multipart" => or_error(now(async {
+            let part = || multer::Multipart::new(futures_util::stream::iter([Ok::<_, std::io::Error>(c.p.clone())]), &c.a);
+            // 1 つの欄は 1 度しか読めないので、文字とバイト列のために 2 つ並べて読む。
+            let (mut texts, mut whole, mut out) = (part(), part(), String::new());
+            while let Some(f) = texts.next_field().await? {
+                let kind = f.headers().get("content-type").map_or("-".into(), |v| String::from_utf8_lossy(v.as_bytes()));
+                out += &(text(f.name().unwrap_or("-")) + &text(f.file_name().unwrap_or("-")) + &text(&kind) + &text(&f.text().await?));
+                out += &bytes(&whole.next_field().await?.unwrap().bytes().await?);
+            }
+            Ok::<_, multer::Error>(out)
+        })),
+        "multipart.boundary" => text(&multer::parse_boundary(&c.a).unwrap_or("error".into())),
+        "mail" => or_error(mailparse::parse_mail(&c.p).map(|p| mail(&p))),
+        "mail.date" => or_error(mailparse::dateparse(&c.a)),
+        "mail.addresses" => {
+            let header = format!("To: {}", c.a);
+            match mailparse::addrparse_header(&mailparse::parse_header(header.as_bytes()).unwrap().0) {
+                Ok(all) => all.iter().map(|x| match x {
+                    mailparse::MailAddr::Single(m) => mailbox(m),
+                    mailparse::MailAddr::Group(g) => format!("{}{{{}}}", text(&g.group_name), g.addrs.iter().map(mailbox).collect::<String>()),
+                }).collect(),
+                Err(_) => "error".into(),
+            }
+        }
+        "iri" => or_error(IriReferenceStr::new(&c.a).map(|i| {
+            let whole = i.authority_components();
+            let parts = [i.scheme_str(), i.authority_str(), Some(i.path_str()), i.query_str(), i.fragment_str(), whole.and_then(|a| a.userinfo()), whole.map(|a| a.host()), whole.and_then(|a| a.port())];
+            parts.map(|x| text(x.unwrap_or("-"))).concat() + &format!("{} {}", i.encode_to_uri(), c.a.is_ascii())
+        })),
+        "iri.resolve" => or_error(IriStr::new(&c.a).and_then(|base| Ok(IriReferenceStr::new(&c.b)?.resolve_against(base.to_absolute()).to_string()))),
+        "iri.normalize" if c.n == 1 => or_error(IriStr::new(&c.a).map(|i| i.normalize())),
+        "iri.normalize" => or_error(UriStr::new(&c.a).map(|i| i.normalize())),
+        "ron" => or_error(ron::from_str::<Ron>(&c.a).map(|v| v.0 + " true true")),
+        "ron.print" => or_error(ron::from_str::<ron::Value>(&c.a).map(|v| {
+            let a = match &v {
+                ron::Value::Map(m) => m.get(&ron::Value::String("a".into())).map(|x| ron::to_string(x).unwrap()),
+                _ => None,
+            };
+            text(&format!("{} {} {}", ron::to_string(&v).unwrap(), ron::ser::to_string_pretty(&v, Default::default()).unwrap(), a.unwrap_or("-".into())))
+        })),
         _ => return None,
     })
+}
+
+/// RON の値を、読んだ順のまま文字列にしたもの。名前はここには届かない。
+struct Ron(String);
+
+struct RonVisitor;
+
+impl<'de> Visitor<'de> for RonVisitor {
+    type Value = Ron;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "a value")
+    }
+    fn visit_unit<E>(self) -> Result<Ron, E> {
+        Ok(Ron("()".into()))
+    }
+    fn visit_none<E>(self) -> Result<Ron, E> {
+        Ok(Ron("~".into()))
+    }
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Ron, D::Error> {
+        Ok(Ron("?".to_owned() + &Ron::deserialize(d)?.0))
+    }
+    fn visit_bool<E>(self, b: bool) -> Result<Ron, E> {
+        Ok(Ron(b.to_string()))
+    }
+    fn visit_u64<E>(self, n: u64) -> Result<Ron, E> {
+        Ok(Ron(n.to_string()))
+    }
+    fn visit_i64<E>(self, n: i64) -> Result<Ron, E> {
+        Ok(Ron(n.to_string()))
+    }
+    fn visit_f64<E>(self, x: f64) -> Result<Ron, E> {
+        Ok(Ron(Tree::Float(x).to_string()))
+    }
+    fn visit_char<E>(self, c: char) -> Result<Ron, E> {
+        Ok(Ron("'".to_owned() + &text(&c)))
+    }
+    fn visit_str<E>(self, s: &str) -> Result<Ron, E> {
+        Ok(Ron(text(s)))
+    }
+    fn visit_bytes<E>(self, b: &[u8]) -> Result<Ron, E> {
+        Ok(Ron("b".to_owned() + &bytes(b)))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Ron, A::Error> {
+        let mut out = String::from("[");
+        while let Some(Ron(x)) = a.next_element()? {
+            out += &(x + ",");
+        }
+        Ok(Ron(out + "]"))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Ron, A::Error> {
+        let mut out = String::from("{");
+        while let Some((Ron(k), Ron(x))) = a.next_entry()? {
+            out += &(k + ":" + &x + ",");
+        }
+        Ok(Ron(out + "}"))
+    }
+}
+
+impl<'de> Deserialize<'de> for Ron {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Ron, D::Error> {
+        d.deserialize_any(RonVisitor)
+    }
+}
+
+/// 待つものが無い非同期の処理を、その場で終わりまで進める。
+fn now<T>(work: impl std::future::Future<Output = T>) -> T {
+    let mut work = std::pin::pin!(work);
+    loop {
+        if let std::task::Poll::Ready(x) = work.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+            return x;
+        }
+    }
+}
+
+fn mailbox(m: &mailparse::SingleInfo) -> String {
+    format!("{}<{}>", text(m.display_name.as_deref().unwrap_or("-")), text(&m.addr))
+}
+
+fn mail(p: &mailparse::ParsedMail) -> String {
+    use mailparse::{body::Body, DispositionType};
+    let content = |value: &str, params: &std::collections::BTreeMap<String, String>| {
+        text(value) + &params.iter().map(|(k, v)| format!(";{}={}", text(k), text(v))).collect::<String>()
+    };
+    let headers: String = p.headers.iter().map(|h| format!("{}:{},", text(&h.get_key()), text(&h.get_value()))).collect();
+    let d = p.get_content_disposition();
+    let disposition = match &d.disposition {
+        DispositionType::Inline => "inline",
+        DispositionType::Attachment => "attachment",
+        DispositionType::FormData => "form-data",
+        DispositionType::Extension(s) => s,
+    };
+    let raw = match p.get_body_encoded() {
+        Body::Base64(b) | Body::QuotedPrintable(b) => b.get_raw(),
+        Body::SevenBit(b) | Body::EightBit(b) => b.get_raw(),
+        Body::Binary(b) => b.get_raw(),
+    };
+    format!("{{{headers}{}|{}{}{}{}{}}}", content(&p.ctype.mimetype, &p.ctype.params), content(disposition, &d.params), bytes(raw),
+        p.get_body_raw().map_or("error".into(), |b| bytes(&b)), text_or(p.get_body()), p.subparts.iter().map(mail).collect::<String>())
 }
 
 struct Top(Tree);
