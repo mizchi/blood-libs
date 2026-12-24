@@ -351,6 +351,30 @@ fn sourcemap_url(c: &Case) -> Result<String, sourcemap::Error> {
     Ok(String::from_utf8(out).unwrap())
 }
 
+fn fax(c: &Case) -> Option<Vec<u8>> {
+    let width = c.xs[0] as u16;
+    let (mut out, mut good) = (Vec::new(), true);
+    let mut row = |changes: &[u16]| {
+        let mut line = vec![0; width.div_ceil(8) as usize];
+        for (x, color) in fax::decoder::pels(changes, width).enumerate() {
+            line[x / 8] |= ((color == fax::Color::Black) as u8) << (7 - x % 8);
+        }
+        out.extend(line);
+        // 本物は、行の長さが幅と合うかどうかを、呼び出し側に任せる。
+        good &= changes.is_sorted() && (c.op == "fax.g4" || changes.last() == Some(&width));
+    };
+    if c.op == "fax.g3" {
+        fax::decoder::decode_g3(c.p.iter().copied(), &mut row)?;
+    } else {
+        let mut d = fax::decoder::Group4Decoder::new(c.p.iter().copied().map(Ok::<u8, ()>), width).ok()?;
+        for _ in 0..c.n {
+            if d.advance().ok()? == fax::decoder::DecodeStatus::End { break }
+            row(d.transition());
+        }
+    }
+    good.then_some(out)
+}
+
 fn tiff_value(v: &tiff::decoder::ifd::Value) -> String {
     use tiff::decoder::ifd::Value::*;
     match v {
@@ -438,6 +462,138 @@ fn tiff(c: &Case) -> Result<String, tiff::TiffError> {
     Ok(out)
 }
 
+fn cfb_ticks(t: std::time::SystemTime) -> u64 {
+    // 1601 年からの 100 ns の数。
+    let epoch = 116_444_736_000_000_000u64;
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => epoch + (d.as_nanos() / 100) as u64,
+        Err(e) => epoch - (e.duration().as_nanos() / 100) as u64,
+    }
+}
+
+fn cfb(data: Vec<u8>) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut f = cfb::CompoundFile::open(Cursor::new(data))?;
+    let entries: Vec<cfb::Entry> = f.walk().collect();
+    let mut out = String::new();
+    for e in entries {
+        out += &format!("{} {} {} {} {}", e.path().display(), e.state_bits(), cfb_ticks(e.created()), cfb_ticks(e.modified()), bytes(&e.clsid().to_bytes_le()));
+        if e.is_stream() {
+            let mut data = vec![];
+            // 途中で切れたストリームを、本物は短いまま返すことがある。
+            let whole = f.open_stream(e.path())?.read_to_end(&mut data).is_ok_and(|n| n as u64 == e.len());
+            out += &format!("{} {}", e.len(), if whole { bytes(&data) } else { "error ".into() });
+        }
+    }
+    Ok(out)
+}
+
+fn cfb_write(c: &Case) -> std::io::Result<String> {
+    use std::io::Write;
+    use std::time::{Duration, SystemTime};
+    let version = if c.n == 1 { cfb::Version::V4 } else { cfb::Version::V3 };
+    let mut f = cfb::CompoundFile::create_with_version(version, Cursor::new(vec![]))?;
+    let start = SystemTime::UNIX_EPOCH - Duration::from_secs(11_644_473_600);
+    for (i, path) in c.ss.iter().enumerate() {
+        let (kind, x) = (c.xs[2 * i], c.xs[2 * i + 1]);
+        let before: Vec<_> = f.walk().map(|e| e.path().to_owned()).collect();
+        if kind == 0 && f.exists(path) {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        if kind < 2 {
+            f.create_storage_all(if kind == 0 { path } else { path.rsplit_once('/').map_or("", |p| p.0) })?;
+        }
+        if kind == 1 {
+            let data: Vec<u8> = (0..x).map(|k| (i as u64 + k * k) as u8).collect();
+            f.create_new_stream(path)?.write_all(&data)?;
+        }
+        // 途中の置き場には今の時刻が付くので、消しておく。
+        let made: Vec<_> = f.walk().map(|e| e.path().to_owned()).filter(|p| !before.contains(p)).collect();
+        for p in made {
+            f.set_created_time(&p, start)?;
+            f.set_modified_time(&p, start)?;
+        }
+        if kind != 1 {
+            let mut class = [7; 16];
+            class[0] = i as u8;
+            if !f.is_stream(path) {
+                f.set_storage_clsid(path, uuid::Uuid::from_bytes_le(class))?;
+            }
+            f.set_state_bits(path, 9)?;
+            f.set_created_time(path, start + Duration::from_nanos(x * 100))?;
+            f.set_modified_time(path, start + Duration::from_nanos(i as u64 * 100))?;
+        }
+    }
+    cfb(f.into_inner().into_inner())
+}
+
+#[derive(Default)]
+struct TtfPath(String);
+
+impl TtfPath {
+    // 最も短い書き方が 2 つある値があるので、10 進数では比べられない。0.0 を足すのは、-0.0 をなくすため。
+    fn add(&mut self, name: char, points: &[f32]) {
+        self.0.push(name);
+        for &x in points {
+            self.0 += &format!("{:x} ", (x + 0.0).to_bits());
+        }
+    }
+}
+
+impl ttf_parser::OutlineBuilder for TtfPath {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.add('M', &[x, y]);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.add('L', &[x, y]);
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.add('Q', &[x1, y1, x, y]);
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.add('C', &[x1, y1, x2, y2, x, y]);
+    }
+    fn close(&mut self) {
+        self.add('Z', &[]);
+    }
+}
+
+fn ttf(c: &Case) -> Result<String, ttf_parser::FaceParsingError> {
+    let f = ttf_parser::Face::parse(&c.p, c.n as u32)?;
+    let mut out = format!("{} {} {} {} {} ", f.units_per_em(), f.number_of_glyphs(), f.ascender(), f.descender(), f.line_gap());
+    out += &format!("{} {} {} {} ", f.weight().to_number(), f.width().to_number(), f.is_italic(), f.is_bold());
+    out += &format!("{} {} {} {} ", f.is_monospaced(), (f.italic_angle() * 65536.0) as i64, f.x_height().unwrap_or(0), f.capital_height().unwrap_or(0));
+    if let Some(u) = f.underline_metrics() {
+        out += &format!("{} {}", u.position, u.thickness);
+    }
+    for n in f.names() {
+        if let Some(s) = n.to_string() {
+            let platform = if n.platform_id == ttf_parser::PlatformId::Windows { 3 } else { 0 };
+            out += &format!("; {} {platform} {} {}", n.name_id, n.language_id, text(&s));
+        }
+    }
+    let char = |x: u64| char::from_u32(x as u32).unwrap();
+    for &x in &c.xs {
+        out += &format!(" {x}={}", f.glyph_index(char(x)).map_or(0, |g| g.0));
+    }
+    for x in c.ys.chunks(2) {
+        out += &format!(" {}", f.glyph_variation_index(char(x[0]), char(x[1])).map_or(0, |g| g.0));
+    }
+    for g in 0..=f.number_of_glyphs() {
+        let id = ttf_parser::GlyphId(g);
+        let right = ttf_parser::GlyphId((g as u64 * 7 % f.number_of_glyphs() as u64) as u16);
+        // 本物は表ごとに引く形なので、横書きのものを足し合わせる。
+        let kerns = f.tables().kern.into_iter().flat_map(|t| t.subtables).filter(|t| t.horizontal && !t.has_cross_stream && !t.variable);
+        let kerning: i64 = kerns.filter_map(|t| t.glyphs_kerning(id, right)).map(i64::from).sum();
+        out += &format!("; {} {} {kerning} ", f.glyph_hor_advance(id).unwrap_or(0), f.glyph_hor_side_bearing(id).unwrap_or(0));
+        let mut path = TtfPath::default();
+        if let Some(b) = f.outline_glyph(id, &mut path) {
+            out += &format!("{}{} {} {} {}", path.0, b.x_min, b.y_min, b.x_max, b.y_max);
+        }
+    }
+    Ok(out)
+}
+
 pub fn run(c: &Case) -> Option<String> {
     Some(match c.op.as_str() {
         "y4m" => or_error(y4m(c)),
@@ -471,6 +627,18 @@ pub fn run(c: &Case) -> Option<String> {
             zopfli::compress(options, format, &c.p[..], &mut out).unwrap();
             bytes(&out)
         }
+        "fax.g3" | "fax.g4" => fax(c).map_or("error".into(), |v| bytes(&v)),
+        "fax.encode" => {
+            let mut encoder = fax::encoder::Encoder::new(fax::VecWriter::new());
+            for row in c.p.chunks(c.n.div_ceil(8)) {
+                let color = |black| if black { fax::Color::Black } else { fax::Color::White };
+                encoder.encode_line(fax::slice_bits(row).map(color).take(c.n), c.n as u16).unwrap();
+            }
+            bytes(&encoder.finish().unwrap().finish())
+        }
+        "cfb" => or_error(cfb(c.p.clone())),
+        "cfb.write" => or_error(cfb_write(c)),
+        "ttf" => or_error(ttf(c)),
         _ => return None,
     })
 }

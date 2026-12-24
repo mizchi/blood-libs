@@ -1,4 +1,4 @@
-/// TIFF images: the pixels of strips and tiles, plain or packed with LZW, Deflate or PackBits.
+/// TIFF images: the pixels of strips and tiles, plain or packed with LZW, Deflate, PackBits or the Group 4 codes of fax machines.
 namespace playground.tiff
 
 @derive(Copy, Eq, Show)
@@ -109,7 +109,7 @@ pub fn File.image(f: File, page: u64, max_samples: u64) -> Image fails { Error }
     if bits == 0 || bits > 16 { fail .Unsupported(258) }
     for x in f.numbers(page, 339)? ?? [] { if x != 1 { fail .Unsupported(339) } }
     let compression = f.one(page, 259)? ?? 1
-    match compression { 1 | 5 | 8 | 32773 | 32946 => {}, _ => fail .Unsupported(259) }
+    match compression { 1 | 4 | 5 | 8 | 32773 | 32946 => {}, _ => fail .Unsupported(259) }
     let predictor = f.one(page, 317)? ?? 1
     if predictor != 1 && (predictor != 2 || bits != 8 && bits != 16) { fail .Unsupported(317) }
     if (f.one(page, 266)? ?? 1) != 1 { fail .Unsupported(266) }
@@ -125,6 +125,7 @@ pub fn File.image(f: File, page: u64, max_samples: u64) -> Image fails { Error }
     let offsets = f.numbers(page, places)? ?? fail .Tag(places)
     let lengths = f.numbers(page, sizes)? ?? fail .Tag(sizes)
     let (per, planes) = if planar { (1u64, count) } else { (count, 1u64) }
+    if compression == 4 && bits * per != 1 { fail .Unsupported(259) }
     let (columns, rows) = ((width - 1) / across + 1, (height - 1) / down + 1)
     if offsets.len() != lengths.len() || columns > offsets.len() || rows > offsets.len() / columns { fail .Tag(places) }
     if columns * rows * planes != offsets.len() { fail .Tag(places) }
@@ -138,7 +139,7 @@ pub fn File.image(f: File, page: u64, max_samples: u64) -> Image fails { Error }
         let (left, top) = (k % columns * across, k / columns % rows * down)
         let (w, h) = (std.num.min(across, width - left), std.num.min(down, height - top))
         if offsets[k] > f.data.len() || lengths[k] > f.data.len() - offsets[k] { fail .Data(k) }
-        let raw = unpack(f.data[offsets[k]..offsets[k] + lengths[k]], compression, stride * h, stride * down) ?? fail .Data(k)
+        let raw = unpack(f.data[offsets[k]..offsets[k] + lengths[k]], compression, across, stride * h, stride * down) ?? fail .Data(k)
         for y in 0..h {
             let line = raw[stride * y..stride * (y + 1)]
             // 予測は、同じ行の左の画素との差。
@@ -194,9 +195,10 @@ priv fn bits_at(d: [u8], at: u64, bits: u64) -> u16 {
 }
 
 // need バイト以上を返す。帯の終わりに余りがあってもよい。
-priv fn unpack(d: [u8], compression: u64, need: u64, most: u64) -> Option<Vec<u8>> {
+priv fn unpack(d: [u8], compression: u64, width: u64, need: u64, most: u64) -> Option<Vec<u8>> {
     let out: Vec<u8> = match compression {
         1 => d.to_vec()
+        4 => (try playground.fax.decode_g4(d, width, need / ((width + 7) / 8))).ok()?
         5 => (try playground.lzw.decode(d, playground.lzw.TIFF, most)).ok()?
         8 | 32946 => {
             let out: Vec<u8> = []

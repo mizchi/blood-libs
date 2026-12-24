@@ -139,7 +139,7 @@ let image = file.image(0, 1000)?
 image.samples // => [7, 0, 0, 0, 0, 9]
 ```
 
-違い: 本物が詰めたまま返す 8 ビット未満の画素や、面ごとに返す色は、1 画素ずつ並べた数にそろえる。パレットの画像も色に直す(本物は断る)。読めるのは 16 ビットまでの整数で、色は灰色・RGB・パレット・CMYK、圧縮は PackBits・LZW・Deflate。JPEG・ZSTD・WebP・CCITT の圧縮、小数、YCbCr、Lab と、書き込みはない。同じ番号の値が 2 つあれば、後ではなく先のものを使う。
+違い: 本物が詰めたまま返す 8 ビット未満の画素や、面ごとに返す色は、1 画素ずつ並べた数にそろえる。パレットの画像も色に直す(本物は断る)。読めるのは 16 ビットまでの整数で、色は灰色・RGB・パレット・CMYK、圧縮は PackBits・LZW・Deflate・CCITT の Group 4。JPEG・ZSTD・WebP の圧縮、小数、YCbCr、Lab と、書き込みはない。同じ番号の値が 2 つあれば、後ではなく先のものを使う。
 
 ### zopfli
 
@@ -154,3 +154,44 @@ std.compress.deflate.inflate_raw(packed, 1000)?.len() // => 1000
 ```
 
 違い: 出力は本物と 1 バイトも違わない。一致の探索は区間ごとに 1 度で済ませて使い回す。少しずつ書き込む形はなく、全部を渡して全部を受け取る。1 つの型だけを強制する設定(`BlockType`)もない。
+
+### fax
+
+`playground.fax` · #735 · ファクスの白黒画像(CCITT Group 3 と Group 4)を読み書きする。
+
+```blood
+let pixels: [u8] = [0b00011000, 0b00111100, 0b00111100, 0b00011000]
+let packed = playground.fax.encode_g4(pixels, 8)
+std.text.to_hex(packed) // => "31d3f6a0020020"
+playground.fax.decode_g4(packed, 8, 100)? == pixels // => true
+```
+
+違い: 行ごとに色の変わる位置を渡すのではなく、1 画素を 1 ビットに詰めた画像を受け渡す。幅に合わない行と、行の途中の終わりの印は誤り。Group 4 を包む TIFF は作らない(読むのは `playground.tiff`)。Group 3 は、本物と同じく 1 次元の行だけで、読むだけ。
+
+### cfb
+
+`playground.cfb` · #854 · 複合ファイル(DOC・XLS・MSG・MSI の入れ物)を読み書きする。
+
+```blood
+let w = playground.cfb.Writer.new()
+w.add_stream("Data/short", b"hello".to_vec())?
+let f = playground.cfb.read(w.finish(false))?
+f.stream("/data/SHORT")? // => b"hello".to_vec()
+f.entries.len() // => 3
+```
+
+違い: 全体を受け取り、全体を作る。開いたファイルの一部だけを書き換える形と、消す操作はない。見落としても読める誤り(兄弟の順、色など)は通すので、本物の `open_strict` にあたる調べ方もない。置き場の深さは 100 まで。
+
+### ttf-parser
+
+`playground.ttf` · #717 · TrueType と OpenType のフォントから、寸法・名前・文字のグリフ・グリフの線を読む。
+
+```blood
+let packed = std.enc.base64_decode_vec(b"Y2BkYGBgZwCD5NzEAgiLoQaIpdJzKtOg/GlAbJORmpgC5V8CYrMMoACEy8gBJFQycksqoHwdIMGRk58MkzcB8XMTK6DmM9oACTYQg4GZAeQCHiCPD0g7MjAB+UxgMQhgYmAwNDY9kcLw/z9cjIuBIYVBAVlECaQOiJkYsAAWBuIAM35pRrDhrODQ4mIQZpBjYAgAagIA", .Standard)?
+let font = playground.ttf.read(std.compress.deflate.inflate_raw(packed, 1000)?, 0)?
+let glyph = font.glyph('A') ?? 0
+font.advance(glyph)? // => 512
+font.outline(glyph)?[1] // => playground.outline.Segment.Line { x: 200.0, y: 0.0 }
+```
+
+違い: 読むのは、cmap・glyf・CFF・kern・name と寸法の表。可変フォントは既定の形で読み、CFF2 は読まない。GSUB・GPOS・色付きや画像のグリフ・グリフの名前・縦書きの寸法はない。空白のグリフの線は、失敗ではなく空。壊れた表は、読める所まで使う。部品を何重にも使って膨らむグリフは、途中で誤りにする。手元の 114 個のフォント(TrueType と CFF、最大 5 万字)の全グリフで、本物と同じ線になることを確かめた。線の型は `playground.outline`、CFF の表だけを読むのは `playground.cff`。
