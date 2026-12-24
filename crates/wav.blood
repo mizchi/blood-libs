@@ -1,0 +1,152 @@
+/// WAV files with their samples exactly as stored: 8 to 32 bit integers or 32 bit floats, any number of channels.
+/// `pkg/audio` reads the same files for playing, as floats in stereo or mono.
+namespace playground.wav
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Not a RIFF file of type WAVE.
+    Magic
+    Truncated
+    /// A `fmt ` chunk that is missing or contradicts itself, or data that is not a whole number of frames.
+    Format
+    /// Compressed audio, or a sample size other than those above.
+    Unsupported
+    /// A sample to be written does not fit the bits asked for.
+    TooWide { at: u64 }
+}
+
+/// Samples of all channels in turn: left, right, left, right, …
+pub enum Samples { Int(Vec<i32>), Float(Vec<f32>) }
+
+pub struct Wav {
+    rate: u32
+    channels: u16
+    /// Significant bits in one sample.
+    bits: u16
+    samples: Samples
+}
+
+priv const DATA: u32 = 0x64617461
+priv const FMT: u32 = 0x666d7420
+// WAVE_FORMAT_EXTENSIBLE で方式を表す GUID の、先頭 2 バイトを除いた残り。
+priv const GUID: [u8; 14] = [0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]
+
+pub fn read(data: [u8]) -> Wav fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    if !tagged(mut r, b"RIFF")? { fail .Magic }
+    let _ = r.u32_le() ?? fail .Truncated
+    if !tagged(mut r, b"WAVE")? { fail .Magic }
+    let format: Option<Format> = .None
+    loop {
+        let name = r.u32_be() ?? fail .Truncated
+        let len = (r.u32_le() ?? fail .Truncated).to_u64()
+        let body = r.take(len) ?? fail .Truncated
+        if name == DATA { return samples(format ?? fail .Format, body)? }
+        if name == FMT { format = .Some(read_format(body)?) }
+        // 奇数長のチャンクの後には詰め物が 1 バイト付く。
+        if len % 2 == 1 { let _ = r.skip(1) }
+    }
+}
+
+@derive(Copy)
+priv struct Format { rate: u32, channels: u16, bits: u16, size: u64, float: bool }
+
+priv fn tagged(mut r: std.bytes.Reader, tag: [u8]) -> bool fails { Error } { std.bytes.eq(r.take(4) ?? fail .Truncated, tag) }
+
+priv fn read_format(d: [u8]) -> Format fails { Error } {
+    if d.len < 16 { fail .Format }
+    let kind = std.bytes.load_u16_le(d, 0)
+    let channels = std.bytes.load_u16_le(d, 2)
+    let rate = std.bytes.load_u32_le(d, 4)
+    let frame = std.bytes.load_u16_le(d, 12)
+    let bits = std.bytes.load_u16_le(d, 14)
+    if channels == 0 || bits == 0 || frame % channels != 0 { fail .Format }
+    let size = (frame / channels).to_u64()
+    if bits.to_u64() > 8 * size || std.bytes.load_u32_le(d, 8).to_u64() != rate.to_u64() * frame.to_u64() { fail .Format }
+    if kind == 0xfffe {
+        if d.len < 40 || std.bytes.load_u16_le(d, 16) != 22 { fail .Format }
+        if !std.bytes.eq(d[26..40], GUID) { fail .Unsupported }
+        kind = std.bytes.load_u16_le(d, 24)
+        let valid = std.bytes.load_u16_le(d, 18)
+        if valid > bits { fail .Format }
+        if valid > 0 { bits = valid }
+    }
+    if kind != 1 && kind != 3 || size > 4 || (kind == 3 && bits != 32) { fail .Unsupported }
+    Format { rate, channels, bits, size, float: kind == 3 }
+}
+
+priv fn samples(f: Format, d: [u8]) -> Wav fails { Error } {
+    let n = d.len / f.size
+    if d.len % f.size != 0 || n % f.channels.to_u64() != 0 { fail .Format }
+    let samples: Samples = if f.float {
+        .Float([std.f32.from_bits(std.bytes.load_u32_le(d, 4 * i)) for i in 0..n])
+    } else {
+        // 有効なビットは入れ物の上側に寄せてある。
+        let down = 32 - f.bits.to_i32()
+        .Int([wide(d, i * f.size, f.size) >> down for i in 0..n])
+    }
+    Wav { rate: f.rate, channels: f.channels, bits: f.bits, samples }
+}
+
+// 入れ物の最上位ビットを i32 の最上位に合わせて読む。
+@overflow(wrap)
+priv fn wide(d: [u8], at: u64, size: u64) -> i32 {
+    match size {
+        // 8 ビットだけは符号なしで、128 が無音。
+        1 => (d[at] ^ 0x80).to_u32().to_i32() << 24
+        2 => std.bytes.load_u16_le(d, at).to_u32().to_i32() << 16
+        3 => std.bytes.load_u24_le(d, at).to_i32() << 8
+        _ => std.bytes.load_i32_le(d, at)
+    }
+}
+
+/// `bits` is 8, 16, 24 or 32, and 32 for floats. Files of up to two channels and 16 bits get the oldest header, which every program reads.
+pub fn Wav.write(w: Wav) -> Vec<u8> fails { Error } requires w.channels > 0 {
+    let float = w.samples is .Float(_)
+    if w.bits % 8 != 0 || w.bits == 0 || w.bits > 32 || (float && w.bits != 32) { fail .Unsupported }
+    let count = match w.samples { .Int(xs) => xs.len(), .Float(xs) => xs.len() }
+    if count % w.channels.to_u64() != 0 { fail .Format }
+    let size = w.bits.to_u64() / 8
+    let extended = w.channels > 2 || w.bits > 16
+    let head: u64 = if extended { 60 } else { 36 }
+    let frame = size * w.channels.to_u64()
+    let pad = count * size % 2
+    if count * size + head + pad > 0xffffffff || frame > 0xffff || frame * w.rate.to_u64() > 0xffffffff { fail .Unsupported }
+    let kind: u16 = if float { 3 } else { 1 }
+    let out: Vec<u8> = []
+    out.push_str("RIFF")
+    out.push_u32_le((count * size + head + pad).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(if extended { 40 } else { 16 })
+    out.push_u16_le(if extended { 0xfffe } else { kind })
+    out.push_u16_le(w.channels)
+    out.push_u32_le(w.rate)
+    out.push_u32_le((frame * w.rate.to_u64()).to_u32())
+    out.push_u16_le(frame.to_u16())
+    out.push_u16_le(w.bits)
+    if extended {
+        out.push_u16_le(22)
+        out.push_u16_le(w.bits)
+        // 名前のある配置は 18 個までで、左、右、中央、低音、… の順に 1 ビットずつ。
+        out.push_u32_le((1u32 << std.num.min(w.channels, 18).to_u32()) - 1)
+        out.push_u16_le(kind)
+        out.push_bytes(GUID)
+    }
+    out.push_str("data")
+    out.push_u32_le((count * size).to_u32())
+    match w.samples {
+        .Float(xs) => for x in xs { out.push_u32_le(x.to_bits()) }
+        .Int(xs) => for i in 0..xs.len() {
+            let down = 32 - w.bits.to_i32()
+            if low(xs[i], down) >> down != xs[i] { fail .TooWide { at: i } }
+            if size == 1 { out.push((xs[i] + 128).to_u8()); continue }
+            for k in 0..size { out.push((xs[i] >> (8 * k).to_i32() & 255).to_u8()) }
+        }
+    }
+    // hound は詰め物を付けないが、規格は偶数長を求める。
+    if pad == 1 { out.push(0) }
+    out
+}
+
+@overflow(wrap)
+priv fn low(x: i32, up: i32) -> i32 { x << up }
