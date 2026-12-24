@@ -193,3 +193,34 @@ playground.stats.gamma(5.0) // => 24.0
 違い: 分布は 1 つの enum。合わない引数には、失敗ではなく NaN を返す。大きな形の値での密度(Rust 版は無限大や NaN になる)と、
 探して求める分位数(Rust 版は 1 割以上ずれることがある)は、こちらの方が正確。幾何分布は最初の成功までの失敗の数で、Rust 版より 1 小さい。
 ガンマ分布は率ではなく尺度で表す。乱数は `playground.distr`。多変量の分布、経験分布、カーネル密度推定はない。
+
+### deltae
+
+`playground.lab` · #1446 · 2 つの色がどれだけ違って見えるか(CIEDE2000、CIE94、CMC、CIE76)と、L*a*b*・LCh・XYZ の間の変換。
+
+```blood
+let (pink, blue) = (playground.lab.Lab { l: 50.0, a: 2.5, b: 0.0 }, playground.lab.Lab { l: 50.0, a: 0.0, b: -2.5 })
+assert (pink.difference(blue) - 4.3065).abs() < 0.0001
+pink.difference(pink, .Cie76) // => 0.0
+playground.lab.Lab.of_xyz([0.9642, 1.0, 0.8251]).l // => 100.0
+```
+
+違い: f32 ではなく f64 で計算する。Rust 版は、色相が 180 度より大きく減る向きの CIEDE2000 で符号を誤って値がずれ、
+彩度だけが違う 2 色の CIE94 や CMC で NaN を返すことがあるが、どちらも直してある。XYZ の白は引数で変えられる。
+文字列からの読み取り、値の範囲の検査、丸めはない。
+
+### unic-langid
+
+`playground.langid` · #1726 · `zh-Hant-TW` のような言語タグ(BCP 47)の読み取り、標準の書き方、照合、足りない部分の補完(CLDR 44)。
+
+```blood
+let tag = playground.langid.parse("ZH_tw")?
+"$tag" // => "zh-TW"
+"${tag.maximize()}" // => "zh-Hant-TW"
+"${playground.langid.parse("en-Latn-US")?.minimize()}" // => "en"
+playground.langid.parse("zh")?.matches(tag) // => true
+```
+
+違い: Rust 版が受け入れる `en-US-abcd` や `en-1$$$` のような、規格にない異形の名は断る。これより短くできないタグを `minimize` すると、
+元のままではなく、補ったものを返す(`und-Elba-US` は `sq-Elba-US`)。`region` は Blood の予約語なので `territory` と呼ぶ。
+文字の向きの判定はない。

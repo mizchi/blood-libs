@@ -1,4 +1,5 @@
 """データ構造・統計・幾何・言語タグ"""
+import itertools
 import math
 import re
 import struct
@@ -258,6 +259,51 @@ def stats():
         yield {"op": "stats", "n": kind, "fs": first + fs}
 
 
+def lab():
+    def colour():
+        spread = rng.choice((1, 10, 128, 128))
+        # 灰色や、軸の上の色も試す。
+        return [rng.uniform(0, 100)] + [rng.choice((0., rng.uniform(-spread, spread), rng.uniform(-spread, spread), rng.uniform(-spread, spread))) for _ in range(2)]
+    for _ in range(3000):
+        x, y = colour(), colour()
+        if rng.random() < .4:
+            y = [v + rng.uniform(-3, 3) for v in x]
+        weights = [rng.choice((1., 2., rng.uniform(.5, 3))) for _ in range(2)]
+        xyz = [rng.random() * rng.choice((1, 1, .02)) for _ in range(3)]
+        yield {"op": "lab", "fs": x + y + weights + xyz + [rng.uniform(0, 100), rng.uniform(0, 181), rng.uniform(0, 360)]}
+
+
+def _tag():
+    letters, digits = "abcdefghijklmnopqrstuvwxyz", "0123456789"
+    def word(least, most, alphabet):
+        return "".join(rng.choices(alphabet, k=rng.randrange(least, most + 1)))
+    language = rng.choice(("und", "en", "zh", "sr", "pa", "uz", "ha", "yue", "ru", "ja", "az", "ku", "mn", word(2, 3, letters), word(2, 9, letters)))
+    script = rng.choice(("Latn", "Cyrl", "Arab", "Hant", "Hans", "Deva", "Jpan", "Thai", "Mong", "Grek", "Elba", "Brai", word(4, 4, letters)))
+    territory = rng.choice(("US", "TW", "CN", "RS", "PK", "IN", "JP", "MN", "IR", "HK", "419", "001", word(2, 2, letters), word(3, 3, digits)))
+    variants = [rng.choice(("posix", "windows", "1996", "1901", "rozaj", "macos", word(4, 9, letters + digits))) for _ in range(rng.choice((0, 0, 0, 1, 2, 3)))]
+    parts = [language] + [p for p in (script, territory) if rng.random() < .55] + variants
+    if rng.random() < .05:
+        rng.shuffle(parts)
+    tag = "".join(p + rng.choice("---_") for p in parts)[:-1]
+    return "".join(rng.choice((c.lower(), c.upper())) for c in tag) if rng.random() < .3 else tag
+
+
+def langid():
+    for _ in range(4000):
+        x = _tag()
+        shorter = "-".join(p for k, p in enumerate(re.split("[-_]", x)) if k == 0 or rng.random() < .6)
+        yield {"op": "langid", "ss": [x, _tag(), shorter if rng.random() < .8 else mutated(x, "aZ19-_$é")]}
+
+
+def langid_likely():
+    """2 文字と 3 文字の言語、2 文字の地域と 3 桁の地域のすべて。"""
+    letters, digits = "abcdefghijklmnopqrstuvwxyz", "0123456789"
+    tags = ["".join(t) for n in (2, 3) for t in itertools.product(letters, repeat=n)]
+    tags += ["und-" + t for t in tags[:676] + ["".join(t) for t in itertools.product(digits, repeat=3)]]
+    for k in range(0, len(tags), 12):
+        yield {"op": "langid", "ss": tags[k:k + 12]}
+
+
 def _parts(out):
     """[…] の並びを、括弧の外の文字と、数の表に分ける。"""
     return re.sub(r"\[[^][]*\]", "[]", out), [[int(x) for x in row.split(",") if x] for row in re.findall(r"\[([^][]*)\]", out)]
@@ -285,6 +331,18 @@ def _layout_same(case, rust, blood):
         words, rows = _parts(out)
         return words + "".join(str(r) for r in rows[::2])
     return _near(1e-6, 1e-3)(case, totals(rust), totals(blood))
+
+
+def _lab_same(case, rust, blood):
+    """Rust 版は f32。ΔE は大きな数の差から求めるので、2 乗の誤差が、色の大きさの 2 乗に比例する。"""
+    (_, a), (_, b) = _parts(rust), _parts(blood)
+    size = max(map(abs, case["fs"][:6])) ** 2
+    for (x,), (y,) in zip(a[:5], b[:5]):
+        x, y = (struct.unpack("d", struct.pack("Q", v))[0] for v in (x, y))
+        # 色相の差の 2 乗が丸めで負になると、Rust 版は NaN を返す。
+        if not math.isnan(x) and abs(x * x - y * y) > 2e-5 * y * y + 2e-6 * size + 1e-9:
+            return False
+    return _near(2e-5, 1e-4)(case, repr(a[5:]), repr(b[5:]))
 
 
 def _unless(skip, near):
@@ -337,6 +395,7 @@ def _hdr_decode_same(case, rust, blood):
 
 
 SAME = {
+    "lab": _lab_same,
     "hdr.decode": _hdr_decode_same,
     # Rust 版の点数は f32。
     "bm25": _near(1e-5),
