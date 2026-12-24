@@ -10,14 +10,18 @@ priv struct Scene3 {
     check: bool
     // 向きが大きく変わった物体があるか。
     turned: bool
+    // 前回の力積を、差分ではなく全部加え直すか。
+    whole: bool
+    // 休んでいる物体があるか。
+    partial: bool
 }
 
 @inline(always)
-priv fn overlap3(fat: [simd<f32, 8>], a: u32, b: u32) -> bool {
+priv fn overlap3(fat: [Duo], a: u32, b: u32) -> bool {
     let fa = fat[a.to_u64()]
     let fb = fat[b.to_u64()]
     // (最小, 最大) の片方ずつを入れ替えて比べる。
-    (join(lower(fa), lower(fb)) <= join(upper(fb), upper(fa))).all()
+    ((fa.p <= fb.q) & (fb.p <= fa.q)).all()
 }
 
 // 軸の番号で要素を選ぶ。one と two は番号が 1, 2 のレーン。
@@ -124,7 +128,7 @@ priv struct Sat {
 }
 
 @inline(always)
-priv fn sat3(ia: [u64; 8], ib: [u64; 8], base: [simd<f32, 8>], pose: [simd<f32, 8>], shape: [simd<f32, 8>], dt: f32) -> Sat {
+priv fn sat3(ia: [u64; 8], ib: [u64; 8], base: [Duo], pose: [Duo], shape: [Duo], dt: f32) -> Sat {
     let zero = splat(0.0)
     let half = splat(0.5)
     let slop = splat(SLOP)
@@ -188,23 +192,46 @@ priv fn sat3(ia: [u64; 8], ib: [u64; 8], base: [simd<f32, 8>], pose: [simd<f32, 
     }
 }
 
+// 待っている組の行。前回判定したときの A から見た B の位置、2 物体が回った量の合計、隙間の下限。
+priv const WAIT3_D: u64 = 0
+priv const WAIT3_TURN: u64 = 3
+priv const WAIT3_GAP: u64 = 4
+priv const WAIT3: u64 = 5
+// 待っている 8 組を調べた結果。d は A から見た B の位置、gap は隙間の下限、near は触れそうなレーン。
+priv struct View {
+    near: u64
+    d: V3
+    gap: simd<f32, 8>
+}
+@inline(always)
+priv fn pick_eight(t: [f32], i: [u64; 8]) -> simd<f32, 8> { std.simd.f32x8.from_array([t[i[0]], t[i[1]], t[i[2]], t[i[3]], t[i[4]], t[i[5]], t[i[6]], t[i[7]]]) }
+// 前回の判定から近づいた距離が、そのときの隙間に届くかもしれないレーン。
+@inline(always)
+priv fn closing3(r: [f32], ids: [u32], trace: [simd<f32, 4>]) -> u64 {
+    let a = gather(trace, eight(ids, 0))
+    let b = gather(trace, eight(ids, 8))
+    let d = sub3(sub3(head(b), head(a)), row3(r, WAIT3_D))
+    let room = row(r, WAIT3_GAP) - splat(SLOP * 4.0) - (a.w + b.w - row(r, WAIT3_TURN))
+    ((room > splat(0.0)) & (dot(d, d) < room * room)).bitmask().to_u64() ^ 255
+}
+
 // 待っている 8 組の箱のうち、接触として解き始めるレーンのビット集合。
 // 解いている接触を戻す距離より少し厳しくし、境目で行き来しないようにする。
 @inline(always)
-priv fn near_boxes3(ids: [u32], base: [simd<f32, 8>], pose: [simd<f32, 8>], shape: [simd<f32, 8>], dt: f32) -> u64 {
-    let s = sat3(eight(ids, 0), eight(ids, 8), base, pose, shape, dt)
-    if s.close.bitmask() == 0 { return 0 }
+priv fn near_boxes3(ia: [u64; 8], ib: [u64; 8], base: [Duo], pose: [Duo], shape: [Duo], dt: f32) -> View {
+    let s = sat3(ia, ib, base, pose, shape, dt)
+    if s.close.bitmask() == 0 { return View { near: 0, d: s.d, gap: s.gap } }
     let box = Basis { x: pick3(s.flip, s.rb.x, s.ra.x), y: pick3(s.flip, s.rb.y, s.ra.y), z: pick3(s.flip, s.rb.z, s.ra.z) }
     let face = pick3(s.f_two, box.z, pick3(s.f_one, box.y, box.x))
     let normal = pick3(s.crossed, out_of(s.ra, s.edge_n), scale3(sign(dot(face, s.d)), face))
     let reach = fma(max(zero_minus(dot(s.dv, normal)), splat(0.0)), splat(dt), splat(SLOP * 3.0))
-    (s.close & (max(s.gap, s.edge.gap) < reach)).bitmask().to_u64()
+    View { near: (s.close & (max(s.gap, s.edge.gap) < reach)).bitmask().to_u64(), d: s.d, gap: s.gap }
 }
 
-// 8 組の箱どうし。触れているレーンのビット集合を返す。
+// 8 組の箱どうし。下から 8 ビットずつ、触れているレーン、強くぶつかったレーン、力積を失ったレーンのビット集合を返す。
 @inline(always)
 priv fn boxes3(
-    mut r: [f32], mut e: [f32], ids: [u32], mut vel: [simd<f32, 8>], base: [simd<f32, 8>], pose: [simd<f32, 8>], shape: [simd<f32, 8>], scene: Scene3
+    mut r: [f32], mut e: [f32], ids: [u32], mut vel: [Duo], base: [Duo], pose: [Duo], shape: [Duo], scene: Scene3
 ) -> u64 {
     let zero = splat(0.0)
     let one = splat(1.0)
@@ -214,10 +241,7 @@ priv fn boxes3(
     let ia = eight(ids, 0)
     let ib = eight(ids, 8)
     let s = sat3(ia, ib, base, pose, shape, scene.dt)
-    if s.close.bitmask() == 0 {
-        release3(mut r)
-        return 0
-    }
+    if s.close.bitmask() == 0 { return release3(mut r, ids, mut vel, scene.whole) << 16 }
     let sa = s.sa
     let sb = s.sb
     let ha = head(sa.p)
@@ -391,13 +415,10 @@ priv fn boxes3(
         o1 = pick(crossed, pick(hit, one, zero), o1)
     }
     let any = ((o1 + o2) + (o3 + o4) > zero).bitmask()
-    if any == 0 {
-        release3(mut r)
-        return 0
-    }
+    if any == 0 { return release3(mut r, ids, mut vel, scene.whole) << 16 }
     let patch = Patch { frame, height, x: [x1, x2, x3, x4], y: [y1, y2, y3, y4], z: [z1, s2.z, s3.z, s4.z], on: [o1, o2, o3, o4] }
-    prepare3(mut r, mut e, ia, ib, mut vel, base, d, ra, rb, head(sa.q), head(sb.q), patch, false, nothing_held(), scene.bouncy)
-    any.to_u64()
+    let lost = prepare3(mut r, mut e, ia, ib, mut vel, base, d, ra, rb, head(sa.q), head(sb.q), patch, false, nothing_held(), scene.bouncy, scene.whole)
+    any.to_u64() | (((closing > splat(KNOCK_SPEED)).bitmask() & any).to_u64() << 8) | (lost << 16)
 }
 
 // 球が絡む 8 組の最も近い点。球は大きさ 0 の箱に半径を付けたものとして扱う。
@@ -413,9 +434,10 @@ priv struct Touch {
     z: simd<f32, 8>
     // 相対速度と余白を足した距離から隙間を引いた値。正なら触れている。
     slack: simd<f32, 8>
+    closing: simd<f32, 8>
 }
 @inline(always)
-priv fn closest3(ia: [u64; 8], ib: [u64; 8], base: [simd<f32, 8>], pose: [simd<f32, 8>], shape: [simd<f32, 8>], dt: f32) -> Touch {
+priv fn closest3(ia: [u64; 8], ib: [u64; 8], base: [Duo], pose: [Duo], shape: [Duo], dt: f32) -> Touch {
     let zero = splat(0.0)
     let one = splat(1.0)
     let pa = gather_twin(pose, ia)
@@ -450,18 +472,19 @@ priv fn closest3(ia: [u64; 8], ib: [u64; 8], base: [simd<f32, 8>], pose: [simd<f
     let closing = max(zero_minus(dot(sub3(head(vb.p), head(va.p)), normal)), zero)
     // 空きレーンは番兵どうしなので、どちらも動かない。
     let slack = pick(va.p.w + vb.p.w > zero, fma(closing, splat(dt), splat(SLOP * 4.0)) - z, splat(-1.0))
-    Touch { sa, sb, ra, rb, d, flip, normal, z, slack }
+    Touch { sa, sb, ra, rb, d, flip, normal, z, slack, closing }
 }
 
 @inline(always)
-priv fn near_balls3(ids: [u32], base: [simd<f32, 8>], pose: [simd<f32, 8>], shape: [simd<f32, 8>], dt: f32) -> u64 {
-    (closest3(eight(ids, 0), eight(ids, 8), base, pose, shape, dt).slack > splat(SLOP)).bitmask().to_u64()
+priv fn near_balls3(ia: [u64; 8], ib: [u64; 8], base: [Duo], pose: [Duo], shape: [Duo], dt: f32) -> View {
+    let t = closest3(ia, ib, base, pose, shape, dt)
+    View { near: (t.slack > splat(SLOP)).bitmask().to_u64(), d: t.d, gap: t.z }
 }
 
 // 少なくとも片方が球の 8 組。
 @inline(always)
 priv fn balls3(
-    mut r: [f32], mut e: [f32], ids: [u32], mut vel: [simd<f32, 8>], base: [simd<f32, 8>], pose: [simd<f32, 8>], shape: [simd<f32, 8>], scene: Scene3
+    mut r: [f32], mut e: [f32], ids: [u32], mut vel: [Duo], base: [Duo], pose: [Duo], shape: [Duo], scene: Scene3
 ) -> u64 {
     let zero = splat(0.0)
     let one = splat(1.0)
@@ -470,10 +493,7 @@ priv fn balls3(
     let t = closest3(ia, ib, base, pose, shape, scene.dt)
     let on = t.slack > zero
     let any = on.bitmask()
-    if any == 0 {
-        release3(mut r)
-        return 0
-    }
+    if any == 0 { return release3(mut r, ids, mut vel, scene.whole) << 16 }
     // 箱でない側の中心から、接触点までの腕は法線に沿う。
     let frame = face_frame(r, t.normal)
     let ball = pick(t.flip, t.sa.p.w, t.sb.p.w)
@@ -482,6 +502,6 @@ priv fn balls3(
     let x = pick(t.flip, zero, dot(t.d, frame.y))
     let y = pick(t.flip, zero, dot(t.d, frame.z))
     let patch = Patch { frame, height, x: [x, zero, zero, zero], y: [y, zero, zero, zero], z: [t.z, zero, zero, zero], on: [pick(on, one, zero), zero, zero, zero] }
-    prepare3(mut r, mut e, ia, ib, mut vel, base, t.d, t.ra, t.rb, head(t.sa.q), head(t.sb.q), patch, false, nothing_held(), scene.bouncy)
-    any.to_u64()
+    let lost = prepare3(mut r, mut e, ia, ib, mut vel, base, t.d, t.ra, t.rb, head(t.sa.q), head(t.sb.q), patch, false, nothing_held(), scene.bouncy, scene.whole)
+    any.to_u64() | (((t.closing > splat(KNOCK_SPEED)).bitmask() & any).to_u64() << 8) | (lost << 16)
 }

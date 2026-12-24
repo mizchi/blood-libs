@@ -150,14 +150,44 @@ priv fn store_run(v: Lanes, mut t: [simd<f32, 4>], at: u64) {
     store_two(back(ef, gh), mut t, at + 3, at + 7)
 }
 
-// 3D は 1 物体を 8 要素で持つ。p が前半 (位置や並進)、q が後半 (向きや回転)。
+// 3D は 1 物体を 4 要素 2 本で持つ。p が前半 (位置や並進)、q が後半 (向きや回転)。
+// 8 要素 1 本にすると、上半分を取り出すたびに並べ替えの命令が要る。
+@derive(Copy)
+pub struct Duo {
+    priv p: simd<f32, 4>
+    priv q: simd<f32, 4>
+}
+priv const BLANK: Duo = Duo { p: std.simd.f32x4.splat(0.0), q: std.simd.f32x4.splat(0.0) }
+@inline(always) priv fn eights(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32) -> Duo { Duo { p: quad(a, b, c, d), q: quad(e, f, g, h) } }
+@inline(always)
+pub fn Duo.lane(d: Duo, k: u64) -> f32 { if k < 4 { d.p.lane(k) } else { d.q.lane(k - 4) } }
+@inline(always) priv fn duo_add(a: Duo, b: Duo) -> Duo { Duo { p: a.p + b.p, q: a.q + b.q } }
+@inline(always) priv fn duo_sub(a: Duo, b: Duo) -> Duo { Duo { p: a.p - b.p, q: a.q - b.q } }
+
+// 8 物体分の Duo。
 @derive(Copy)
 priv struct Twin {
     p: Lanes
     q: Lanes
 }
+// 先に下 4 物体と上 4 物体をつなぎ、8 レーンのまま転置する。0 を足す理由は scatter と同じ。
 @inline(always)
-priv fn gather_twin(t: [simd<f32, 8>], i: [u64; 8]) -> Twin {
+priv fn weave(
+    a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>, e: simd<f32, 4>, f: simd<f32, 4>, g: simd<f32, 4>, h: simd<f32, 4>
+) -> Lanes {
+    let zero = splat(0.0)
+    let ae = join(a, e)
+    let bf = join(b, f)
+    let cg = join(c, g)
+    let dh = join(d, h)
+    let ab = low(ae, bf) + zero
+    let cd = low(cg, dh) + zero
+    let ef = high(ae, bf) + zero
+    let gh = high(cg, dh) + zero
+    Lanes { x: front(ab, cd), y: back(ab, cd), z: front(ef, gh), w: back(ef, gh) }
+}
+@inline(always)
+priv fn gather_twin(t: [Duo], i: [u64; 8]) -> Twin {
     let a = t[i[0]]
     let b = t[i[1]]
     let c = t[i[2]]
@@ -166,14 +196,11 @@ priv fn gather_twin(t: [simd<f32, 8>], i: [u64; 8]) -> Twin {
     let f = t[i[5]]
     let g = t[i[6]]
     let h = t[i[7]]
-    Twin {
-        p: transpose(lower(a), lower(b), lower(c), lower(d), lower(e), lower(f), lower(g), lower(h))
-        q: transpose(upper(a), upper(b), upper(c), upper(d), upper(e), upper(f), upper(g), upper(h))
-    }
+    Twin { p: weave(a.p, b.p, c.p, d.p, e.p, f.p, g.p, h.p), q: weave(a.q, b.q, c.q, d.q, e.q, f.q, g.q, h.q) }
 }
 @inline(always) priv fn run(at: u64) -> [u64; 8] { [at, at + 1, at + 2, at + 3, at + 4, at + 5, at + 6, at + 7] }
 @inline(always)
-priv fn scatter_twin(v: Twin, mut t: [simd<f32, 8>], i: [u64; 8]) {
+priv fn scatter_twin(v: Twin, mut t: [Duo], i: [u64; 8]) {
     let zero = splat(0.0)
     let ab = low(v.p.x, v.p.y) + zero
     let cd = low(v.p.z, v.p.w) + zero
@@ -183,15 +210,15 @@ priv fn scatter_twin(v: Twin, mut t: [simd<f32, 8>], i: [u64; 8]) {
     let cd_ = low(v.q.z, v.q.w) + zero
     let ef_ = high(v.q.x, v.q.y) + zero
     let gh_ = high(v.q.z, v.q.w) + zero
-    store_halves(front(ab, cd) + zero, front(ab_, cd_) + zero, mut t, i[0], i[4])
-    store_halves(back(ab, cd) + zero, back(ab_, cd_) + zero, mut t, i[1], i[5])
-    store_halves(front(ef, gh) + zero, front(ef_, gh_) + zero, mut t, i[2], i[6])
-    store_halves(back(ef, gh) + zero, back(ef_, gh_) + zero, mut t, i[3], i[7])
+    store_duos(front(ab, cd), front(ab_, cd_), mut t, i[0], i[4])
+    store_duos(back(ab, cd), back(ab_, cd_), mut t, i[1], i[5])
+    store_duos(front(ef, gh), front(ef_, gh_), mut t, i[2], i[6])
+    store_duos(back(ef, gh), back(ef_, gh_), mut t, i[3], i[7])
 }
 @inline(always)
-priv fn store_halves(p: simd<f32, 8>, q: simd<f32, 8>, mut t: [simd<f32, 8>], i: u64, j: u64) {
-    t[i] = join(lower(p), lower(q))
-    t[j] = join(upper(p), upper(q))
+priv fn store_duos(p: simd<f32, 8>, q: simd<f32, 8>, mut t: [Duo], i: u64, j: u64) {
+    t[i] = Duo { p: lower(p), q: lower(q) }
+    t[j] = Duo { p: upper(p), q: upper(q) }
 }
 
 // 8 本の 3 次元ベクトル。
@@ -262,6 +289,8 @@ priv struct Color {
     // この step で解く束の番号。
     todo: Vec<u32>
     count: u64
+    // 起きている物体に触れる接触を前から stir 個に集め、休んでいるものを後ろに置く。spill では使わない。
+    stir: u64
     // 色が足りない接触の置き場。物体が重なるので 1 束に 1 個しか入れない。
     spill: bool
 }
@@ -271,7 +300,7 @@ priv fn color_list(rows: u64, extra: u64, waiting: u64, sets: u64) -> Vec<Color>
     let out: Vec<Color> = []
     for i in 0..LISTS * sets {
         let waits = i % LISTS == WAITING
-        out.push(Color { rows: [], stride: if waits { waiting * 8 } else { rows * 8 }, extra: [], extra_stride: if waits { 0 } else { extra * 8 }, ids: [], live: [], busy: [], todo: [], count: 0, spill: i % LISTS == SPILL })
+        out.push(Color { rows: [], stride: if waits { waiting * 8 } else { rows * 8 }, extra: [], extra_stride: if waits { 0 } else { extra * 8 }, ids: [], live: [], busy: [], todo: [], count: 0, stir: 0, spill: i % LISTS == SPILL })
     }
     out
 }
@@ -291,7 +320,7 @@ priv const LEAVE: u64 = 0
 priv const CHANGE: u64 = 1
 @inline(always) priv fn event(list: u64, at: u64, what: u64) -> u64 { (list << 40) | (at << 1) | what }
 
-// 空きレーンを 1 つ確保し、その番号を返す。中身はすべて 0。
+// 空きレーンを 1 つ確保し、その番号を返す。中身はすべて 0。前半の末尾を空けるため、休んでいる接触を末尾へ動かすことがある。
 priv fn open_lane(mut c: Color, a: u32, b: u32) -> u64 {
     let at = if c.spill { c.live.len() * 8 } else { c.count }
     if at % 8 == 0 {
@@ -301,6 +330,11 @@ priv fn open_lane(mut c: Color, a: u32, b: u32) -> u64 {
         c.live.push(0)
         c.busy.push(0)
     }
+    if !c.spill {
+        if c.stir < at { shift_lane(mut c, c.stir, at) }
+        at = c.stir
+        c.stir += 1
+    }
     c.busy[at / 8] = 1
     c.ids[at / 8 * 16 + at % 8] = a
     c.ids[at / 8 * 16 + at % 8 + 8] = b
@@ -308,18 +342,17 @@ priv fn open_lane(mut c: Color, a: u32, b: u32) -> u64 {
     at
 }
 
-// 末尾の接触で穴を埋める。
-priv fn close_lane(mut c: Color, at: u64) {
+// 接触を外し、前半の末尾と全体の末尾の接触で穴を埋める。後者が入った場所を返す。
+priv fn close_lane(mut c: Color, at: u64) -> u64 {
     c.count -= 1
-    let last = if c.spill { (c.live.len() - 1) * 8 } else { c.count }
-    move_lane(mut c.rows.view_of_mut(), c.stride, last, at)
-    move_lane(mut c.extra.view_of_mut(), c.extra_stride, last, at)
-    for side in [0u64, 8u64] {
-        let from = last / 8 * 16 + last % 8 + side
-        c.ids[at / 8 * 16 + at % 8 + side] = c.ids[from]
-        c.ids[from] = 0
+    let hole = at
+    if at < c.stir {
+        c.stir -= 1
+        hole = c.stir
+        shift_lane(mut c, hole, at)
     }
-    if c.live[last / 8] != 0 { c.live[at / 8] = 1 }
+    let last = if c.spill { (c.live.len() - 1) * 8 } else { c.count }
+    shift_lane(mut c, last, hole)
     if last % 8 == 0 {
         c.rows.truncate(last / 8 * c.stride)
         c.extra.truncate(last / 8 * c.extra_stride)
@@ -327,13 +360,56 @@ priv fn close_lane(mut c: Color, at: u64) {
         c.live.truncate(last / 8)
         c.busy.truncate(last / 8)
     }
+    hole
 }
 
-priv fn move_lane(mut rows: [f32], stride: u64, from: u64, to: u64) {
+// 接触を前半 (on) か後半へ移す。入れ替わりに at へ来る接触があるので、移した先も返す。
+priv fn sort_lane(mut c: Color, at: u64, on: bool) -> u64 {
+    if on == (at < c.stir) { return at }
+    if !on { c.stir -= 1 }
+    let to = c.stir
+    if on { c.stir += 1 }
+    if at == to { return at }
+    swap_rows(mut c.rows.view_of_mut(), c.stride, at, to)
+    swap_rows(mut c.extra.view_of_mut(), c.extra_stride, at, to)
+    for side in [0u64, 8u64] {
+        let x = at / 8 * 16 + at % 8 + side
+        let y = to / 8 * 16 + to % 8 + side
+        let id = c.ids[x]
+        c.ids[x] = c.ids[y]
+        c.ids[y] = id
+    }
+    let live = c.live[at / 8] | c.live[to / 8]
+    c.live[at / 8] = live
+    c.live[to / 8] = live
+    to
+}
+
+// from の接触を to へ移し、from を空ける。同じ場所なら空けるだけ。
+priv fn shift_lane(mut c: Color, from: u64, to: u64) {
+    move_rows(mut c.rows.view_of_mut(), c.stride, from, to)
+    move_rows(mut c.extra.view_of_mut(), c.extra_stride, from, to)
+    for side in [0u64, 8u64] {
+        let x = from / 8 * 16 + from % 8 + side
+        c.ids[to / 8 * 16 + to % 8 + side] = c.ids[x]
+        c.ids[x] = 0
+    }
+    if c.live[from / 8] != 0 { c.live[to / 8] = 1 }
+}
+priv fn move_rows(mut rows: [f32], stride: u64, from: u64, to: u64) {
     for k in 0..stride / 8 {
         let x = from / 8 * stride + from % 8 + k * 8
         rows[to / 8 * stride + to % 8 + k * 8] = rows[x]
         rows[x] = 0.0
+    }
+}
+priv fn swap_rows(mut rows: [f32], stride: u64, a: u64, b: u64) {
+    for k in 0..stride / 8 {
+        let x = a / 8 * stride + a % 8 + k * 8
+        let y = b / 8 * stride + b % 8 + k * 8
+        let v = rows[x]
+        rows[x] = rows[y]
+        rows[y] = v
     }
 }
 

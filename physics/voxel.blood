@@ -96,8 +96,8 @@ pub struct VoxelWorld {
     priv rigid: World3
     priv shards: Vec<Shard>
     priv links: Vec<Link>
-    priv faces: Vec<simd<f32, 8>>
-    priv old_faces: Vec<simd<f32, 8>>
+    priv faces: Vec<Duo>
+    priv old_faces: Vec<Duo>
     // 色ごとに、レーンの順で並べた接触面の番号。
     priv slots: Vec<Vec<u32>>
     priv hits: Vec<Hit>
@@ -120,8 +120,11 @@ pub struct VoxelWorld {
 pub fn VoxelWorld.new(size: f32, gravity_x: f32, gravity_y: f32, gravity_z: f32) -> VoxelWorld requires size > 0.0 {
     let slots: Vec<Vec<u32>> = []
     for _ in 0..LISTS { slots.push([]) }
+    let rigid = World3.new(gravity_x, gravity_y, gravity_z)
+    // 形が変わって支えを失うことがあるので、止まっている物体も毎回解く。
+    rigid.rest = false
     VoxelWorld {
-        size, rigid: World3.new(gravity_x, gravity_y, gravity_z), shards: [no_shard()], links: [], faces: [], old_faces: [], slots, hits: [], stir: [], whirl: []
+        size, rigid, shards: [no_shard()], links: [], faces: [], old_faces: [], slots, hits: [], stir: [], whirl: []
         flood: new_flood(), crater_a: [], crater_b: [], blows: [], yields: [], hurt: [], breaks: 0, dust: 0, probed: 0, seed: 1
     }
 }
@@ -196,13 +199,13 @@ priv fn quaternion(x: Point, y: Point, z: Point) -> [f32; 4] {
 
 // 物体の 3 軸の向きと重心。
 @inline(always)
-priv fn body_frame(pose: simd<f32, 8>) -> Frame {
+priv fn body_frame(pose: Duo) -> Frame {
     let m = axes(pose)
     Frame { o: point(pose.lane(0), pose.lane(1), pose.lane(2)), x: point(m[0][0], m[0][1], m[0][2]), y: point(m[1][0], m[1][1], m[1][2]), z: point(m[2][0], m[2][1], m[2][2]) }
 }
 // 格子の置き方。
 @inline(always)
-priv fn cell_frame(pose: simd<f32, 8>, s: Shard, size: f32) -> Frame {
+priv fn cell_frame(pose: Duo, s: Shard, size: f32) -> Frame {
     let b = body_frame(pose)
     let x = out_of_frame(b, s.ax)
     let y = out_of_frame(b, s.ay)
@@ -242,10 +245,10 @@ priv fn take_links(mut v: VoxelWorld) {
 
 // 重心から最も遠い点までの距離の上限。
 @inline(always)
-priv fn girth(shape: simd<f32, 8>) -> f32 { (shape.lane(0) * shape.lane(0) + shape.lane(1) * shape.lane(1) + shape.lane(2) * shape.lane(2)).sqrt() + shape.lane(3) }
+priv fn girth(shape: Duo) -> f32 { (shape.lane(0) * shape.lane(0) + shape.lane(1) * shape.lane(1) + shape.lane(2) * shape.lane(2)).sqrt() + shape.lane(3) }
 // 回転の変数 (角速度 × 回転半径) を角速度の大きさに直す。
 @inline(always)
-priv fn turning(u: simd<f32, 8>, shape: simd<f32, 8>) -> f32 {
+priv fn turning(u: Duo, shape: Duo) -> f32 {
     let x = u.lane(4) * shape.lane(4)
     let y = u.lane(5) * shape.lane(5)
     let z = u.lane(6) * shape.lane(6)
@@ -266,12 +269,12 @@ priv fn measure_stir(mut v: VoxelWorld) {
     }
 }
 
-@inline(always) priv fn head_of(v: simd<f32, 8>) -> Point { point(v.lane(0), v.lane(1), v.lane(2)) }
+@inline(always) priv fn head_of(v: Duo) -> Point { point(v.lane(0), v.lane(1), v.lane(2)) }
 
 // 組 (a, b) の接触点を hits に集める。dv は A から見た B の速度。
 // 1 step でボクセル半分より大きく動くときは、途中の位置でも調べて、薄い壁を飛び越えないようにする。
 // 触れていないとき、離れている距離の下限を返す。
-priv fn find_hits(shards: [Shard], pose: [simd<f32, 8>], shape: [simd<f32, 8>], a: u64, b: u64, dv: Point, dt: f32, size: f32, mut hits: Vec<Hit>) -> f32 {
+priv fn find_hits(shards: [Shard], pose: [Duo], shape: [Duo], a: u64, b: u64, dv: Point, dt: f32, size: f32, mut hits: Vec<Hit>) -> f32 {
     hits.truncate(0)
     let sa = shards[a]
     let fa = cell_frame(pose[a], sa, size)
@@ -370,6 +373,7 @@ priv fn touch_links(mut v: VoxelWorld, dt: f32, check: bool) {
         let list = VOXELS * LISTS + c
         v.rigid.colors[list].ids.truncate(0)
         v.rigid.colors[list].live.truncate(0)
+        v.rigid.colors[list].busy.truncate(0)
         v.rigid.colors[list].count = 0
     }
     for i in 0..v.rigid.vel.len() { v.rigid.used[i * KINDS + VOXELS] = 0 }
@@ -411,15 +415,15 @@ priv const HOLD: f32 = 40.0
 priv fn bearing(s: Shard) -> f32 { if s.strength > 0.0 { 0.5 * HOLD * s.density * s.strength * s.strength } else { NO_CAP } }
 
 // 球は 1 点でしか触れないが、ボクセル半分だけ食い込んだときの広さで支えられるとみなす。
-priv fn dent(shape: simd<f32, 8>, size: f32) -> f32 { 3.1415927 * shape.lane(3) * size }
+priv fn dent(shape: Duo, size: f32) -> f32 { 3.1415927 * shape.lane(3) * size }
 
-priv fn push_face(mut faces: Vec<simd<f32, 8>>, n: Point, t: Point) {
+priv fn push_face(mut faces: Vec<Duo>, n: Point, t: Point) {
     faces.push(eights(n.x, n.y, n.z, 0.0, t.x, t.y, t.z, 0.0))
-    for _ in 1..FACE { faces.push(splat(0.0)) }
+    for _ in 1..FACE { faces.push(BLANK) }
 }
 
 // 接触点を法線の近いものどうしで最大 3 面にまとめ、1 面を最大 4 点に絞る。
-priv fn build_faces(mut hits: Vec<Hit>, old: [simd<f32, 8>], mut faces: Vec<simd<f32, 8>>, center: Point, size: f32, pressure: f32, least_area: f32) {
+priv fn build_faces(mut hits: Vec<Hit>, old: [Duo], mut faces: Vec<Duo>, center: Point, size: f32, pressure: f32, least_area: f32) {
     for _ in 0..FACES {
         let seed = hits.len()
         let least: f32 = 1.0e9
@@ -513,7 +517,7 @@ priv fn build_faces(mut hits: Vec<Hit>, old: [simd<f32, 8>], mut faces: Vec<simd
                 }
             }
         }
-        let grip = if taken != 0 { old[from + 3] } else { splat(0.0) }
+        let grip = if taken != 0 { old[from + 3] } else { BLANK }
         faces.push(eights(n.x, n.y, n.z, inner(minus(p0, center), n), t1.x, t1.y, t1.z, std.num.min(pressure * area, NO_CAP)))
         faces.push(eights(xs[0], xs[1], xs[2], xs[3], ys[0], ys[1], ys[2], ys[3]))
         faces.push(eights(zs[0], zs[1], zs[2], zs[3], ls[0], ls[1], ls[2], ls[3]))
@@ -540,6 +544,7 @@ priv fn take_lane(mut w: World3, mut slots: Vec<Vec<u32>>, link: Link, face: u32
         for _ in 0..16 { w.colors[list].ids.push(0) }
         for _ in 0..8 { slots[color].push(0) }
         w.colors[list].live.push(1)
+        w.colors[list].busy.push(1)
         while w.colors[list].rows.len() < (at / 8 + 1) * ROWS3 * 8 { w.colors[list].rows.push(0.0) }
         while w.colors[list].extra.len() < (at / 8 + 1) * EXTRA3 * 8 { w.colors[list].extra.push(0.0) }
         for k in 0..8u64 {
@@ -568,7 +573,7 @@ priv fn fill_colors(mut v: VoxelWorld, h: f32) {
     }
 }
 priv fn fill_color(
-    mut c: Color, slots: [u32], faces: [simd<f32, 8>], mut vel: [simd<f32, 8>], base: [simd<f32, 8>], pose: [simd<f32, 8>], shape: [simd<f32, 8>], bouncy: bool, h: f32
+    mut c: Color, slots: [u32], faces: [Duo], mut vel: [Duo], base: [Duo], pose: [Duo], shape: [Duo], bouncy: bool, h: f32
 ) {
     for i in 0..c.live.len() {
         let ia = eight(c.ids, i * 16)
@@ -587,9 +592,9 @@ priv fn fill_color(
         put(mut c.rows.slice_mut(i * ROWS3 * 8, (i + 1) * ROWS3 * 8), C3_CAP, f0.q.w * splat(h))
         let pa = gather_twin(pose, ia)
         let pb = gather_twin(pose, ib)
-        prepare3(
+        let _ = prepare3(
             mut c.rows.slice_mut(i * ROWS3 * 8, (i + 1) * ROWS3 * 8), mut c.extra.slice_mut(i * EXTRA3 * 8, (i + 1) * EXTRA3 * 8), ia, ib, mut vel, base
-            sub3(head(pb.p), head(pa.p)), basis(pa.q), basis(pb.q), head(gather_twin(shape, ia).q), head(gather_twin(shape, ib).q), patch, true, held, bouncy
+            sub3(head(pb.p), head(pa.p)), basis(pa.q), basis(pb.q), head(gather_twin(shape, ia).q), head(gather_twin(shape, ib).q), patch, true, held, bouncy, true
         )
     }
 }
@@ -598,7 +603,7 @@ priv fn fill_color(
 priv fn keep_impulses(mut v: VoxelWorld) {
     for c in 0..SPILL + 1 { keep_color(v.rigid.colors[VOXELS * LISTS + c], v.slots[c], mut v.faces.view_of_mut()) }
 }
-priv fn keep_color(c: Color, slots: [u32], mut faces: [simd<f32, 8>]) {
+priv fn keep_color(c: Color, slots: [u32], mut faces: [Duo]) {
     for i in 0..c.live.len() {
         let r = c.rows[i * ROWS3 * 8..(i + 1) * ROWS3 * 8]
         let grip = row3(r, C3_LT)
