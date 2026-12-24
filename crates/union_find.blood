@@ -1,0 +1,113 @@
+/// Union-find with a value for each set, and snapshots to undo a trial, as type inference needs.
+namespace playground.union_find
+
+pub struct UnionFind<V> {
+    priv links: Vec<Link>,
+    // 代表の値だけが意味を持つ。
+    priv values: Vec<V>,
+    priv log: Vec<Undo<V>>,
+    priv open: u64,
+}
+
+@derive(Copy)
+priv struct Link { parent: u64, rank: u64 }
+
+priv enum Undo<V> { Added, Link { at: u64, old: Link }, Value { at: u64, old: V } }
+
+/// A state to go back to. Close snapshots in reverse order, each once, with `rollback` or `commit`.
+pub struct Snapshot { priv log: u64, priv len: u64, priv depth: u64 }
+
+pub fn UnionFind.new<V>() -> UnionFind<V> { UnionFind { links: [], values: [], log: [], open: 0 } }
+
+/// The number of members, not of sets.
+pub fn UnionFind.len<V>(u: UnionFind<V>) -> u64 { u.links.len() }
+pub fn UnionFind.is_empty<V>(u: UnionFind<V>) -> bool { u.links.is_empty() }
+
+/// Adds a set of one member, and returns the member. Members are numbered from zero.
+pub fn UnionFind.add<V>(mut u: UnionFind<V>, move value: V) -> u64 {
+    let at = u.links.len()
+    u.links.push(Link { parent: at, rank: 0 })
+    u.values.push(move value)
+    if u.open > 0 { u.log.push(.Added) }
+    at
+}
+
+/// The member that stands for the whole set.
+pub fn UnionFind.find<V>(mut u: UnionFind<V>, member: u64) -> u64 {
+    let root = u.root(member)
+    let at = member
+    while at != root {
+        let next = u.links[at].parent
+        if next != root { u.relink(at, Link { parent: root, ..u.links[at] }) }
+        at = next
+    }
+    root
+}
+
+priv fn UnionFind.root<V>(u: UnionFind<V>, member: u64) -> u64 {
+    let at = member
+    while u.links[at].parent != at { at = u.links[at].parent }
+    at
+}
+
+pub fn UnionFind.same<V>(mut u: UnionFind<V>, a: u64, b: u64) -> bool { u.find(a) == u.find(b) }
+
+/// The value of the member's set.
+pub fn UnionFind.value<V>(u: UnionFind<V>, member: u64) -> view V from { u } { u.values[u.root(member)] }
+
+/// Joins two sets. `merge` makes the common value; when it fails, nothing changes. It is not called for members of one set.
+pub fn UnionFind.union<V: Storable>(mut u: UnionFind<V>, a: u64, b: u64, merge: |V, V| -> V fails E) fails E {
+    let x = u.find(a)
+    let y = u.find(b)
+    if x == y { return }
+    let value = merge(u.values[x], u.values[y])?
+    let left = u.links[x].rank
+    let right = u.links[y].rank
+    let (root, child) = if left > right { (x, y) } else { (y, x) }
+    u.relink(child, Link { parent: root, ..u.links[child] })
+    if left == right { u.relink(root, Link { parent: root, rank: left + 1 }) }
+    u.assign(root, move value)
+}
+
+/// Merges more knowledge into the value of a set.
+pub fn UnionFind.refine<V: Storable>(mut u: UnionFind<V>, member: u64, value: V, merge: |V, V| -> V fails E) fails E {
+    let x = u.find(member)
+    let merged = merge(u.values[x], value)?
+    u.assign(x, move merged)
+}
+
+priv fn UnionFind.relink<V>(mut u: UnionFind<V>, at: u64, link: Link) {
+    if u.open > 0 { u.log.push(.Link { at, old: u.links[at] }) }
+    u.links[at] = link
+}
+
+priv fn UnionFind.assign<V: Storable>(mut u: UnionFind<V>, at: u64, move value: V) {
+    if (try u.values.replace(at, move value)) is .Ok(old) && u.open > 0 { u.log.push(.Value { at, old }) }
+}
+
+pub fn UnionFind.snapshot<V>(mut u: UnionFind<V>) -> Snapshot {
+    u.open += 1
+    Snapshot { log: u.log.len(), len: u.links.len(), depth: u.open }
+}
+
+/// Members added since the snapshot are those from here up to `len`.
+pub fn Snapshot.first_new(s: Snapshot) -> u64 { s.len }
+
+/// Undoes everything since the snapshot, new members included.
+pub fn UnionFind.rollback<V>(mut u: UnionFind<V>, move s: Snapshot) requires u.open == s.depth && u.log.len() >= s.log {
+    while u.log.len() > s.log {
+        let .Some(last) = u.log.try_pop() else { return }
+        match last {
+            .Added => { let _ = u.links.try_pop(); let _ = u.values.try_pop() }
+            .Link { at, old } => u.links[at] = old
+            .Value { at, old } => u.values[at] = old
+        }
+    }
+    u.open -= 1
+}
+
+/// Keeps everything since the snapshot. An outer snapshot can still undo it.
+pub fn UnionFind.commit<V>(mut u: UnionFind<V>, move s: Snapshot) requires u.open == s.depth {
+    u.open -= 1
+    if u.open == 0 { u.log.clear() }
+}

@@ -1,7 +1,222 @@
 namespace playground.crates.oracle
 
+// xs を n 個ずつに切り、1 つの操作として渡す。
+priv fn each_step(c: Case, n: u64, f: |[u64]| -> ()) { for k in 0..c.xs.len() / n { f(c.xs[n * k..n * k + n]) } }
+
+priv fn flag(yes: bool) -> u64 { if yes { 1 } else { 0 } }
+// 値のないことを 99 で表す。入力の値はそれより小さい。
+priv fn maybe(x: Option<u64>) -> u64 { x ?? 99 }
+priv fn seen(x: Option<view u64>) -> u64 { match x { .Some(v) => v + 0, .None => 99 } }
+
+priv fn primes(c: Case, mut out: str) {
+    for x in c.xs {
+        let (root, exponent) = playground.primes.perfect_power(x)
+        let (prime, power) = playground.primes.prime_power(x) ?? (0, 0)
+        put_row(mut out, [flag(playground.primes.is_prime(x)), root, exponent, prime, power])
+    }
+    let product: u64 = 1
+    for x in c.ys { product *= x }
+    for (prime, exponent) in playground.primes.factor(product) { put_row(mut out, [prime, exponent]) }
+}
+
+priv fn bimaps(c: Case, mut out: str) {
+    let m: playground.bimap.BiMap<u64, str> = playground.bimap.BiMap.new()
+    each_step(c, 3) { s =>
+        let right = "${s[2]}"
+        match s[0] {
+            0 => match m.insert(s[1], right) {
+                .Nothing => out.push("nothing")
+                .Same => out.push("same")
+                .Left { right } => out.push("left $right")
+                .Right { left } => out.push("right $left")
+                .Both { right, left } => out.push("both $right $left")
+            }
+            1 => out.push("${m.insert_new(s[1], right)}")
+            2 => out.push(m.remove_left(s[1]) ?? "-")
+            3 => out.push("${maybe(m.remove_right(right))}")
+            4 => m.retain { l, _r => l % 3 != s[1] % 3 }
+            _ => if s[1] == 0 { m.clear() }
+        }
+        let pairs: Vec<(u64, str)> = []
+        m.for_each { l, r => pairs.push((l, r.clone())) }
+        pairs.sort()
+        for (l, r) in pairs { out.push(" $l-$r") }
+        put_row(mut out, [m.len(), flag(m.is_empty()), seen(m.left_of(right))])
+        if m.right_of(s[1]) is .Some(r) { out.push(r) } else { out.push("-") }
+    }
+}
+
+priv fn queues(c: Case, mut out: str) {
+    let q: playground.priority_queue.PriorityQueue<u64, u64> = playground.priority_queue.PriorityQueue.new()
+    each_step(c, 3) { s =>
+        // 同じ優先度どうしの順は決まっていないので、鍵を混ぜて重ならないようにする。
+        let p = 100 * s[2] + s[1]
+        match s[0] {
+            0 => put_row(mut out, [maybe(q.push(s[1], p))])
+            1 => put_row(mut out, [maybe(q.change(s[1], p))])
+            2 => put_row(mut out, [flag(q.raise(s[1], p))])
+            3 => put_row(mut out, [flag(q.lower(s[1], p))])
+            4 => put_row(mut out, [maybe(q.remove(s[1]))])
+            _ => { let (key, priority) = q.pop() ?? (99, 99); put_row(mut out, [key, priority]) }
+        }
+        put_row(mut out, [
+            q.len(), flag(q.is_empty()), seen(q.peek()), seen(q.priority(s[1]))
+        ])
+    }
+    put_row(mut out, q.into_sorted())
+}
+
+priv fn ranges(c: Case, mut out: str) {
+    let m: playground.rangemap.RangeMap<u64, u64> = playground.rangemap.RangeMap.new()
+    let closed: playground.rangemap.RangeInclusiveMap<u8, u64> = playground.rangemap.RangeInclusiveMap.new()
+    // 奇数番目の操作は b へ入れて、集合の演算に使う。
+    let a: playground.rangemap.RangeSet<u64> = playground.rangemap.RangeSet.new()
+    let b: playground.rangemap.RangeSet<u64> = playground.rangemap.RangeSet.new()
+    each_step(c, 4) { s =>
+        let (from, to, value) = (s[1], s[2], s[3])
+        // 閉じた範囲では、いちばん大きい値の近くを使う。
+        let (first, last) = ((235 + from).to_u8(), (235 + to).to_u8())
+        match s[0] {
+            0 => { m.remove(from, to); closed.remove(first, last); a.remove(from, to); b.remove(from, to) }
+            1 => if value == 0 { m.clear() }
+            k => {
+                m.insert(from, to, value)
+                closed.insert(first, last, value)
+                if k % 2 == 0 { a.insert(from, to) } else { b.insert(from, to) }
+            }
+        }
+        for r in m.spans() { put_row(mut out, [r.start, r.end, r.value]) }
+        for r in closed.spans() { put_row(mut out, [r.start.to_u64(), r.end.to_u64(), r.value]) }
+        put_row(mut out, [m.len(), flag(m.is_empty()), closed.len(), a.len(), flag(a.is_empty()), flag(a.contains(from))])
+        if m.get(from) is .Some(r) { put_row(mut out, [r.start, r.end, r.value]) }
+        if closed.get(first) is .Some(r) { put_row(mut out, [r.start.to_u64(), r.end.to_u64(), r.value]) }
+        out.push("overlap")
+        for r in m.overlapping(from, to) { put_row(mut out, [r.start, r.end, r.value]) }
+        out.push("gaps")
+        for (x, y) in m.gaps(from, to) { put_row(mut out, [x, y]) }
+        for (x, y) in closed.gaps(first, last) { put_row(mut out, [x.to_u64(), y.to_u64()]) }
+        for (x, y) in a.gaps(from, to) { put_row(mut out, [x, y]) }
+        out.push("sets")
+        for (x, y) in a.union(b).ranges() { put_row(mut out, [x, y]) }
+        for (x, y) in a.intersection(b).ranges() { put_row(mut out, [x, y]) }
+    }
+}
+
+priv struct Clash {}
+priv fn kind(x: u64) -> Option<u64> { if x % 4 == 0 { .None } else { .Some(x % 4) } }
+// 0 は「まだ分からない」、ほかは同じ値どうしだけが合う。
+priv fn agreed(x: Option<u64>, y: Option<u64>) -> Option<u64> fails { Clash } {
+    match (x, y) {
+        (.Some(a), .Some(b)) => if a == b { .Some(a) } else { fail Clash {} }
+        (.Some(a), .None) | (.None, .Some(a)) => .Some(a)
+        (.None, .None) => .None
+    }
+}
+
+priv fn unions(c: Case, mut out: str) {
+    let u: playground.union_find.UnionFind<Option<u64>> = playground.union_find.UnionFind.new()
+    let open: Vec<playground.union_find.Snapshot> = []
+    let _ = u.add(.None)
+    each_step(c, 3) { s =>
+        let n = u.len()
+        let (i, j) = (s[1] % n, s[2] % n)
+        match s[0] {
+            0 => put_row(mut out, [u.add(kind(s[2]))])
+            1 | 2 | 3 => out.push(if (try u.union(i, j) { x, y => agreed(x, y)? }) is .Ok(_) { "ok" } else { "clash" })
+            4 => out.push(if (try u.refine(i, kind(s[2])) { x, y => agreed(x, y)? }) is .Ok(_) { "ok" } else { "clash" })
+            5 => open.push(u.snapshot())
+            6 => if open.try_pop() is .Some(snapshot) { put_row(mut out, [snapshot.first_new()]); u.rollback(move snapshot) }
+            _ => if open.try_pop() is .Some(snapshot) { u.commit(move snapshot) }
+        }
+        put_row(mut out, [u.len(), flag(u.is_empty()), flag(u.same(s[1] % u.len(), s[2] % u.len()))])
+    }
+    for k in 0..u.len() { put_row(mut out, [u.find(k), maybe(u.value(k).clone())]) }
+}
+
+priv fn interned(c: Case, mut out: str) {
+    let names = playground.interner.Interner.new()
+    for s in c.ss {
+        let known = names.get(s)
+        put_row(mut out, [if known is .Some(id) { id.to_u64() } else { 99 }, names.intern(s).to_u64(), names.len(), flag(names.is_empty())])
+    }
+    for id in 0..names.len() + 1 { out.push(if names.resolve(id.to_u32()) is .Some(s) { text(s) } else { "-" }) }
+}
+
+priv fn put_hdr(mut out: str, h: playground.hdr.Histogram, probes: [u64]) {
+    put_row(mut out, [h.count(), h.min(), h.max(), h.mean().to_bits(), h.stdev().to_bits()])
+    let quantiles: Vec<u64> = [h.quantile(q) for q in [0.0f64, 0.001, 0.25, 0.5, 0.9, 0.99, 0.9999, 1.0]]
+    put_row(mut out, quantiles)
+    for v in probes { put_row(mut out, [h.quantile_below(v).to_bits(), h.count_between(v, v * 2), h.lowest_equivalent(v), h.highest_equivalent(v)]) }
+    h.for_each { v, n => put_row(mut out, [v, n]) }
+    for p in h.distribution(3) { put_row(mut out, [p.quantile.to_bits(), p.value, p.count]) }
+    put_bytes(mut out, h.encode())
+}
+
+priv fn hdr_made(low: u64, high: u64, digits: u64) -> playground.hdr.Histogram fails { playground.hdr.Error } {
+    if low == 0 { playground.hdr.Histogram.new(digits) } else { playground.hdr.Histogram.with_bounds(low, high, digits)? }
+}
+
+priv fn hdr(c: Case, mut out: str) -> () fails { playground.hdr.Error } {
+    let h = hdr_made(c.xs[0], c.xs[1], c.xs[2])?
+    let other = hdr_made(c.xs[3], c.xs[4], c.xs[5])?
+    for i in 6..c.xs.len() {
+        let v = c.xs[i]
+        let done = match i % 5 {
+            0 => try h.record_corrected(v, c.n)
+            1 => try h.record(v, i)
+            2 => try other.record(v)
+            _ => try h.record(v)
+        }
+        out.push(if done is .Ok(_) { "+" } else { "x" })
+        if i % 7 == 0 && c.xs[0] > 0 { h.record_clamped(v) }
+    }
+    put_hdr(mut out, h, c.ys)
+    if c.n % 2 == 0 {
+        out.push(if (try h.merge(other)) is .Ok(_) { "merged" } else { "too big" })
+        put_hdr(mut out, h, c.ys)
+    }
+    out.push(if (try h.subtract(other)) is .Ok(_) { "less" } else { "negative" })
+    put_hdr(mut out, h, c.ys)
+    let back = playground.hdr.decode(h.encode_compressed())?
+    out.push("${back.encode() == h.encode()}")
+    h.clear()
+    put_row(mut out, [h.count(), h.quantile(0.5)])
+}
+
+priv fn atlas(c: Case, mut out: str) {
+    let options = playground.atlas.Options { align_x: c.ys[2], align_y: c.ys[3], vertical: c.ys[4] == 1, columns: c.ys[5] }
+    let a = playground.atlas.Atlas.new(c.ys[0], c.ys[1], options)
+    let live: Vec<u64> = []
+    each_step(c, 3) { s =>
+        if s[0] < 5 {
+            match a.allocate(s[1], s[2]) {
+                .Some(got) => { live.push(got.id); put_row(mut out, [got.rect.x, got.rect.y, got.rect.width, got.rect.height]) }
+                .None => out.push("full")
+            }
+        } else if s[0] == 9 && s[1] % 8 == 0 {
+            a.clear()
+            live.clear()
+        } else if !live.is_empty() {
+            if live.try_remove((s[1] * 64 + s[2]) % live.len()) is .Some(id) { out.push("${a.free(id)}") }
+        }
+        put_row(mut out, [a.used_area(), flag(a.is_empty())])
+    }
+}
+
 priv fn data(c: Case, mut out: str) -> bool {
     match c.op {
+        "primes" => primes(c, mut out)
+        "bimap" => bimaps(c, mut out)
+        "priority_queue" => queues(c, mut out)
+        "rangemap" => ranges(c, mut out)
+        "union_find" => unions(c, mut out)
+        "interner" => interned(c, mut out)
+        "hdr" => if (try hdr(c, mut out)) is .Err(_) { out.push("error") }
+        "hdr.decode" => match try playground.hdr.decode(c.p) {
+            .Ok(h) => put_hdr(mut out, h, [])
+            .Err(_) => out.push("error")
+        }
+        "atlas" => atlas(c, mut out)
         _ => return false
     }
     true
