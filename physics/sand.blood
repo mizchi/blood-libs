@@ -41,6 +41,8 @@ pub struct World {
     // 火・酸・気体が近くにあるチャンクだけ反応を調べる。
     priv agents: Vec<u8>
     priv changed: Vec<std.sync.Atomic<u32>>
+    // 落下のあと、横へ動けそうな粒子がある行。
+    priv loose: Vec<std.sync.Atomic<u64>>
     priv debris: Debris
 }
 
@@ -131,6 +133,7 @@ pub fn World.new(width: u64, height: u64, seed: u64) -> World requires width > 0
         active: std.Vec.filled<u8>(columns * chunk_rows, 0)
         agents: std.Vec.filled<u8>(columns * chunk_rows, 0)
         changed: std.Vec.zeroed_atomic_u32(columns * chunk_rows)
+        loose: std.Vec.zeroed_atomic_u64(columns * chunk_rows)
         debris: Debris { x: [], y: [], vx: [], vy: [], cell: [] }
     }
 }
@@ -203,22 +206,21 @@ pub fn World.active_chunks(w: World) -> u64 {
 
 pub fn World.debris_count(w: World) -> u64 { w.debris.cell.len() }
 
-// 落下後のチャンクを調べた結果。slide と flow は、動ける可能性がある行のビット集合。
+// 落下後のチャンクを調べた結果。rows の下位 32 ビットは斜めに滑れる粒子が、上位は横に流れられる流体が、ありそうな行。
 @derive(Copy)
-priv struct Scan { moved: bool, classes: u8, slide: u32, flow: u32 }
+priv struct Scan { moved: bool, classes: u8, rows: u64 }
 
 // 真下への落下。D をレジスタに残し、1 行につき読み書きを 1 回ずつで済ませる。
 // 押し上げられた軽い粒子は lock し、1 tick で何段も上がらないようにする。
 // 同時に「真下が塞がった粒子がある行」を集め、後段が全行を読み直さずに済むようにする。
 @inline(always) @overflow(wrap)
-priv fn fall(mut cells: [u8], g: Grid, x: u64, top: u64, bottom: u64) -> Scan {
+priv fn fall(mut cells: [u8], g: Grid, x: u64, base: u64, top: u64, bottom: u64) -> Scan {
     let below = load(cells, bottom * g.stride + x)
     let lock = std.simd.boolx32.splat(false)
     let moved = std.simd.boolx32.splat(false)
     let classes = lookup(traits(), below)
     let settled = below
-    let slide_rows: u32 = 0
-    let flow_rows: u32 = 0
+    let rows: u64 = 0
     let y = bottom
     while y > top {
         y -= 1
@@ -230,23 +232,17 @@ priv fn fall(mut cells: [u8], g: Grid, x: u64, top: u64, bottom: u64) -> Scan {
         lock = m & (kind(below) != splat(AIR))
         moved = moved | m
         if y + 1 < bottom {
-            let (s, f) = candidates(cells, g, x, y + 1, floor, settled)
-            slide_rows = slide_rows | (s << (y + 1 - top).to_u32())
-            flow_rows = flow_rows | (f << (y + 1 - top).to_u32())
+            rows = rows | (candidates(cells, g, x, y + 1, floor, settled, m) << (y + 1 - base))
             classes = classes | lookup(traits(), floor)
         }
         settled = floor
     }
     store(below, mut cells, top * g.stride + x)
     classes = classes | lookup(traits(), below)
-    if top < bottom {
-        let (s, f) = candidates(cells, g, x, top, below, settled)
-        slide_rows = slide_rows | s
-        flow_rows = flow_rows | f
-    }
+    if top < bottom { rows = rows | (candidates(cells, g, x, top, below, settled, std.simd.boolx32.splat(false)) << (top - base)) }
     let all: u8 = 0
     for c in classes.to_array() { all = all | c }
-    Scan { moved: moved.any(), classes: all, slide: slide_rows, flow: flow_rows }
+    Scan { moved: moved.any(), classes: all, rows }
 }
 
 // 動く物質が初めて現れる行の 1 つ上。なければ bottom を返す。
@@ -260,26 +256,26 @@ priv fn first_busy(cells: [u8], g: Grid, x: u64, top: u64, bottom: u64) -> u64 {
     bottom
 }
 
-// row とその下の行から、斜めに滑れる粒子と横に流れられる流体の有無を求める。
+// row とその下の行から、斜めに滑れる粒子 (ビット 0) と横に流れられる流体 (ビット 32) の有無を求める。
+// fell はこの tick で落ちてきた粒子。続けて落ちる塊は真下が詰まって見えるが、塞がっているわけではないので数えない。
 @inline(always) @overflow(wrap)
-priv fn candidates(cells: [u8], g: Grid, x: u64, y: u64, row: simd<u8, 32>, under: simd<u8, 32>) -> (u32, u32) {
+priv fn candidates(cells: [u8], g: Grid, x: u64, y: u64, row: simd<u8, 32>, under: simd<u8, 32>, fell: simd<bool, 32>) -> u64 {
     let light = lookup(weight_below(), under)
-    let stuck = !(lookup(weight_above(), row) > light)
+    let stuck = !((lookup(weight_above(), row) > light) | fell)
     let class = lookup(traits(), row)
     let mover = stuck & ((class & splat(MOVER)) != splat(0))
     // 気体は「上の空気が沈む」規則で斜めに昇るため、下の行の気体も候補に含める。
     let gas = has(under, GAS)
-    let slide: u32 = 0
+    let out: u64 = 0
     if (mover | gas).any() {
         let at = (y + 1) * g.stride + x
-        if (light < splat(60)).any() || cells[at - 1] & 15 < SAND || cells[at + 32] & 15 < SAND { slide = 1 }
+        if (light < splat(60)).any() || cells[at - 1] & 15 < SAND || cells[at + 32] & 15 < SAND { out = 1 }
     }
-    let flow: u32 = 0
     if (stuck & ((class & splat(FLUID)) != splat(0))).any() {
         let at = y * g.stride + x
-        if ((class & splat(EMPTY)) != splat(0)).any() || cells[at - 1] & 15 == AIR || cells[at + 32] & 15 == AIR { flow = 1 }
+        if ((class & splat(EMPTY)) != splat(0)).any() || cells[at - 1] & 15 == AIR || cells[at + 32] & 15 == AIR { out = out | (1 << 32) }
     }
-    (slide, flow)
+    out
 }
 
 // 真下が塞がった粒子を斜め下へ動かす。1 行おきに処理すると、組どうしが重ならない。
@@ -394,48 +390,54 @@ priv fn react(mut cells: [u8], g: Grid, noise: [u8], x: u64, first: u64, last: u
     changed.any()
 }
 
-// 1 チャンクの 1 tick。戻り値のビット 0 は変化あり、ビット 1 は火・酸・気体あり。
-@inline(never) @overflow(wrap)
-priv fn step_chunk(mut cells: [u8], g: Grid, noise: [u8], x: u64, top: u64, reactive: bool, key: u64) -> u32 {
+// 1 チャンクの反応と落下。
+@inline(always) @overflow(wrap)
+priv fn fall_chunk(mut cells: [u8], g: Grid, noise: [u8], x: u64, base: u64, reactive: bool, key: u64) -> Scan {
     let total = cells.len() / g.stride
-    // バンド最下行の下は別タスクの領域なので、先に seam で処理してある。
-    let bottom = std.num.min(top + CHUNK, total - 1)
+    // バンド最下行の下は別タスクの領域なので、すべて落ち終わってから step_seam で処理する。
+    let bottom = std.num.min(base + CHUNK, total - 1)
     // 触れた瞬間に反応させるため、移動より先に調べる。
-    let reacted = reactive && react(mut cells, g, noise, x, top, top + CHUNK, total, key >> 8)
-    let base = top
+    let reacted = reactive && react(mut cells, g, noise, x, base, base + CHUNK, total, key >> 8)
     let top = first_busy(cells, g, x, base, bottom)
-    if top >= bottom { return if reacted { 1 } else { 0 } }
-    let scan = fall(mut cells, g, x, top, bottom)
-    let changed = scan.moved || reacted
-    if scan.slide != 0 {
+    if top >= bottom { return Scan { moved: reacted, classes: 0, rows: 0 } }
+    let s = fall(mut cells, g, x, base, top, bottom)
+    Scan { moved: s.moved || reacted, ..s }
+}
+
+// 塞がった粒子の横への移動。動いたか、次の tick に動けるなら true。
+@inline(always) @overflow(wrap)
+priv fn loosen_chunk(mut cells: [u8], g: Grid, x: u64, base: u64, rows: u64, key: u64) -> bool {
+    let changed = false
+    let slides = (rows & 0xffff_ffff).to_u32()
+    let flows = (rows >> 32).to_u32()
+    if slides != 0 {
         // 偶数行と奇数行、左と右の順番を tick とチャンクごとに入れ替えて偏りを消す。
         let right = key & 1 == 0
         let one = if right { 1u64 } else { std.u64.MAX }
         let other = if right { std.u64.MAX } else { 1u64 }
-        let first = scan.slide & (if key & 2 == 0 { 0x5555_5555u32 } else { 0xaaaa_aaaau32 })
-        let second = scan.slide ^ first
-        changed = slide(mut cells, g, x, top, first, one) || changed
-        changed = slide(mut cells, g, x, top, first, other) || changed
-        changed = slide(mut cells, g, x, top, second, other) || changed
-        changed = slide(mut cells, g, x, top, second, one) || changed
+        let first = slides & (if key & 2 == 0 { 0x5555_5555u32 } else { 0xaaaa_aaaau32 })
+        let second = slides ^ first
+        changed = slide(mut cells, g, x, base, first, one) || changed
+        changed = slide(mut cells, g, x, base, first, other) || changed
+        changed = slide(mut cells, g, x, base, second, other) || changed
+        changed = slide(mut cells, g, x, base, second, one) || changed
     }
-    if scan.flow != 0 {
+    if flows != 0 {
         let toward = key & 4 == 0
-        let (moving, open) = flow(mut cells, g, x, top, scan.flow, toward)
+        let (moving, open) = flow(mut cells, g, x, base, flows, toward)
         changed = changed || open || moving != 0
         for _ in 0..2 {
             if moving == 0 { break }
-            let (again, _) = flow(mut cells, g, x, top, moving, toward)
+            let (again, _) = flow(mut cells, g, x, base, moving, toward)
             moving = again
         }
     }
-    let classes = scan.classes
-    let agents = classes & (HOT | CORROSIVE | GAS) != 0
-    return (if changed { 1u32 } else { 0u32 }) | (if agents { 3u32 } else { 0u32 })
+    changed
 }
 
+// 帯 1 本を下のチャンクから順に進める。falls なら反応と落下、そうでなければ横への移動。
 @overflow(wrap)
-priv fn step_band(mut cells: [u8], g: Grid, noise: [u8], active: [u8], agents: [u8], changed: [std.sync.Atomic<u32>], first_row: u64) {
+priv fn step_band(mut cells: [u8], g: Grid, noise: [u8], active: [u8], agents: [u8], changed: [std.sync.Atomic<u32>], loose: [std.sync.Atomic<u64>], first_row: u64, falls: bool) {
     let chunk_rows = cells.len() / (g.stride * CHUNK)
     let left = g.key & 1 == 0
     let n = chunk_rows
@@ -445,25 +447,89 @@ priv fn step_band(mut cells: [u8], g: Grid, noise: [u8], active: [u8], agents: [
         for i in 1..g.columns - 1 {
             let cx = if left { i } else { g.columns - 1 - i }
             let c = base + cx
-            if active[c] != 0 {
-                let r = step_chunk(mut cells, g, noise, cx * CHUNK, n * CHUNK, agents[c] != 0, mix(g.key, c + 1))
-                if r != 0 { let _ = changed[c].fetch_or(r, .Relaxed) }
+            if active[c] == 0 { continue }
+            let key = mix(g.key, c + 1)
+            if falls {
+                let scan = fall_chunk(mut cells, g, noise, cx * CHUNK, n * CHUNK, agents[c] != 0, key)
+                loose[c].store(scan.rows, .Relaxed)
+                // ビット 0 は変化あり、ビット 1 は火・酸・気体あり。
+                let flags: u32 = if scan.classes & (HOT | CORROSIVE | GAS) != 0 { 3 } else if scan.moved { 1 } else { 0 }
+                if flags != 0 { let _ = changed[c].fetch_or(flags, .Relaxed) }
+            } else {
+                let rows = loose[c].load(.Relaxed)
+                if rows != 0 && loosen_chunk(mut cells, g, cx * CHUNK, n * CHUNK, rows, key) { let _ = changed[c].fetch_or(1, .Relaxed) }
             }
         }
     }
 }
 
-// バンドの境目 1 行だけを先に動かす。
+// すべての帯を進める。
+priv fn sweep(
+    mut cells: [u8], g: Grid, noise: [u8], active: [u8], agents: [u8], changed: [std.sync.Atomic<u32>], loose: [std.sync.Atomic<u64>], offset: u64, falls: bool, parallel: bool
+) needs { std.tasks.Tasks } {
+    let size = BAND * g.stride
+    if parallel {
+        std.tasks.par_for_chunks_mut(mut cells, size, |i: u64, mut band: [u8]| -> () { step_band(mut band, g, noise, active, agents, changed, loose, offset + i * BAND, falls) })
+    } else {
+        let at: u64 = 0
+        while at < cells.len() {
+            let end = std.num.min(at + size, cells.len())
+            step_band(mut cells[at..end], g, noise, active, agents, changed, loose, offset + at / g.stride, falls)
+            at = end
+        }
+    }
+}
+
+// 帯の境目で止まっていた塊を、下の行が空いた列だけまるごと 1 段落とす。横へ動けそうな行も調べ直す。
+// これがないと、帯をまたいで落ちる塊に 1 行おきの隙間ができる。
+@inline(always) @overflow(wrap)
+priv fn drop_run(mut cells: [u8], g: Grid, active: [u8], changed: [std.sync.Atomic<u32>], loose: [std.sync.Atomic<u64>], x: u64, row: u64) {
+    let below = load(cells, (row + 1) * g.stride + x)
+    let under = if (row + 2) * g.stride < cells.len() { load(cells, (row + 2) * g.stride + x) } else { splat(WALL) }
+    let run = std.simd.boolx32.splat(true)
+    let y = row + 1
+    while y + BAND > row + 1 && y > 0 {
+        let above = load(cells, (y - 1) * g.stride + x)
+        let m = sinks(above, below) & run
+        if !m.any() { break }
+        let floor = pick(m, above, below)
+        store(floor, mut cells, y * g.stride + x)
+        renew(cells, g, active, changed, loose, x, y, floor, under, m)
+        under = floor
+        below = pick(m, below, above)
+        run = m & (kind(below) == splat(AIR))
+        y -= 1
+    }
+    if y > row { return }
+    store(below, mut cells, y * g.stride + x)
+    renew(cells, g, active, changed, loose, x, y, below, under, std.simd.boolx32.splat(false))
+}
+
+// 境目の処理で中身が変わった行について、横へ動けるかの印を付け直す。
+@inline(always) @overflow(wrap)
+priv fn renew(
+    cells: [u8], g: Grid, active: [u8], changed: [std.sync.Atomic<u32>], loose: [std.sync.Atomic<u64>], x: u64, y: u64, row: simd<u8, 32>, under: simd<u8, 32>, fell: simd<bool, 32>
+) {
+    let c = y / CHUNK * g.columns + x / CHUNK
+    let _ = changed[c].fetch_or(1, .Relaxed)
+    if active[c] == 0 { return }
+    let keep = loose[c].load(.Relaxed) & ((0x1_0000_0001u64 << (y % CHUNK)) ^ std.u64.MAX)
+    loose[c].store(keep | (candidates(cells, g, x, y, row, under, fell) << (y % CHUNK)), .Relaxed)
+}
+
+// 帯の境目のすぐ上の 1 行。下の行が別の帯にあるので、横への移動もここで済ませる。
 @overflow(wrap)
-priv fn step_seam(mut cells: [u8], g: Grid, active: [u8], changed: [std.sync.Atomic<u32>], row: u64) {
+priv fn step_seam(mut cells: [u8], g: Grid, active: [u8], changed: [std.sync.Atomic<u32>], loose: [std.sync.Atomic<u64>], row: u64) {
     let base = row / CHUNK * g.columns
     for cx in 1..g.columns - 1 {
         if active[base + cx] == 0 { continue }
         let x = cx * CHUNK
         let one = if (g.key >> 3) & 1 == 0 { 1u64 } else { std.u64.MAX }
-        let scan = fall(mut cells, g, x, row, row + 1)
-        let slid = slide(mut cells, g, x, row, scan.slide, one)
-        if scan.moved || slid { let _ = changed[base + cx].fetch_or(1, .Relaxed) }
+        drop_run(mut cells, g, active, changed, loose, x, row)
+        let rows = candidates(cells, g, x, row, load(cells, row * g.stride + x), load(cells, (row + 1) * g.stride + x), std.simd.boolx32.splat(false))
+        if rows & 1 != 0 && slide(mut cells, g, x, row, 1, one) { let _ = changed[base + cx].fetch_or(1, .Relaxed) }
+        // 帯の処理では下の行を読めないので、この行の印は消しておく。
+        let _ = loose[base + cx].fetch_and(0x7fff_ffff_7fff_ffff, .Relaxed)
     }
 }
 
@@ -473,32 +539,25 @@ pub fn World.step(mut w: World) needs { std.tasks.Tasks } {
     let g = Grid { stride: w.stride, columns: w.stride / CHUNK, key }
     // バンドの切れ目を tick ごとに 32 行ずらし、同じ行に継ぎ目が残らないようにする。
     let offset = if w.tick % 2 == 0 { 0u64 } else { CHUNK }
-    let seam = offset + BAND
-    while seam < w.rows {
-        step_seam(mut w.cells.view_of_mut(), g, w.active.view_of(), w.changed.view_of(), seam - 1)
-        seam += BAND
-    }
     let busy = w.active_chunks()
     if busy > 0 {
-        let size = BAND * w.stride
         let len = w.cells.len()
+        let rows = w.rows
         let noise = w.noise.view_of()
         let active = w.active.view_of()
         let agents = w.agents.view_of()
         let changed = w.changed.view_of()
+        let loose = w.loose.view_of()
         // 並列化の起動費が仕事量を上回る場面では 1 スレッドで進める。
-        if busy < 256 || std.tasks.Tasks.width() <= 1 {
-            let at = offset * w.stride
-            while at < len {
-                let end = std.num.min(at + size, len)
-                step_band(mut w.cells.slice_mut(at, end), g, noise, active, agents, changed, at / g.stride)
-                at = end
-            }
-        } else {
-            std.tasks.par_for_chunks_mut(mut w.cells.slice_mut(offset * w.stride, len), size, |i: u64, mut band: [u8]| -> () {
-                step_band(mut band, g, noise, active, agents, changed, offset + i * BAND)
-            })
+        let parallel = busy >= 256 && std.tasks.Tasks.width() > 1
+        sweep(mut w.cells.slice_mut(offset * g.stride, len), g, noise, active, agents, changed, loose, offset, true, parallel)
+        // 下の境目から順に動かし、帯より高い塊も一緒に落とす。
+        let seam = offset + (rows - offset - 1) / BAND * BAND
+        while seam > offset {
+            step_seam(mut w.cells.view_of_mut(), g, active, changed, loose, seam - 1)
+            seam -= BAND
         }
+        sweep(mut w.cells.slice_mut(offset * g.stride, len), g, noise, active, agents, changed, loose, offset, false, parallel)
     }
     w.step_debris()
     spread(w.changed.view_of(), mut w.active.view_of_mut(), mut w.agents.view_of_mut(), w.stride / CHUNK)
