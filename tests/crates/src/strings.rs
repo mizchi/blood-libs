@@ -96,10 +96,43 @@ pub fn run(c: &Case) -> Option<String> {
         }
         "tree" => text(&tree(c, &mut 0).to_string()),
         "roff" => text(&page(c)),
+        "linkify" => {
+            use linkify::{LinkFinder, LinkKind};
+            let flag = |k: usize| c.n >> k & 1 == 0;
+            let kinds: Vec<LinkKind> = flag(0).then_some(LinkKind::Url).into_iter().chain(flag(1).then_some(LinkKind::Email)).collect();
+            let mut f = LinkFinder::new();
+            f.kinds(&kinds).url_must_have_scheme(flag(2)).email_domain_must_have_dot(flag(3)).url_can_be_iri(flag(4));
+            f.links(&c.a).map(|l| format!("{}-{}{} ", l.start(), l.end(), if *l.kind() == LinkKind::Url { "u" } else { "e" })).collect()
+        }
+        "caseless" => {
+            use caseless::*;
+            text(&default_case_fold_str(&c.a))
+                + &format!("{} {} {}", default_caseless_match_str(&c.a, &c.b), canonical_caseless_match_str(&c.a, &c.b), compatibility_caseless_match_str(&c.a, &c.b))
+        }
+        "security" => {
+            use unicode_security::{MixedScript, RestrictionLevelDetection};
+            let skeleton = |s: &str| unicode_security::skeleton(s).collect::<String>();
+            let all = c.a.as_str().resolve_script_set();
+            let level = format!("{:?}", c.a.as_str().detect_restriction_level()).replace("ASCIIOnly", "Ascii");
+            let mut own: Vec<String> = if all.is_all() { vec![] } else { all.base.iter().map(|s| format!(" {}", s.short_name())).collect() };
+            own.sort();
+            text(&skeleton(&c.a)) + &format!("{} {}{}{}{} Level.{level}{}", skeleton(&c.a) == skeleton(&c.b), !c.a.as_str().is_single_script(), all.hanb, all.jpan, all.kore, own.concat())
+        }
+        "security.chars" => {
+            use unicode_security::GeneralSecurityProfile;
+            c.xs.iter().filter_map(|&x| char::from_u32(x as u32)).map(|x| {
+                let kind = x.identifier_type().map_or("-".into(), |t| format!("IdentifierType.{t:?}").replace('_', "").replace("NFKC", "Nfkc").replace("XID", "Xid"));
+                format!("{kind}{}{} ", x.identifier_allowed(), unicode_security::is_potential_mixed_script_confusable_char(x))
+            }).collect()
+        }
+        "stemmer" => {
+            use rust_stemmers::Algorithm::*;
+            let language = [Danish, English, French, German, Italian, Norwegian, Portuguese, Russian, Spanish, Swedish][c.n as usize];
+            c.ss.iter().map(|w| text(&rust_stemmers::Stemmer::create(language).stem(w))).collect()
+        }
         _ => return None,
     })
 }
-
 
 fn tree(c: &Case, at: &mut usize) -> termtree::Tree<String> {
     let depth = c.xs[*at];

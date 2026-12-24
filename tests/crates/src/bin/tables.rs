@@ -183,6 +183,44 @@ fn bidi() {
     f.save("bidi");
 }
 
+/// 2 文字以上に開く大文字小文字の畳み込み。1 文字どうしの対応は std.text.fold_char が持つ。
+fn caseless() {
+    let full: Vec<(u64, Vec<u64>)> = ('\0'..=char::MAX).filter_map(|c| {
+        let folded: Vec<u64> = caseless::default_case_fold_str(&c.to_string()).chars().map(u64::from).collect();
+        (folded.len() > 1).then_some((c as u64, folded))
+    }).collect();
+    let mut f = File::new("playground.caseless", "caseless");
+    f.table("KEYS", "u32", &full.iter().map(|x| x.0).collect::<Vec<_>>());
+    f.table("FOLDED", "u64", &full.iter().map(|x| x.1.iter().rev().fold(0, |n, c| n << 21 | c)).collect::<Vec<_>>());
+    f.save("caseless");
+}
+
+/// 識別子としての種別(1 から)に、無視してよい文字の 16 と、文字体系をまたいで紛らわしい文字の 32 を足す。
+fn security() {
+    use unicode_security::{general_security_profile::IdentifierType::{self, *}, is_potential_mixed_script_confusable_char, skeleton, GeneralSecurityProfile};
+    const TYPES: [IdentifierType; 12] = [
+        Not_Character, Deprecated, Default_Ignorable, Not_NFKC, Not_XID, Exclusion, Obsolete, Technical, Uncommon_Use, Limited_Use, Inclusion, Recommended,
+    ];
+    let mut f = File::new("playground.security", "unicode-security");
+    f.trie("KINDS", "u8", &per_char(|c| {
+        let kind = c.identifier_type().map_or(0, |t| TYPES.iter().position(|x| *x == t).unwrap() as u64 + 1);
+        assert_eq!(c.identifier_allowed(), kind > 10);
+        kind | u64::from(skeleton(&c.to_string()).next().is_none()) << 4 | u64::from(is_potential_mixed_script_confusable_char(c)) << 5
+    }));
+    // 分解してから引くので、分解される文字の行は要らない。
+    let mut forms = vec![0u64];
+    let mut seen = HashMap::new();
+    f.trie("LOOKS", "u16", &per_char(|c| {
+        let looks: Vec<u64> = skeleton(&c.to_string()).map(u64::from).collect();
+        let mut decomposed = false;
+        norm::decompose_canonical(c, |d| decomposed |= d != c);
+        if decomposed || looks.is_empty() || looks == [c as u64] { return 0 }
+        *seen.entry(looks.clone()).or_insert_with(|| { let at = forms.len(); forms.push(looks.len() as u64); forms.extend(looks); at as u64 })
+    }));
+    f.table("FORMS", "u32", &forms);
+    f.save("security");
+}
+
 /// UAX #14 の分類。下位 6 ビットは下の表の番号(規則 LB1 は済ませる)、上は規則が見る別の性質。
 fn linebreak() {
     use icu_properties::{props::*, CodePointMapData, CodePointSetData, PropertyNamesShort};
@@ -423,7 +461,7 @@ fn num_format() {
 }
 
 fn main() {
-    let all: [(&str, fn()); 10] = [("deunicode", deunicode), ("num_format", num_format), ("ucd", ucd), ("stringprep", stringprep), ("encoding", encodings), ("crc", crc), ("bidi", bidi), ("linebreak", linebreak), ("segmentation", segmentation), ("normalization", normalization)];
+    let all: [(&str, fn()); 12] = [("caseless", caseless), ("security", security), ("deunicode", deunicode), ("num_format", num_format), ("ucd", ucd), ("stringprep", stringprep), ("encoding", encodings), ("crc", crc), ("bidi", bidi), ("linebreak", linebreak), ("segmentation", segmentation), ("normalization", normalization)];
     let only: Vec<String> = std::env::args().skip(1).collect();
     let picked = all.iter().filter(|(name, _)| only.is_empty() || only.iter().any(|o| o == name));
     std::thread::scope(|s| picked.for_each(|(_, make)| { s.spawn(make); }));
