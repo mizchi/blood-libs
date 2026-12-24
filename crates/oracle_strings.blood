@@ -99,6 +99,11 @@ priv fn strings_more(c: Case, mut out: str) -> bool {
             .Ok(s) => out.push(text(s))
             .Err(e) => out.push(if e.reason is .Syntax { "syntax" } else { "error" })
         }
+        "pretty" => {
+            let (all, spans) = playground.pretty.render_marked(pretty_doc(c.ss), c.n)
+            if all != playground.pretty.render(pretty_doc(c.ss), c.n) { out.push("differs ") }
+            out.push(text(with_marks(all, spans)))
+        }
         _ => return false
     }
     true
@@ -153,4 +158,46 @@ priv fn hands(c: Case) -> str fails { playground.handlebars.Error } {
         ("up", args) if args.len() == 1 => if args[0] is .Str { value } { .Some(.Str { value: std.text.ascii_upper_str(value) }) } else { .Some(.Str { value: "" }) }
         _ => .None
     } })?
+}
+
+/// `ss` builds a document on a stack: each entry adds a leaf, or wraps the last one or two.
+priv fn pretty_doc(ss: Vec<str>) -> playground.pretty.Doc {
+    let stack: Vec<Vec<playground.pretty.Doc>> = []
+    for op in ss {
+        let rest = op[1..op.len()].clone()
+        let number = (try std.num.parse_i64(rest)).ok() ?? 0
+        let last = if op.byte(0) is ('t' | 'l' | 'b' | 'h' | 'c') { [] } else { (try stack.pop()).ok() ?? [] }
+        let doc: playground.pretty.Doc = match op.byte(0) {
+            't' => .Text(rest), 'l' => .Line, 'b' => .Break, 'h' => .HardLine
+            'g' => .Group(last), 'n' => .Nest(number, last), 'a' => .Align(last), 'm' => .Mark(rest, last)
+            'e' => .Either((try stack.pop()).ok() ?? [], last)
+            'y' => .Try((try stack.pop()).ok() ?? [], last)
+            _ => {
+                let docs: Vec<playground.pretty.Doc> = []
+                let from = stack.len() - number.to_u64()
+                for i in from..stack.len() { docs.push(.Concat(stack[i].clone())) }
+                stack.truncate(from)
+                .Concat(docs)
+            }
+        }
+        stack.push([doc])
+    }
+    .Concat((try stack.pop()).ok() ?? [])
+}
+
+priv fn with_marks(s: str, spans: Vec<playground.pretty.Span>) -> str {
+    let out = ""
+    let from: u64 = 0
+    for at in 0..s.len() + 1 {
+        if !spans.any({ x => x.start < x.end && (x.start == at || x.end == at) }) { continue }
+        out.push(s[from..at])
+        from = at
+        for x in spans { if x.start < x.end && x.end == at { out.push("›") } }
+        for i in 0..spans.len() {
+            let x: view playground.pretty.Span = spans[spans.len() - 1 - i]
+            if x.start < x.end && x.start == at { out.push("‹${x.mark}:") }
+        }
+    }
+    out.push(s[from..s.len()])
+    out
 }

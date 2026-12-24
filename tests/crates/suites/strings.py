@@ -249,6 +249,27 @@ def handlebars():
         yield {"op": "handlebars", "a": data, "n": n, "ss": ["main", _tidy(a), "row", _tidy(_hands(1, ["s", "h", "@root.m"], 0, []))]}
 
 
+def pretty():
+    def doc(depth):
+        kind = rng.randrange(14 if depth else 5)
+        if kind < 3: return ["t" + rng.choice(("a", "bc", "word", "日本", "é", "x y", "", "longer-word"))]
+        if kind < 5: return [rng.choice("lllbbh")]
+        if kind < 8: return several(depth - 1)
+        if kind < 10: return several(depth - 1) + ["g"]
+        if kind == 10: return several(depth - 1) + [f"n{rng.choice((2, 4, 1, -2))}"]
+        if kind == 11: return several(depth - 1) + ["a"]
+        # 本物は、印や y の中が改行で終わると、その次のものまで中に入れてしまう。
+        closed = lambda: several(depth - 1) + ["tz", "c2"]
+        if kind == 12: return closed() + [f"m{rng.choice('pqr')}"]
+        return closed() + closed() + ["y"] if rng.random() < .5 else several(depth - 1) + several(depth - 1) + ["e"]
+
+    def several(depth):
+        parts = [doc(depth) for _ in range(rng.randrange(1, 5))]
+        return [x for part in parts for x in part] + [f"c{len(parts)}"]
+    for _ in range(6000):
+        yield {"op": "pretty", "ss": several(rng.randrange(1, 5)), "n": rng.choice((0, 5, 10, 10, 20, 30, 80))}
+
+
 _IRREGULAR = "ox man woman die yes foot eave goose tooth quiz mouse louse axis tie pie oxen men women dice yeses feet eaves geese teeth quizzes mice lice axes ties pies".split()
 
 
@@ -284,6 +305,8 @@ SAME = {
     "linkify": lambda c, r, b: re.search(r"\.[^\x00-\x7f]|\.\w[^\x00-\x7f]|[\x85\u3000]|HTTP|[^\s/]#|://#", c["a"]) is not None or (c["n"] & 4 and "\xa0" in c["a"]),
     # こちらは、道の無いタグを読むときに断り、@index などにも書式を付けられる。
     "tinytemplate": lambda c, r, b: (b == "syntax" or r == "error") and re.search(r"\{\s*-?\s*-?\s*[|}]|(if|in|with)\s*-?\s*\}" if b == "syntax" else r"@\w+\s*\|", c["a"]) is not None,
+    # 本物は、空の行にも字下げの空白を残す。
+    "pretty": lambda c, r, b: len({re.sub(r" +(?=(‹\w:|›)*(\n|$))", "", re.sub(r"‹\w:›", "", x)) for x in (r, b)}) == 1,
     # 本物は、部品の空の行を字下げしないことがあり、~ とタグの間が空白だけのとき、効き目が先のタグの後ろまで残る。壊れた書き方では、断るかどうかが食い違うことがある。
     "handlebars": lambda c, r, b: re.sub(r"[ \t]+\n", "\n", r) == re.sub(r"[ \t]+\n", "\n", b)
         or c.get("n", 0) & 4 and bool({r, b} & {"syntax", "error"} or "[object" in r) or any(re.search(r"~\}\}(\s*\{\{|[^{]*\{\{!)|\{\{![^}]*~\}\}", t) for t in c["ss"]),

@@ -205,3 +205,17 @@ h.render("list", data)? // => "<ul>\n  <li>Mio;</li>\n  <li>A&amp;B</li>\n</ul>"
 ```
 
 違い: 食い違うところは handlebars.js 4 に合わせた。配列は `1,2`、オブジェクトは `[object Object]` と描く。`if` は空のオブジェクトを真とみなす。`{{^x}}…{{/x}}` と `{{#x}}…{{/x}}`、`xs.length` が使える。字下げするのは、行を占める部品だけ。文字列の中で逆斜線が効くのは引用符の前だけ。テンプレートの中の配列とオブジェクトの直書き、`log`、自作の修飾子は無い。
+
+### pretty
+
+`playground.pretty` · #2128 · 幅に合わせて改行の位置を選ぶ整形器(Wadler の方式)。
+
+```blood
+let args: Vec<playground.pretty.Doc> = [.Text("alpha"), .Text("beta")]
+let items = playground.pretty.join(args, .Concat([.Text(","), .Line]))
+let call: playground.pretty.Doc = .Group([.Text("f("), .Nest(2, [.Break, .Concat(items)]), .Break, .Text(")")])
+playground.pretty.render(call) // => "f(alpha, beta)"
+playground.pretty.render(call, 10) // => "f(\n  alpha,\n  beta\n)"
+```
+
+違い: 文書は列挙型の値として書く。空の行に字下げの空白を残さない。その場の桁から文書を作る関数(`column`、`width`)は無く、`Align` だけがある。

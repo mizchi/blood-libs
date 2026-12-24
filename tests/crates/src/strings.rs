@@ -136,8 +136,58 @@ pub fn run(c: &Case) -> Option<String> {
             Err(_) => "error".into(),
         },
         "handlebars" => hands(c),
+        "pretty" => pretty_text(c),
         _ => return None,
     })
+}
+
+struct Marked(String);
+impl pretty::Render for Marked {
+    type Error = std::fmt::Error;
+    fn write_str(&mut self, s: &str) -> Result<usize, Self::Error> {
+        self.0.push_str(s);
+        Ok(s.len())
+    }
+    fn fail_doc(&self) -> Self::Error {
+        std::fmt::Error
+    }
+}
+impl<'a> pretty::RenderAnnotated<'a, String> for Marked {
+    fn push_annotation(&mut self, mark: &'a String) -> Result<(), Self::Error> {
+        self.0 += &format!("‹{mark}:");
+        Ok(())
+    }
+    fn pop_annotation(&mut self) -> Result<(), Self::Error> {
+        self.0 += "›";
+        Ok(())
+    }
+}
+
+fn pretty_text(c: &Case) -> String {
+    use pretty::{DocAllocator, RcAllocator, RcDoc};
+    let a = &RcAllocator;
+    let mut stack: Vec<RcDoc<String>> = vec![];
+    for op in &c.ss {
+        let (rest, kind) = (&op[1..], op.as_bytes()[0]);
+        let last = if b"tlbhc".contains(&kind) { RcDoc::nil() } else { stack.pop().unwrap() };
+        let doc: RcDoc<String> = match kind {
+            b't' => a.text(rest.to_string()).into_doc(),
+            b'l' => RcDoc::line(),
+            b'b' => RcDoc::line_(),
+            b'h' => RcDoc::hardline(),
+            b'g' => last.group(),
+            b'n' => last.nest(rest.parse().unwrap()),
+            b'a' => pretty::DocBuilder(a, last.into()).align().into_doc(),
+            b'm' => last.annotate(rest.to_string()),
+            b'e' => stack.pop().unwrap().flat_alt(last),
+            b'y' => stack.pop().unwrap().union(last),
+            _ => RcDoc::concat(stack.split_off(stack.len() - rest.parse::<usize>().unwrap())),
+        };
+        stack.push(doc);
+    }
+    let mut out = Marked(String::new());
+    stack.pop().unwrap().render_raw(c.n, &mut out).unwrap();
+    text(&out.0)
 }
 
 fn hands(c: &Case) -> String {
