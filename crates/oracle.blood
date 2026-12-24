@@ -1,0 +1,142 @@
+namespace playground.crates.oracle
+
+// tests/crates/check.py が使う。1 行 1 件の JSON を読み、Rust 版と同じ書式で結果を返す。
+@derive(std.Json)
+priv struct Case {
+    op: str
+    a: str = ""
+    b: str = ""
+    xs: Vec<u64> = []
+    ys: Vec<u64> = []
+    n: u64 = 0
+}
+
+priv fn put_row(mut out: str, xs: [u64]) {
+    out.push("[")
+    for i in 0..xs.len() {
+        if i > 0 { out.push(",") }
+        out.push_u64(xs[i])
+    }
+    out.push("]")
+}
+
+// 切り方だけを比べるので、各断片のバイト数を並べる。
+priv fn put_pieces(mut out: str, pieces: [view str]) {
+    let sizes: Vec<u64> = [p.len() for p in pieces]
+    put_row(mut out, sizes)
+}
+
+priv fn text(s: str) -> str { std.json.encode(s) }
+
+priv fn lists(c: Case) -> Vec<Vec<u64>> {
+    // xs を n 個ずつに切った表として使う。
+    let out: Vec<Vec<u64>> = []
+    playground.itertools.each_chunk(c.xs, c.n) { row => out.push(row.to_vec()) }
+    out
+}
+
+priv fn itertools(c: Case, mut out: str) -> bool {
+    let xs = c.xs.view_of()
+    match c.op {
+        "itertools.combinations" => playground.itertools.each_combination(xs, c.n) { r => put_row(mut out, r) }
+        "itertools.multisets" => playground.itertools.each_multiset(xs, c.n) { r => put_row(mut out, r) }
+        "itertools.permutations" => playground.itertools.each_permutation(xs, c.n) { r => put_row(mut out, r) }
+        "itertools.powerset" => playground.itertools.each_subset(xs) { r => put_row(mut out, r) }
+        "itertools.product" => playground.itertools.each_product(lists(c)) { r => put_row(mut out, r) }
+        "itertools.windows" => playground.itertools.each_window(xs, c.n) { r => put_row(mut out, r) }
+        "itertools.chunk_by" => playground.itertools.each_run(xs, { (a: u64, b: u64) -> bool => a % 3 == b % 3 }, { r => put_row(mut out, r) })
+        "itertools.interleave" => put_row(mut out, playground.itertools.interleave(xs, c.ys))
+        "itertools.unique" => put_row(mut out, playground.itertools.unique(xs))
+        "itertools.unique_by" => put_row(mut out, playground.itertools.unique_by(xs, { x => x % 5 }))
+        "itertools.duplicates" => put_row(mut out, playground.itertools.duplicates(xs))
+        "itertools.intersperse" => put_row(mut out, playground.itertools.intersperse(xs, 99))
+        "itertools.kmerge" => {
+            let sorted = lists(c)
+            for row in mut sorted { row.sort() }
+            put_row(mut out, playground.itertools.kmerge(sorted))
+        }
+        "itertools.counts" => for (n, x) in playground.itertools.run_lengths(xs) { put_row(mut out, [n, x]) }
+        "itertools.minmax" => if playground.itertools.minmax(xs) is .Some(at) { put_row(mut out, [at.0, at.1]) }
+        "itertools.all_equal" => out.push(if playground.itertools.all_equal(xs) { "true" } else { "false" })
+        "itertools.zip_longest" => {
+            for pair in playground.itertools.zip_longest(xs, c.ys) {
+                match pair {
+                    .Both(a, b) => put_row(mut out, [0, a, b])
+                    .Left(a) => put_row(mut out, [1, a])
+                    .Right(b) => put_row(mut out, [2, b])
+                }
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn strings(c: Case, mut out: str) -> bool {
+    match c.op {
+        "shlex.split" => {
+            match try playground.shlex.split(c.a) {
+                .Ok(words) => out.push(std.json.encode(words))
+                .Err(_) => out.push("null")
+            }
+        }
+        "shlex.quote" => out.push(text(playground.shlex.quote(c.a) ?? "error"))
+        "heck" => {
+            let s = c.a.clone()
+            let all: Vec<str> = [
+                playground.heck.snake_case(s), playground.heck.shouty_snake_case(s),
+                playground.heck.kebab_case(s), playground.heck.shouty_kebab_case(s),
+                playground.heck.lower_camel_case(s), playground.heck.upper_camel_case(s),
+                playground.heck.title_case(s), playground.heck.train_case(s)
+            ]
+            out.push(std.json.encode(all))
+        }
+        "strsim" => {
+            if playground.strsim.hamming(c.a, c.b) is .Some(d) { out.push_u64(d) } else { out.push("-") }
+            for d in [playground.strsim.levenshtein(c.a, c.b), playground.strsim.osa_distance(c.a, c.b), playground.strsim.damerau_levenshtein(c.a, c.b)] {
+                out.push(" ")
+                out.push_u64(d)
+            }
+            let scores: Vec<f64> = [
+                playground.strsim.jaro(c.a, c.b), playground.strsim.jaro_winkler(c.a, c.b),
+                playground.strsim.normalized_levenshtein(c.a, c.b), playground.strsim.normalized_damerau_levenshtein(c.a, c.b)
+            ]
+            // 誤差を許さず、ビット列のまま比べる。
+            for x in scores { out.push(" "); out.push_hex_u64(x.to_bits(), 16) }
+        }
+        "normalization" => {
+            let all: Vec<str> = [
+                playground.normalization.nfc(c.a), playground.normalization.nfd(c.a),
+                playground.normalization.nfkc(c.a), playground.normalization.nfkd(c.a)
+            ]
+            out.push(std.json.encode(all))
+            for x in c.a.chars() { out.push(" "); out.push_u64(playground.normalization.combining_class(x).to_u64()) }
+        }
+        "segmentation" => {
+            put_pieces(mut out, playground.segmentation.split_words(c.a))
+            put_pieces(mut out, playground.segmentation.words(c.a))
+            put_pieces(mut out, playground.segmentation.split_sentences(c.a))
+            put_pieces(mut out, playground.segmentation.sentences(c.a))
+        }
+        "strsim.dice" => out.push_hex_u64(playground.strsim.sorensen_dice(c.a, c.b).to_bits(), 16)
+        _ => return false
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let out = ""
+            for line in std.sys.Fs.read_text(std.os.args()[0])?.lines_views() {
+                let c = std.json.decode<Case>(line)?
+                if !itertools(c, mut out) && !strings(c, mut out) { out.push("unknown op") }
+                out.push("\n")
+            }
+            std.sys.Stdio.write_out(out)?
+            0
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { std.sys.Stdio.eprintln("oracle: bad input"); 1 }
+        }
+    }
+}
