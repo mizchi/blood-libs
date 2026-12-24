@@ -453,6 +453,7 @@ priv fn lower(mut k: Linker, callee: u64, side: Side, concurrent: bool) -> u64 f
     if g.side.owner != 0 && side.owner != 0 { k.entered.insert(g.side.owner, true) }
     let body = if g.abi is .Timer {
         k.concurrent = true
+        if !concurrent { blocks(mut k, side.owner) }
         if concurrent { "return timer_start(&C${side.owner},w${g.core}(a0));" } else { "timer_wait(w${g.core}(a0));" }
     } else if g.side.owner != 0 && k.signatures[g.sig].concurrent { spawn(mut k, g, side, concurrent)? } else { bridge(k, g, side, concurrent)? }
     if side.owner != 0 { body = "if(unlikely(C${side.owner}.locked))trap(T_LEAVE);$body" }
@@ -552,12 +553,13 @@ priv fn spawn(mut k: Linker, g: Function, side: Side, concurrent: bool) -> str f
         k.tasks.push("static void resolve$id(Task*k,const u64*v){${r.out}}\n")
     }
     let callback = if g.abi is .Callback(c) { "w$c" } else { "0" }
-    k.tasks.push("static const Code code$id={start$id,$resolve,$callback,&C${g.side.owner},${result_class(mut k, sig.result)}u,${options_key(g.side)},${if g.abi is .Stackful { "0" } else { "1" }}};\n")
+    k.tasks.push("static const Code code$id={start$id,$resolve,$callback,&C${g.side.owner},${result_class(mut k, sig.result)}u,${options_key(g.side)},${if g.abi is .Stackful { "0" } else { "1" }},DIRECT${g.side.owner}};\n")
     // ---- 呼び出し ----
     let packed = ""
     for i in 0..shape.params.len() { packed.push("${pack(shape.params[i], "a$i")},") }
     let n = shape.params.len()
     if concurrent { return "return call_async(&C${side.owner},&code$id,(u64[]){${packed}0},$n);" }
+    blocks(mut k, side.owner)
     let wait = "u64 y=call_sync(&code$id,(u64[]){${packed}0},$n);"
     if shape.results.is_empty() { "$wait(void)y;" } else { "${wait}return ${unpack(shape.results[0], "y", "")};" }
 }
@@ -576,7 +578,7 @@ priv fn options_key(s: Side) -> str { "${s.encoding}u,${if s.memory is .Some(m) 
 /// インスタンスの状態と、呼び返しの有無、非同期の呼び出しごとの関数。
 priv fn component_state(k: Linker) -> str fails { Error } {
     let s = ""
-    for i in 0..k.owners { s.push("static Component C$i=NEW_COMPONENT(C$i);\n#define LENDS$i ${if k.concurrent || k.entered.contains(i) { "1" } else { "0" }}\n") }
+    for i in 0..k.owners { s.push("static Component C$i=NEW_COMPONENT(C$i);\n#define LENDS$i ${if k.concurrent || k.entered.contains(i) { "1" } else { "0" }}\n#define DIRECT$i ${if k.blocking.contains(i) { "0" } else { "1" }}\n") }
     for id in k.reallocs.keys_view() {
         let owner = k.reallocs.lookup(id) ?? 0
         if owner == 0 { s.push("#define R$id w$id\n") } else { s.push("INLINE u32 R$id(u32 a,u32 b,u32 c,u32 d){u32 r;CALL_IN(&C$owner,r=w$id(a,b,c,d));return r;}\n") }

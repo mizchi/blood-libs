@@ -5,6 +5,9 @@ namespace playground.wasm
 // 非同期型（async func）の呼び出しは 1 本ごとに Task を作り、専用のスタックで走らせる。待つときは呼び出し元の
 // スタックへ切り替え、待つ条件が満たされたら続きから走らせる。コールバック型の関数は待つ間に何も積んでいない
 // ので、スタックも手放す。同期型の呼び出しは、これまでどおり呼び出し側のスタックの上で走る。
+//
+// 関数の途中で待つには、専用の組み込み関数が要る。それを 1 つも取り込んでいないインスタンス（direct）の関数は、
+// 必ず戻ってくるので、非同期型でも専用のスタックを使わず、呼び出し側のスタックの上で走らせる。
 
 /// 組み込み関数の本体を作る。a は core 引数の型。
 priv fn async_builtin(mut k: Linker, s: u64, op: u8, mut r: Reader) -> u64 fails { Error } {
@@ -22,14 +25,16 @@ priv fn async_builtin(mut k: Linker, s: u64, op: u8, mut r: Reader) -> u64 fails
         }
         0x0c => {
             zero_byte(mut r)?
+            blocks(mut k, k.scopes[s].owner)
             ([], [I32], "leave_check($c);thread_wait(W_YIELD,0);return 0;")
         }
-        0x06 => ([I32], [I32], "return subtask_cancel($c,a0,${flag(mut r)?});")
+        0x06 => ([I32], [I32], "return subtask_cancel($c,a0,${concurrent_flag(mut k, s, mut r)?});")
         0x0d => ([I32], [], "subtask_drop($c,a0);")
         0x1f => ([], [I32], "return set_new($c);")
         0x20 | 0x21 => {
             zero_byte(mut r)?
             let m = memory_at(k, s, leb32(mut r)?)?
+            if op == 0x20 { blocks(mut k, k.scopes[s].owner) }
             ([I32, I32], [I32], "return set_${if op == 0x20 { "wait" } else { "poll" }}($c,M$m,&N$m,a0,a1);")
         }
         0x22 => ([I32], [], "set_drop($c,a0);")
@@ -41,7 +46,7 @@ priv fn async_builtin(mut k: Linker, s: u64, op: u8, mut r: Reader) -> u64 fails
         0x0f | 0x10 | 0x16 | 0x17 => return copy_builtin(mut k, s, op, mut r)?
         0x11 | 0x12 | 0x18 | 0x19 => {
             let p = payload_at(k, s, mut r, op >= 0x18)?
-            ([I32], [I32], "return end_cancel($c,${end_kind(op)},&PL$p,a0,${flag(mut r)?});")
+            ([I32], [I32], "return end_cancel($c,${end_kind(op)},&PL$p,a0,${concurrent_flag(mut k, s, mut r)?});")
         }
         0x13 | 0x14 | 0x1a | 0x1b => ([I32], [], "end_close($c,${end_kind(op)},&PL${payload_at(k, s, mut r, op >= 0x1a)?},a0);")
         0x2e | 0x2f => ([I32, I32], [], "end_forward($c,${if op == 0x2f { "1" } else { "0" }},&PL${payload_at(k, s, mut r, op == 0x2f)?},a0,a1);")
@@ -71,6 +76,16 @@ priv fn flag(mut r: Reader) -> str fails { Error } {
         _ => fail .Malformed("invalid boolean value")
     }
 }
+
+/// この印がなければ、終わるまで待つ。
+priv fn concurrent_flag(mut k: Linker, s: u64, mut r: Reader) -> str fails { Error } {
+    let f = flag(mut r)?
+    if f == "0" { blocks(mut k, k.scopes[s].owner) }
+    f
+}
+
+/// このインスタンスの関数は、途中で待つことがある。
+priv fn blocks(mut k: Linker, owner: u64) { k.blocking.insert(owner, true) }
 
 priv fn payload_at(k: Linker, s: u64, mut r: Reader, future: bool) -> u64 fails { Error } {
     if type_at(k, s, leb32(mut r)?)? is .Value(t) {
@@ -107,6 +122,7 @@ priv fn copy_builtin(mut k: Linker, s: u64, op: u8, mut r: Reader) -> u64 fails 
     if !reads { o.side.realloc = .None }
     let side = side_index(mut k, p, o.side)
     k.concurrent = true
+    if !o.concurrent { blocks(mut k, o.side.owner) }
     let params: Vec<u8> = if future { [I32, I32] } else { [I32, I32, I32] }
     let body = "return end_copy(&C${o.side.owner},${end_kind(op)},&PL$p,a0,(Buffer){$memory,a1,${if future { "1" } else { "a2" }},0,$side},$size,${if o.concurrent { "1" } else { "0" }});"
     host(mut k.p.layout, params, [I32], body).id
@@ -209,6 +225,17 @@ static Stack *stack_take(void) {
   return (Stack *)(p + STACK_SIZE - 64);
 }
 
+// 短い間だけ使うものは、使い終わったら取っておく。空いている間は、先頭を次を指すのに使う。
+typedef union Spare { union Spare *next; } __attribute__((may_alias)) Spare;
+COLD static void *spare_make(u64 size) { void *p = malloc(size); if (!p) fatal("out of memory"); return p; }
+INLINE void *spare_take(Spare **list, u64 size) {
+  Spare *p = *list;
+  if (unlikely(p == 0)) return spare_make(size);
+  *list = p->next;
+  return p;
+}
+INLINE void spare_give(Spare **list, void *p) { ((Spare *)p)->next = *list; *list = p; }
+
 // ---- スレッドとタスク ----
 
 typedef struct Thread Thread;
@@ -235,7 +262,7 @@ typedef struct {
   u32 (*callback)(u32, u32, u32);
   Component *inst;
   u32 result, encoding, memory;
-  u8 exclusive;
+  u8 exclusive, direct;
 } Code;
 enum { INITIAL, STARTED_TASK, PENDING_CANCEL, CANCEL_DELIVERED, RESOLVED };
 struct Task { Thread thread; const Code *code; Subtask *sub; u32 borrows; u8 state; u64 args[17]; };
@@ -243,8 +270,10 @@ struct Task { Thread thread; const Code *code; Subtask *sub; u32 borrows; u8 sta
 static Thread root;           // main。ここが待つ間に、ほかのすべてを動かす
 static Thread *self = &root;
 static void *resumer;         // 今のスレッドを動かした側のスタック
+static Thread *resumed_by;    // 今のスレッドを動かした側
 static Link runnable = {&runnable, &runnable};
 static Task *first_task;      // main から始めたタスク
+static Spare *spare_tasks, *spare_subtasks, *spare_sets;
 
 INLINE void sync_enter(Thread *t, Component *c) {
   t->inst = c; t->task = 0; t->outer = self; t->storage[0] = t->storage[1] = 0;
@@ -314,23 +343,26 @@ static Thread *thread_next(Thread *who, Component *only) {
   return 0;
 }
 
+static void task_run(Task *);
 static void fiber_main(void);
 static void thread_resume(Thread *t) {
-  Thread *caller = self;
+  Thread *caller = self, *before = resumed_by;
   void *outer = resumer;
   uintptr_t top = stack_top, size = stack_size;
   if (!link_empty(&t->link)) link_remove(&t->link);
+  if (t->task->code->direct) { self = t; task_run(t->task); self = caller; return; }
   if (!t->stack) {
     t->stack = stack_take();
     void **sp = (void **)t->stack - FRAME;
     sp[FRAME_ENTRY] = (void *)fiber_main;
     t->sp = sp;
   }
+  resumed_by = caller;
   self = t;
   stack_top = (uintptr_t)t->stack;
   stack_size = STACK_SIZE;
   fiber_switch(&resumer, t->sp);
-  resumer = outer; stack_top = top; stack_size = size; self = caller;
+  resumer = outer; stack_top = top; stack_size = size; self = caller; resumed_by = before;
 }
 
 static int host_poll(int wait);
@@ -341,7 +373,19 @@ static void thread_wait(u8 wait, void *on) {
   link_init(&t->link);
   if (wait == W_YIELD) wake(t);
   else if (thread_ready(t)) { t->wait = W_NONE; return; }
-  if (!t->sync && t != &root) fiber_switch(&t->sp, resumer);
+  if (!t->sync && t != &root) {
+    if (!t->stack) fatal("a call without its own stack cannot wait");
+    // main に戻っても次のスレッドを選ぶだけなら、切り替えの要らないものはここで進める。ときどきは実際に戻し、
+    // OS 側の出来事も調べさせる。
+    static u32 turns;
+    while (wait != W_YIELD && resumed_by == &root && root.wait && ++turns % 64 && !link_empty(&runnable)) {
+      Thread *next = FROM_LINK(Thread, link, runnable.next);
+      if (next == t && thread_ready(t)) { link_remove(&t->link); t->wait = W_NONE; return; }
+      if (next->sync || next == &root || !next->task->code->direct || !thread_ready(next)) break;
+      thread_resume(next);
+    }
+    fiber_switch(&t->sp, resumer);
+  }
   else for (u32 turns = 1;; turns++) {
     if (t == &root && turns % 64 == 0) host_poll(0);
     Thread *next = thread_next(t, t->sync ? t->inst : 0);
@@ -381,8 +425,7 @@ static void set_take(WaitSet *set, u32 *e) {
 
 static u32 set_new(Component *c) {
   leave_check(c);
-  WaitSet *s = malloc(sizeof *s);
-  if (!s) fatal("out of memory");
+  WaitSet *s = spare_take(&spare_sets, sizeof *s);
   link_init(&s->ready); link_init(&s->idle); link_init(&s->waiters);
   return object_put(c, SET, s);
 }
@@ -414,7 +457,7 @@ static void set_drop(Component *c, u32 i) {
   leave_check(c);
   WaitSet *s = handle_remove(c, OBJECT(SET), i).object;
   if (!link_empty(&s->ready) || !link_empty(&s->idle) || !link_empty(&s->waiters)) trap(T_SET);
-  free(s);
+  spare_give(&spare_sets, s);
 }
 static void waitable_unset(Waitable *w) { if (w->set) { link_remove(&w->link); w->set = 0; } }
 static void waitable_join(Component *c, u32 i, u32 to) {
@@ -470,16 +513,7 @@ static void task_cancel(Component *c) {
   task_resolve(k, CANCELLED_BEFORE_RETURNED);
 }
 
-_Noreturn static void fiber_exit(Thread *t) {
-  Stack *s = t->stack;
-  void *sp;
-  t->stack = 0;
-  s->next = stack_free;
-  stack_free = s;
-  fiber_switch(&sp, resumer);
-  __builtin_unreachable();
-}
-static void release(Component *c) { c->exclusive = 0; unpark(c); }
+INLINE void release(Component *c) { c->exclusive = 0; unpark(c); }
 // 待っていたコールバック型のタスクに、起きたことを知らせる。
 static u32 task_event(Task *k) {
   Thread *t = &k->thread;
@@ -491,76 +525,99 @@ static u32 task_event(Task *k) {
   t->inst->exclusive = t;
   return k->code->callback(e[0], e[1], e[2]);
 }
-static void fiber_main(void) {
-  Thread *t = self;
-  Task *k = t->task;
-  const Code *code = k->code;
-  Component *c = t->inst;
-  u32 next;
-  if (t->entered) next = task_event(k);
-  else {
-    if (t->wait) {
-      t->wait = W_NONE;
-      c->entering--;
-      if (k->state == PENDING_CANCEL) { task_resolve(k, CANCELLED_BEFORE_STARTED); goto done; }
-    }
-    if (code->exclusive) c->exclusive = t;
-    t->entered = 1;
-    k->state = STARTED_TASK;
-    k->sub->state = STARTED;
-    subtask_progress(k->sub);
-    next = code->start(k);
-  }
-  while (next & 15) {
-    if (k->state == PENDING_CANCEL) { k->state = CANCEL_DELIVERED; next = code->callback(TASK_CANCELLED, 0, 0); continue; }
-    if ((next & 15) > WAIT) trap(T_CALLBACK);
-    t->wait = W_TASK_YIELD;
-    if ((next & 15) == WAIT) {
-      WaitSet *s = object_get(c, SET, next >> 4);
-      t->wait = W_TASK_SET;
-      t->on = s;
-      link_push(&s->waiters, &t->peer);
-    }
-    link_init(&t->link);
-    release(c);
-    if (thread_ready(t)) wake(t);
-    fiber_exit(t);
-  }
-  if (code->exclusive) release(c);
-  if (k->sub) k->sub->task = 0;
-done:;
-  Stack *s = t->stack;
-  Thread last = {.stack = s};
+INLINE void task_enter(Task *k) {
+  Thread *t = &k->thread;
+  if (k->code->exclusive) t->inst->exclusive = t;
+  t->entered = 1;
+  k->state = STARTED_TASK;
+  k->sub->state = STARTED;
+}
+INLINE void task_exit(Task *k) {
   if (k == first_task) first_task = 0;
-  free(k);
-  fiber_exit(&last);
+  spare_give(&spare_tasks, k);
+}
+// 関数が next を返して戻ってきた。待つなら予約し、終わりなら片付ける。
+static void task_park(Task *k, u32 next);
+INLINE void task_settle(Task *k, u32 next) {
+  if (unlikely(next & 15)) { task_park(k, next); return; }
+  if (k->code->exclusive) release(k->thread.inst);
+  if (k->sub) k->sub->task = 0;
+  task_exit(k);
+}
+static void task_park(Task *k, u32 next) {
+  Thread *t = &k->thread;
+  Component *c = t->inst;
+  while (k->state == PENDING_CANCEL) {
+    k->state = CANCEL_DELIVERED;
+    next = k->code->callback(TASK_CANCELLED, 0, 0);
+    if (!(next & 15)) { task_settle(k, 0); return; }
+  }
+  if ((next & 15) > WAIT) trap(T_CALLBACK);
+  t->wait = W_TASK_YIELD;
+  if ((next & 15) == WAIT) {
+    WaitSet *s = object_get(c, SET, next >> 4);
+    t->wait = W_TASK_SET;
+    t->on = s;
+    link_push(&s->waiters, &t->peer);
+  }
+  t->stack = 0;
+  link_init(&t->link);
+  release(c);
+  if (thread_ready(t)) wake(t);
+}
+// タスクを、次に待つか終わるまで走らせる。
+static void task_run(Task *k) {
+  Thread *t = &k->thread;
+  if (t->entered) { task_settle(k, task_event(k)); return; }
+  if (t->wait) {
+    t->wait = W_NONE;
+    t->inst->entering--;
+    if (k->state == PENDING_CANCEL) { task_resolve(k, CANCELLED_BEFORE_STARTED); task_exit(k); return; }
+  }
+  task_enter(k);
+  subtask_progress(k->sub);
+  task_settle(k, k->code->start(k));
+}
+static void fiber_main(void) {
+  Stack *s = self->stack;
+  void *sp;
+  task_run(self->task);
+  s->next = stack_free;
+  stack_free = s;
+  fiber_switch(&sp, resumer);
+  __builtin_unreachable();
 }
 
-static Task *task_start(const Code *code, Subtask *s, const u64 *v, u32 n) {
-  Task *k = malloc(sizeof *k);
-  if (!k) fatal("out of memory");
-  *k = (Task){.thread = {.inst = code->inst, .task = k}, .code = code, .sub = s};
+INLINE void task_start(const Code *code, Subtask *s, const u64 *v, u32 n) {
+  Task *k = spare_take(&spare_tasks, sizeof *k);
+  Thread *t = &k->thread;
+  *t = (Thread){.inst = code->inst, .task = k};
+  link_init(&t->link);
+  k->code = code; k->sub = s; k->borrows = 0; k->state = INITIAL;
   for (u32 i = 0; i < n; i++) k->args[i] = v[i];
   s->task = k;
   if (self == &root) first_task = k;
-  Thread *t = &k->thread;
-  link_init(&t->link);
-  if (entry_blocked(k) || t->inst->entering) { t->inst->entering++; t->wait = W_ENTER; wake(t); }
-  else thread_resume(t);
-  return k;
+  if (unlikely(entry_blocked(k) || t->inst->entering)) { t->inst->entering++; t->wait = W_ENTER; wake(t); }
+  else if (code->direct) {
+    // 始まったことは、まだ誰にも知らせなくてよい。
+    Thread *caller = self;
+    self = t;
+    task_enter(k);
+    task_settle(k, code->start(k));
+    self = caller;
+  } else thread_resume(t);
 }
-static u32 subtask_answer(Component *c, Subtask *s) {
-  if (s->state >= RETURNED) { lent_return(&s->lent); free(s); return RETURNED; }
+INLINE u32 subtask_answer(Component *c, Subtask *s) {
+  if (s->state >= RETURNED) { if (s->lent) lent_return(&s->lent); spare_give(&spare_subtasks, s); return RETURNED; }
   s->w.index = object_put(c, SUBTASK, s);
   return s->state | s->w.index << 4;
 }
-static Subtask *subtask_new(void) {
-  Subtask *s = calloc(1, sizeof *s);
-  if (!s) fatal("out of memory");
-  s->w.kind = SUBTASK;
+INLINE Subtask *subtask_new(void) {
+  Subtask *s = spare_take(&spare_subtasks, sizeof *s);
+  *s = (Subtask){.w.kind = SUBTASK};
   return s;
 }
-static u32 call_async(Component *c, const Code *code, const u64 *v, u32 n) {
+INLINE u32 call_async(Component *c, const Code *code, const u64 *v, u32 n) {
   Subtask *s = subtask_new();
   task_start(code, s, v, n);
   return subtask_answer(c, s);
@@ -570,11 +627,11 @@ static void subtask_wait(Subtask *s) {
   thread_wait(W_RESOLVED, s);
   s->w.waiter = 0;
 }
-static u64 call_sync(const Code *code, const u64 *v, u32 n) {
+INLINE u64 call_sync(const Code *code, const u64 *v, u32 n) {
   Subtask s = {.w.kind = SUBTASK};
   task_start(code, &s, v, n);
   if (s.state < RETURNED) subtask_wait(&s);
-  lent_return(&s.lent);
+  if (s.lent) lent_return(&s.lent);
   return s.value;
 }
 
@@ -610,7 +667,7 @@ static void subtask_drop(Component *c, u32 i) {
   Subtask *s = handle_remove(c, OBJECT(SUBTASK), i).object;
   if (!s->delivered) trap(T_SUBTASK);
   waitable_unset(&s->w);
-  free(s);
+  spare_give(&spare_subtasks, s);
 }
 
 // ---- ストリームと future ----
