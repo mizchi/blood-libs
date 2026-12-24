@@ -173,7 +173,89 @@ fn crc() {
     f.save("crc");
 }
 
+/// 2 バイト文字を、WHATWG の索引の番号順に並べた表。0 は未定義。
+fn pairs(encoding: &'static encoding_rs::Encoding, rows: u64, columns: u64, bytes: impl Fn(u64, u64) -> Vec<u8>) -> Vec<u64> {
+    (0..rows * columns).map(|p| {
+        let bytes = bytes(p / columns, p % columns);
+        let (text, bad) = encoding.decode_without_bom_handling(&bytes);
+        let mut chars = text.chars();
+        match (bad, chars.next(), chars.next()) { (false, Some(c), None) => c as u64, _ => 0 }
+    }).collect()
+}
+
+/// 符号化の表。値は出力の 1、2 バイト。それより長い形と、書けない文字は 0。
+fn encoded(encoding: &'static encoding_rs::Encoding) -> Vec<u64> {
+    per_char(|c| {
+        let mut buf = [0; 4];
+        let (bytes, _, bad) = encoding.encode(c.encode_utf8(&mut buf));
+        if bad || bytes.len() > 2 || c < '\u{80}' { 0 } else { bytes.iter().fold(0, |n, b| n << 8 | *b as u64) }
+    })
+}
+
+fn encodings() {
+    use encoding_rs::*;
+    let mut f = File::new("playground.encoding", "encoding_rs");
+
+    // 索引 jis0208。外字の領域は計算で出せるので空けておく。
+    let sjis = |r: u64, c: u64| vec![(if r < 0x1f { 0x81 } else { 0xc1 } + r) as u8, (if c < 0x3f { 0x40 } else { 0x41 } + c) as u8];
+    let mut jis = pairs(SHIFT_JIS, 60, 188, sjis);
+    jis.iter_mut().for_each(|c| if (0xe000..0xe758).contains(c) { *c = 0 });
+    f.table("JIS0208", "u16", &jis);
+    f.table("JIS0212", "u16", &pairs(EUC_JP, 94, 94, |r, c| vec![0x8f, 0xa1 + r as u8, 0xa1 + c as u8]));
+    f.table("KOREAN", "u16", &pairs(EUC_KR, 126, 190, |r, c| vec![0x81 + r as u8, 0x41 + c as u8]));
+    f.table("CHINESE", "u16", &pairs(GB18030, 126, 190, |r, c| vec![0x81 + r as u8, (if c < 0x3f { 0x40 } else { 0x41 } + c) as u8]));
+    f.table("BIG5", "u32", &pairs(BIG5, 126, 157, |r, c| vec![0x81 + r as u8, (if c < 0x3f { 0x40 } else { 0x62 } + c) as u8]));
+    for (name, encoding) in [("SHIFT_JIS_OUT", SHIFT_JIS), ("EUC_JP_OUT", EUC_JP), ("KOREAN_OUT", EUC_KR), ("CHINESE_OUT", GB18030), ("BIG5_OUT", BIG5)] {
+        f.trie(name, "u16", &encoded(encoding));
+    }
+    // ISO-2022-JP は半角カナを全角にして書く。
+    f.table("KATAKANA_OUT", "u16", &('\u{ff61}'..='\u{ff9f}').map(|c| {
+        let bytes = ISO_2022_JP.encode(&c.to_string()).0.into_owned();
+        u64::from(bytes[3]) << 8 | u64::from(bytes[4])
+    }).collect::<Vec<_>>());
+
+    // gb18030 の 4 バイト文字。番号と文字の差が一定の区間を、始まりの番号 << 32 | 文字 で並べる。
+    let mut ranges: Vec<u64> = vec![];
+    let mut last = 0;
+    for p in 0..39420u64 {
+        let bytes = [0x81 + p / 12600, 0x30 + p / 1260 % 10, 0x81 + p / 10 % 126, 0x30 + p % 10].map(|b| b as u8);
+        let c = GB18030.decode_without_bom_handling(&bytes).0.chars().next().unwrap() as u64;
+        if p == 0 || c != last + 1 { ranges.push(p << 32 | c) }
+        last = c;
+    }
+    f.table("FOUR_BYTES", "u64", &ranges);
+
+    // 名前と別名。1 バイト系は上半分の 128 文字を並べる。
+    let source = std::fs::read_to_string(source_of("encoding_rs")).unwrap();
+    let body = source.split_once("static LABELS_SORTED").unwrap().1.split_once("= [").unwrap().1.split_once("];").unwrap().0;
+    let labels: Vec<&str> = body.split('"').skip(1).step_by(2).collect();
+    let (mut single, mut names) = (vec![], vec![]);
+    let mut table = String::from("\n/// The encoding a label such as `sjis` or `latin1` stands for on the web, in lower case.\npriv fn labelled(label: str) -> Option<Encoding> {\n    match label {\n");
+    let mut seen: Vec<(&str, String, Vec<&str>)> = vec![];
+    for label in &labels {
+        let encoding = Encoding::for_label(label.as_bytes()).unwrap();
+        if let Some(entry) = seen.iter_mut().find(|e| e.0 == encoding.name()) { entry.2.push(label); continue }
+        let variant = match encoding.name() {
+            "UTF-8" => "Utf8", "UTF-16LE" => "Utf16Le", "UTF-16BE" => "Utf16Be", "Shift_JIS" => "ShiftJis", "EUC-JP" => "EucJp",
+            "ISO-2022-JP" => "Iso2022Jp", "EUC-KR" => "EucKr", "GBK" => "Gbk", "gb18030" => "Gb18030", "Big5" => "Big5", "replacement" => "Replacement",
+            name => {
+                single.extend((0x80..=0xffu8).map(|b| match encoding.decode_without_bom_handling(&[b]) { (_, true) => 0, (s, _) => s.chars().next().unwrap() as u64 }));
+                names.push(name);
+                &format!("Single {{ table: {} }}", names.len() - 1)
+            }
+        };
+        seen.push((encoding.name(), variant.to_string(), vec![label]));
+    }
+    for (_, variant, labels) in &seen { writeln!(table, "        \"{}\" => .Some(.{variant})", labels.join("\" | \"")).unwrap() }
+    f.0 += &(table + "        _ => .None\n    }\n}\n");
+    write!(f.0, "\npriv const SINGLE_NAMES: [str; {}] = {names:?}\n", names.len()).unwrap();
+    f.table("SINGLE", "u16", &single);
+    println!("  {} labels, {} encodings, {} single-byte, {} ranges", labels.len(), seen.len(), names.len(), ranges.len());
+    f.save("encoding");
+}
+
 fn main() {
+    encodings();
     crc();
     segmentation();
     normalization();

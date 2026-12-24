@@ -1,10 +1,10 @@
 """crates/ の移植を、同じ入力を与えた本物の crate の出力と突き合わせる。
 
     python3 tests/crates/check.py            全部
-    python3 tests/crates/check.py heck strsim  名前が一致する操作だけ
+    python3 tests/crates/check.py heck strsim  選んだものだけ
 """
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 import hashlib
 import json
@@ -18,7 +18,7 @@ import unicodedata
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 OUT = ROOT / ".blood/oracle"
-rng = random.Random(20261224)
+rng = random.Random()
 
 
 def nums(most, top=9):
@@ -149,7 +149,7 @@ def half():
         x = rng.getrandbits(64)
         e = rng.choice((0, rng.randrange(990, 1050), rng.randrange(870, 905), rng.randrange(2048)))
         x = x & ~(0x7FF << 52) | e << 52
-        yield {"op": "half.narrow", "xs": [x, x >> 41 << 41, (x >> 42 << 42) + (1 << 32), x >> 60 << 60 | 0x47EFFE0 << 32, x >> 45 << 45]}
+        yield {"op": "half.narrow", "xs": [x >> 32 << 32, x >> 41 << 41, (x >> 42 << 42) + (1 << 32), x >> 60 << 60 | 0x47EFFE0 << 32, x >> 45 << 45]}
 
 
 def humantime():
@@ -165,7 +165,37 @@ def humantime():
         yield {"op": "humantime.format", "n": rng.getrandbits(rng.randrange(1, 64))}
 
 
-SUITES = [itertools, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, half, humantime]
+def encoding():
+    source = (ROOT / "crates/encoding_data.blood").read_text()
+    labels = [re.findall(r'"(.*?)"', line) for line in source.splitlines() if "=> .Some(" in line]
+    assert len(labels) == 40
+    for names in labels:
+        for name in names:
+            yield {"op": "encoding.decode", "a": f" {name.upper()}\t", "xs": [0x41, 0xB1, 0xE9]}
+        name = names[0]
+        # 全ての 2 バイト(1 バイト系では全ての 1 バイト)と、ASCII を挟んだ壊れた列。
+        for lead in range(256):
+            yield {"op": "encoding.decode", "a": name, "xs": [x for trail in range(256) for x in (lead, trail)]}
+            yield {"op": "encoding.decode", "a": name, "xs": [x for trail in range(256) for x in (lead, trail, 0x22)]}
+            if "euc-jp" in names or "iso-2022-jp" in names:
+                yield {"op": "encoding.decode", "a": name, "xs": [x for trail in range(256) for x in (0x8F, lead, trail)]}
+                yield {"op": "encoding.decode", "a": name, "xs": [0x1B, 0x24, 0x42] + [x for trail in range(0x21, 0x7F) for x in (lead & 127, trail)]}
+        for _ in range(300):
+            pool = rng.choice((range(256), (0x1B, 0x28, 0x24, 0x42, 0x4A, 0x49, 0x40, 0x30, 0x7E, 0x5C, 0x0E), (0x81, 0x30, 0x39, 0xFE, 0x95, 0xE3, 0x41),
+                               (0xEF, 0xBB, 0xBF, 0xFE, 0xFF, 0x30), (0x8E, 0x8F, 0xA1, 0xDF, 0xFE, 0x40), (0xD8, 0xDC, 0x00, 0x41)))
+            yield {"op": "encoding.decode", "a": name, "xs": [rng.choice(pool) for _ in range(rng.randrange(14))]}
+            yield {"op": "encoding.encode", "a": name, "b": string("aZ\\~¥‾日本ｶﾞ−é€한汉𠮷\x0e\x1b�", 12)}
+        for s in scalars():
+            if ord(s[0]) < 0x30000 or rng.random() < .02:
+                yield {"op": "encoding.encode", "a": name, "b": s}
+    # gb18030 の 4 バイト文字は、BMP の全部と、その先の端を通す。
+    for at in range(0, 39600, 128):
+        yield {"op": "encoding.decode", "a": "gb18030", "xs": [x for p in range(at, at + 128) for x in (0x81 + p // 12600, 0x30 + p // 1260 % 10, 0x81 + p // 10 % 126, 0x30 + p % 10)]}
+    for p in (188999, 189000, 1237575, 1237576, 1587599):
+        yield {"op": "encoding.decode", "a": "gb18030", "xs": [0x81 + p // 12600, 0x30 + p // 1260 % 10, 0x81 + p // 10 % 126, 0x30 + p % 10]}
+
+
+SUITES = [itertools, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, half, humantime, encoding]
 
 
 def rust():
@@ -189,24 +219,42 @@ def parsed(line):
         return line
 
 
-def main(only):
-    OUT.mkdir(parents=True, exist_ok=True)
-    cases = [c for suite in SUITES for c in suite() if not only or c["op"].split(".")[0] in only]
-    path = OUT / "cases.jsonl"
+def compare(suite, exes):
+    """1 つの移植について入力を作り、両方の実装に与える。食い違いを (入力, Rust, Blood) で返す。"""
+    rng.seed(suite.__name__)
+    cases = [*suite()]
+    path = OUT / (suite.__name__ + ".jsonl")
     path.write_text("".join(json.dumps(c, ensure_ascii=False) + "\n" for c in cases))
+    runs = [subprocess.Popen([exe, path], stdout=subprocess.PIPE) for exe in exes]
+    with ThreadPoolExecutor() as pool:
+        want, got = pool.map(lambda run: run.communicate()[0].decode().split("\n"), runs)
+    if any(run.returncode for run in runs) or not len(cases) + 1 == len(want) == len(got):
+        raise RuntimeError(f"{suite.__name__}: {len(cases)} cases, rust {len(want)} lines, blood {len(got)} lines")
+    bad = [(c, w, g) for c, w, g in zip(cases, want, got) if w != g and parsed(w) != parsed(g)]
+    return Counter(c["op"] for c in cases), bad
+
+
+def main(only):
+    if only - {suite.__name__ for suite in SUITES}:
+        raise SystemExit("suites: " + " ".join(suite.__name__ for suite in SUITES))
+    OUT.mkdir(parents=True, exist_ok=True)
+    suites = [suite for suite in SUITES if not only or suite.__name__ in only]
     with ThreadPoolExecutor() as pool:
         exes = [f.result() for f in (pool.submit(rust), pool.submit(blood))]
-        want, got = pool.map(lambda exe: subprocess.check_output([exe, path]).decode().split("\n"), exes)
-    if len(want) != len(cases) + 1 or len(got) != len(want):
-        raise SystemExit(f"line counts differ: {len(cases)} cases, rust {len(want)}, blood {len(got)}")
-    bad = [(c, w, g) for c, w, g in zip(cases, want, got) if w != g and parsed(w) != parsed(g)]
-    for c, w, g in bad[:10]:
-        print(json.dumps(c, ensure_ascii=False), "rust :  " + w, "blood:  " + g, sep="\n", file=sys.stderr)
-    failed = Counter(c["op"] for c, _, _ in bad)
-    for op, n in Counter(c["op"] for c in cases).items():
-        print(f"{op}: {n - failed[op]}/{n}")
-    if bad:
-        raise SystemExit(f"{len(bad)} of {len(cases)} cases differ")
+    total = failures = 0
+    with ProcessPoolExecutor() as pool:
+        for counts, bad in pool.map(compare, suites, [exes] * len(suites)):
+            for c, w, g in bad[:10]:
+                print(json.dumps(c, ensure_ascii=False), "rust :  " + w, "blood:  " + g, sep="\n", file=sys.stderr)
+            failed = Counter(c["op"] for c, _, _ in bad)
+            for op, n in counts.items():
+                print(f"{op}: {n - failed[op]}/{n}")
+            total += counts.total()
+            failures += len(bad)
+    if failures:
+        raise SystemExit(f"{failures} of {total} cases differ")
+    print(f"all {total} cases match")
 
 
-main(set(sys.argv[1:]))
+if __name__ == "__main__":
+    main(set(sys.argv[1:]))

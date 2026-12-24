@@ -166,6 +166,15 @@ fn run(c: &Case) -> String {
         }
         "humantime.format" => humantime::format_duration(std::time::Duration::from_nanos(c.n as u64)).to_string(),
         "crc" => crc_of(&c.a, &bytes),
+        "encoding.decode" => {
+            let encoding = encoding_rs::Encoding::for_label(c.a.as_bytes()).unwrap();
+            let (all, bad) = encoding.decode_without_bom_handling(&bytes);
+            format!("{} {bad} {}{}", encoding.name(), text(&all), text(&encoding.decode(&bytes).0))
+        }
+        "encoding.encode" => {
+            let (got, _, bad) = encoding_rs::Encoding::for_label(c.a.as_bytes()).unwrap().encode(&c.b);
+            format!("{bad} {}", put_bytes(Some(got.into_owned())))
+        }
         "bs58" => {
             use bs58::Alphabet;
             let plain = [Alphabet::BITCOIN, Alphabet::RIPPLE, Alphabet::FLICKR].map(|a| bs58::encode(&bytes).with_alphabet(a).into_string());
