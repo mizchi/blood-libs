@@ -314,7 +314,7 @@ pub fn Ast.same(q: Ast, x: u32, y: u32) -> bool {
         }
         (.Param(a), .Param(b)) => a == b
         (.Col { cur: a, col: b, .. }, .Col { cur: c, col: d, .. }) => a == c && b == d
-        (.Store { a, .. }, .Store { a: b, .. }) => q.same(a, b)
+        (.Store { a, cur, .. }, .Store { a: b, cur: d, .. }) => cur == d && q.same(a, b)
         (.Strict { a, .. }, .Strict { a: b, .. }) => q.same(a, b)
         (.Un { op, a }, .Un { op: o, a: b }) => op == o && q.same(a, b)
         (.Bin { op, a, b }, .Bin { op: o, a: c, b: d }) => op == o && q.same(a, c) && q.same(b, d)
@@ -402,7 +402,7 @@ pub fn Comp.column_ref(mut c: Comp, db: Db, cur: u32, table: u32, cols: [ColInfo
             if made == NONE - 5 {
                 fail sql_error("generated column loop on \"${info.name}\"")
             }
-            let e = c.q.add(.Store { a: c.strict_column(made, table, col), aff: info.aff, coll: info.coll })
+            let e = c.q.add(.Store { a: c.strict_column(made, table, col), aff: info.aff, coll: info.coll, cur })
             c.q.done[e.to_u64()] = true
             c.q.labels.insert(e, info.name.clone())
             return e
@@ -768,6 +768,7 @@ pub fn Comp.expr(mut c: Comp, db: Db, e: u32) fails { Error } {
             c.expr(db, hi)?
             let both = c.q.add(.Bin { op: .And, a: lo, b: hi })
             c.q.done[both.to_u64()] = true
+            c.q.ranges.insert(if neg { both } else { e }, true)
             c.set(e, if neg { .Un { op: .Not, a: both } } else { c.q.expr(both) })
         }
         .InList { a, list, neg, .. } => {
@@ -883,6 +884,9 @@ pub fn Comp.expr(mut c: Comp, db: Db, e: u32) fails { Error } {
             if msg != NONE {
                 c.scalar(db, msg)?
             }
+        }
+        .Param(_) => if !c.ban.is_empty() {
+            fail sql_error("parameters prohibited in ${c.ban}")
         }
         _ => {}
     }

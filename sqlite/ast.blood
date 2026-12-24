@@ -47,8 +47,8 @@ pub enum Expr {
     Name(u32)
     /// 解決済みの列。cur は文全体で一意なカーソル番号。
     Col { cur: u32, col: u32, aff: u8, coll: u8 }
-    /// 仮想生成列など、親和性を付けて計算する式。
-    Store { a: u32, aff: u8, coll: u8 }
+    /// 生成列など、親和性を付けて計算する式。cur の行が NULL で埋めた行なら NULL になる。
+    Store { a: u32, aff: u8, coll: u8, cur: u32 }
     /// STRICT の表の仮想生成列。型が合わなければ読むときにもエラーになる。
     Strict { a: u32, table: u32, col: u32 }
     Un { op: Op, a: u32 }
@@ -219,6 +219,12 @@ pub struct Core {
     wins: Vec<u32>
     aggregate: bool
     plan: Plan
+    /// UPDATE / DELETE の対象の行を探す走査。索引だけの全件走査は使わない。
+    onepass: bool = false
+    /// onepass のとき、SET の式が読む行のカーソル
+    set_cur: u32 = 0xffffffff
+    /// RIGHT JOIN の相手がない行を読む走査。自動索引は使わない。
+    unmatched: bool = false
 }
 
 pub struct Cte {
@@ -269,6 +275,8 @@ pub struct Ast {
     done: Vec<bool>
     /// 列参照だった式の、宣言どおりの列名
     labels: Map<u32, str>
+    /// もとは BETWEEN だった AND の式
+    ranges: Map<u32, bool>
     /// 文全体で割り当てたカーソル・集約・結果キャッシュの数
     cursors: u32
     slots: u32
@@ -277,7 +285,7 @@ pub struct Ast {
 pub fn Ast.new() -> Ast {
     Ast {
         exprs: [], lits: [], names: [], lists: [], calls: [], windows: [], selects: [], cores: [], ctes: [], tables: [],
-        params: [], done: [], labels: Map.new(), cursors: 0, slots: 0,
+        params: [], done: [], labels: Map.new(), ranges: Map.new(), cursors: 0, slots: 0,
     }
 }
 
@@ -535,5 +543,4 @@ pub enum Stmt {
     Vacuum { db: str, into: u32 }
     Reindex { db: str, name: str }
     Analyze { db: str, name: str }
-    Explain { plan: bool }
 }

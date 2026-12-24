@@ -10,7 +10,7 @@ pub struct Row {
     /// 記録の各列の (型番号, 位置)
     at: Vec<(u64, u64)>
     vals: Vec<Value>
-    /// kind 3: Exec.stores の番号と行番号
+    /// kind 3: Exec.stores の番号と行番号。kind 4: store は索引の番号
     store: u32
     index: u64
     /// Ast.tables の番号
@@ -196,7 +196,11 @@ pub fn eval(q: Ast, db: Db, mut x: Exec, e: u32) -> Value fails { Error } {
             x.json = false
             strict_value(q.tables[table.to_u64()], col.to_u64(), v)?
         }
-        .Store { a, aff, .. } => {
+        .Store { a, aff, cur, .. } => {
+            if cur != NONE && x.cur[cur.to_u64()].kind == 0 {
+                x.json = false
+                return .Null
+            }
             let v = eval(q, db, mut x, a)?
             x.json = false
             store_affinity(move v, aff)
@@ -493,8 +497,9 @@ priv fn arithmetic(op: Op, l: Value, r: Value) -> Value {
         .Mul => real_value(x * y)
         .Div => if y == 0.0 { .Null } else { real_value(x / y) }
         _ => {
-            let i = value_int(a)
-            let j = value_int(b)
+            // 文字列は先頭の整数だけを読む ('1e1' は 1)。
+            let i = value_int(l)
+            let j = value_int(r)
             if j == 0 {
                 return .Null
             }

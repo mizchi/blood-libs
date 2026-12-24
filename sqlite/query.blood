@@ -58,7 +58,7 @@ pub fn run_select(q: Ast, db: Db, mut x: Exec, sel: u32, want: u64) -> Vec<Vec<V
     let rows: Vec<Vec<Value>> = if s.recursive_from != 0 {
         run_recursive(q, db, mut x, sel, need)?
     } else if s.cores.len() > 1 {
-        run_compound(q, db, mut x, sel, need)?
+        run_compound(q, db, mut x, sel, s.cores.len(), need)?
     } else {
         run_core(q, db, mut x, sel, s.cores[0], true, need)?
     }
@@ -161,86 +161,167 @@ priv fn compound_colls(q: Ast, sel: u32) -> Vec<u8> {
     out
 }
 
-priv fn combine(op: u8, move left: Vec<Vec<Value>>, move right: Vec<Vec<Value>>, colls: [u8]) -> Vec<Vec<Value>> {
-    if op == 'a' {
-        let out = move left
-        for r in move right {
-            out.push(move r)
-        }
-        return out
+/// 併合の順序。cols は結果列の番号、order はその向きと照合順序。
+pub struct MergeKeys { cols: Vec<u32>, order: Vec<Order> }
+
+/// 複合問い合わせの先頭 count 個を併合するときの順序 (src/select.c の multiSelectByMerge)。
+/// UNION ALL だけで ORDER BY もなければ、順に連結すればよいので None。
+pub fn merge_keys(q: Ast, sel: u32, count: u64) -> Option<MergeKeys> {
+    let s = q.selects[sel.to_u64()]
+    let all = true
+    for i in 1..count {
+        all = all && s.ops[i - 1] == 'a'
     }
-    let keys: Set<Vec<u8>> = Set.new()
+    let keys = MergeKeys { cols: [], order: [] }
+    if s.recursive_from == 0 && !resorts(q, sel) {
+        keys.cols = s.order_cols.clone()
+        keys.order = s.order.clone()
+    }
+    if all {
+        return if keys.cols.is_empty() { .None } else { .Some(move keys) }
+    }
+    let colls = compound_colls(q, sel)
+    for i in 0..colls.len() {
+        if !keys.cols.contains(i.to_u32()) {
+            keys.cols.push(i.to_u32())
+            keys.order.push(Order { e: NONE, desc: false, coll: colls[i] })
+        }
+    }
+    .Some(move keys)
+}
+
+/// UNION などの ORDER BY に COLLATE があると、本家は全体を副問い合わせにして外側で並べ替える。
+pub fn resorts(q: Ast, sel: u32) -> bool {
+    let s = q.selects[sel.to_u64()]
+    let mixed = false
+    for o in s.ops {
+        mixed = mixed || o != 'a'
+    }
+    if mixed && s.recursive_from == 0 {
+        for o in s.order {
+            if q.has_collate(o.e) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// LIMIT 1 の UNION は並べる必要がないので、見つかった順の最初の行を返す。
+pub fn union_first(q: Ast, sel: u32) -> bool {
+    let s = q.selects[sel.to_u64()]
+    if s.ops.is_empty() || s.order.len() > 0 || s.offset != NONE || s.ops[s.ops.len() - 1] != 'u' {
+        return false
+    }
+    let all = false
+    for i in 0..s.ops.len() {
+        let op = s.ops[s.ops.len() - 1 - i]
+        all = all || op == 'a'
+        if op != (if all { 'a' } else { 'u' }) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn literal_one(q: Ast, e: u32) -> bool { e != NONE && literal_int(q, e) is .Some(1) }
+
+/// 併合の右側の始まり。UNION と UNION ALL の長い並びは半分に分ける。
+pub fn merge_split(ops: [u8], lo: u64, hi: u64) -> u64 {
+    let op = ops[hi - 2]
+    let n: u64 = 1
+    if op == 'a' || op == 'u' {
+        while n < hi - lo && ops[hi - 1 - n] == op {
+            n += 1
+        }
+    }
+    hi - 1 - (if n > 3 { (n - 1) / 2 } else { 0 })
+}
+
+priv fn compare_merge(a: [Value], b: [Value], keys: MergeKeys) -> Ordering {
+    for i in 0..keys.cols.len() {
+        let at = keys.cols[i].to_u64()
+        let o = compare_order(a[at..at + 1], b[at..at + 1], keys.order[i..i + 1])
+        if !(o is .Equal) {
+            return o
+        }
+    }
+    .Equal
+}
+
+priv fn run_merged(q: Ast, db: Db, mut x: Exec, sel: u32, lo: u64, hi: u64, keys: MergeKeys) -> Vec<Vec<Value>> fails { Error } {
+    let s = q.selects[sel.to_u64()]
+    if hi - lo == 1 {
+        let rows = run_core(q, db, mut x, sel, s.cores[lo], false, std.u64.MAX)?
+        let c = q.cores[s.cores[lo].to_u64()]
+        if !c.plan.ordered || c.aggregate || c.wins.len() > 0 {
+            rows.sort_by(|a, b| compare_merge(a, b, keys))
+        }
+        return rows
+    }
+    let op = s.ops[hi - 2]
+    let split = merge_split(s.ops, lo, hi)
+    let left = run_merged(q, db, mut x, sel, lo, split, keys)?
+    let right = run_merged(q, db, mut x, sel, split, hi, keys)?
     let out: Vec<Vec<Value>> = []
-    if op == 'u' {
-        for r in move left {
-            if keys.insert(row_key(r, colls)) {
-                out.push(move r)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < left.len() || j < right.len() {
+        let o: Ordering = if i >= left.len() { .Greater } else if j >= right.len() { .Less } else { compare_merge(left[i], right[j], keys) }
+        let row: Vec<Value> = []
+        let keep = true
+        if o is .Greater {
+            keep = op == 'a' || op == 'u'
+            if keep {
+                row = std.mem.replace(mut right[j], [])
             }
-        }
-        for r in move right {
-            if keys.insert(row_key(r, colls)) {
-                out.push(move r)
+            j += 1
+        } else {
+            // 同じ行があれば、UNION は右の行を残し、EXCEPT は左の行を捨てる。
+            keep = if o is .Equal { op == 'a' || op == 'i' } else { op != 'i' }
+            if keep {
+                row = std.mem.replace(mut left[i], [])
             }
+            i += 1
         }
-    } else {
-        let other: Set<Vec<u8>> = Set.new()
-        for r in right {
-            let _ = other.insert(row_key(r, colls))
-        }
-        for r in move left {
-            let k = row_key(r, colls)
-            if other.contains(k) == (op == 'i') && keys.insert(move k) {
-                out.push(move r)
-            }
+        if keep && (op == 'a' || out.is_empty() || !(compare_merge(out[out.len() - 1], row, keys) is .Equal)) {
+            out.push(move row)
         }
     }
-    out.sort_by(|a, b| compare_columns(a, b, colls))
     out
 }
 
-priv fn run_compound(q: Ast, db: Db, mut x: Exec, sel: u32, need: u64) -> Vec<Vec<Value>> fails { Error } {
+/// 複合問い合わせの先頭 count 個を計算する。
+priv fn run_compound(q: Ast, db: Db, mut x: Exec, sel: u32, count: u64, need: u64) -> Vec<Vec<Value>> fails { Error } {
     let s = q.selects[sel.to_u64()]
-    let colls = compound_colls(q, sel)
-    let sorted = s.order.len() > 0
-    let all = true
-    for o in s.ops {
-        if o != 'a' {
-            all = false
+    let first = s.recursive_from == 0 && union_first(q, sel) && (if s.limit == NONE { need == 1 } else { literal_one(q, s.limit) })
+    if !first {
+        if merge_keys(q, sel, count) is .Some(keys) {
+            let rows = run_merged(q, db, mut x, sel, 0, count, keys)?
+            if resorts(q, sel) {
+                sort_rows(mut rows, q, sel)
+            }
+            return rows
         }
     }
     let rows: Vec<Vec<Value>> = []
-    for i in 0..s.cores.len() {
-        let limit = if !all || sorted { std.u64.MAX } else { need - rows.len() }
-        let more = run_core(q, db, mut x, sel, s.cores[i], false, limit)?
-        rows = if i == 0 { more } else { combine(s.ops[i - 1], move rows, move more, colls) }
-        if all && !sorted && rows.len() >= need {
+    for i in 0..count {
+        let more = run_core(q, db, mut x, sel, s.cores[i], false, need - rows.len())?
+        for r in move more {
+            rows.push(move r)
+        }
+        if rows.len() >= need {
             break
         }
-    }
-    if sorted {
-        sort_rows(mut rows, q, sel, colls, !all)
     }
     rows
 }
 
 /// 結果列の番号で指定した ORDER BY で並べ替える。
-priv fn sort_rows(mut rows: Vec<Vec<Value>>, q: Ast, sel: u32, colls: [u8], rest: bool) {
+priv fn sort_rows(mut rows: Vec<Vec<Value>>, q: Ast, sel: u32) {
     let s = q.selects[sel.to_u64()]
-    let order = s.order.clone()
-    let cols = s.order_cols.clone()
-    if rest {
-        for i in 0..colls.len() {
-            if !cols.contains(i.to_u32()) {
-                cols.push(i.to_u32())
-                order.push(Order { e: NONE, desc: false, coll: colls[i] })
-            }
-        }
-    }
-    rows.sort_by(|a, b| {
-        let ka: Vec<Value> = [a[c.to_u64()].clone() for c in cols]
-        let kb: Vec<Value> = [b[c.to_u64()].clone() for c in cols]
-        compare_order(ka, kb, order)
-    })
+    let keys = MergeKeys { cols: s.order_cols.clone(), order: s.order.clone() }
+    rows.sort_by(|a, b| compare_merge(a, b, keys))
 }
 
 /// 再帰 CTE。キューから 1 行ずつ取り出し、再帰部分へ渡す。
@@ -250,17 +331,13 @@ priv fn run_recursive(q: Ast, db: Db, mut x: Exec, sel: u32, need: u64) -> Vec<V
     let colls = compound_colls(q, sel)
     let dedupe = s.ops[first - 1] == 'u'
     let seen: Set<Vec<u8>> = Set.new()
-    let queue: Vec<Vec<Value>> = []
-    for i in 0..first {
-        let more = run_core(q, db, mut x, sel, s.cores[i], false, std.u64.MAX)?
-        queue = if i == 0 { more } else { combine(s.ops[i - 1], move queue, move more, colls) }
-    }
+    let queue = run_compound(q, db, mut x, sel, first, std.u64.MAX)?
     if dedupe {
         queue.retain(|r| seen.insert(row_key(r, colls)))
     }
     let sorted = s.order.len() > 0
     if sorted {
-        sort_rows(mut queue, q, sel, colls, false)
+        sort_rows(mut queue, q, sel)
     }
     let out: Vec<Vec<Value>> = []
     let head: u64 = 0
@@ -337,7 +414,7 @@ priv fn run_core(q: Ast, db: Db, mut x: Exec, sel: u32, core: u32, ordered: bool
             }
         }
         if ordered && s.order.len() > 0 {
-            sort_rows(mut rows, q, sel, c.colls, false)
+            sort_rows(mut rows, q, sel)
         }
         return rows
     }
@@ -476,7 +553,7 @@ priv fn walk(q: Ast, db: Db, mut x: Exec, core: u32, depth: u64, mut out: Sink) 
     }
     let v = c.plan.levels[depth]
     let hit = false
-    if scan(q, db, mut x, core, depth, v, false, mut hit, mut out)? {
+    if scan(q, db, mut x, core, depth, v, mut hit, mut out)? {
         return true
     }
     if !hit && v.join is .Left | .Full {
@@ -495,42 +572,39 @@ priv fn set_null(q: Ast, mut x: Exec, f: Source) {
 /// RIGHT / FULL JOIN で相手のなかった右側の行を出す。
 priv fn walk_unmatched(q: Ast, db: Db, mut x: Exec, core: u32, mut out: Sink) fails { Error } {
     let c = q.cores[core.to_u64()]
-    for d in 0..c.plan.levels.len() {
-        let v = c.plan.levels[d]
-        if !(v.join is .Right | .Full) {
-            continue
-        }
+    for (d, v) in c.plan.rights {
         for i in 0..d {
             set_null(q, mut x, c.from[c.plan.levels[i].src.to_u64()])
         }
-        let full = Level {
-            src: v.src, cur: v.cur, kind: if c.from[v.src.to_u64()].table == NONE { 'q' } else { 's' }, index: NONE, covering: false, map: [], eq: [], auto_cols: [],
-            lo: .None, hi: .None, reverse: false, join: v.join, on: [], where_: v.where_.clone(),
-        }
         let hit = false
-        if scan(q, db, mut x, core, d, full, true, mut hit, mut out)? {
+        if scan(q, db, mut x, core, d, v, mut hit, mut out)? {
             return
         }
     }
 }
 
 /// 行を識別するキー
-priv fn row_identity(q: Ast, r: Row) -> Vec<u8> {
+priv fn row_identity(q: Ast, x: Exec, f: Source) -> Vec<u8> {
+    let r = x.cur[f.cur.to_u64()]
     let key: Vec<u8> = []
     if r.kind == 3 {
         key.push_u64_le(r.index)
-    } else if r.table != NONE && q.tables[r.table.to_u64()].without_rowid {
-        key.push_bytes(r.rec)
+    } else if f.table != NONE && q.tables[f.table.to_u64()].without_rowid {
+        // 索引だけを読むこともあるので、記録ではなく主キーの値で見分ける。
+        let t = q.tables[f.table.to_u64()]
+        for k in t.indexes[primary_index(t)].keys {
+            push_key(mut key, column_value(q, x, f.cur, k.col, t.cols[k.col.to_u64()].aff), k.coll)
+        }
     } else {
-        key.push_u64_le(r.rowid.to_u64())
+        key.push_u64_le(value_int(column_value(q, x, f.cur, ROWID_COL, AFF_INTEGER)).to_u64())
     }
     key
 }
 
 /// 束縛した行の条件を調べ、内側の段へ進む。
-priv fn visit(q: Ast, db: Db, mut x: Exec, core: u32, depth: u64, v: Level, unmatched: bool, mut hit: bool, mut out: Sink) -> bool fails { Error } {
-    if unmatched {
-        let key = row_identity(q, x.cur[v.cur.to_u64()])
+priv fn visit(q: Ast, db: Db, mut x: Exec, core: u32, depth: u64, v: Level, mut hit: bool, mut out: Sink) -> bool fails { Error } {
+    if v.unmatched {
+        let key = row_identity(q, x, q.cores[core.to_u64()].from[v.src.to_u64()])
         if x.matched.get_view(v.cur) is .Some(set) && set.contains(key) {
             return false
         }
@@ -540,7 +614,7 @@ priv fn visit(q: Ast, db: Db, mut x: Exec, core: u32, depth: u64, v: Level, unma
         }
         hit = true
         if v.join is .Right | .Full {
-            let key = row_identity(q, x.cur[v.cur.to_u64()])
+            let key = row_identity(q, x, q.cores[core.to_u64()].from[v.src.to_u64()])
             let set = x.matched.remove(v.cur) ?? Set.new()
             let _ = set.insert(move key)
             x.matched.insert(v.cur, move set)
@@ -564,7 +638,7 @@ priv fn bind_record(p: Pager, c: Cursor, mut x: Exec, cur: u64, table: u32, rowi
     x.cur[cur].parse()
 }
 
-priv fn scan(q: Ast, db: Db, mut x: Exec, core: u32, depth: u64, v: Level, unmatched: bool, mut hit: bool, mut out: Sink) -> bool fails { Error } {
+priv fn scan(q: Ast, db: Db, mut x: Exec, core: u32, depth: u64, v: Level, mut hit: bool, mut out: Sink) -> bool fails { Error } {
     let cur = v.cur.to_u64()
     let f = q.cores[core.to_u64()].from[v.src.to_u64()]
     match v.kind {
@@ -576,7 +650,7 @@ priv fn scan(q: Ast, db: Db, mut x: Exec, core: u32, depth: u64, v: Level, unmat
             if back { p.last(mut c, t.root) } else { p.first(mut c, t.root) }
             while c.valid {
                 bind_record(p, c, mut x, cur, f.table, !t.without_rowid)
-                if visit(q, db, mut x, core, depth, v, unmatched, mut hit, mut out)? {
+                if visit(q, db, mut x, core, depth, v, mut hit, mut out)? {
                     return true
                 }
                 if back { p.prev(mut c) } else { p.next(mut c) }
@@ -603,7 +677,7 @@ priv fn scan(q: Ast, db: Db, mut x: Exec, core: u32, depth: u64, v: Level, unmat
             for i in 0..n {
                 x.cur[cur].kind = 3
                 x.cur[cur].index = if v.reverse { n - 1 - i } else { i }
-                if visit(q, db, mut x, core, depth, v, unmatched, mut hit, mut out)? {
+                if visit(q, db, mut x, core, depth, v, mut hit, mut out)? {
                     return true
                 }
             }
@@ -696,7 +770,7 @@ priv fn scan_rowid(q: Ast, db: Db, mut x: Exec, core: u32, depth: u64, v: Level,
             let .Some(id) = as_rowid(key) else { continue }
             if p.seek_rowid(mut c, t.root, id) {
                 bind_record(p, c, mut x, cur, f.table, true)
-                if visit(q, db, mut x, core, depth, v, false, mut hit, mut out)? {
+                if visit(q, db, mut x, core, depth, v, mut hit, mut out)? {
                     return true
                 }
             }
@@ -735,7 +809,7 @@ priv fn scan_rowid(q: Ast, db: Db, mut x: Exec, core: u32, depth: u64, v: Level,
             break
         }
         bind_record(p, c, mut x, cur, f.table, true)
-        if visit(q, db, mut x, core, depth, v, false, mut hit, mut out)? {
+        if visit(q, db, mut x, core, depth, v, mut hit, mut out)? {
             return true
         }
         if v.reverse { p.prev(mut c) } else { p.next(mut c) }
@@ -874,7 +948,7 @@ priv fn scan_range(q: Ast, db: Db, mut x: Exec, core: u32, depth: u64, v: Level,
         } else {
             bind_entry(q, db, mut x, v, f, p, c, mut row)?
         }
-        if visit(q, db, mut x, core, depth, v, false, mut hit, mut out)? {
+        if visit(q, db, mut x, core, depth, v, mut hit, mut out)? {
             return true
         }
         if back { p.prev(mut c) } else { p.next(mut c) }
@@ -888,14 +962,15 @@ priv fn bind_entry(q: Ast, db: Db, mut x: Exec, v: Level, f: Source, p: Pager, c
     let t = q.tables[f.table.to_u64()]
     let ix = t.indexes[v.index.to_u64()]
     if v.covering {
+        if x.cur[cur].kind != 4 || x.cur[cur].store != v.index {
+            x.cur[cur].map = v.map.clone()
+        }
         x.cur[cur].kind = 4
         x.cur[cur].table = f.table
+        x.cur[cur].store = v.index
         x.cur[cur].rec.clear()
         p.read(c, mut x.cur[cur].rec)
         x.cur[cur].parse()
-        if x.cur[cur].map.len() != v.map.len() {
-            x.cur[cur].map = v.map.clone()
-        }
         if !t.without_rowid {
             let (kind, at) = x.cur[cur].at[ix.keys.len()]
             x.cur[cur].rowid = value_int(decode_serial(x.cur[cur].rec, at, kind))
@@ -988,7 +1063,7 @@ priv fn scan_auto(q: Ast, db: Db, mut x: Exec, core: u32, depth: u64, v: Level, 
         if !same {
             break
         }
-        if visit(q, db, mut x, core, depth, v, false, mut hit, mut out)? {
+        if visit(q, db, mut x, core, depth, v, mut hit, mut out)? {
             return true
         }
         lo += 1

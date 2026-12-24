@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""ファイルの読み書きを本家 SQLite と突き合わせる。
+
+同じファイルを両者が交互に書き換え、内容と integrity_check を比べる。
+ロックの競合、他の接続のコミットの取り込み、残ったジャーナルからの復旧も確かめる。
+"""
+import argparse
+import json
+import pathlib
+import random
+import shutil
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+class Blood:
+    """`sqlite --lines` と 1 行ずつやり取りする。"""
+
+    def __init__(self, binary, path):
+        self.p = subprocess.Popen([binary, "--lines"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.opened = self.send({"new": True, "path": str(path)})
+
+    def send(self, request):
+        self.p.stdin.write(json.dumps(request) + "\n")
+        self.p.stdin.flush()
+        line = self.p.stdout.readline()
+        if not line:
+            raise RuntimeError(f"Blood 版が異常終了しました: {request}")
+        return json.loads(line)
+
+    def run(self, sql, *params):
+        r = self.send({"sql": sql, "params": [encode(p) for p in params]})
+        if r.get("error"):
+            return "error", r["code"], r["error"]
+        return [tuple(decode(c) for c in row) for row in r["rows"]]
+
+    def close(self):
+        self.p.stdin.close()
+        self.p.wait()
+
+
+def encode(v):
+    if v is None:
+        return None
+    if isinstance(v, int):
+        return {"i": str(v)}
+    if isinstance(v, float):
+        return {"r": struct.pack(">d", v).hex()}
+    if isinstance(v, bytes):
+        return {"b": v.hex()}
+    return {"t": v}
+
+
+def decode(c):
+    if c is None:
+        return None
+    if "i" in c:
+        return int(c["i"])
+    if "r" in c:
+        return struct.unpack(">d", bytes.fromhex(c["r"]))[0]
+    if "b" in c:
+        return bytes.fromhex(c["b"])
+    return c["t"] if "t" in c else ("x", c["x"])  # x は UTF-8 でない文字列
+
+
+def native(path, timeout=0.0):
+    con = sqlite3.connect(path, isolation_level=None, timeout=timeout)
+    return con
+
+
+def native_run(con, sql, *params):
+    try:
+        return con.execute(sql, params).fetchall()
+    except sqlite3.Error as e:
+        return "error", getattr(e, "sqlite_errorcode", 0) & 0xFF, str(e)
+
+
+TABLES = ["t", "w", "p"]
+SCHEMA = [
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, n, s TEXT, b BLOB)",
+    "CREATE INDEX tn ON t(n)",
+    "CREATE UNIQUE INDEX ts ON t(s DESC, n)",
+    "CREATE TABLE w(k TEXT, v, x, PRIMARY KEY(k, v)) WITHOUT ROWID",
+    "CREATE INDEX wx ON w(x)",
+    "CREATE TABLE p(a, b REAL)",
+    "CREATE INDEX pa ON p(a) WHERE b > 10",
+]
+
+
+def random_change(rng):
+    """両者に渡す変更文と引数を作る。大きな値はあふれページを通る。"""
+    size = rng.choice([0, 3, 20, 200, 2000, 9000])
+    text = "".join(rng.choice("abcdefgh あいう") for _ in range(size // 2 + 1))
+    blob = rng.randbytes(size)
+    n = rng.choice([None, rng.randrange(50), rng.randrange(-(2**63), 2**63), rng.random() * 100, "x"])
+    k = rng.randrange(400)
+    return rng.choice(
+        [
+            ("INSERT OR REPLACE INTO t VALUES(?,?,?,?)", (k, n, text, blob)),
+            ("INSERT OR IGNORE INTO t(n,s,b) VALUES(?,?,?)", (n, text, blob)),
+            ("INSERT OR REPLACE INTO w VALUES(?,?,?)", (text[:40], k, blob)),
+            ("INSERT OR IGNORE INTO w VALUES(?,?,?)", (str(k), 1, n)),
+            ("INSERT INTO p VALUES(?,?)", (text[:200], k / 3)),
+            ("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<?) INSERT INTO p SELECT 'r'||i, i FROM c", (k,)),
+            ("DELETE FROM t WHERE id BETWEEN ? AND ?", (k, k + rng.randrange(60))),
+            ("DELETE FROM w WHERE x IS NULL OR v < ?", (rng.randrange(100),)),
+            ("DELETE FROM p WHERE rowid % ? = 0", (rng.randrange(2, 9),)),
+            ("UPDATE t SET s = s || ?, n = id WHERE id % 7 = ?", (text[:300], rng.randrange(7))),
+            ("UPDATE OR REPLACE w SET v = v + 1, x = ? WHERE v % 5 = ?", (blob[:500], rng.randrange(5))),
+        ]
+    )
+
+
+def dump(run):
+    out = [run("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY rowid")]
+    for t in TABLES:
+        out.append(run(f"SELECT {'*' if t == 'w' else 'rowid, *'} FROM {t}"))
+    out.append(run("SELECT n, id FROM t INDEXED BY tn ORDER BY n, id"))
+    out.append(run("SELECT x, k, v FROM w INDEXED BY wx ORDER BY x, k, v"))
+    return out
+
+
+def exchange(binary, folder, seed, steps):
+    """同じ変更を別々のファイルへ加え、途中でファイルを取り替えながら比べる。"""
+    rng = random.Random(seed)
+    a, b = folder / f"native{seed}.db", folder / f"blood{seed}.db"
+    page = rng.choice([512, 1024, 4096, 8192, 65536])
+    con, blood = native(a), Blood(binary, b)
+    done = 0
+    for sql in [f"PRAGMA page_size={page}", *SCHEMA]:
+        x, y = native_run(con, sql), blood.run(sql)
+        assert x == y or sql.startswith("PRAGMA"), (seed, sql, x, y)
+    while done < steps:
+        batch = [random_change(rng) for _ in range(rng.randrange(1, 40))]
+        grouped = rng.random() < 0.5
+        end = rng.choice(["COMMIT", "COMMIT", "ROLLBACK"])
+        ops = [("BEGIN", ())] * grouped + batch + [(end, ())] * grouped
+        if rng.random() < 0.15:
+            ops.append((rng.choice(["VACUUM", "REINDEX", "ANALYZE", "DROP INDEX IF EXISTS tn", "CREATE INDEX IF NOT EXISTS tn ON t(n)"]), ()))
+        for sql, params in ops:
+            x, y = native_run(con, sql, *params), blood.run(sql, *params)
+            if isinstance(x, tuple) and isinstance(y, tuple):
+                x, y = x[1:], (y[1] & 0xFF, y[2])
+            assert x == y, (seed, done, sql, str(x)[:300], str(y)[:300])
+        done += len(batch)
+        for sql in ["CREATE INDEX IF NOT EXISTS tn ON t(n)"]:
+            assert native_run(con, sql) == blood.run(sql), (seed, sql)
+        x, y = dump(lambda q: native_run(con, q)), dump(blood.run)
+        assert x == y, (seed, done, "内容が違います")
+        for path in (a, b):
+            check = native(path)
+            r = check.execute("PRAGMA integrity_check").fetchall()
+            check.close()
+            assert r == [("ok",)], (seed, done, path.name, r)
+        assert blood.run("PRAGMA integrity_check") == [("ok",)], (seed, done, blood.run("PRAGMA integrity_check"))
+        # 書いた側を入れ替える。以後は互いが相手の作ったファイルを書き換える。
+        con.close()
+        blood.close()
+        a, b = b, a
+        con, blood = native(a), Blood(binary, b)
+        assert not blood.opened.get("error"), (seed, blood.opened)
+    con.close()
+    blood.close()
+    return done
+
+
+def locking(binary, folder):
+    path = folder / "lock.db"
+    con = native(path)
+    con.execute("CREATE TABLE t(x)")
+    con.execute("INSERT INTO t VALUES(1)")
+    blood = Blood(binary, path)
+    assert blood.run("SELECT * FROM t") == [(1,)]
+    con.execute("INSERT INTO t VALUES(2)")
+    assert blood.run("SELECT * FROM t") == [(1,), (2,)], "他の接続のコミットが見えません"
+
+    con.execute("BEGIN IMMEDIATE")
+    assert blood.run("SELECT count(*) FROM t") == [(2,)], "RESERVED の間も読めるはずです"
+    assert blood.run("INSERT INTO t VALUES(3)") == ("error", 5, "database is locked")
+    con.execute("COMMIT")
+    assert blood.run("INSERT INTO t VALUES(3)") == []
+    assert con.execute("SELECT count(*) FROM t").fetchall() == [(3,)]
+
+    con.execute("BEGIN EXCLUSIVE")
+    assert blood.run("SELECT count(*) FROM t") == ("error", 5, "database is locked")
+    con.execute("COMMIT")
+
+    # 読み取り中の接続があればコミットできない。
+    con.execute("BEGIN")
+    con.execute("SELECT * FROM t").fetchall()
+    assert blood.run("INSERT INTO t VALUES(4)") == ("error", 5, "database is locked")
+    con.execute("COMMIT")
+    assert blood.run("SELECT count(*) FROM t") == [(3,)]
+
+    # トランザクションの途中で他の接続が書いたら、上書きせずに失敗する。
+    assert blood.run("BEGIN") == []
+    assert blood.run("INSERT INTO t VALUES(5)") == []
+    con.execute("INSERT INTO t VALUES(6)")
+    assert blood.run("COMMIT") == ("error", 5, "database is locked")
+    assert blood.run("ROLLBACK") == []
+    assert blood.run("SELECT x FROM t") == [(1,), (2,), (3,), (6,)]
+
+    # 定義の変更も取り込む。
+    con.execute("ALTER TABLE t ADD COLUMN y DEFAULT 7")
+    assert blood.run("SELECT y FROM t LIMIT 1") == [(7,)]
+    blood.close()
+    con.close()
+
+
+def recovery(binary, folder):
+    """本家が書き込みの途中で止まった状態を写し取り、Blood 版に復旧させる。"""
+    path, crashed = folder / "crash.db", folder / "crashed.db"
+    con = native(path)
+    con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, x)")
+    con.execute("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<3000) INSERT INTO t SELECT i, 'old ' || i FROM c")
+    before = con.execute("SELECT * FROM t").fetchall()
+    con.execute("PRAGMA cache_size=5")
+    con.execute("BEGIN")
+    con.execute("UPDATE t SET x = 'new value ' || id || hex(zeroblob(20))")
+    shutil.copy(path, crashed)
+    shutil.copy(f"{path}-journal", f"{crashed}-journal")
+    con.execute("ROLLBACK")
+    con.close()
+    assert crashed.read_bytes() != path.read_bytes(), "書き込みの途中になっていません"
+    blood = Blood(binary, crashed)
+    assert blood.run("SELECT * FROM t") == before, "ジャーナルから戻せていません"
+    assert not pathlib.Path(f"{crashed}-journal").exists()
+    assert blood.run("INSERT INTO t VALUES(9999, 'after')") == []
+    blood.close()
+    con = native(crashed)
+    assert con.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    con.close()
+
+
+def refusals(binary, folder):
+    """読めないファイルは、壊さずにエラーで断る。"""
+    header = b"SQLite format 3\0" + b"\x10\x00\x01\x01\x00@  "
+    for name, data, code in [
+        ("text", b"not a database " * 50, 26),
+        ("short", b"SQLite format 3\0", 26),
+        ("empty-page", header + bytes(4096 - len(header)), 11),
+    ]:
+        path = folder / name
+        path.write_bytes(data)
+        blood = Blood(binary, path)
+        assert blood.opened.get("code") == code, (name, blood.opened)
+        blood.close()
+        assert path.read_bytes() == data, name
+
+    path = folder / "wal.db"
+    con = native(path)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("CREATE TABLE t(x)")
+    blood = Blood(binary, path)
+    assert "write-ahead log" in blood.opened["error"], blood.opened
+    blood.close()
+    con.close()  # 最後の接続が閉じると WAL は本体へ書き戻される。
+    blood = Blood(binary, path)
+    assert blood.run("SELECT * FROM t") == []
+    assert blood.run("INSERT INTO t VALUES(1)") == ("error", 8, "unsupported: WAL database is read-only")
+    blood.close()
+
+    path = folder / "auto.db"
+    con = native(path)
+    con.execute("PRAGMA auto_vacuum=FULL")
+    con.execute("CREATE TABLE t(x)")
+    con.execute("INSERT INTO t VALUES(1)")
+    con.close()
+    blood = Blood(binary, path)
+    assert blood.run("SELECT * FROM t") == [(1,)]
+    assert blood.run("DELETE FROM t") == ("error", 8, "unsupported: auto_vacuum database is read-only")
+    assert blood.run("SELECT * FROM t") == [(1,)]
+    blood.close()
+
+    # 1 バイトずつ壊しても、エラーになるだけで異常終了しない。
+    path = folder / "good.db"
+    con = native(path)
+    con.executescript("PRAGMA page_size=512;" + ";".join(SCHEMA))
+    con.execute("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<60) INSERT INTO t SELECT i, i, 's' || i, zeroblob(i * 20) FROM c")
+    con.execute("DELETE FROM t WHERE id % 3 = 0")
+    con.close()
+    good = path.read_bytes()
+    rng = random.Random(7)
+    broken = folder / "broken.db"
+    for _ in range(150):
+        data = bytearray(good)
+        for _ in range(rng.randrange(1, 4)):
+            data[rng.randrange(len(data))] = rng.choice([0, 1, 127, 128, 255, rng.randrange(256)])
+        broken.write_bytes(data)
+        blood = Blood(binary, broken)
+        for sql in ["SELECT * FROM t", "PRAGMA integrity_check", "INSERT INTO t VALUES(1000, 1, 'z', x'00')", "DELETE FROM t WHERE id > 20", "VACUUM"]:
+            blood.run(sql)
+        blood.close()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--bin", help="作成済みの実行ファイル")
+    ap.add_argument("--seeds", type=int, default=12)
+    ap.add_argument("--steps", type=int, default=250, help="1 つの乱数列で加える変更の数")
+    args = ap.parse_args()
+    binary = args.bin or str(ROOT / "dist/sqlite")
+    if not args.bin:
+        subprocess.run(["blood", "build", "--release", "playground.sqlite.main", "-o", binary], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+    start = time.time()
+    with tempfile.TemporaryDirectory(prefix="blood-sqlite-") as tmp:
+        folder = pathlib.Path(tmp)
+        for name, check in [("ロック", locking), ("ジャーナルからの復旧", recovery), ("読めないファイル", refusals)]:
+            check(binary, folder)
+            print(f"{name}: 一致")
+        total = sum(exchange(binary, folder, seed, args.steps) for seed in range(args.seeds))
+        print(f"ファイルの交換: {args.seeds} 通り、{total} 件の変更で一致 ({time.time() - start:.1f} 秒)")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

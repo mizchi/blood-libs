@@ -36,6 +36,8 @@ pub struct Level {
     join: Join
     on: Vec<u32>
     where_: Vec<u32>
+    /// RIGHT / FULL JOIN で、まだ相手のない行だけを読む
+    unmatched: bool = false
 }
 
 pub struct Plan {
@@ -50,6 +52,10 @@ pub struct Plan {
     rows: i64
     /// 0: なし, 1: min() , 2: max() が最初の行で決まる
     extreme: u8
+    /// 一意索引により、DISTINCT を調べなくても行が重複しない
+    unique: bool = false
+    /// RIGHT / FULL JOIN で相手のない行を読む経路と、その段の番号
+    rights: Vec<(u64, Level)> = []
 }
 
 pub fn Plan.empty() -> Plan {
@@ -178,6 +184,8 @@ priv struct Where {
     limit: i64
     width: u64
     sorts_rows: bool
+    onepass: bool
+    unmatched: bool
 }
 
 // ---- 対数で表した見積もり (LogEst) ----
@@ -259,13 +267,13 @@ priv fn add_mask(q: Ast, owner: [u32], e: u32, mut m: u64) {
         return
     }
     match q.expr(e) {
-        .Col { cur, .. } => {
+        .Store { cur, .. } | .Col { cur, .. } => {
             let s = owner[cur.to_u64()]
             if s != NONE {
                 m = m | (1u64 << s.to_u64())
             }
         }
-        .Store { a, .. } | .Strict { a, .. } | .Un { a, .. } | .Truth { a, .. } | .IsNull { a, .. } | .Cast { a, .. } | .Collate { a, .. } => add_mask(q, owner, a, mut m)
+        .Strict { a, .. } | .Un { a, .. } | .Truth { a, .. } | .IsNull { a, .. } | .Cast { a, .. } | .Collate { a, .. } => add_mask(q, owner, a, mut m)
         .Bin { a, b, .. } | .Cmp { a, b, .. } | .CmpRow { a, b, .. } | .Merge { a, b } => {
             add_mask(q, owner, a, mut m)
             add_mask(q, owner, b, mut m)
@@ -339,7 +347,7 @@ priv fn select_mask(q: Ast, owner: [u32], sel: u32, mut m: u64) {
 // ---- 条件の分解 ----
 
 priv fn split_and(q: Ast, e: u32, mut out: Vec<u32>) {
-    if q.expr(skip_likely(q, e)) is .Bin { op: .And, a, b } {
+    if q.expr(skip_likely(q, e)) is .Bin { op: .And, a, b } && !q.ranges.contains(skip_likely(q, e)) {
         split_and(q, a, mut out)
         split_and(q, b, mut out)
         return
@@ -1005,7 +1013,7 @@ priv fn add_loops(q: Ast, mut w: Where, tab: u32, prereq: u64) {
         insert_loop(mut w, l)
         return
     }
-    let src_auto = !w.srcs[s].indexed_by && !w.srcs[s].not_indexed && !w.srcs[s].correlated && !w.srcs[s].recursive && !(w.srcs[s].join is .Right | .Full)
+    let src_auto = !w.unmatched && !w.srcs[s].indexed_by && !w.srcs[s].not_indexed && !w.srcs[s].correlated && !w.srcs[s].recursive && !(w.srcs[s].join is .Right | .Full)
     if src_auto {
         for i in 0..w.terms.len() {
             let t = w.terms[i]
@@ -1047,7 +1055,7 @@ priv fn add_loops(q: Ast, mut w: Where, tab: u32, prereq: u64) {
         l.index = ix
         l.out = x.est[0]
         l.flags = F_INDEXED | (if x.cover { F_ONLY } else { 0 })
-        if helps || w.srcs[s].without_rowid || x.partial || w.srcs[s].indexed_by || (x.cover && x.size < w.srcs[s].size) {
+        if helps || w.srcs[s].without_rowid || x.partial || w.srcs[s].indexed_by || (x.cover && x.size < w.srcs[s].size && !w.onepass) {
             l.sort = if helps { number } else { 0 }
             l.run = x.est[0] + 1 + 15 * x.size / w.srcs[s].size
             if !x.cover {
@@ -1076,7 +1084,19 @@ priv fn drives_index(q: Ast, w: Where, t: Term, tab: u32) -> bool {
     if t.tab != tab || (t.ops & (OP_EQ | OP_IS)) == 0 || t.col == ROWID_COL || t.col == EXPR_COL {
         return false
     }
-    join_allows(t, w.srcs[tab.to_u64()], tab) && index_affinity_ok(t.aff, column_affinity(q, w.srcs[tab.to_u64()], t.col))
+    let s = w.srcs[tab.to_u64()]
+    // 既存の索引の先頭にある列や、索引に統計があり絞り込みの弱い列には、自動索引を作らない。
+    for x in s.indexes {
+        for j in 0..x.keys {
+            if x.cols[j] == t.col {
+                if j == 0 || (x.measured && x.est[j + 1] > 20) {
+                    return false
+                }
+                break
+            }
+        }
+    }
+    join_allows(t, s, tab) && index_affinity_ok(t.aff, column_affinity(q, s, t.col))
 }
 
 /// 式の中のこの表の列が、すべて索引に含まれるか
@@ -1436,6 +1456,66 @@ priv fn no_better(w: Where, cand: Loop, base: Loop) -> bool {
     w.srcs[cand.tab.to_u64()].indexes[cand.index.to_u64()].size >= w.srcs[base.tab.to_u64()].indexes[base.index.to_u64()].size
 }
 
+priv fn uses_generated(q: Ast, table: u32, cur: u32, used: u64) -> bool {
+    let t = q.tables[table.to_u64()]
+    for i in 0..t.cols.len() {
+        if !t.cols[i].generated.is_empty() && (used & (1u64 << std.num.min(i, 63))) != 0 {
+            return true
+        }
+    }
+    for e in q.exprs {
+        if e is .Store { cur: c, .. } && c == cur {
+            return true
+        }
+    }
+    false
+}
+
+/// 結果に一意索引の全列が含まれ、DISTINCT が要らないか (isDistinctRedundant)
+priv fn distinct_redundant(q: Ast, w: Where, k: u64) -> bool {
+    if w.srcs.len() != 1 || w.srcs[0].table == NONE {
+        return false
+    }
+    let s = w.srcs[0]
+    let cols = q.cores[k].cols
+    for x in cols {
+        if q.expr(skip_likely(q, skip_collate(q, x.e))) is .Col { cur, col, .. } && cur == s.cur && col == ROWID_COL {
+            return true
+        }
+    }
+    let t = q.tables[s.table.to_u64()]
+    for i in 0..s.indexes.len() {
+        let x = s.indexes[i]
+        if !x.unique || x.partial {
+            continue
+        }
+        let all = true
+        for j in 0..x.keys {
+            let fixed = false
+            for m in w.terms {
+                fixed = fixed || (term_fits(q, w, m, 0, i.to_u32(), j, OP_EQ) && m.right_mask == 0)
+            }
+            if fixed {
+                continue
+            }
+            let shown = false
+            for r in cols {
+                if q.expr(skip_likely(q, skip_collate(q, r.e))) is .Col { cur, col, .. } && cur == s.cur && col == x.cols[j] {
+                    shown = shown || (q.collation(r.e) ?? COLL_BINARY) == x.colls[j]
+                }
+            }
+            if !shown || !(x.cols[j] < t.cols.len().to_u32() && key_not_null(q, s, x, j)) {
+                all = false
+                break
+            }
+        }
+        if all {
+            return true
+        }
+    }
+    false
+}
+
 /// 1 表だけで一意に決まる場合の近道 (whereShortCut)
 priv fn shortcut(q: Ast, w: Where) -> Option<Loop> {
     let s = w.srcs[0]
@@ -1739,7 +1819,7 @@ pub fn Comp.plan_core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool, 
         return
     }
     c.hidden_args(k)
-    let w = Where { terms: [], base: 0, srcs: [], loops: [], order: [], group: false, distinct_by: false, distinct: false, limit: -1, width: c.q.cores[k].cols.len(), sorts_rows: false }
+    let w = Where { terms: [], base: 0, srcs: [], loops: [], order: [], group: false, distinct_by: false, distinct: false, limit: -1, width: c.q.cores[k].cols.len(), sorts_rows: false, onepass: c.q.cores[k].onepass, unmatched: c.q.cores[k].unmatched }
     let owner: Vec<u32> = std.Vec.filled(c.q.cursors.to_u64(), NONE)
     let used: Vec<u64> = std.Vec.filled(c.q.cursors.to_u64(), 0u64)
     for e in c.q.exprs {
@@ -1747,12 +1827,19 @@ pub fn Comp.plan_core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool, 
             used[cur.to_u64()] = used[cur.to_u64()] | (1u64 << std.num.min(col.to_u64(), 63))
         }
     }
-    let right = false
+    if c.q.cores[k].set_cur != NONE {
+        let at = c.q.cores[k].from[0].cur.to_u64()
+        used[at] = used[at] | used[c.q.cores[k].set_cur.to_u64()]
+    }
+    for f in c.q.cores[k].from {
+        if f.table != NONE && uses_generated(c.q, f.table, f.cur, used[f.cur.to_u64()]) {
+            // 本家は生成列を 1 つでも読むと、表の全列を読むとみなす。
+            let n = c.q.tables[f.table.to_u64()].cols.len()
+            used[f.cur.to_u64()] = if n >= 64 { std.u64.MAX } else { (1u64 << n) - 1 }
+        }
+    }
     for i in 0..count {
         let join = c.q.cores[k].from[i].join
-        if join is .Right | .Full {
-            right = true
-        }
         let sub = c.q.cores[k].from[i].sel
         let recursive = c.q.cores[k].from[i].recursive
         let rows: i64 = 200
@@ -1781,14 +1868,13 @@ pub fn Comp.plan_core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool, 
         }
         w.srcs.push(move s)
     }
+    mark_before_right(mut w)
+    c.strengthen_joins(mut w, k)
+    let right = false
     let last_right: u64 = 0
     for i in 0..count {
-        for j in i + 1..count {
-            if w.srcs[j].join is .Right | .Full {
-                w.srcs[i].before_right = true
-            }
-        }
         if w.srcs[i].join is .Right | .Full {
+            right = true
             last_right = i
         }
     }
@@ -1801,7 +1887,6 @@ pub fn Comp.plan_core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool, 
             parts.push((e, NONE, NONE))
         }
     }
-    c.strengthen_joins(mut w, k, owner, parts)
     for i in 0..count {
         let on = c.q.cores[k].from[i].on
         if on == NONE {
@@ -1885,8 +1970,56 @@ pub fn Comp.plan_core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool, 
     }
     let .Some(path) = found else { fail sql_error("no query solution") }
     c.build_plan(mut w, k, path, owner, right, last_right)
+    c.q.cores[k].plan.unique = w.distinct && distinct_redundant(c.q, w, k)
+    if right {
+        c.plan_unmatched(db, w, k)?
+    }
     if w.distinct {
         c.q.cores[k].plan.rows -= 30
+    }
+}
+
+/// 相手のなかった右側の行を読む経路を、その表だけの問い合わせとして選ぶ (sqlite3WhereRightJoinLoop)。
+pub fn Comp.plan_unmatched(mut c: Comp, db: Db, w: Where, k: u64) fails { Error } {
+    let all: u64 = 0
+    for d in 0..c.q.cores[k].plan.levels.len() {
+        let at = c.q.cores[k].plan.levels[d].src.to_u64()
+        all = all | (1u64 << at)
+        if !(w.srcs[at].join is .Right | .Full) {
+            continue
+        }
+        let level = Level {
+            src: at.to_u32(), cur: w.srcs[at].cur, kind: if w.srcs[at].table == NONE { 'q' } else { 's' }, index: NONE, covering: false, map: [], eq: [], auto_cols: [],
+            lo: .None, hi: .None, reverse: false, join: w.srcs[at].join, on: [], where_: [],
+        }
+        if w.srcs[at].table != NONE {
+            let where_ = NONE
+            for t in w.terms {
+                if w.srcs[at].before_right || t.virtual {
+                    break
+                }
+                if (t.all & ~all) != 0 || t.outer != NONE || t.inner_on != NONE {
+                    continue
+                }
+                where_ = if where_ == NONE { t.e } else { c.q.add(.Bin { op: .And, a: where_, b: t.e }) }
+            }
+            let f = c.q.cores[k].from[at].clone()
+            f.join = .Comma
+            f.on = NONE
+            f.using = []
+            let sel = c.make_select([move f], where_, [])
+            let core = c.q.selects[sel.to_u64()].cores[0]
+            c.q.selects[sel.to_u64()].resolved = false
+            c.q.cores[core.to_u64()].unmatched = true
+            c.plan_core(db, NONE, core, false, -1, 0)?
+            level = c.q.cores[core.to_u64()].plan.levels[0].clone()
+            level.src = at.to_u32()
+            level.join = w.srcs[at].join
+            level.on = []
+        }
+        level.unmatched = true
+        level.where_ = c.q.cores[k].plan.levels[d].where_.clone()
+        c.q.cores[k].plan.rights.push((d, move level))
     }
 }
 
@@ -1908,37 +2041,106 @@ priv fn interstage(mut w: Where, p: Path) {
     }
 }
 
-/// WHERE が NULL の行を必ず落とすなら、LEFT JOIN を内部結合に直す。
-pub fn Comp.strengthen_joins(mut c: Comp, mut w: Where, k: u64, owner: [u32], parts: [(u32, u32, u32)]) {
-    for i in 1..w.srcs.len() {
-        if !(w.srcs[i].join is .Left) || w.srcs[i].before_right {
+/// WHERE や内部結合の ON が NULL の行を必ず落とすなら、外部結合を弱い結合に直す。
+pub fn Comp.strengthen_joins(mut c: Comp, mut w: Where, k: u64) {
+    let where_: Vec<u32> = []
+    if c.q.cores[k].where_ != NONE {
+        split_and(c.q, c.q.cores[k].where_, mut where_)
+    }
+    for i in 0..w.srcs.len() {
+        let left = w.srcs[i].join is .Left | .Full
+        let before = w.srcs[i].before_right
+        if !left && !before {
             continue
         }
-        for p in parts {
-            if rejects_null(c.q, p.0, w.srcs[i].cur) {
-                w.srcs[i].join = .Inner
-                c.q.cores[k].from[i].join = .Inner
-                break
+        let hit = drops_null_row(c.q, w, where_, w.srcs[i].cur)
+        if !before {
+            for j in 0..w.srcs.len() {
+                let on = c.q.cores[k].from[j].on
+                if !hit && on != NONE && !(w.srcs[j].join is .Left | .Right | .Full) {
+                    let items: Vec<u32> = []
+                    split_and(c.q, on, mut items)
+                    hit = drops_null_row(c.q, w, items, w.srcs[i].cur)
+                }
             }
         }
+        if !hit {
+            continue
+        }
+        if left {
+            w.srcs[i].join = if w.srcs[i].join is .Full { .Right } else { .Inner }
+        }
+        if before {
+            for j in i + 1..w.srcs.len() {
+                match w.srcs[j].join {
+                    .Full => { w.srcs[j].join = .Left }
+                    .Right => { w.srcs[j].join = .Inner }
+                    _ => {}
+                }
+            }
+            mark_before_right(mut w)
+        }
+    }
+    for i in 0..w.srcs.len() {
+        c.q.cores[k].from[i].join = w.srcs[i].join
     }
 }
 
-/// cur の列がすべて NULL のとき、式が真にならないと言えるか
-priv fn rejects_null(q: Ast, e: u32, cur: u32) -> bool {
-    match q.expr(e) {
-        .Col { cur: c, .. } => c == cur
-        .Cmp { op, a, b, .. } => !(op is .Is | .IsNot) && (rejects_null(q, a, cur) || rejects_null(q, b, cur))
-        .Bin { op, a, b } => match op {
-            .And | .Or => rejects_null(q, a, cur) && rejects_null(q, b, cur)
-            .Arrow | .Arrow2 => false
-            _ => rejects_null(q, a, cur) || rejects_null(q, b, cur)
+/// 後ろに RIGHT / FULL JOIN がある表に印を付ける。
+priv fn mark_before_right(mut w: Where) {
+    let later = false
+    let i = w.srcs.len()
+    while i > 0 {
+        i -= 1
+        w.srcs[i].before_right = later
+        later = later || w.srcs[i].join is .Right | .Full
+    }
+}
+
+/// cur の列がすべて NULL の行で、条件のどれかが必ず真にならないか (sqlite3ExprImpliesNonNullRow)
+priv fn drops_null_row(q: Ast, w: Where, items: [u32], cur: u32) -> bool {
+    for e in items {
+        let x = skip_collate(q, e)
+        if q.expr(x) is .IsNull { a, neg: true } {
+            x = a
         }
-        .Un { a, .. } | .Collate { a, .. } | .Cast { a, .. } => rejects_null(q, a, cur)
-        .IsNull { a, neg } => neg && rejects_null(q, a, cur)
-        .InList { a, .. } => rejects_null(q, a, cur)
+        if rejects_null(q, w, x, cur) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rejects_null(q: Ast, w: Where, e: u32, cur: u32) -> bool {
+    match q.expr(e) {
+        .Col { cur: c, .. } | .Store { cur: c, .. } => c == cur
+        .Cmp { op, a, b, .. } => !(op is .Is | .IsNot) && !virtual_column(q, w, a) && !virtual_column(q, w, b) && (rejects_null(q, w, a, cur) || rejects_null(q, w, b, cur))
+        .Bin { op, a, b } => match op {
+            .And if q.ranges.contains(e) => {
+                let .Cmp { a: x, b: lo, .. } = q.expr(a) else { return false }
+                let .Cmp { b: hi, .. } = q.expr(b) else { return false }
+                rejects_null(q, w, x, cur) || (rejects_null(q, w, lo, cur) && rejects_null(q, w, hi, cur))
+            }
+            .And | .Or => rejects_null(q, w, a, cur) && rejects_null(q, w, b, cur)
+            .Arrow | .Arrow2 => false
+            _ => rejects_null(q, w, a, cur) || rejects_null(q, w, b, cur)
+        }
+        .Un { a, .. } | .Collate { a, .. } | .Cast { a, .. } => rejects_null(q, w, a, cur)
+        .InList { a, list, .. } => q.lists[list.to_u64()].len() > 0 && rejects_null(q, w, a, cur)
         _ => false
     }
+}
+
+/// 仮想表の列か。仮想表は x=NULL の条件も受け取れるので、NULL を落とすとは言えない。
+priv fn virtual_column(q: Ast, w: Where, e: u32) -> bool {
+    if q.expr(e) is .Col { cur, .. } {
+        for s in w.srcs {
+            if s.cur == cur {
+                return s.virtual
+            }
+        }
+    }
+    false
 }
 
 priv fn partial_usable(q: Ast, w: Where, i: u64, want: u32) -> bool {
@@ -1991,6 +2193,25 @@ pub fn Comp.wanted_order(c: Comp, mut w: Where, sel: u32, k: u64, compound: bool
     if core.wins.len() > 0 {
         return
     }
+    if compound {
+        // 併合のために、各項が先に並んでいると都合がよい。
+        let s = c.q.selects[sel.to_u64()]
+        let count = if s.recursive_from > 0 { s.recursive_from.to_u64() } else { s.cores.len() }
+        let first = false
+        for i in 0..count {
+            first = first || s.cores[i] == k.to_u32()
+        }
+        if first && !(union_first(c.q, sel) && s.limit != NONE && literal_int(c.q, s.limit) is .Some(1)) {
+            if merge_keys(c.q, sel, count) is .Some(keys) {
+                for i in 0..keys.cols.len() {
+                    let o = keys.order[i]
+                    w.order.push(SortKey { e: core.cols[keys.cols[i].to_u64()].e, desc: o.desc, coll: o.coll, big: (o.nulls == 1 && o.desc) || (o.nulls == 2 && !o.desc) })
+                }
+                w.distinct = core.distinct
+                return
+            }
+        }
+    }
     let order = if compound || sel == NONE { [] } else { c.q.selects[sel.to_u64()].order.clone() }
     if order.len() > 0 {
         for i in 0..order.len() {
@@ -2002,7 +2223,11 @@ pub fn Comp.wanted_order(c: Comp, mut w: Where, sel: u32, k: u64, compound: bool
         w.distinct = core.distinct
         return
     }
-    if core.distinct && !compound {
+    if core.distinct && distinct_redundant(c.q, w, k) {
+        w.distinct = true
+        return
+    }
+    if core.distinct {
         w.distinct = true
         w.distinct_by = true
         for i in 0..core.cols.len() {
