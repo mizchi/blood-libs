@@ -194,3 +194,61 @@ priv fn tumble2() -> playground.rigid.World2 {
     run2(mut w, 200)
     w
 }
+
+// 休止の検査。箱を n 段の柱にして、上から玉を落とす。
+priv fn column2(n: u64) -> playground.rigid.World2 {
+    let w = floor2(0.6)
+    for i in 0..n { let _ = w.add(playground.rigid.Body2.box(0.0, i.to_f32() + 0.5, 0.5, 0.5)) }
+    w
+}
+
+test "Rigid2: a settled stack rests, keeps its pose, and a hit wakes it" {
+    let w = column2(5)
+    run2(mut w, 200)
+    assert w.resting() == 5
+    let before = w.position(6)
+    run2(mut w, 200)
+    assert w.position(6) == before && w.velocity(6) == (0.0f32, 0.0f32, 0.0f32)
+    // 横から当てると、当たった箱も上に載った箱も動く。
+    let ball = w.add(playground.rigid.Body2 { vx: 20.0, density: 4.0, ..playground.rigid.Body2.circle(-4.0, 2.5, 0.5) })
+    run2(mut w, 30)
+    assert w.resting() < 5
+    assert w.position(4).0 > 0.3
+    assert (w.position(6).0 - before.0).abs() + (w.position(6).1 - before.1).abs() > 0.05
+    run2(mut w, 900)
+    // 崩れた後はまた休む。
+    assert w.resting() == 6 && w.position(ball).1 > 0.4
+}
+
+test "Rigid2: resting bodies fall when their support leaves or gravity changes" {
+    let w = column2(3)
+    run2(mut w, 200)
+    assert w.resting() == 3
+    w.set_velocity(2, 60.0, 0.0, 0.0)
+    run2(mut w, 120)
+    assert near(w.position(3).1, 0.5, 0.05) && near(w.position(4).1, 1.5, 0.05)
+    w.gravity_y = 10.0
+    run2(mut w, 60)
+    for i in 2..5u64 { assert w.position(i).1 > 3.0 }
+}
+
+test "Rigid2: fixed bodies stay put under a falling pile, and resting does not change where it ends up" {
+    let tall: [f32; 2] = [0.0, 0.0]
+    for k in 0..2u64 {
+        let w = floor2(0.6)
+        w.rest = k == 1
+        let left = w.add(playground.rigid.Body2.fixed(-6.0, 20.0, 1.0, 20.0))
+        let right = w.add(playground.rigid.Body2.fixed(6.0, 20.0, 1.0, 20.0))
+        for i in 0..200u64 {
+            let _ = w.add(playground.rigid.Body2 { angle: i.to_f32(), ..playground.rigid.Body2.box((i % 8).to_f32() * 1.2 - 4.2, (i / 8).to_f32() * 1.2 + 1.0, 0.5, 0.3) })
+        }
+        run2(mut w, 600)
+        assert w.position(1) == (0.0f32, -1.0f32) && w.position(left) == (-6.0f32, 20.0f32) && w.position(right) == (6.0f32, 20.0f32)
+        if k == 1 { assert w.resting() > 150 } else { assert w.resting() == 0 }
+        let sum: f32 = 0.0
+        for i in 4..w.len() + 1 { sum += w.position(i).1 }
+        tall[k] = sum / 200.0
+        assert w.stats().depth < 0.05
+    }
+    assert near(tall[0], tall[1], 0.4)
+}

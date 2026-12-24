@@ -133,7 +133,10 @@ priv const LT: u64 = 18
 priv const FRICTION: u64 = 19
 priv const Z1: u64 = 20
 priv const Z2: u64 = 21
-priv const ROWS2: u64 = 22
+// 質量の逆数。
+priv const WA: u64 = 22
+priv const WB: u64 = 23
+priv const ROWS2: u64 = 24
 
 // 跳ね返り用の行。反発係数、衝突前の相対速度、力積の最大値。
 priv const BOUNCE: u64 = 0
@@ -147,10 +150,14 @@ priv const SLOP: f32 = 0.005
 priv const MAX_PUSH: f32 = 3.0
 priv const BOUNCE_SPEED: f32 = 1.0
 
+// 2 点を順に解くと、先に解く側へわずかに偏る。substep ごとに順番を入れ替えて打ち消す。
+@inline(always)
+priv fn turn(back: bool, a: u64, b: u64) -> u64 { if back { b } else { a } }
+
 // めり込みを押し戻しながら法線方向だけを解く。隙間は直前の settle2 が求めたものを使うので、速度だけ読めばよい。
 // 2 点目の相対速度は 1 点目と並行して求め、1 点目の影響は K12 で後から足す。依存の鎖が短いほど CPU が先へ進める。
 @inline(always)
-priv fn push2(mut r: [f32], ids: [u32], mut vel: [simd<f32, 4>], soft: Soft, inv_h: f32) {
+priv fn push2(mut r: [f32], ids: [u32], mut vel: [simd<f32, 4>], soft: Soft, inv_h: f32, back: bool) {
     let zero = splat(0.0)
     let one = splat(1.0)
     let scale = splat(soft.scale)
@@ -159,20 +166,20 @@ priv fn push2(mut r: [f32], ids: [u32], mut vel: [simd<f32, 4>], soft: Soft, inv
     let limit = splat(-MAX_PUSH)
     let ia = eight(ids, 0)
     let ib = eight(ids, 8)
-    let a = gather(vel, ia)
-    let b = gather(vel, ib)
+    let a = gather3(vel, ia)
+    let b = gather3(vel, ib)
     let nx = row(r, NX)
     let ny = row(r, NY)
-    let na1 = row(r, NA1)
-    let nb1 = row(r, NB1)
-    let na2 = row(r, NA2)
-    let nb2 = row(r, NB2)
-    let m1 = row(r, M1)
-    let m2 = row(r, M2)
-    let l1 = row(r, L1)
-    let l2 = row(r, L2)
-    let s1 = row(r, S1)
-    let s2 = row(r, S2)
+    let na1 = row(r, turn(back, NA1, NA2))
+    let nb1 = row(r, turn(back, NB1, NB2))
+    let na2 = row(r, turn(back, NA2, NA1))
+    let nb2 = row(r, turn(back, NB2, NB1))
+    let m1 = row(r, turn(back, M1, M2))
+    let m2 = row(r, turn(back, M2, M1))
+    let l1 = row(r, turn(back, L1, L2))
+    let l2 = row(r, turn(back, L2, L1))
+    let s1 = row(r, turn(back, S1, S2))
+    let s2 = row(r, turn(back, S2, S1))
     let open1 = s1 > zero
     let open2 = s2 > zero
     let c1 = pick(open1, s1 * rate, max(s1 * bias, limit))
@@ -187,45 +194,47 @@ priv fn push2(mut r: [f32], ids: [u32], mut vel: [simd<f32, 4>], soft: Soft, inv
     let d1 = p1 - l1
     let p2 = max(fnma(m2 * k2, fma(d1, row(r, K12), v2), fnma(m2, c2, k2 * l2)), zero)
     let d2 = p2 - l2
-    put(mut r, L1, p1)
-    put(mut r, L2, p2)
+    put(mut r, turn(back, L1, L2), p1)
+    put(mut r, turn(back, L2, L1), p2)
     let d = d1 + d2
     let px = d * nx
     let py = d * ny
-    scatter(Lanes { x: fnma(a.w, px, a.x), y: fnma(a.w, py, a.y), z: fnma(a.w, fma(d1, na1, d2 * na2), a.z), w: a.w }, mut vel, ia)
-    scatter(Lanes { x: fma(b.w, px, b.x), y: fma(b.w, py, b.y), z: fma(b.w, fma(d1, nb1, d2 * nb2), b.z), w: b.w }, mut vel, ib)
+    let wa = row(r, WA)
+    let wb = row(r, WB)
+    scatter3(v3(fnma(wa, px, a.x), fnma(wa, py, a.y), fnma(wa, fma(d1, na1, d2 * na2), a.z)), wa, mut vel, ia)
+    scatter3(v3(fma(wb, px, b.x), fma(wb, py, b.y), fma(wb, fma(d1, nb1, d2 * nb2), b.z)), wb, mut vel, ib)
 }
 
 // 押し戻しで付いた余計な速度を取り除き、摩擦も解く。動いた後の隙間を求め、次の push2 のために残す。
 @inline(always)
-priv fn settle2(mut r: [f32], ids: [u32], mut vel: [simd<f32, 4>], shift: [simd<f32, 4>], inv_h: f32) {
+priv fn settle2(mut r: [f32], ids: [u32], mut vel: [simd<f32, 4>], shift: [simd<f32, 4>], inv_h: f32, back: bool) {
     let zero = splat(0.0)
     let rate = splat(inv_h)
     let ia = eight(ids, 0)
     let ib = eight(ids, 8)
-    let a = gather(vel, ia)
-    let b = gather(vel, ib)
-    let sa = gather(shift, ia)
-    let sb = gather(shift, ib)
+    let a = gather3(vel, ia)
+    let b = gather3(vel, ib)
+    let sa = gather3(shift, ia)
+    let sb = gather3(shift, ib)
     let nx = row(r, NX)
     let ny = row(r, NY)
-    let na1 = row(r, NA1)
-    let nb1 = row(r, NB1)
-    let na2 = row(r, NA2)
-    let nb2 = row(r, NB2)
+    let na1 = row(r, turn(back, NA1, NA2))
+    let nb1 = row(r, turn(back, NB1, NB2))
+    let na2 = row(r, turn(back, NA2, NA1))
+    let nb2 = row(r, turn(back, NB2, NB1))
     let ta = row(r, TA)
     let tb = row(r, TB)
-    let m1 = row(r, M1)
-    let m2 = row(r, M2)
-    let l1 = row(r, L1)
-    let l2 = row(r, L2)
+    let m1 = row(r, turn(back, M1, M2))
+    let m2 = row(r, turn(back, M2, M1))
+    let l1 = row(r, turn(back, L1, L2))
+    let l2 = row(r, turn(back, L2, L1))
     let lt = row(r, LT)
 
     let sn = fma(sb.x - sa.x, nx, (sb.y - sa.y) * ny)
-    let s1 = fnma(sa.z, na1, fma(sb.z, nb1, row(r, Z1) + sn))
-    let s2 = fnma(sa.z, na2, fma(sb.z, nb2, row(r, Z2) + sn))
-    put(mut r, S1, s1)
-    put(mut r, S2, s2)
+    let s1 = fnma(sa.z, na1, fma(sb.z, nb1, row(r, turn(back, Z1, Z2)) + sn))
+    let s2 = fnma(sa.z, na2, fma(sb.z, nb2, row(r, turn(back, Z2, Z1)) + sn))
+    put(mut r, turn(back, S1, S2), s1)
+    put(mut r, turn(back, S2, S1), s2)
 
     let vx = b.x - a.x
     let vy = b.y - a.y
@@ -233,24 +242,24 @@ priv fn settle2(mut r: [f32], ids: [u32], mut vel: [simd<f32, 4>], shift: [simd<
     let v1 = fnma(a.z, na1, fma(b.z, nb1, dn))
     let v2 = fnma(a.z, na2, fma(b.z, nb2, dn))
     let vt = fnma(a.z, ta, fma(b.z, tb, fnma(vy, nx, vx * ny)))
-    let p1 = max(fnma(m1, v1, fnma(m1, max(s1, zero) * rate, l1)), zero)
+    let p1 = max(fnma(m1, fma(max(s1, zero), rate, v1), l1), zero)
     let d1 = p1 - l1
-    let p2 = max(fnma(m2, fma(d1, row(r, K12), v2), fnma(m2, max(s2, zero) * rate, l2)), zero)
+    let p2 = max(fnma(m2, fma(max(s2, zero), rate, fma(d1, row(r, K12), v2)), l2), zero)
     let d2 = p2 - l2
     let cone = row(r, FRICTION) * (p1 + p2)
-    let slide = fma(d2, row(r, K2T), fma(d1, row(r, K1T), vt))
+    let slide = fma(d2, row(r, turn(back, K2T, K1T)), fma(d1, row(r, turn(back, K1T, K2T)), vt))
     let pt = max(min(fnma(row(r, MT), slide, lt), cone), zero - cone)
     let dt = pt - lt
-    put(mut r, L1, p1)
-    put(mut r, L2, p2)
+    put(mut r, turn(back, L1, L2), p1)
+    put(mut r, turn(back, L2, L1), p2)
     put(mut r, LT, pt)
     let d = d1 + d2
     let px = fma(d, nx, dt * ny)
     let py = fnma(dt, nx, d * ny)
-    let turn_a = fma(dt, ta, fma(d1, na1, d2 * na2))
-    let turn_b = fma(dt, tb, fma(d1, nb1, d2 * nb2))
-    scatter(Lanes { x: fnma(a.w, px, a.x), y: fnma(a.w, py, a.y), z: fnma(a.w, turn_a, a.z), w: a.w }, mut vel, ia)
-    scatter(Lanes { x: fma(b.w, px, b.x), y: fma(b.w, py, b.y), z: fma(b.w, turn_b, b.z), w: b.w }, mut vel, ib)
+    let wa = row(r, WA)
+    let wb = row(r, WB)
+    scatter3(v3(fnma(wa, px, a.x), fnma(wa, py, a.y), fnma(wa, fma(dt, ta, fma(d1, na1, d2 * na2)), a.z)), wa, mut vel, ia)
+    scatter3(v3(fma(wb, px, b.x), fma(wb, py, b.y), fma(wb, fma(dt, tb, fma(d1, nb1, d2 * nb2)), b.z)), wb, mut vel, ib)
 }
 
 // 衝突前に近づいていた速さ × 反発係数で跳ね返す。
@@ -264,8 +273,8 @@ priv fn bounce2(mut r: [f32], e: [f32], ids: [u32], mut vel: [simd<f32, 4>]) {
     if (on1 | on2).bitmask() == 0 { return }
     let ia = eight(ids, 0)
     let ib = eight(ids, 8)
-    let a = gather(vel, ia)
-    let b = gather(vel, ib)
+    let a = gather3(vel, ia)
+    let b = gather3(vel, ib)
     let nx = row(r, NX)
     let ny = row(r, NY)
     let na1 = row(r, NA1)
@@ -285,8 +294,10 @@ priv fn bounce2(mut r: [f32], e: [f32], ids: [u32], mut vel: [simd<f32, 4>]) {
     put(mut r, L2, p2)
     let px = (d1 + d2) * nx
     let py = (d1 + d2) * ny
-    scatter(Lanes { x: fnma(a.w, px, a.x), y: fnma(a.w, py, a.y), z: fnma(a.w, fma(d1, na1, d2 * na2), a.z), w: a.w }, mut vel, ia)
-    scatter(Lanes { x: fma(b.w, px, b.x), y: fma(b.w, py, b.y), z: fma(b.w, fma(d1, nb1, d2 * nb2), b.z), w: b.w }, mut vel, ib)
+    let wa = row(r, WA)
+    let wb = row(r, WB)
+    scatter3(v3(fnma(wa, px, a.x), fnma(wa, py, a.y), fnma(wa, fma(d1, na1, d2 * na2), a.z)), wa, mut vel, ia)
+    scatter3(v3(fma(wb, px, b.x), fma(wb, py, b.y), fma(wb, fma(d1, nb1, d2 * nb2), b.z)), wb, mut vel, ib)
 }
 
 // 8 組の丸めた箱を同時に判定し、接触の行を書き直して前回の力積を速度に加える。
@@ -481,6 +492,8 @@ priv fn collide2(
     put(mut r, S2, z2s)
     put(mut r, Z1, z1s)
     put(mut r, Z2, z2s)
+    put(mut r, WA, v.w)
+    put(mut r, WB, w.w)
     if bouncy {
         let vn = fma(vb.x - va.x, wx, (vb.y - va.y) * wy)
         put(mut e, V1, fnma(va.z, na1, fma(vb.z, nb1, vn)))
@@ -927,10 +940,10 @@ pub fn World2.step(mut w: World2, dt: f32) requires dt > 0.0 {
     for k in 0..w.substeps {
         if k > 0 { carry(w.hot, mut w.vel.view_of_mut(), mut w.base.view_of_mut(), w.force) }
         for p in mut w.pins { p.solve(mut w.vel.view_of_mut(), w.shape, w.shift, soften(60.0, 2.0, h)) }
-        for c in 0..SPILL + 1 { push_color2(mut w.colors[c], mut w.vel.view_of_mut(), if c < MOVING_COLORS { soft } else { firm }, inv_h) }
+        for c in 0..SPILL + 1 { push_color2(mut w.colors[c], mut w.vel.view_of_mut(), if c < MOVING_COLORS { soft } else { firm }, inv_h, k % 2 == 1) }
         drift(w.hot, w.vel, mut w.shift.view_of_mut(), h)
         for p in mut w.pins { p.solve(mut w.vel.view_of_mut(), w.shape, w.shift, Soft { bias: 0.0, scale: 1.0 }) }
-        for c in 0..SPILL + 1 { settle_color2(mut w.colors[c], mut w.vel.view_of_mut(), w.shift, inv_h, w.bouncy) }
+        for c in 0..SPILL + 1 { settle_color2(mut w.colors[c], mut w.vel.view_of_mut(), w.shift, inv_h, w.bouncy, k % 2 == 1) }
     }
     if w.bouncy {
         for c in 0..SPILL + 1 { bounce_color2(mut w.colors[c], mut w.vel.view_of_mut()) }
@@ -986,7 +999,8 @@ priv fn World2.spread_knocks(mut w: World2, dt: f32, gravity: simd<f32, 4>) {
     w.queue.truncate(0)
     for k in 0..w.knocks.len() {
         let i = w.knocks[k] >> 1
-        if w.awake[i] == 0 {
+        // 固定物は起こさない。重力を受けて動き出してしまう。
+        if w.awake[i] == 0 && w.moves(i) {
             w.wake_up(i)
             if w.knocks[k] & 1 == 1 { w.queue.push(i.to_u32()) } else { w.join_in(i, dt, gravity) }
         }
@@ -1094,16 +1108,22 @@ priv fn collide_color2(
         if hit != 255 { sort_lanes2(c.ids[i * 16..i * 16 + 16], hit ^ 255, hit ^ 255, list, i, fat, check, mut events) }
     }
 }
-priv fn push_color2(mut c: Color, mut vel: [simd<f32, 4>], soft: Soft, inv_h: f32) {
+priv fn push_color2(mut c: Color, mut vel: [simd<f32, 4>], soft: Soft, inv_h: f32, back: bool) {
     for q in 0..c.todo.len() {
         let i = c.todo[q].to_u64()
-        push2(mut c.rows.slice_mut(i * ROWS2 * 8, (i + 1) * ROWS2 * 8), c.ids[i * 16..i * 16 + 16], mut vel, soft, inv_h)
+        let from = i * ROWS2 * 8
+        let to = from + ROWS2 * 8
+        let ids = c.ids[i * 16..i * 16 + 16]
+        if back { push2(mut c.rows.slice_mut(from, to), ids, mut vel, soft, inv_h, true) } else { push2(mut c.rows.slice_mut(from, to), ids, mut vel, soft, inv_h, false) }
     }
 }
-priv fn settle_color2(mut c: Color, mut vel: [simd<f32, 4>], shift: [simd<f32, 4>], inv_h: f32, bouncy: bool) {
+priv fn settle_color2(mut c: Color, mut vel: [simd<f32, 4>], shift: [simd<f32, 4>], inv_h: f32, bouncy: bool, back: bool) {
     for q in 0..c.todo.len() {
         let i = c.todo[q].to_u64()
-        settle2(mut c.rows.slice_mut(i * ROWS2 * 8, (i + 1) * ROWS2 * 8), c.ids[i * 16..i * 16 + 16], mut vel, shift, inv_h)
+        let from = i * ROWS2 * 8
+        let to = from + ROWS2 * 8
+        let ids = c.ids[i * 16..i * 16 + 16]
+        if back { settle2(mut c.rows.slice_mut(from, to), ids, mut vel, shift, inv_h, true) } else { settle2(mut c.rows.slice_mut(from, to), ids, mut vel, shift, inv_h, false) }
         if bouncy {
             let r = c.rows[i * ROWS2 * 8..(i + 1) * ROWS2 * 8]
             let e = c.extra[i * EXTRA2 * 8..(i + 1) * EXTRA2 * 8]
