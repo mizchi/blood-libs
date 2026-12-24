@@ -92,6 +92,8 @@ pub struct World2 {
     priv steps: u64
     // 直前の step の時間の刻み。
     priv last: f32
+    // 直前の step で、重力で動く距離が余白をはみ出した分。
+    priv fall: f32
 }
 
 // 休止の条件。Box2D のスリープと同じ速さと時間を、島ではなく物体ごとに使う。
@@ -186,6 +188,8 @@ priv const PEAK2: u64 = 4
 priv const EXTRA2: u64 = 5
 
 priv const SLOP: f32 = 0.005
+// 重力だけで 1 step に動く距離のうち、判定の余白に収まらない分。刻みが長いか重力が強いときだけ 0 より大きい。
+priv fn plunge(x: f32, y: f32, z: f32, dt: f32) -> f32 { std.num.max((x * x + y * y + z * z).sqrt() * dt * dt - SLOP, 0.0) }
 priv const MAX_PUSH: f32 = 3.0
 priv const BOUNCE_SPEED: f32 = 1.0
 // 2 物体の位置関係がこれ以上ずれるまで、接触の形を使い回す (m)。ずれと回転でこの 2 倍まで近づいても、
@@ -383,7 +387,7 @@ priv fn apply_held2(r: [f32], ids: [u32], mut vel: [simd<f32, 4>], sign: f32) {
 @inline(always)
 priv fn collide2(
     mut r: [f32], mut e: [f32], ids: [u32], mut vel: [simd<f32, 4>], trace: [simd<f32, 4>], base: [simd<f32, 4>], pose: [simd<f32, 4>], shape: [simd<f32, 4>],
-    dt: f32, bouncy: bool, whole: bool, scout: bool
+    dt: f32, margin: f32, bouncy: bool, whole: bool, scout: bool
 ) -> u64 {
     let zero = splat(0.0)
     let one = splat(1.0)
@@ -428,7 +432,7 @@ priv fn collide2(
         put(mut r, WAIT_GAP, gap)
         // どう近づいても届かないなら、接触点を求めるまでもない。
         let speed = abs(vb.x - va.x) + abs(vb.y - va.y)
-        if ((gap < fma(speed, splat(dt), slop * splat(4.0))) & real).bitmask() == 0 { return 0 }
+        if ((gap < fma(speed, splat(dt), splat(margin))) & real).bitmask() == 0 { return 0 }
     }
     // 面を選ぶ側が毎回入れ替わらないよう、A を少しだけ優先する。
     let flip = gap_b > gap_a + slop * splat(0.1)
@@ -504,7 +508,7 @@ priv fn collide2(
     let wx = side * (vn * fx - vt * fy)
     let wy = side * fma(vn, fy, vt * fx)
     let closing = zero - fma(vb.x - va.x, wx, (vb.y - va.y) * wy)
-    let reach = fma(max(closing, zero), splat(dt), slop * splat(4.0))
+    let reach = fma(max(closing, zero), splat(dt), splat(margin))
     let on1 = (z1 < reach) & real
     let on2 = (z2 < reach) & real & !(apart | single)
     let any = (on1 | on2).bitmask()
@@ -718,7 +722,7 @@ priv fn advance2(mut pose: [simd<f32, 4>], shape: [simd<f32, 4>], shift: [simd<f
 @inline(never)
 priv fn finish2(
     hot: [u8], mut awake: [u8], mut quiet: [u8], mut stirred: Vec<u32>, mut pose: [simd<f32, 4>], shape: [simd<f32, 4>], shift: [simd<f32, 4>], mut vel: [simd<f32, 4>], base: [simd<f32, 4>]
-    mut hold: [simd<f32, 4>], mut kept: [simd<f32, 4>], bear: [f32], fat: [simd<f32, 4>], mut trace: [simd<f32, 4>], mut moved: Vec<u32>, rest: bool, dt: f32
+    mut hold: [simd<f32, 4>], mut kept: [simd<f32, 4>], bear: [f32], fat: [simd<f32, 4>], mut trace: [simd<f32, 4>], mut moved: Vec<u32>, rest: bool, dt: f32, fall: f32
 ) -> i64 {
     let change: i64 = 0
     let limit = splat(CALM_SPEED * CALM_SPEED)
@@ -784,7 +788,8 @@ priv fn finish2(
         }
         let box = advance2(mut pose, shape, shift, vel, mut trace, dt, at)
         let f = load_run(fat, at)
-        let out = ((box.x < f.x) | (box.y < f.y) | (box.z > f.z) | (box.w > f.w)).bitmask()
+        let g = splat(fall)
+        let out = ((box.x - g < f.x) | (box.y - g < f.y) | (box.z + g > f.z) | (box.w + g > f.w)).bitmask()
         while out != 0 {
             let i = at.to_u32() + out.trailing_zeros()
             // 休んだ物体の AABB は、次に起きるまで取り直さない。
@@ -1021,7 +1026,7 @@ pub fn World2.new(gravity_x: f32, gravity_y: f32) -> World2 {
         rest: true, awake: std.Vec.filled<u8>(8, 0), quiet: std.Vec.filled<u8>(8, CALM_STEPS), resting: 0, slot: std.Vec.filled<u32>(8 * SLOTS, 0), knocks: [], queue: [], felt: (gravity_x, gravity_y)
         hot: [1], force: std.Vec.filled<simd<f32, 4>>(8, zero), hold: std.Vec.filled<simd<f32, 4>>(8, zero), kept: std.Vec.filled<simd<f32, 4>>(8, zero), bear: std.Vec.filled<f32>(8, 0.0)
         holding: false, still: false, stirred: [], doubt: [], trace: std.Vec.filled<simd<f32, 4>>(8, zero)
-        was: std.Vec.filled<simd<f32, 4>>(8, std.simd.f32x4.splat(std.f32.NAN)), fresh: std.Vec.filled<u8>(8, 0), steps: 0, last: 0.0
+        was: std.Vec.filled<simd<f32, 4>>(8, std.simd.f32x4.splat(std.f32.NAN)), fresh: std.Vec.filled<u8>(8, 0), steps: 0, last: 0.0, fall: 0.0
     }
 }
 
@@ -1088,7 +1093,7 @@ priv fn World2.refit(mut w: World2, i: u64, dt: f32) {
     let h = w.shape[i]
     let c = p.lane(2).abs()
     let s = p.lane(3).abs()
-    let margin = std.num.min(0.1, 0.25 * std.num.max(h.lane(0), h.lane(1)) + 0.25 * h.lane(2))
+    let margin = std.num.min(0.1, 0.25 * std.num.max(h.lane(0), h.lane(1)) + 0.25 * h.lane(2)) + w.fall
     let ex = c * h.lane(0) + s * h.lane(1) + h.lane(2) + margin
     let ey = s * h.lane(0) + c * h.lane(1) + h.lane(2) + margin
     let sx = w.vel[i].lane(0) * dt * 4.0
@@ -1234,13 +1239,16 @@ pub fn World2.step(mut w: World2, dt: f32) requires dt > 0.0 {
     // 全員が休んでいて、前の step から誰も手を加えていなければ、何も変わらない。
     if w.still && w.stirred.len() == 0 && w.moved.len() == 0 { return }
     w.felt = (w.gravity_x, w.gravity_y)
-    if dt > w.last { w.foresee(dt) }
+    let fall = plunge(w.gravity_x, w.gravity_y, 0.0, dt)
+    let deeper = fall > w.fall
+    w.fall = fall
+    if dt > w.last || deeper { w.foresee(dt) }
     w.last = dt
     let refitted = w.moved.len() > 0
     if refitted { w.find_pairs(dt) }
     // 回った量の合計は増え続けるので、桁が落ちる前に 0 へ戻す。
     w.steps += 1
-    if w.steps % 4096 == 0 { w.forget() }
+    if w.steps % 4096 == 0 || deeper { w.forget() }
     let h = dt / w.substeps.to_f32()
     let inv_h = 1.0 / h
     let hertz = std.num.min(30.0, 0.125 * inv_h)
@@ -1250,8 +1258,8 @@ pub fn World2.step(mut w: World2, dt: f32) requires dt > 0.0 {
 
     w.plan()
     begin(w.hot, w.awake, mut w.vel.view_of_mut(), mut w.base.view_of_mut(), mut w.shift.view_of_mut(), mut w.force.view_of_mut(), w.hold, gravity, w.holding)
-    let scene = Scene2 { dt, bouncy: w.bouncy, whole: !w.holding, partial: w.resting > 0 }
-    wake2(mut w.colors[WAITING], w.trace, w.base, w.pose, w.shape, w.fat, w.fresh, dt, w.moved.len() * 8 > w.count, refitted, mut w.doubt, mut w.events)
+    let scene = Scene2 { dt, margin: SLOP * 4.0 + fall, bouncy: w.bouncy, whole: !w.holding, partial: w.resting > 0 }
+    wake2(mut w.colors[WAITING], w.trace, w.base, w.pose, w.shape, w.fat, w.fresh, dt, fall, w.moved.len() * 8 > w.count, refitted, mut w.doubt, mut w.events)
     for k in 0..w.moved.len() { w.fresh[w.moved[k].to_u64()] = 0 }
     w.moved.truncate(0)
     w.settle_events()
@@ -1274,7 +1282,7 @@ pub fn World2.step(mut w: World2, dt: f32) requires dt > 0.0 {
     }
     let asleep = finish2(
         w.hot, mut w.awake.view_of_mut(), mut w.quiet.view_of_mut(), mut w.stirred, mut w.pose.view_of_mut(), w.shape, w.shift, mut w.vel.view_of_mut(), w.base
-        mut w.hold.view_of_mut(), mut w.kept.view_of_mut(), w.bear, w.fat, mut w.trace.view_of_mut(), mut w.moved, w.rest, dt
+        mut w.hold.view_of_mut(), mut w.kept.view_of_mut(), w.bear, w.fat, mut w.trace.view_of_mut(), mut w.moved, w.rest, dt, fall
     )
     w.holding = true
     w.resting = (w.resting.to_i64() + asleep).to_u64()
@@ -1287,15 +1295,15 @@ priv fn World2.aim(mut w: World2, i: u64, dt: f32) {
     w.trace[i] = quad(w.pose[i].lane(0) + v.lane(0) * dt, w.pose[i].lane(1) + v.lane(1) * dt, turned + v.lane(2).abs() * 1.7320508 * dt, turned)
 }
 
-// 時間の刻みが延びたとき、前の刻みで立てた予測を直し、余白から出てしまう物体を moved に加える。
+// 時間の刻みが延びたときや重力が強まったとき、前の刻みで立てた予測を直し、余白から出てしまう物体を moved に加える。
 priv fn World2.foresee(mut w: World2, dt: f32) {
     for i in 1..w.count {
         w.aim(i, dt)
         let p = w.pose[i]
         let h = w.shape[i]
         let f = w.fat[i]
-        let ex = p.lane(2).abs() * h.lane(0) + p.lane(3).abs() * h.lane(1) + h.lane(2)
-        let ey = p.lane(3).abs() * h.lane(0) + p.lane(2).abs() * h.lane(1) + h.lane(2)
+        let ex = p.lane(2).abs() * h.lane(0) + p.lane(3).abs() * h.lane(1) + h.lane(2) + w.fall
+        let ey = p.lane(3).abs() * h.lane(0) + p.lane(2).abs() * h.lane(1) + h.lane(2) + w.fall
         let ahead = w.trace[i]
         let inside = std.num.min(p.lane(0), ahead.lane(0)) - ex >= f.lane(0) && std.num.min(p.lane(1), ahead.lane(1)) - ey >= f.lane(1)
             && std.num.max(p.lane(0), ahead.lane(0)) + ex <= f.lane(2) && std.num.max(p.lane(1), ahead.lane(1)) + ey <= f.lane(3)
@@ -1307,7 +1315,10 @@ priv fn World2.foresee(mut w: World2, dt: f32) {
 priv fn World2.forget(mut w: World2) {
     for i in 0..w.trace.len() { w.trace[i] = quad(w.trace[i].lane(0), w.trace[i].lane(1), 0.0, 0.0) }
     for c in 0..SPILL + 1 { for i in 0..w.colors[c].live.len() { put(mut w.colors[c].rows, i * ROWS2 + SEEN_TURN, splat(-1.0)) } }
-    for i in 0..w.colors[WAITING].live.len() { put(mut w.colors[WAITING].rows, i * WAIT2 + WAIT_GAP, splat(0.0)) }
+    for i in 0..w.colors[WAITING].live.len() {
+        put(mut w.colors[WAITING].rows, i * WAIT2 + WAIT_GAP, splat(0.0))
+        put(mut w.colors[WAITING].rows, i * WAIT2 + WAIT_TURN, splat(0.0))
+    }
     // 力積の合計には丸め誤差が溜まるので、接触から求め直す。休んでいる物体の接触は解かないので求め直せない。
     if w.resting == 0 { w.holding = false }
 }
@@ -1483,7 +1494,7 @@ priv fn World2.join_in(mut w: World2, scene: Scene2, gravity: simd<f32, 4>) {
 @inline(never)
 priv fn wake2(
     mut c: Color, trace: [simd<f32, 4>], base: [simd<f32, 4>], pose: [simd<f32, 4>], shape: [simd<f32, 4>], fat: [simd<f32, 4>], fresh: [u8],
-    dt: f32, many: bool, check: bool, mut doubt: Vec<u32>, mut events: Vec<u64>
+    dt: f32, fall: f32, many: bool, check: bool, mut doubt: Vec<u32>, mut events: Vec<u64>
 ) {
     doubt.truncate(0)
     for i in 0..(c.stir + 7) / 8 {
@@ -1499,7 +1510,7 @@ priv fn wake2(
             }
             if any { gone = apart2(ids, fat) & filled }
         }
-        let left = (closing2(c.rows[i * WAIT2 * 8..(i + 1) * WAIT2 * 8], ids, trace) | gone) & filled
+        let left = (closing2(c.rows[i * WAIT2 * 8..(i + 1) * WAIT2 * 8], ids, trace, fall) | gone) & filled
         while left != 0 {
             let lane = left.trailing_zeros()
             left = left & (left - 1)
@@ -1517,7 +1528,7 @@ priv fn wake2(
             ids[k] = c.ids[at / 8 * 16 + at % 8]
             ids[k + 8] = c.ids[at / 8 * 16 + at % 8 + 8]
         }
-        let near = collide2(mut rows.view_of_mut(), mut none.view_of_mut(), ids, mut still.view_of_mut(), trace, base, pose, shape, dt, false, false, true)
+        let near = collide2(mut rows.view_of_mut(), mut none.view_of_mut(), ids, mut still.view_of_mut(), trace, base, pose, shape, dt, SLOP * 4.0 + fall, false, false, true)
         for k in 0..n {
             let at = (doubt[from * 8 + k] >> 1).to_u64()
             for q in 0..WAIT2 { c.rows[(at / 8 * WAIT2 + q) * 8 + at % 8] = rows[q * 8 + k] }
@@ -1535,12 +1546,12 @@ priv fn apart2(ids: [u32], fat: [simd<f32, 4>]) -> u64 {
 }
 // 前回の判定から近づいた距離が、そのときの隙間に届きうるレーン。
 @inline(always)
-priv fn closing2(r: [f32], ids: [u32], trace: [simd<f32, 4>]) -> u64 {
+priv fn closing2(r: [f32], ids: [u32], trace: [simd<f32, 4>], fall: f32) -> u64 {
     let a = gather3(trace, eight(ids, 0))
     let b = gather3(trace, eight(ids, 8))
     let dx = b.x - a.x - row(r, WAIT_X)
     let dy = b.y - a.y - row(r, WAIT_Y)
-    let room = row(r, WAIT_GAP) - splat(SLOP * 4.0) - (a.z + b.z - row(r, WAIT_TURN))
+    let room = row(r, WAIT_GAP) - splat(SLOP * 4.0 + fall) - (a.z + b.z - row(r, WAIT_TURN))
     ((room > splat(0.0)) & (fma(dx, dx, dy * dy) < room * room)).bitmask().to_u64() ^ 255
 }
 // 触れなくなったレーンを、待ち行列へ戻すか外す。
@@ -1557,6 +1568,8 @@ priv fn drop_lanes2(ids: [u32], far: u64, list: u64, batch: u64, fat: [simd<f32,
 @derive(Copy)
 priv struct Scene2 {
     dt: f32
+    // 速さで届く距離に足す余白。
+    margin: f32
     bouncy: bool
     whole: bool
     partial: bool
@@ -1576,7 +1589,7 @@ priv fn meet2(
         if scene.whole { apply_held2(r, ids, mut vel, 1.0) }
         return 255
     }
-    collide2(mut r, mut e, ids, mut vel, trace, base, pose, shape, scene.dt, scene.bouncy, scene.whole, false)
+    collide2(mut r, mut e, ids, mut vel, trace, base, pose, shape, scene.dt, scene.margin, scene.bouncy, scene.whole, false)
 }
 @inline(always)
 priv fn same2(r: [f32], ids: [u32], trace: [simd<f32, 4>]) -> bool {

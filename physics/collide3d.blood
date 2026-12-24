@@ -5,6 +5,8 @@ namespace playground.rigid
 @derive(Copy)
 priv struct Scene3 {
     dt: f32
+    // 速さで届く距離に足す余白。
+    margin: f32
     bouncy: bool
     // 余白つき AABB が変わったか。変わらなければ組は減らない。
     check: bool
@@ -128,7 +130,7 @@ priv struct Sat {
 }
 
 @inline(always)
-priv fn sat3(ia: [u64; 8], ib: [u64; 8], base: [Duo], pose: [Duo], shape: [Duo], dt: f32) -> Sat {
+priv fn sat3(ia: [u64; 8], ib: [u64; 8], base: [Duo], pose: [Duo], shape: [Duo], dt: f32, margin: f32) -> Sat {
     let zero = splat(0.0)
     let half = splat(0.5)
     let slop = splat(SLOP)
@@ -164,8 +166,7 @@ priv fn sat3(ia: [u64; 8], ib: [u64; 8], base: [Duo], pose: [Duo], shape: [Duo],
     let dv = sub3(head(vb.p), head(va.p))
     // 空きレーンは番兵どうしなので、どちらも動かない。
     let real = va.p.w + vb.p.w > zero
-    let margin = slop * splat(4.0)
-    let close = real & (gap < fma(sqrt(dot(dv, dv)), splat(dt), margin))
+    let close = real & (gap < fma(sqrt(dot(dv, dv)), splat(dt), splat(margin)))
 
     // 辺どうしの軸。どれか 1 組でも軸が平行なら面の軸だけで足りるので、積み木ではほぼ通らない。
     let edge = Edge { gap: splat(NEVER), code: zero, p: zero, q: zero }
@@ -207,24 +208,24 @@ priv struct View {
 priv fn pick_eight(t: [f32], i: [u64; 8]) -> simd<f32, 8> { std.simd.f32x8.from_array([t[i[0]], t[i[1]], t[i[2]], t[i[3]], t[i[4]], t[i[5]], t[i[6]], t[i[7]]]) }
 // 前回の判定から近づいた距離が、そのときの隙間に届くかもしれないレーン。
 @inline(always)
-priv fn closing3(r: [f32], ids: [u32], trace: [simd<f32, 4>]) -> u64 {
+priv fn closing3(r: [f32], ids: [u32], trace: [simd<f32, 4>], fall: f32) -> u64 {
     let a = gather(trace, eight(ids, 0))
     let b = gather(trace, eight(ids, 8))
     let d = sub3(sub3(head(b), head(a)), row3(r, WAIT3_D))
-    let room = row(r, WAIT3_GAP) - splat(SLOP * 4.0) - (a.w + b.w - row(r, WAIT3_TURN))
+    let room = row(r, WAIT3_GAP) - splat(SLOP * 4.0 + fall) - (a.w + b.w - row(r, WAIT3_TURN))
     ((room > splat(0.0)) & (dot(d, d) < room * room)).bitmask().to_u64() ^ 255
 }
 
 // 待っている 8 組の箱のうち、接触として解き始めるレーンのビット集合。
 // 解いている接触を戻す距離より少し厳しくし、境目で行き来しないようにする。
 @inline(always)
-priv fn near_boxes3(ia: [u64; 8], ib: [u64; 8], base: [Duo], pose: [Duo], shape: [Duo], dt: f32) -> View {
-    let s = sat3(ia, ib, base, pose, shape, dt)
+priv fn near_boxes3(ia: [u64; 8], ib: [u64; 8], base: [Duo], pose: [Duo], shape: [Duo], dt: f32, margin: f32) -> View {
+    let s = sat3(ia, ib, base, pose, shape, dt, margin)
     if s.close.bitmask() == 0 { return View { near: 0, d: s.d, gap: s.gap } }
     let box = Basis { x: pick3(s.flip, s.rb.x, s.ra.x), y: pick3(s.flip, s.rb.y, s.ra.y), z: pick3(s.flip, s.rb.z, s.ra.z) }
     let face = pick3(s.f_two, box.z, pick3(s.f_one, box.y, box.x))
     let normal = pick3(s.crossed, out_of(s.ra, s.edge_n), scale3(sign(dot(face, s.d)), face))
-    let reach = fma(max(zero_minus(dot(s.dv, normal)), splat(0.0)), splat(dt), splat(SLOP * 3.0))
+    let reach = fma(max(zero_minus(dot(s.dv, normal)), splat(0.0)), splat(dt), splat(margin - SLOP))
     View { near: (s.close & (max(s.gap, s.edge.gap) < reach)).bitmask().to_u64(), d: s.d, gap: s.gap }
 }
 
@@ -237,10 +238,9 @@ priv fn boxes3(
     let one = splat(1.0)
     let half = splat(0.5)
     let slop = splat(SLOP)
-    let margin = slop * splat(4.0)
     let ia = eight(ids, 0)
     let ib = eight(ids, 8)
-    let s = sat3(ia, ib, base, pose, shape, scene.dt)
+    let s = sat3(ia, ib, base, pose, shape, scene.dt, scene.margin)
     if s.close.bitmask() == 0 { return release3(mut r, ids, mut vel, scene.whole) << 16 }
     let sa = s.sa
     let sb = s.sb
@@ -278,7 +278,7 @@ priv fn boxes3(
     let frame = face_frame(r, normal)
 
     let closing = max(zero_minus(dot(dv, normal)), zero)
-    let reach = fma(closing, splat(scene.dt), margin)
+    let reach = fma(closing, splat(scene.dt), splat(scene.margin))
 
     // Y の面のうち、基準の面に最も正対するもの。中心と 2 本の半辺を (u, v, 基準の面からの高さ) で表す。
     let n1 = dir * m1.x
@@ -437,7 +437,7 @@ priv struct Touch {
     closing: simd<f32, 8>
 }
 @inline(always)
-priv fn closest3(ia: [u64; 8], ib: [u64; 8], base: [Duo], pose: [Duo], shape: [Duo], dt: f32) -> Touch {
+priv fn closest3(ia: [u64; 8], ib: [u64; 8], base: [Duo], pose: [Duo], shape: [Duo], dt: f32, margin: f32) -> Touch {
     let zero = splat(0.0)
     let one = splat(1.0)
     let pa = gather_twin(pose, ia)
@@ -471,13 +471,13 @@ priv fn closest3(ia: [u64; 8], ib: [u64; 8], base: [Duo], pose: [Duo], shape: [D
     let vb = gather_twin(base, ib)
     let closing = max(zero_minus(dot(sub3(head(vb.p), head(va.p)), normal)), zero)
     // 空きレーンは番兵どうしなので、どちらも動かない。
-    let slack = pick(va.p.w + vb.p.w > zero, fma(closing, splat(dt), splat(SLOP * 4.0)) - z, splat(-1.0))
+    let slack = pick(va.p.w + vb.p.w > zero, fma(closing, splat(dt), splat(margin)) - z, splat(-1.0))
     Touch { sa, sb, ra, rb, d, flip, normal, z, slack, closing }
 }
 
 @inline(always)
-priv fn near_balls3(ia: [u64; 8], ib: [u64; 8], base: [Duo], pose: [Duo], shape: [Duo], dt: f32) -> View {
-    let t = closest3(ia, ib, base, pose, shape, dt)
+priv fn near_balls3(ia: [u64; 8], ib: [u64; 8], base: [Duo], pose: [Duo], shape: [Duo], dt: f32, margin: f32) -> View {
+    let t = closest3(ia, ib, base, pose, shape, dt, margin)
     View { near: (t.slack > splat(SLOP)).bitmask().to_u64(), d: t.d, gap: t.z }
 }
 
@@ -490,7 +490,7 @@ priv fn balls3(
     let one = splat(1.0)
     let ia = eight(ids, 0)
     let ib = eight(ids, 8)
-    let t = closest3(ia, ib, base, pose, shape, scene.dt)
+    let t = closest3(ia, ib, base, pose, shape, scene.dt, scene.margin)
     let on = t.slack > zero
     let any = on.bitmask()
     if any == 0 { return release3(mut r, ids, mut vel, scene.whole) << 16 }

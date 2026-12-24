@@ -87,8 +87,9 @@ priv fn lists_match2(w: World2) -> bool {
             let b = w.colors[c].ids[k + 8].to_u64()
             if b == 0 { continue }
             let on = (w.awake[a] | w.awake[b]) != 0
-            if c >= SPILL { continue }
+            if c == SPILL { continue }
             if !late[a] && !late[b] && on != (at < w.colors[c].stir) { return false }
+            if c == WAITING { continue }
             for i in [a, b] {
                 if w.vel[i].lane(3) == 0.0 { continue }
                 if used[i] != 0 || w.slot[i * SLOTS + c].to_u64() != at { return false }
@@ -150,4 +151,35 @@ test "Rigid2: a body that has let go of everything keeps its velocity exactly" {
         for c in 0..3u64 { assert w.hold[i].lane(c) == 0.0 }
     }
     assert free >= 8
+}
+
+test "Rigid2: forgetting the reuse baselines does not hide a floor from a spinning body" {
+    let w = World2.new(0.0, 0.0)
+    let _ = w.add(Body2.fixed(0.0, 0.0, 5.0, 0.02))
+    let b = w.add(Body2 { spin: 40.0, ..Body2.circle(0.0, 0.15, 0.1) })
+    for _ in 0..200 { w.step(0.016666667) }
+    w.steps = 4095
+    w.set_velocity(b, 0.0, -60.0, 40.0)
+    for _ in 0..4 {
+        w.step(0.016666667)
+        assert w.position(b).1 > 0.0
+    }
+}
+
+test "Rigid2: a pinned body never makes its neighbour in the list look awake" {
+    // 留めた物体の印は 1 より大きい。
+    let awake: [u8; 4] = [0, 3, 1, 0]
+    let ids: [u32; 16] = [1, 3, 2, 3, 3, 3, 3, 3, 0, 0, 1, 0, 0, 0, 0, 1]
+    assert awake_lanes(ids, awake) == 0b10000101
+
+    let w = scatter_bodies2(240)
+    for i in 0..12u64 { w.pin(4 + i * 16, 5 + i * 16, w.pose[4 + i * 16].lane(0) + 0.7, w.pose[4 + i * 16].lane(1)) }
+    let slept: u64 = 0
+    for k in 0..900u64 {
+        w.step(0.016666667)
+        slept = std.num.max(slept, w.resting())
+        if k % 6 == 0 { assert lists_match2(w) }
+        if k % 60 == 50 { w.set_velocity(4 + k % 200, 5.0, 5.0, 3.0) }
+    }
+    assert slept > 60
 }
