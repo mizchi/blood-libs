@@ -375,8 +375,23 @@ fn stringprep() {
     f.save("stringprep");
 }
 
+fn spdx() {
+    use spdx::identifiers::{EXCEPTIONS, LICENSES};
+    let mut f = File::new("playground.spdx", "spdx");
+    let mut licenses: Vec<_> = LICENSES.iter().collect();
+    licenses.sort_by_key(|l| l.name.to_ascii_lowercase());
+    write!(f.0, "\n// 大文字と小文字を区別しない順。旗は下から FSF, OSI, 廃止, コピーレフト, GNU。\npriv const LICENSES: [(str, str, u8); {}] = [\n", licenses.len()).unwrap();
+    for l in licenses { writeln!(f.0, "    (\"{}\", \"{}\", {}),", l.name, l.full_name.replace('"', "\\\""), l.flags).unwrap() }
+    let mut names: Vec<_> = EXCEPTIONS.iter().map(|e| e.name).collect();
+    names.sort_by_key(|n| n.to_ascii_lowercase());
+    write!(f.0, "]\n\npriv const EXCEPTIONS: [str; {}] = [\n", names.len()).unwrap();
+    for n in names { writeln!(f.0, "    \"{n}\",").unwrap() }
+    f.0 += "]\n";
+    f.save("spdx");
+}
+
 fn main() {
-    let all: [(&str, fn()); 8] = [("ucd", ucd), ("stringprep", stringprep), ("encoding", encodings), ("crc", crc), ("bidi", bidi), ("linebreak", linebreak), ("segmentation", segmentation), ("normalization", normalization)];
+    let all: [(&str, fn()); 9] = [("spdx", spdx), ("ucd", ucd), ("stringprep", stringprep), ("encoding", encodings), ("crc", crc), ("bidi", bidi), ("linebreak", linebreak), ("segmentation", segmentation), ("normalization", normalization)];
     let only: Vec<String> = std::env::args().skip(1).collect();
     let picked = all.iter().filter(|(name, _)| only.is_empty() || only.iter().any(|o| o == name));
     std::thread::scope(|s| picked.for_each(|(_, make)| { s.spawn(make); }));
