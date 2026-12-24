@@ -1,0 +1,102 @@
+namespace playground.ripple
+
+@derive(Copy, Eq, Hash)
+priv enum TestKey { Source(u64), Choose, Parity, Root, Loop, Illegal }
+
+impl Query<u64> for TestKey {
+    fn compute(key: TestKey, mut db: Database<TestKey, u64>) -> u64 fails { Error } {
+        match key {
+            .Source(_) => db.get(key) ?? 0
+            .Choose => db.fetch(.Source(db.get(.Choose) ?? 0))?
+            .Parity => db.fetch(.Choose)? % 2
+            .Root => db.fetch(.Parity)? + db.fetch(.Parity)?
+            .Loop => if db.get(.Loop) == .Some(1) { 42 } else { db.fetch(.Loop)? }
+            .Illegal => db.set(.Choose, 1)?
+        }
+    }
+}
+
+test "Ripple tracks missing inputs and backdates unchanged intermediate results" {
+    let db = Database.new<TestKey, u64>()
+    assert db.fetch(.Root)? == 0
+    assert db.fetch(.Root)? == 0
+    let rev = db.set(.Source(0), 3)?
+    assert db.set(.Source(0), 3)? == rev
+    assert db.fetch(.Root)? == 2
+    let _ = db.set(.Source(0), 5)?
+    assert db.fetch(.Root)? == 2
+    assert db.calls(.Root) == 2
+    assert db.calls(.Parity) == 3
+    assert db.calls(.Source(0)) == 3
+}
+
+test "Ripple replaces dependencies even when the result stays equal" {
+    let db = Database.new<TestKey, u64>()
+    let _ = db.set(.Source(0), 1)?
+    let _ = db.set(.Source(1), 1)?
+    assert db.fetch(.Root)? == 2
+    let _ = db.set(.Choose, 1)?
+    assert db.fetch(.Root)? == 2
+    let _ = db.set(.Source(0), 4)?
+    assert db.fetch(.Root)? == 2
+    assert db.calls(.Choose) == 2
+    assert db.calls(.Parity) == 1
+    let _ = db.set(.Source(1), 4)?
+    assert db.fetch(.Root)? == 0
+}
+
+test "Ripple rejects recursive fetch and mutation without leaving a busy query" {
+    let db = Database.new<TestKey, u64>()
+    assert (try db.fetch(.Loop)) is .Err(.Cycle)
+    assert (try db.fetch(.Illegal)) is .Err(.WriteDuringQuery)
+    assert db.get(.Choose) is .None
+    let _ = db.set(.Loop, 1)?
+    assert db.fetch(.Loop)? == 42
+}
+
+test "Ripple agrees with full recomputation over a sequence of branch switches" {
+    let db = Database.new<TestKey, u64>()
+    let inputs = [0u64, 0, 0, 0]
+    let selected: u64 = 0
+    for i in 0..512 {
+        if i % 5 == 0 {
+            selected = (i / 5) % 4
+            let _ = db.set(.Choose, selected)?
+        } else {
+            let k = i % 4
+            inputs[k] = i / 3
+            let _ = db.set(.Source(k), inputs[k])?
+        }
+        assert db.fetch(.Root)? == (inputs[selected] % 2) * 2
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum StringKey { Choose }
+
+impl Query<str> for StringKey {
+    fn compute(key: StringKey, mut db: Database<StringKey, str>) -> str fails { Error } {
+        let name = db.get(key) ?? "world"
+        "Hello $name"
+    }
+}
+
+test "Ripple returns owned strings that outlive a cache update" {
+    let db = Database.new<StringKey, str>()
+    let old = db.fetch(.Choose)?
+    let _ = db.set(.Choose, "世界")?
+    assert db.fetch(.Choose)? == "Hello 世界"
+    assert old == "Hello world"
+}
+
+test "Ripple updates existing keys after the input table grows" {
+    let db = Database.new<TestKey, u64>()
+    let _ = db.set(.Source(0), 1)?
+    assert db.fetch(.Root)? == 2
+    for k in 1..1025 { let _ = db.set(.Source(k), k)? }
+    assert db.fetch(.Root)? == 2
+    assert db.calls(.Root) == 1
+    for k in 0..1025 { let _ = db.set(.Source(k), k + 2)? }
+    assert db.fetch(.Root)? == 0
+    assert db.get(.Source(1000)) == .Some(1002)
+}

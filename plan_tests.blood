@@ -1,0 +1,80 @@
+namespace playground.plan
+
+test "read the requested file and print the timeline" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.push_arg("/tasks.json")
+        std.sys.write_text("/tasks.json", r#"[{"name":"compile","seconds":3}]"#)?
+        assert main()? == 0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("直列 3秒 → 並列 3秒")
+        assert text.contains("0–3秒 │███│ compile")
+        assert text.contains("クリティカルパス  compile")
+    }
+}
+
+test "a typo in deps cannot silently remove a dependency" {
+    let text = r#"[{"name":"test","seconds":3,"dep":["build"]}]"#
+    assert (try std.json.decode<Vec<Task>>(text)) is .Err(_)
+}
+
+test "join waits for the slowest branch regardless of input order" {
+    let plan = schedule([
+        Task { name: "ship", seconds: 1, deps: ["lint", "test"] }
+        Task { name: "lint", seconds: 2, deps: ["build"] }
+        Task { name: "test", seconds: 5, deps: ["build"] }
+        Task { name: "build", seconds: 3 }
+    ])?
+    assert plan.serial == 11
+    assert plan.elapsed == 9
+    assert plan.spans[0].name == "build"
+    assert plan.spans[1].start == 3
+    assert plan.spans[2].start == 3
+    assert plan.spans[3].start == 8
+    assert plan.spans[3].finish == 9
+    assert std.text.join(plan.critical, " → ") == "build → test → ship"
+}
+
+test "a cycle blocks the plan even if another root can run" {
+    let result = try schedule([
+        Task { name: "docs", seconds: 1 }
+        Task { name: "a", seconds: 1, deps: ["b"] }
+        Task { name: "b", seconds: 1, deps: ["a"] }
+    ])
+    assert result is .Err(.Cycle(_))
+}
+
+test "reject unknown dependencies and duplicate names" {
+    let missing = try schedule([Task { name: "test", seconds: 2, deps: ["build"] }])
+    assert missing is .Err(.Unknown { task: "test", dep: "build" })
+    let duplicate = try schedule([
+        Task { name: "lint", seconds: 1 }
+        Task { name: "lint", seconds: 2 }
+    ])
+    assert duplicate is .Err(.Duplicate("lint"))
+}
+
+test "reject an empty plan, invalid tasks and duration overflow" {
+    assert (try schedule([])) is .Err(.Empty)
+    assert (try schedule([Task { name: " ", seconds: 1 }])) is .Err(.BadName)
+    assert (try schedule([Task { name: "a", seconds: 0 }])) is .Err(.ZeroSeconds("a"))
+    let result = try schedule([
+        Task { name: "a", seconds: std.u64.MAX }
+        Task { name: "b", seconds: 1, deps: ["a"] }
+    ])
+    assert result is .Err(.Overflow)
+}
+
+// 並列の 2 タスクは、長い方が終わったらすぐ次のタスクに進める。
+test "parallel branches take the maximum duration" (seed: u64, mut random: std.Tape) {
+    let a = random.pick(100) + 1
+    let b = random.pick(100) + 1
+    let plan = schedule([
+        Task { name: "a", seconds: a }
+        Task { name: "b", seconds: b }
+        Task { name: "join", seconds: 1, deps: ["a", "b"] }
+    ])?
+    assert plan.elapsed == std.num.max(a, b) + 1
+    assert plan.serial == a + b + 1
+    if a > b { assert plan.critical[0] == "a" }
+    if b > a { assert plan.critical[0] == "b" }
+}

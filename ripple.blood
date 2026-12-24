@@ -1,0 +1,131 @@
+namespace playground.ripple
+
+// アプリケーションはクエリの種類と引数を 1 個のキー型で表す。
+pub trait Query<V> {
+    fn compute(key: Self, mut db: Database<Self, V>) -> V fails { Error }
+}
+
+@derive(Copy, Eq)
+pub enum Error { Cycle, WriteDuringQuery }
+
+@derive(Copy)
+priv struct Input<V> { value: V, changed: u64 }
+
+@derive(Copy, Eq)
+priv enum Edge<K> { Input(K), Query(u64) }
+
+priv struct Memo<K, V> {
+    key: K
+    value: Option<V> = .None
+    verified: u64 = 0
+    changed: u64 = 0
+    calls: u64 = 0
+    busy: bool = false
+    deps: Vec<Edge<K>> = []
+}
+
+pub struct Database<K, V> {
+    priv revision: u64 = 1
+    priv inputs: Map<K, Input<V>>
+    priv ids: Map<K, u64>
+    priv memos: Vec<Memo<K, V>> = []
+    priv active: Option<u64> = .None
+}
+
+pub fn Database.new<K, V>() -> Database<K, V> {
+    Database { inputs: Map.new<K, Input<V>>(), ids: Map.new<K, u64>() }
+}
+
+@inline(always)
+pub fn Database.set<K: Hash + Eq + Copy, V: Eq + Clone>(mut db: Database<K, V>, key: K, value: V) -> u64 fails { Error } {
+    if db.active is .Some(_) { fail .WriteDuringQuery }
+    // 同じキーで更新する場合は検索を 1 回にまとめる。
+    if db.inputs.index_of_opt(key) is .Some(i) {
+        let entries = db.inputs.values_view_mut()
+        if entries[i].value == value { return db.revision }
+        db.revision += 1
+        entries[i] = Input { value: value.clone(), changed: db.revision }
+    } else {
+        db.revision += 1
+        db.inputs.insert(key.clone(), Input { value: value.clone(), changed: db.revision })
+    }
+    db.revision
+}
+
+priv fn record<K: Eq + Copy, V>(mut db: Database<K, V>, edge: Edge<K>) {
+    if db.active is .Some(i) {
+        db.memos[i].deps.push(edge.clone())
+    }
+}
+
+pub fn Database.get<K: Hash + Eq + Copy, V: Clone>(mut db: Database<K, V>, key: K) -> Option<V> {
+    record(mut db, .Input(key))
+    let .Some(info) = db.inputs.lookup(key) else { return .None }
+    .Some(info.value)
+}
+
+pub fn Database.calls<K: Hash + Eq, V>(db: Database<K, V>, key: K) -> u64 {
+    let .Some(i) = db.ids.lookup(key) else { return 0 }
+    db.memos[i].calls
+}
+
+// 検証中は親に辺を足さない。子の再計算で値が変わらなければ親を再利用する。
+@inline(always)
+priv fn dirty<K: Hash + Eq + Copy + Query<V>, V: Eq + Clone>(mut db: Database<K, V>, i: u64) -> bool fails { Error } {
+    let since = db.memos[i].verified
+    if since == 0 { return true }
+    for j in 0..db.memos[i].deps.len() {
+        let edge = db.memos[i].deps[j]
+        match edge {
+            .Input(key) => {
+                if db.inputs.get_view(key) is .Some(input) {
+                    if input.changed > since { return true }
+                }
+            }
+            .Query(child) => {
+                refresh(mut db, child)?
+                if db.memos[child].changed > since { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn refresh<K: Hash + Eq + Copy + Query<V>, V: Eq + Clone>(mut db: Database<K, V>, i: u64) fails { Error } {
+    if db.memos[i].verified == db.revision { return }
+    if db.memos[i].busy { fail .Cycle }
+    db.memos[i].busy = true
+    let parent = db.active
+    errdefer {
+        db.memos[i].busy = false
+        db.memos[i].verified = 0
+        db.active = parent
+    }
+    if dirty(mut db, i)? {
+        db.active = .Some(i)
+        db.memos[i].deps.clear()
+        db.memos[i].calls += 1
+        let key = db.memos[i].key
+        let value = Query.compute(key, mut db)?
+        let unchanged = db.memos[i].value is .Some(old) && old == value
+        if !unchanged {
+            db.memos[i].value = .Some(value)
+            db.memos[i].changed = db.revision
+        }
+        db.active = parent
+    }
+    db.memos[i].busy = false
+    db.memos[i].verified = db.revision
+}
+
+pub fn Database.fetch<K: Hash + Eq + Copy + Query<V>, V: Eq + Clone>(mut db: Database<K, V>, key: K) -> V fails { Error } {
+    let i = if db.ids.lookup(key) is .Some(id) { id } else {
+        let id = db.memos.len()
+        db.memos.push(Memo { key })
+        db.ids.insert(key.clone(), id)
+        id
+    }
+    refresh(mut db, i)?
+    record(mut db, .Query(i))
+    db.memos[i].value.clone() ?? fail .Cycle
+}

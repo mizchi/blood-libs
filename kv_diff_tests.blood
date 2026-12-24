@@ -1,0 +1,67 @@
+namespace playground.kv.diff
+
+test "render key groups in field order" {
+    let out = ""
+    let diff = Diff { added: ["a"], changed: ["b"] }
+    diff.render(mut out)
+    assert out == "added (1) [\"a\"]\nchanged (1) [\"b\"]\nremoved (0) []\n"
+}
+
+test "diff demo compares both snapshots and excludes unchanged keys" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        assert main()? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? ==
+            "added (1) [\"language\"]\nchanged (1) [\"message\"]\nremoved (1) [\"tmp\"]\n"
+    }
+}
+
+test "diff reads offline WALs without repairing or rewriting their tails" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let left = dir.join("before.wal")?
+        let right = dir.join("after.wal")?
+        let before = sample(false)?
+        before.push(0)
+        let after = sample(true)?
+        std.sys.Fs.write(left, before)?
+        std.sys.Fs.write(right, after)?
+        std.sys.Env.Test.push_arg(right)
+        std.sys.Env.Test.push_arg(left)
+        assert main()? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? ==
+            "added (1) [\"tmp\"]\nchanged (1) [\"message\"]\nremoved (1) [\"language\"]\n"
+        assert std.sys.Fs.read(left)? == before
+        assert std.sys.Fs.read(right)? == after
+    }
+}
+
+test "diff reports a corrupt input without printing a partial result" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let good = dir.join("good.wal")?
+        let bad = dir.join("bad.wal")?
+        std.sys.Fs.write(good, sample(false)?)?
+        std.sys.write_text(bad, "broken")?
+        std.sys.Env.Test.push_arg(good)
+        std.sys.Env.Test.push_arg(bad)
+        assert main()? == 2
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("bad.wal") && err.contains("Corrupt")
+    }
+}
+
+test "diff sorts keys and distinguishes absence from empty values" {
+    let before = Map.new<str, str>()
+    before.insert("old", "")
+    before.insert("same", "値")
+    let after = Map.new<str, str>()
+    after.insert("z", "値")
+    after.insert("a", "")
+    after.insert("same", "値")
+    let out = ""
+    compare(before, after).render(mut out)
+    assert out == "added (2) [\"a\",\"z\"]\nchanged (0) []\nremoved (1) [\"old\"]\n"
+}

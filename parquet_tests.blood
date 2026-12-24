@@ -1,0 +1,57 @@
+namespace playground.parquet
+
+test "Parquet roundtrips optional INT32 and INT64 with empty and all-null columns" {
+    let columns: Vec<IntColumn> = [
+        IntColumn { name: "id", bits: 32, values: [.Some(-2147483648), .Some(0), .Some(2147483647)] },
+        IntColumn { name: "値", values: [.Some(-900000000000), .None, .Some(900000000000)] },
+        IntColumn { name: "none", values: [.None, .None, .None] }
+    ]
+    let buf = encode(columns.view_of())?
+    let file = open(buf.view_of())?
+    assert file.rows == 3
+    assert file.columns.len() == 3
+    for col in columns { assert file.integers(col.name)? == col.values }
+    assert (try file.integers("missing")) is .Err(.MissingColumn(_))
+    let empty = encode([IntColumn { name: "x", values: [] }])?
+    assert open(empty.view_of())?.integers("x")?.is_empty()
+}
+
+test "Parquet rejects truncation, bad page type, duplicate names and INT32 overflow" {
+    let column = IntColumn { name: "x", values: [.Some(1)] }
+    let buf = encode([column.clone()])?
+    for n in 0..buf.len() { assert (try open(buf[0..n])) is .Err(_) }
+    buf[5] = 20
+    assert (try open(buf.view_of())?.integers("x")) is .Err(_)
+    assert (try encode([column.clone(), column.clone()])) is .Err(_)
+    assert (try encode([IntColumn { name: "x", bits: 32, values: [.Some(2147483648)] }])) is .Err(_)
+}
+
+test "Parquet uses only the declared number of values in a padded final DuckDB run" {
+    let packed: Vec<u8> = [5, 0x55, 0xff]
+    assert runs(packed.view_of(), 4, 1)? == [1u64, 0, 1, 0]
+    assert (try runs(packed[0..2], 4, 1)) is .Err(_)
+}
+
+test "Parquet delta handles a partial miniblock, signed base and unused widths" {
+    // 128 values/block, 4 miniblocks, 4 values, first -2, minimum -1 and offsets 0, 1, 3.
+    let payload: Vec<u8> = [128,1,4,4,3,1,2,255,255,255, 52,0,0,0,0,0,0,0]
+    assert delta(payload.view_of(), 4, 32)? == [-2i64,-3,-3,-1]
+    assert (try delta(payload[0..17], 4, 32)) is .Err(_)
+    assert (try delta(payload.view_of(), 5, 32)) is .Err(_)
+}
+
+test "Parquet Snappy copy overlaps and cannot reference the V2 levels prefix" {
+    let bytes: Vec<u8> = [7, 6, 0, 65, 5, 1]
+    assert snappy(bytes.view_of(), 1, 7)? == [7u8,65,65,65,65,65,65]
+    bytes[5] = 2
+    assert (try snappy(bytes.view_of(), 1, 7)) is .Err(_)
+}
+
+test "Parquet V2 keeps definition levels outside the Snappy stream" {
+    let bytes: Vec<u8> = [3,5, 8,28, 1,0,0,0, 3,0,0,0]
+    let p = Page { kind: 3, count: 3, nulls: 1, levels: 2, encoding: 0 }
+    let body = snappy(bytes.view_of(), p.levels, 10)?
+    let out: Vec<Option<i64>> = []
+    read_data(p, body.view_of(), true, 32, [], mut out)?
+    assert out == [.Some(1), .None, .Some(3)]
+}

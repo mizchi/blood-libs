@@ -1,0 +1,101 @@
+namespace playground.png
+
+test "PNG adaptive scanlines and round trip with alpha and a short tail" {
+    let pixels: Vec<u8> = [1,2,3,4, 3,4,5,6, 5,6,7,8, 7,8,9,10, 9,10,11,12]
+    let rgba = pixels.clone()
+    rgba.push_bytes(pixels.view_of())
+    let image = Image { width: 5, height: 2, rgba: move rgba }
+    provide { std.tasks.PoolTasks } {
+        let rows = filter_rows(image, .Scalar)?
+        assert rows[0] == 1 && rows[1] == 1 && rows[5] == 2
+        assert rows[21] == 2
+        for i in 22..42 { assert rows[i] == 0 }
+        assert rows == filter_rows(image, .Simd)?
+        let png = encode(image, .Parallel)?
+        let out = decode(png.view_of())?
+        assert out.width == 5 && out.height == 2 && out.rgba == image.rgba
+    }
+}
+
+test "PNG malformed dimensions, checksum, signature and truncation" {
+    provide { std.tasks.PoolTasks } {
+        let bad = Image { width: 0xffffffffffffffff, height: 4, rgba: [] }
+        assert (try encode(bad, .Parallel)) is .Err(.Dimensions)
+        let image = Image { width: 1, height: 1, rgba: [1,2,3,4] }
+        let data = encode(image, .Simd)?
+        for i in 0..data.len() { assert (try decode(data[0..i])) is .Err(_) }
+        data[30] = data[30] ^ 1
+        assert (try decode(data.view_of())) is .Err(.Checksum)
+        data[0] = 0
+        assert (try decode(data.view_of())) is .Err(.Invalid)
+    }
+}
+
+test "PNG SIMD and parallel match scalar at row and task boundaries" {
+    provide { std.tasks.PoolTasks } {
+        for w in [1u64, 3, 4, 5, 7, 16, 63, 64, 65, 513] {
+            let h = 137u64
+            let data: Vec<u8> = []
+            for i in 0..w*h*4 { data.push(((i * 7919 + i*i / 11 + 97) % 256).to_u8()) }
+            let image = Image { width: w, height: h, rgba: move data }
+            let expected = filter_rows(image, .Scalar)?
+            assert filter_rows(image, .Simd)? == expected
+            assert filter_rows(image, .Parallel)? == expected
+            let bytes = encode(image, .Parallel)?
+            assert decode(bytes.view_of())?.rgba == image.rgba
+        }
+    }
+}
+
+test "PNG compression modes preserve transparent pixels and the adaptive scanlines" {
+    let data: Vec<u8> = []
+    for i in 0..20000 { data.push_u32_le(((i/37)*31).to_u32()) }
+    let image = Image { width: 200, height: 100, rgba: move data }
+    provide { std.tasks.PoolTasks } {
+        let rows = filter_rows(image, .Scalar)?
+        let standard = encode_with(image, .Parallel, .Standard)?
+        let z = std.compress.deflate.deflate_zlib(rows.view_of())
+        assert standard[41..standard.len()-16] == z.view_of()
+        for mode in [Compression.Balanced, Compression.Fast] {
+            let png = encode_with(image, .Parallel, mode)?
+            assert decode(png.view_of())?.rgba == image.rgba
+            assert png == encode_with(image, .Simd, mode)?
+        }
+    }
+}
+
+test "PNG four-row Paeth matches scalar reconstruction across both triangles" {
+    for w in [7u64, 8, 9, 15, 16, 65] {
+        for h in [4u64,5,6,9,10,11] {
+            let raw: Vec<u8> = []
+            let expected: Vec<u8> = []
+            let row = w * 4
+            for y in 0..h {
+                raw.push(4)
+                for x in 0..row {
+                    let p = y*row+x
+                    let v = ((p * 93 + p*p/11 + y*59) % 256).to_u8()
+                    let a = if x >= 4 { expected[p-4] } else { 0u8 }
+                    let b = if y > 0 { expected[p-row] } else { 0u8 }
+                    let c = if y > 0 && x >= 4 { expected[p-row-4] } else { 0u8 }
+                    let pred = paeth(a,b,c)
+                    raw.push(((v.to_u32()+256-pred.to_u32()) % 256).to_u8())
+                    expected.push(v)
+                }
+            }
+            reconstruct(mut raw, row, h, 4)?
+            assert raw[0..row*h] == expected.view_of()
+        }
+    }
+}
+test "PNG repeated scanlines use Up except when None ties at zero" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = []
+        data.resize_u8(128*4*160, 0)
+        for i in 0..80 { data[i*512+3] = 255 }
+        let image = Image { width: 128, height: 160, rgba: move data }
+        let rows = filter_rows(image, .Parallel)?
+        assert rows[513] == 2 && rows[120*513] == 0
+        assert rows == filter_rows(image, .Scalar)?
+    }
+}

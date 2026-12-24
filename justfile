@@ -1,0 +1,146 @@
+set positional-arguments
+
+run *args:
+    blood run -- "$@"
+
+ripple:
+    blood run playground.ripple.demo.main
+
+pixelmatch *args:
+    blood run --release playground.pixelmatch.main -- "$@"
+
+png *args:
+    blood run --release playground.png.main -- "$@"
+
+png-test:
+    BLOOD_NO_VERDICT_CACHE=1 blood test -k PNG --engine native
+    python3 bench/png.py
+
+png-bench *args:
+    python3 bench/png.py --bench "$@"
+
+parquet *args:
+    blood run playground.parquet.main -- "$@"
+
+ports-test:
+    BLOOD_NO_VERDICT_CACHE=1 blood test -k Ripple --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test -k Pixelmatch --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test -k Parquet --engine native
+    python3 tests/ports/check.py
+
+ports-bench *args:
+    python3 bench/ports.py "$@"
+
+plan *args:
+    blood run playground.plan.main -- "$@"
+
+kv *args:
+    blood run playground.kv.main -- "$@"
+
+flat *args:
+    blood run playground.snapshot.main -- "$@"
+
+flat-derive:
+    blood show playground.snapshot.Entry playground.snapshot.Snapshot --expanded | sed -n '/^impl playground\.flatbuffers\.FlatBuffers /,/^}/p'
+
+flat-schema:
+    schema=$(blood run playground.snapshot.main -- schema) && printf '%s\n' "$schema" > examples/snapshot.fbs
+
+flat-test:
+    BLOOD_NO_VERDICT_CACHE=1 blood test flat_snapshot_tests.blood --engine native
+    python3 tests/flat_interop.py
+
+flat-bench:
+    python3 bench/compare.py
+
+kv-diff *args:
+    blood run playground.kv.diff.main -- "$@"
+
+kv-derive:
+    blood show playground.kv.diff.Diff --expanded
+
+kv-linear:
+    #!/usr/bin/env python3
+    import json, shutil, subprocess, tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / 'package.blood').write_text('Package { name: "playground" }\n')
+        for src in ['kv.blood', 'kv_compact.blood', 'kv_wal.blood']:
+            shutil.copy(src, root)
+        shutil.copy('examples/linear.blood.fail', root / 'linear_tests.blood')
+        result = subprocess.run(['blood', 'check', '--all-errors', '--json'], cwd=root, stdout=subprocess.PIPE)
+        diagnostics = json.loads(result.stdout)['diagnostics']
+        expected = {'forgotten close': 'linear_not_consumed', 'double close': 'use_after_move', 'forgotten join': 'linear_not_consumed'}
+        for error in diagnostics:
+            print(error.splitlines()[0])
+        if result.returncode == 0 or len(diagnostics) != len(expected) or not all(
+            any(name in error and code in error for error in diagnostics) for name, code in expected.items()
+        ):
+            raise SystemExit('想定した 3 件のコンパイルエラーが揃いませんでした')
+
+kv-model:
+    BLOOD_NO_VERDICT_CACHE=1 blood test -k 'KV model' --show-output
+
+kv-crash:
+    blood test -k 'WAL crash' --seeds 256
+    blood test -k 'compact survives cuts'
+
+wasm: (_build-wasm "kv")
+
+model-wasm: (_build-wasm "checker")
+
+model-web port="8765": model-wasm
+    python3 -m http.server "{{port}}" --bind 127.0.0.1 --directory web
+
+model-test: model-wasm
+    wasm-tools validate web/checker.wasm
+    pnpm --dir .e2e exec playwright test
+
+# 明示したツールチェーンを優先し、macOS では Apple Clang を避ける。
+_build-wasm name:
+    #!/usr/bin/env bash
+    set -eu
+    if [[ $(uname -s) == Darwin ]] && command -v brew >/dev/null; then
+        prefix=$(brew --prefix)
+        if [[ -z ${BLOOD_CC:-} && -x "$prefix/opt/llvm/bin/clang" ]]; then
+            export BLOOD_CC="$prefix/opt/llvm/bin/clang"
+        fi
+        if [[ -z ${BLOOD_WASM_LD:-} && -x "$prefix/opt/lld/bin/wasm-ld" ]]; then
+            export BLOOD_WASM_LD="$prefix/opt/lld/bin/wasm-ld"
+        fi
+    fi
+    if [[ -z ${BLOOD_WASM_LD:-} ]] && ! command -v wasm-ld >/dev/null && command -v rustup >/dev/null; then
+        if dir=$(rustup run stable rustc --print target-libdir 2>/dev/null) && [[ -x "$dir/../bin/gcc-ld/wasm-ld" ]]; then
+            export BLOOD_WASM_LD="$dir/../bin/gcc-ld/wasm-ld"
+        fi
+    fi
+    if [[ "$1" == checker ]]; then
+        blood build playground --emit cdylib --target wasm32-unknown-unknown --release --opt z -o web/checker.wasm
+    else
+        mkdir -p dist
+        blood build playground.kv.wasm.main --target wasm32-wasip1 --release --opt z -o dist/kv.wasm
+    fi
+
+wasm-demo: wasm
+    wasmtime dist/kv.wasm < examples/kv.json
+
+wasm-test: wasm
+    #!/usr/bin/env bash
+    set -eu
+    wasm-tools validate dist/kv.wasm
+    native=$(blood run playground.kv.wasm.main < examples/kv.json)
+    wasm=$(wasmtime dist/kv.wasm < examples/kv.json)
+    test "$native" = "$wasm"
+    wal=$(mktemp)
+    trap 'rm -f "$wal"' EXIT
+    blood run playground.kv.main -- --db "$wal" put language '日本語' >/dev/null
+    test "$(wasmtime dist/kv.wasm < "$wal")" = '{"language":"日本語"}'
+    echo "WASI とネイティブの出力が一致し、WAL の読み込みに成功しました"
+
+test:
+    blood test
+
+check:
+    blood check
+    blood lint

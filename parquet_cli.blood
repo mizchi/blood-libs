@@ -1,0 +1,39 @@
+namespace playground.parquet
+
+@derive(std.Json)
+priv struct Values { name: str, values: Vec<Option<i64>> }
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if args.is_empty() || (args[0] == "encode" && args.len() != 2) {
+        std.sys.Stdio.eprintln("just parquet FILE.parquet [INT_COLUMN ...] | just parquet encode COLUMNS.json")
+        return 2
+    }
+    if args[0] == "encode" {
+        let input = std.sys.Fs.read(args[1])?
+        let json = std.text.from_utf8_slice(input.view_of()) ?? fail .Invalid("expected UTF-8 JSON file")
+        let columns = std.json.decode<Vec<IntColumn>>(json) ?? fail .Invalid("integer columns JSON")
+        let data = encode(columns.view_of())?
+        std.sys.Stdio.write_out(data.view_of())?
+        return 0
+    }
+    let bytes = std.sys.Fs.read(args[0])?
+    let file = open(bytes.view_of())?
+    if args.len() == 1 {
+        std.sys.Stdio.write_out("{\"rows\":${file.rows},\"columns\":${std.json.encode(file.columns)}}\n")?
+        return 0
+    }
+    for name in args[1..] {
+        let result = Values { name: name.clone(), values: file.integers(name)? }
+        std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    try { run(std.os.args())? } catch {
+        Error.Invalid(reason) => { std.sys.Stdio.eprintln("Invalid parquet: $reason"); 2 }
+        Error.Unsupported(reason) => { std.sys.Stdio.eprintln("Unsupported parquet: $reason"); 2 }
+        Error.MissingColumn(name) => { std.sys.Stdio.eprintln("Missing column: $name"); 2 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); 2 }
+    }
+}

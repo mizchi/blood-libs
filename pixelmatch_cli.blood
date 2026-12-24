@@ -1,0 +1,42 @@
+namespace playground.pixelmatch
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, std.json.Bad, Error } {
+    if args.is_empty() {
+        let left: Vec<u8> = [0,0,0,255, 255,255,255,255]
+        let right: Vec<u8> = [255,0,0,255, 255,255,255,255]
+        let a = Image.new(2, 1, left.view_of())?
+        let b = Image.new(2, 1, right.view_of())?
+        std.sys.Stdio.write_out("2 pixels, ${count(a, b, Options {})?} changed\n")?
+        return 0
+    }
+    let draw = args[args.len() - 1] == "--diff"
+    let n = if draw { args.len() - 1 } else { args.len() }
+    if n < 4 || n > 5 {
+        std.sys.Stdio.eprintln("just pixelmatch WIDTH HEIGHT A.rgba B.rgba [OPTIONS_JSON] [--diff]")
+        return 2
+    }
+    let width = std.num.parse_u64(args[0]) ?? fail .Dimensions
+    let height = std.num.parse_u64(args[1]) ?? fail .Dimensions
+    let options = if n == 5 { std.json.decode<Options>(args[4])? } else { Options {} }
+    let left = std.sys.Fs.read(args[2])?
+    let right = std.sys.Fs.read(args[3])?
+    let a = Image.new(width, height, left.view_of())?
+    let b = Image.new(width, height, right.view_of())?
+    if draw {
+        let result = diff_parallel(a, b, options)?
+        std.sys.Stdio.write_out(result.rgba.view_of())?
+    } else {
+        std.sys.Stdio.write_out("${count_parallel(a, b, options)?}\n")?
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    try { provide { std.tasks.PoolTasks } { run(std.os.args())? } } catch {
+        Error.Dimensions => { std.sys.Stdio.eprintln("幅・高さと RGBA8 のバイト数を確認してください"); 2 }
+        Error.Options => { std.sys.Stdio.eprintln("threshold と alpha は 0〜1 です"); 2 }
+        std.json.Bad { at, .. } => { std.sys.Stdio.eprintln("オプションの JSON が不正です ($at)"); 2 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); 2 }
+    }
+}

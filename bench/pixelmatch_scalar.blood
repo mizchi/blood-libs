@@ -1,0 +1,41 @@
+namespace playground.pixelmatch
+
+// 最適化前の走査。差分テストとベンチマークの基準として残す。
+@inline(always)
+pub fn scalar_reference(a: Image, b: Image, opts: Options, draw: bool) -> Diff fails { Error } {
+    if a.width != b.width || a.height != b.height { fail .Dimensions }
+    if !(opts.threshold >= 0.0 && opts.threshold <= 1.0 && opts.alpha >= 0.0 && opts.alpha <= 1.0) {
+        fail .Options
+    }
+    let limit = 35215.0 * opts.threshold * opts.threshold
+    let pixels = std.Vec.with_capacity<u8>(if draw { a.data.len() } else { 0 })
+    let changed: u64 = 0
+    let aa: u64 = 0
+    let stride = a.width * 4
+    for y in 0..a.height {
+        let start = y * stride
+        if !draw && std.bytes.cmp(a.data[start..start+stride], b.data[start..start+stride]) == .Equal { continue }
+        for x in 0..a.width {
+            let pos = start + x * 4
+            let equal = std.bytes.load_u32_le(a.data, pos) == std.bytes.load_u32_le(b.data, pos)
+            let d = if equal { 0.0 } else { delta(a.data, pos, b.data, pos, false) }
+            let color = Color { r: 0, g: 0, b: 0, a: 0 }
+            if d.abs() > limit {
+                if !opts.include_aa && (antialiased(a, b, pos) || antialiased(b, a, pos)) {
+                    aa += 1
+                    if !opts.diff_mask { color = opts.aa_color }
+                } else {
+                    changed += 1
+                    color = if d < 0.0 { opts.diff_color_alt ?? opts.diff_color } else { opts.diff_color }
+                }
+            } else if draw && !opts.diff_mask { color = gray(a, pos, opts.alpha) }
+            if draw {
+                pixels.push(color.r)
+                pixels.push(color.g)
+                pixels.push(color.b)
+                pixels.push(color.a)
+            }
+        }
+    }
+    Diff { changed, antialiased: aa, rgba: move pixels }
+}

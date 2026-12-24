@@ -1,0 +1,130 @@
+namespace playground.kv.diff
+
+// コンパイル時に構造体を読み、各フィールドについて print_group の呼び出しを生成する。
+@deriver(playground.kv.diff.derive_key_groups, uses: [playground.kv.diff.print_group])
+priv trait KeyGroups {
+    fn render(groups: Self, mut out: str)
+}
+
+priv fn print_group(label: str, keys: Vec<str>, mut out: str) {
+    out.push("$label (${keys.len()}) ${std.json.encode(keys)}\n")
+}
+
+@budget(max_steps: 100000)
+priv fn derive_key_groups(schema: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(schema, schema.target)
+    let .Struct { fields, .. } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "KeyGroups requires a struct" }
+    }
+    let emit = std.meta.declared_use(schema, "playground.kv.diff.print_group")?
+    let b = std.meta.builder(schema)
+    let calls: Vec<std.meta.Expr> = []
+    for field in fields {
+        let groups = std.meta.param(mut b, 0)
+        let label = std.meta.str_lit(mut b, field.name)
+        let keys = std.meta.field_expr(mut b, groups, field.name)
+        let out = std.meta.param(mut b, 1)
+        calls.push(std.meta.fn_call(mut b, emit, [
+            std.meta.read_arg(label), std.meta.read_arg(keys), std.meta.inout_arg(out)
+        ]))
+    }
+    let body = std.meta.block_stmts(mut b, calls)
+    std.meta.emit_one(b, "render", .Default, body)
+}
+
+@derive(KeyGroups)
+priv struct Diff {
+    added: Vec<str> = []
+    changed: Vec<str> = []
+    removed: Vec<str> = []
+}
+
+priv fn compare(before: Map<str, str>, after: Map<str, str>) -> Diff {
+    let diff = Diff {}
+    after.for_each { key, current =>
+        match before.get_view(key) {
+            .None => diff.added.push(key.clone())
+            .Some(value) => {
+                if value != current { diff.changed.push(key.clone()) }
+            }
+        }
+    }
+    for key in before.keys_view() {
+        if !after.contains(key) { diff.removed.push(key.clone()) }
+    }
+    diff.added.sort()
+    diff.changed.sort()
+    diff.removed.sort()
+    diff
+}
+
+priv enum Input { File(str), Sample { after: bool } }
+priv struct ReadError { source: str, reason: str }
+
+priv fn sample(after: bool) -> Vec<u8> fails { std.sys.IoError, playground.kv.WalError } {
+    provide { std.sys.MemFs } {
+        let db = playground.kv.Store.open("/demo")?
+        defer db.close()
+        db.write(.Put { key: "keep", value: "同じ" })?
+        db.write(.Put { key: "message", value: "旧" })?
+        db.write(.Put { key: "tmp", value: "" })?
+        if after {
+            db.write(.Put { key: "message", value: "新" })?
+            db.write(.Delete { key: "tmp" })?
+            db.write(.Put { key: "language", value: "Blood" })?
+            let _ = db.compact()?
+        }
+        std.sys.Fs.read("/demo")?
+    }
+}
+
+// Store.open は未確定の末尾を切り詰めるので、タスクごとの MemFs にコピーしてから復元する。
+priv fn read_snapshot(input: Input) -> Map<str, str>
+    needs { std.sys.Fs } fails { std.sys.IoError, playground.kv.WalError } {
+    let bytes = match input {
+        .File(path) => std.sys.Fs.read(path)?
+        .Sample { after } => sample(after)?
+    }
+    playground.kv.snapshot_from_wal(bytes)?
+}
+
+priv fn load(input: Input) -> Map<str, str> needs { std.sys.Fs } fails { ReadError } {
+    let source = match input {
+        .File(path) => path.clone()
+        .Sample { .. } => "demo"
+    }
+    try { read_snapshot(input)? } catch {
+        std.sys.IoError { kind, .. } => fail ReadError { source, reason: kind.message() }
+        e => fail ReadError { source, reason: "$e" }
+    }
+}
+
+priv fn diff_wals(before: Input, after: Input) -> Diff
+    needs { std.sys.Fs, std.tasks.Tasks } fails { ReadError } {
+    let (left, right) = all { load(before)?, load(after)? }
+    compare(left, right)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let (before, after) = if args.is_empty() {
+        (Input.Sample { after: false }, Input.Sample { after: true })
+    } else if args.len() == 2 {
+        (Input.File(args[0].clone()), Input.File(args[1].clone()))
+    } else {
+        std.sys.Stdio.eprintln("just kv-diff [BEFORE.wal AFTER.wal]")
+        return 2
+    }
+    provide { std.tasks.PoolTasks } {
+        let diff = try { diff_wals(before, after)? } catch {
+            ReadError { source, reason } => {
+                std.sys.Stdio.eprintln("$source: $reason")
+                return 2
+            }
+        }
+        let out = ""
+        diff.render(mut out)
+        std.sys.Stdio.write_out(out)?
+        0
+    }
+}

@@ -1,0 +1,133 @@
+namespace playground.ports
+
+priv fn report(b: std.perf.Bencher) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${b.finish().to_json()}\n")?
+}
+
+@derive(Copy, Hash, Eq)
+priv enum Key { Input, Half, Double }
+
+impl playground.ripple.Query<u64> for Key {
+    fn compute(key: Key, mut db: playground.ripple.Database<Key, u64>) -> u64 fails { playground.ripple.Error } {
+        match key {
+            .Double => db.fetch(.Half)? * 2
+            .Half => (db.get(.Input) ?? 0) / 2
+            .Input => 0
+        }
+    }
+}
+
+priv fn fixture() -> Vec<u8> fails { playground.parquet.Error } {
+    let values: Vec<Option<i64>> = []
+    for i in 0..100000 { values.push(if i % 16 == 0 { .None } else { .Some(i.to_i64()) }) }
+    playground.parquet.encode([playground.parquet.IntColumn { name: "x", values: move values }])?
+}
+
+priv fn others(full: bool) needs { std.sys.Stdio } fails { std.sys.IoError, playground.ripple.Error, playground.parquet.Error } {
+    let db = playground.ripple.Database.new<Key, u64>()
+    let n: u64 = 0
+    let updates = std.perf.Bencher.new("ripple.1024")
+    while updates.step() {
+        for j in 0..1024 {
+            n += 1
+            let _ = db.set(.Input, n)?
+            let _ = std.u64.black_box(db.fetch(.Double)?)
+        }
+    }
+    assert db.fetch(.Double)? == (n / 2) * 2
+    report(updates)?
+    let bytes = fixture()?
+    let file = playground.parquet.open(bytes.view_of())?
+    let reading = std.perf.Bencher.new(if full { "parquet.open100000" } else { "parquet.100000" })
+    while reading.step() {
+        let decoded = if full { playground.parquet.open(bytes.view_of())?.integers("x")? }
+            else { file.integers("x")? }
+        let _ = std.u64.black_box(decoded.len())
+        assert decoded[99999] == .Some(99999)
+    }
+    report(reading)?
+}
+
+priv fn pixels(mode: str, kind: str, w: u64, h: u64) needs { std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, playground.pixelmatch.Error } {
+    let left = std.Vec.with_capacity<u8>(w*h*4)
+    let right = std.Vec.with_capacity<u8>(w*h*4)
+    for i in 0..w*h {
+        let rgb = ((i * 91337 + 7919) & 0xffffff).to_u32()
+        let alpha = if kind == "alpha" { ((i % 256) << 24).to_u32() } else { 0xff000000u32 }
+        let color = alpha | rgb
+        if kind == "edges" {
+            let x = i % w
+            let background: u32 = if x % 20 < 10 { 0xff101010 } else { 0xffeeeeee }
+            left.push_u32_le(if x % 20 == 10 { 0xff888888 } else { background })
+            right.push_u32_le(background)
+        } else {
+            left.push_u32_le(color)
+            let same = kind == "equal" || (kind == "sparse" && i % 997 != 0)
+            right.push_u32_le(if same { color } else { color ^ 0xffffff })
+        }
+    }
+    let a = playground.pixelmatch.Image.new(w, h, left.view_of())?
+    let b = playground.pixelmatch.Image.new(w, h, right.view_of())?
+    let opts = playground.pixelmatch.Options { include_aa: kind == "dense" }
+    if mode == "rgba" || mode == "verify" {
+        let out = playground.pixelmatch.diff(a, b, opts)?
+        if mode == "rgba" {
+            std.sys.Stdio.write_out(out.rgba.view_of())?
+            return
+        }
+        let checksum: u64 = 0
+        for i in 0..out.rgba.len() { checksum += out.rgba[i].to_u64() * (1 + i % 65521) }
+        std.sys.Stdio.write_out("verify $kind ${out.changed} $checksum\n")?
+        return
+    }
+    let reference = playground.pixelmatch.scalar_reference(a, b, opts, true)?
+    let n = if mode == "parallel" { std.tasks.Tasks.width() } else { 1u64 }
+    let label = "$kind.$mode.$n"
+    let bench = std.perf.Bencher.new("$label.count")
+    let sum: u64 = 0
+    while bench.step() {
+        let count = if mode == "scalar" { playground.pixelmatch.scalar_reference(a, b, opts, false)?.changed }
+            else if mode == "simd" { playground.pixelmatch.count(a, b, opts)? }
+            else { playground.pixelmatch.count_parallel(a, b, opts)? }
+        sum = std.u64.black_box(count)
+    }
+    assert sum == reference.changed
+    report(bench)?
+    if kind != "equal" {
+        let checked = if mode == "parallel" { playground.pixelmatch.diff_parallel(a, b, opts)? }
+            else { playground.pixelmatch.diff(a, b, opts)? }
+        assert checked.rgba == reference.rgba
+        assert checked.antialiased == reference.antialiased
+        assert checked.changed == reference.changed
+        let draw = std.perf.Bencher.new("$label.diff")
+        while draw.step() {
+            let out = if mode == "scalar" { playground.pixelmatch.scalar_reference(a, b, opts, true)? }
+                else if mode == "simd" { playground.pixelmatch.diff(a, b, opts)? }
+                else { playground.pixelmatch.diff_parallel(a, b, opts)? }
+            sum = std.u64.black_box(out.changed + out.rgba[w*h].to_u64())
+        }
+        assert sum == reference.changed + reference.rgba[w*h].to_u64()
+        report(draw)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError, playground.ripple.Error, playground.pixelmatch.Error, playground.parquet.Error } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "fixture" {
+        let bytes = fixture()?
+        std.sys.Stdio.write_out(bytes.view_of())?
+        return 0
+    }
+    if args.len() == 1 && (args[0] == "other" || args[0] == "other-full") {
+        others(args[0] == "other-full")?
+        return 0
+    }
+    if args.len() < 2 || (args[0] != "scalar" && args[0] != "simd" && args[0] != "parallel" &&
+        args[0] != "verify" && args[0] != "rgba") { return 2 }
+    provide { std.tasks.PoolTasks } {
+        for kind in args[1..] { pixels(args[0], kind, 1920, 1080)? }
+    }
+    0
+}

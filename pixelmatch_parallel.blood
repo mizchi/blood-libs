@@ -1,0 +1,51 @@
+namespace playground.pixelmatch
+
+// 1 タスクの下限は 16K 画素。画像の上下は全タスクで共有し、境界の AA 判定も同じ近傍を読む。
+priv fn chunk_size(a: Image) -> u64 needs { std.tasks.Tasks } {
+    let pixels = a.data.len() / 4
+    if pixels < 65536 || a.height == 1 { return a.data.len() }
+    let threads = std.tasks.Tasks.width()
+    if threads <= 1 { return a.data.len() }
+    let target = std.num.max(16384u64, pixels / (threads * 6))
+    let rows = (target + a.width - 1) / a.width
+    rows * a.width * 4
+}
+
+pub fn count_parallel(a: Image, b: Image, opts: Options) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    validate(a, b, opts)?
+    let size = chunk_size(a)
+    if size >= a.data.len() { return count(a, b, opts)? }
+    let chunks = (a.data.len() - 1) / size + 1
+    let totals = std.Vec.filled<u64>(chunks, 0)
+    std.tasks.par_for_chunks_mut(mut totals.view_of_mut(), 1, |i: u64, mut slot: [u64]| -> () {
+        let start = i * size
+        let end = std.num.min(start + size, a.data.len())
+        let empty: Vec<u8> = []
+        slot[0] = scan(a, b, opts, start, end, false, mut empty.view_of_mut()).changed
+    })
+    let result: u64 = 0
+    for n in totals { result += n }
+    result
+}
+
+pub fn diff_parallel(a: Image, b: Image, opts: Options) -> Diff needs { std.tasks.Tasks } fails { Error } {
+    validate(a, b, opts)?
+    let size = chunk_size(a)
+    if size >= a.data.len() { return diff(a, b, opts)? }
+    let rgba: Vec<u8> = []
+    rgba.resize_u8(a.data.len(), 0)
+    let changed = std.sync.Atomic.new(0u64)
+    let aa = std.sync.Atomic.new(0u64)
+    std.tasks.par_for_chunks_mut(mut rgba.view_of_mut(), size, |i: u64, mut chunk: [u8]| -> () {
+        let start = i * size
+        let end = start + chunk.len()
+        let hits = scan(a, b, opts, start, end, true, mut chunk)
+        let _ = changed.fetch_add(hits.changed, .Relaxed)
+        let _ = aa.fetch_add(hits.aa, .Relaxed)
+    })
+    Diff {
+        changed: std.sync.Atomic.into_inner(move changed),
+        antialiased: std.sync.Atomic.into_inner(move aa),
+        rgba: move rgba
+    }
+}
