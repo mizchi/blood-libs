@@ -128,7 +128,7 @@ playground.sourcemap.find_url("f()\n//# sourceMappingURL=out.js.map") // => .Som
 
 ### tiff
 
-`playground.tiff` · #658 · TIFF と BigTIFF の画像を読む。値の表は `playground.ifd` が読む。
+`playground.tiff` · #661 · TIFF と BigTIFF の画像を読む。値の表は `playground.ifd` が読む。
 
 ```blood
 let data = std.enc.base64_decode_vec(b"SUkqAAgAAAAHAAABAwABAAAAAgAAAAEBAwABAAAAAQAAAAIBAwABAAAACAAAAAYBAwABAAAAAgAAABEBAwABAAAAYgAAABUBAwABAAAAAwAAABcBAwABAAAABgAAAAAAAAAHAAAAAAk=", .Standard)?
