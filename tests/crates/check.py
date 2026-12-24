@@ -6,6 +6,7 @@
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
+import bz2
 import hashlib
 import json
 import math
@@ -140,6 +141,34 @@ def cobs():
         data = [rng.choice((0, 1, 7, 255)) if n % 2 else rng.randrange(1, 256) for _ in range(rng.choice((n % 20, n)))]
         yield {"op": "cobs", "xs": data}
         yield {"op": "cobs.decode", "xs": [min(x, 5) for x in data[:12]]}
+
+
+def bzip2():
+    words = [string("abcdefgh ", 9).encode() for _ in range(40)]
+    for n in range(1500):
+        size = rng.choice((n % 30, n, 3 * n))
+        data = b"".join((bytes([rng.randrange(4)]) * rng.choice((1, 1, 2, 3, 4, 5, 254, 255, 256, 260, 300)) for _ in range(size // 20)) if n % 3 == 0
+                        else (rng.choice(words) for _ in range(size // 4)) if n % 3 == 1
+                        else (bytes([rng.randrange(256)]) for _ in range(size)))
+        if n % 10 == 0:
+            data = data[:20] * rng.randrange(1, 40)
+        yield {"op": "bzip2", "xs": [*data], "n": n % 9 + 1}
+        packed = bytearray(bz2.compress(data[:300], n % 9 + 1))
+        for _ in range(n % 4):
+            at = rng.randrange(len(packed))
+            match rng.randrange(4):
+                case 0: del packed[at:]
+                case 1: packed[at:at] = packed[:at]
+                # packed[14] の最上位ビットは、古い版の「かき混ぜたブロック」の印。こちらは対応しない。
+                case _: packed[at] ^= 1 << rng.randrange(7 if at == 14 else 8)
+            if not packed:
+                break
+        if n % 5 == 0:
+            packed += bz2.compress(data[:50])
+        if packed:  # 空の入力を、Rust 版は空の出力にする
+            yield {"op": "bzip2.decode", "xs": [*packed]}
+    for level, kinds, size in ((1, 200, 350_000), (1, 2, 300_000), (2, 5, 500_000), (9, 100, 1_900_000), (5, 1, 40_000_000 // 8)):
+        yield {"op": "bzip2.big", "xs": [rng.getrandbits(63), kinds, size], "n": level}
 
 
 def half():
@@ -315,10 +344,13 @@ def same(case, want, got):
     want, got = parsed(want), parsed(got)
     if case["op"] in ("complex", "complex.near"):
         return near(want, got, 0 if case["op"] == "complex" else 1e-11)
+    if case["op"] == "bzip2":
+        # 同じ並びの繰り返しでは、等しい回転のどれを元の位置とするかが違いうる。
+        return len(want) == len(got) and bz2.decompress(bytes(got)) == bytes(case["xs"])
     return want == got
 
 
-SUITES = [itertools, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, half, humantime, encoding, winnow, complex_, bidi, linebreak, smawk, textwrap_]
+SUITES = [itertools, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, bzip2, half, humantime, encoding, winnow, complex_, bidi, linebreak, smawk, textwrap_]
 
 
 def rust():

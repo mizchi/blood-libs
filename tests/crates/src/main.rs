@@ -3,6 +3,7 @@ use heck::*;
 use itertools::{EitherOrBoth, Itertools, MinMaxResult};
 use serde::Deserialize;
 use std::fmt::Write as _;
+use std::io::{Read, Write as _};
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -19,6 +20,25 @@ struct Case {
     ys: Vec<u64>,
     #[serde(default)]
     n: usize,
+}
+
+fn bzip(data: &[u8], level: usize) -> Vec<u8> {
+    let mut w = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::new(level as u32));
+    w.write_all(data).unwrap();
+    w.finish().unwrap()
+}
+
+// 大きな入力は送らずに、両側で同じ列を作る。
+fn noise(seed: u64, kinds: u64, len: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut x = seed;
+    while out.len() < len {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let run = if x >> 52 == 0 { x >> 40 & 1023 } else { 1 };
+        for _ in 0..run { out.push((x >> 33) as u8 % kinds as u8) }
+    }
+    out.truncate(len);
+    out
 }
 
 fn row(it: impl IntoIterator<Item = u64>) -> String {
@@ -237,6 +257,15 @@ fn run(c: &Case) -> String {
         "bs58.decode_check" => put_bytes(bs58::decode(&c.a).with_check(None).into_vec().ok()),
         "cobs" => put_bytes(Some(cobs::encode_vec(&bytes))),
         "cobs.decode" => put_bytes(if bytes.contains(&0) { None } else { cobs::decode_vec(&bytes).ok() }),
+        "bzip2" => put_bytes(Some(bzip(&bytes, c.n))),
+        "bzip2.decode" => {
+            let mut out = Vec::new();
+            put_bytes(bzip2::read::MultiBzDecoder::new(&bytes[..]).read_to_end(&mut out).ok().map(|_| out))
+        }
+        "bzip2.big" => {
+            let packed = bzip(&noise(c.xs[0], c.xs[1], c.xs[2] as usize), c.n);
+            row([packed.len() as u64, u64::from(crc::Crc::<u32>::new(&crc::CRC_32_BZIP2).checksum(&packed)), 1])
+        }
         "complex" | "complex.near" => {
             use num_complex::Complex;
             let f: Vec<f64> = c.xs.iter().map(|&x| f64::from_bits(x)).collect();

@@ -191,6 +191,20 @@ priv fn quoted(mut i: playground.winnow.Input) -> str fails { playground.winnow.
     "<$text>"
 }
 
+// 大きな入力は送らずに、両側で同じ列を作る。
+@overflow(wrap)
+priv fn noise(seed: u64, kinds: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let x = seed
+    while out.len() < len {
+        x = x * 6364136223846793005 + 1442695040888963407
+        let run: u64 = if x >> 52 == 0 { (x >> 40) & 1023 } else { 1 }
+        for _ in 0..run { out.push((((x >> 33) & 255) % kinds).to_u8()) }
+    }
+    out.truncate(len)
+    out
+}
+
 priv fn square(a: u64, b: u64) -> u64 { let d = std.num.max(a, b) - std.num.min(a, b); d * d }
 
 priv fn wrapping(width: u64, xs: [u64]) -> playground.textwrap.Options {
@@ -241,6 +255,14 @@ priv fn bytes(c: Case, mut out: str) -> bool {
         "bs58.decode_check" => { if (try playground.bs58.decode_check(c.a)) is .Ok(d) { put_bytes(mut out, d) } else { out.push("error") } }
         "cobs" => put_bytes(mut out, playground.cobs.encode(data))
         "cobs.decode" => { if (try playground.cobs.decode(data)) is .Ok(d) { put_bytes(mut out, d) } else { out.push("error") } }
+        "bzip2" => put_bytes(mut out, playground.bzip2.compress(data, c.n))
+        "bzip2.decode" => { if (try playground.bzip2.decompress(data, 1 << 27)) is .Ok(d) { put_bytes(mut out, d) } else { out.push("error") } }
+        "bzip2.big" => {
+            let plain = noise(c.xs[0], c.xs[1], c.xs[2])
+            let packed = playground.bzip2.compress(plain, c.n)
+            let back = if (try playground.bzip2.decompress(packed, plain.len())) is .Ok(d) { d == plain } else { false }
+            put_row(mut out, [packed.len(), playground.crc.Crc.named("CRC-32/BZIP2").checksum(packed), if back { 1 } else { 0 }])
+        }
         "complex" => {
             let z = playground.complex.Complex.new(std.f64.from_bits(c.xs[0]), std.f64.from_bits(c.xs[1]))
             let w = playground.complex.Complex.new(std.f64.from_bits(c.xs[2]), std.f64.from_bits(c.xs[3]))
