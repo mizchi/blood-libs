@@ -29,6 +29,7 @@ SKIP = {
     **{f"libsodium-{n}": RANDOM for n in (
         "aead_aegis128l", "aead_aegis256", "box_easy2", "box_seal", "codecs", "core_ed25519", "metamorphic",
         "secretbox_easy2", "secretstream_xchacha20poly1305", "sodium_utils", "xchacha20")},
+    "libsodium-box8": "乱数で壊したはずの 1 バイトが元と同じになると、テスト自身が失敗する（どのランタイムでも数百回に 1 回）",
 }
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
