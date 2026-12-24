@@ -199,11 +199,7 @@ fn maxminddb(c: &Case) -> Result<String, maxminddb::MaxMindDbError> {
 fn terminfo(c: &Case) -> Option<String> {
     use terminfo::Value;
     // 本物は、文字列の位置が表の外を指していると panic し、名前が UTF-8 かどうかを確かめない。
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    let db = std::panic::catch_unwind(|| terminfo::Database::from_buffer(&c.p));
-    std::panic::set_hook(hook);
-    let db = db.ok()?.ok()?;
+    let db = crate::survives(|| terminfo::Database::from_buffer(&c.p))?.ok()?;
     if [db.name(), db.description()].into_iter().chain(db.aliases().iter().map(|s| &s[..])).any(|s| std::str::from_utf8(s.as_bytes()).is_err()) { return None }
     let mut out = format!("{} [{}] {}", db.name(), db.aliases().join(", "), text(db.description()));
     for name in &c.ss {

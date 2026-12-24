@@ -46,6 +46,15 @@ struct Case {
     ss: Vec<String>,
 }
 
+/// 本物が異常終了する入力でも、続きを比べる。
+fn survives<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> Option<T> {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let got = std::panic::catch_unwind(f);
+    std::panic::set_hook(hook);
+    got.ok()
+}
+
 fn bzip(data: &[u8], level: usize) -> Vec<u8> {
     let mut w = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::new(level as u32));
     w.write_all(data).unwrap();
