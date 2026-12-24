@@ -1,8 +1,97 @@
 namespace playground.crates.oracle
 
+priv fn put_order(mut out: str, o: Ordering) { out.push(match o { .Less => "<", .Equal => "=", .Greater => ">" }) }
+
+priv fn variable(name: str) -> Option<str> {
+    match name { "A" => .Some("x y"), "E" => .Some(""), "T" => .Some("~/$$A"), "日" => .Some("sun"), _ => .None }
+}
+
 priv fn strings_more(c: Case, mut out: str) -> bool {
     match c.op {
+        "natord" => for fold in [false, true] { put_order(mut out, playground.natord.compare(c.a, c.b, fold)) }
+        "version" => {
+            let options = playground.version.Options { max_depth: if c.n > 1 { .Some(c.n / 2) } else { .None }, ignore_text: c.n & 1 == 1 }
+            match try playground.version.compare(c.a, c.b, options) { .Ok(o) => put_order(mut out, o), .Err(.NotVersion) => out.push("error") }
+        }
+        "wildmatch" => {
+            let r = if c.n & 2 == 0 { playground.wildmatch.matches(c.a, c.b, c.n & 1 == 1) } else { playground.wildmatch.matches(c.a, c.b, c.n & 1 == 1, '%', '_') }
+            out.push("$r")
+        }
+        "unescaper" => {
+            match try playground.unescaper.unescape(c.a) {
+                .Ok(s) => out.push(text(s))
+                .Err(.Incomplete { .. }) => out.push("incomplete")
+                .Err(.Invalid { .. }) => out.push("invalid")
+            }
+            out.push(text(playground.unescaper.unescape_lossy(c.a)))
+        }
+        "shellexpand" => {
+            let home: Option<str> = if c.n == 0 { .None } else { .Some("/home/$$A") }
+            match try playground.shellexpand.expand(c.a, home, { name => variable(name) }) {
+                .Ok(s) => out.push(text(s))
+                .Err(e) => out.push("unset ${text(e.name)}")
+            }
+            out.push(text(playground.shellexpand.expand_known(c.a, home, { name => variable(name) })))
+            out.push(text(playground.shellexpand.tilde(c.a, home)))
+        }
+        "slug" => {
+            out.push(text(playground.slug.slugify(c.a)))
+            out.push(text(playground.deunicode.ascii(c.a, c.b)))
+        }
+        "deunicode" => for x in c.xs { out.push(text(playground.deunicode.char(x.to_u32()) ?? "-")) }
+        "inflector.plural" => out.push(text(playground.inflector.plural(c.a)))
+        "inflector.singular" => out.push(text(playground.inflector.singular(c.a)))
+        "inflector" => {
+            show_words(mut out, [playground.inflector.table_case(c.a), playground.inflector.class_case(c.a), playground.inflector.foreign_key(c.a), playground.inflector.sentence_case(c.a)])
+            out.push(playground.inflector.ordinal(c.n))
+        }
+        "num_format" => match playground.num_format.locale(c.a) {
+            .Some(style) => {
+                out.push(text(playground.num_format.integer(c.xs[0].to_i64(), style)))
+                match try playground.num_format.format("${c.xs[0]}", style) { .Ok(s) => out.push(text(s)), .Err(_) => out.push("error") }
+                out.push(text(style.decimal))
+            }
+            .None => out.push("none")
+        }
+        "pretty_hex" => {
+            let options = playground.pretty_hex.Options {
+                title: c.n & 1 != 0, ascii: c.n & 2 != 0, skip_zeros: c.n & 4 != 0, width: c.xs[0], chunk: c.xs[1], group: c.xs[2], max_bytes: if c.n & 8 != 0 { .Some(c.xs[3]) } else { .None }, offset: c.xs[4]
+            }
+            out.push(text(playground.pretty_hex.dump(c.p, options)))
+            out.push(text(playground.pretty_hex.dump(c.p, .simple())))
+        }
+        "tree" => { let at: u64 = 0; out.push(text("${tree_at(c, mut at)}")) }
+        "roff" => out.push(text(page(c)))
         _ => return false
     }
     true
+}
+
+priv fn show_words(mut out: str, words: [str]) { for w in words { out.push(text(w)) } }
+
+// 節を深さ優先で並べたもの(ss)と、それぞれの深さ(xs)から木を組む。
+priv fn tree_at(c: Case, mut at: u64) -> playground.tree.Tree {
+    let depth = c.xs[at]
+    let t = playground.tree.Tree.new(c.ss[at])
+    at += 1
+    while at < c.xs.len() && c.xs[at] > depth { t.leaves.push(tree_at(c, mut at)) }
+    t
+}
+
+priv fn page(c: Case) -> str {
+    let r = playground.roff.Roff.new()
+    let line: Vec<playground.roff.Inline> = []
+    for i in 0..c.xs.len() {
+        let s = c.ss[i].clone()
+        match c.xs[i] {
+            0 => line.push(.Roman(s))
+            1 => line.push(.Bold(s))
+            2 => line.push(.Italic(s))
+            3 => line.push(.LineBreak)
+            4 => { r.text(line); line = [] }
+            _ => r.control("SH", [s, "x"])
+        }
+    }
+    r.text(line)
+    r.render()
 }

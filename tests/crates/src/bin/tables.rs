@@ -55,11 +55,22 @@ impl File {
         self.table(&format!("{name}_INDEX"), if seen.len() > 256 { "u16" } else { "u8" }, &index);
         self.table(&format!("{name}_BLOCKS"), ty, &blocks);
     }
+    /// 文字列の一覧を、タブで区切った 1 つの文字列と、それぞれの始まりの位置で持つ。
+    fn words(&mut self, name: &str, words: &[&str]) {
+        let (n, f) = (words.len() + 1, name.to_lowercase());
+        assert!(words.iter().all(|w| !w.contains('\t')));
+        let text: String = words.iter().map(|w| format!("{w}\t")).collect();
+        write!(self.0, "\npriv const {name}: str = \"{}\"\npriv const {name}_STARTS: [u32; {n}] = make_{f}_starts()\npriv fn make_{f}_starts() -> [u32; {n}] {{\n    let out: [u32; {n}] = [0; {n}]\n    let k: u64 = 1\n    let bytes: [u8] = {name}\n    for i in 0..bytes.len() {{ if bytes[i] == '\\t' {{ out[k] = i.to_u32() + 1; k += 1 }} }}\n    out\n}}\n", literal(&text)).unwrap();
+    }
     fn save(self, name: &str) {
         let path = format!("{}/../../crates/{name}_data.blood", env!("CARGO_MANIFEST_DIR"));
         std::fs::write(&path, &self.0).unwrap();
         println!("{name}: {} bytes", self.0.len());
     }
+}
+
+fn literal(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "$$").replace('\n', "\\n").replace('\t', "\\t")
 }
 
 /// 末尾の、値が 0 の文字を切り落とす。
@@ -375,8 +386,44 @@ fn stringprep() {
     f.save("stringprep");
 }
 
+fn deunicode() {
+    let mut words: Vec<&str> = vec![];
+    let mut ids = HashMap::new();
+    let mut f = File::new("playground.deunicode", "deunicode");
+    let table = per_char(|c| {
+        // ハングルは字母から組み立てる。
+        if ('\u{ac00}'..='\u{d7a3}').contains(&c) { return 0 }
+        deunicode::deunicode_char(c).map_or(0, |w| *ids.entry(w).or_insert_with(|| { words.push(w); words.len() as u64 }))
+    });
+    f.trie("CHARS", "u16", &table);
+    f.words("WORDS", &words);
+    f.save("deunicode");
+}
+
+fn num_format() {
+    use num_format::{Grouping, Locale};
+    let mut rows: Vec<([&str; 3], u8, String)> = vec![];
+    for name in Locale::available_names() {
+        let l = Locale::from_name(name).unwrap();
+        let signs = [l.separator(), l.decimal(), l.minus_sign()];
+        let grouping = match l.grouping() { Grouping::Standard => 3, Grouping::Indian => 2, Grouping::Posix => 0 };
+        match rows.iter_mut().find(|r| r.0 == signs && r.1 == grouping) {
+            Some(r) => { r.2.push_str(name); r.2.push(' ') }
+            None => rows.push((signs, grouping, format!(" {name} "))),
+        }
+    }
+    let mut f = File::new("playground.num_format", "num-format");
+    write!(f.0, "\npriv const LOCALES: [(str, str, str, u8, str); {}] = [\n", rows.len()).unwrap();
+    for (signs, grouping, names) in &rows {
+        let signs: Vec<String> = signs.iter().map(|s| format!("\"{}\"", s.escape_default())).collect();
+        writeln!(f.0, "    ({}, {grouping}, \"{names}\")", signs.join(", ")).unwrap();
+    }
+    f.0 += "]\n";
+    f.save("num_format");
+}
+
 fn main() {
-    let all: [(&str, fn()); 8] = [("ucd", ucd), ("stringprep", stringprep), ("encoding", encodings), ("crc", crc), ("bidi", bidi), ("linebreak", linebreak), ("segmentation", segmentation), ("normalization", normalization)];
+    let all: [(&str, fn()); 10] = [("deunicode", deunicode), ("num_format", num_format), ("ucd", ucd), ("stringprep", stringprep), ("encoding", encodings), ("crc", crc), ("bidi", bidi), ("linebreak", linebreak), ("segmentation", segmentation), ("normalization", normalization)];
     let only: Vec<String> = std::env::args().skip(1).collect();
     let picked = all.iter().filter(|(name, _)| only.is_empty() || only.iter().any(|o| o == name));
     std::thread::scope(|s| picked.for_each(|(_, make)| { s.spawn(make); }));
