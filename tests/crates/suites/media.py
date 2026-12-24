@@ -34,36 +34,6 @@ def y4m():
         yield {"op": "y4m", "p": _damaged(data, range(at)) if rng.random() < .3 else [*data]}
 
 
-def _chunk(name, body):
-    return name + struct.pack("<I", len(body)) + body
-
-
-def wav():
-    guid = bytes((0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113))
-    for _ in range(4000):
-        channels, rate, size = rng.choice((1, 1, 2, 3, 6)), rng.choice((8000, 44100, 96000)), rng.choice((1, 2, 3, 4))
-        kind = 3 if size == 4 and rng.random() < .5 else 1
-        wide = rng.random() < .5
-        # 4 バイトに 24 ビットを入れたものは、本物が下側から読むので混ぜない。
-        head = struct.pack("<HHIIHH", 0xfffe if wide else kind, channels, rate, rate * channels * size + (rng.random() < .03), channels * size, 8 * size)
-        if wide:
-            head += struct.pack("<HHIH", 22, rng.choice((0, 8 * size)), 3, kind) + (guid if rng.random() < .95 else bytes(14))
-        elif size < 4 and kind == 1 and rng.random() < .3:
-            head += bytes(2)
-        body = rng.randbytes(channels * size * 2 * rng.randrange(5) + (rng.random() < .05))
-        # 本物は fact の長さを見ずに 4 バイトだけ読み、奇数長のチャンクの詰め物も飛ばさない。
-        broken = rng.random() < .3
-        extra = [_chunk(b"LIST", bytes(rng.randrange(4) * 2)), b"" if broken else _chunk(b"fact", bytes(4)), b""]
-        data = b"RIFF" + bytes(4) + b"WAVE" + rng.choice(extra) + _chunk(b"fmt ", head) + rng.choice(extra) + _chunk(b"data", body)
-        # 本物は fmt の余りを読み飛ばさず、データのないファイルではおかしなビット数を見逃す。
-        at = data.index(b"fmt ")
-        yield {"op": "wav", "p": _damaged(data, [at + i for i in (4, 5, 6, 7, 22, 23, 26, 27)]) if broken else [*data]}
-        bits = rng.choice((8, 16, 24, 32, 32, 12))
-        middle, width = 1 << 31, 1 << rng.choice((bits, bits, bits, 9)) - 1
-        xs = [middle + rng.randrange(-width, width) for _ in range(channels * 2 * rng.randrange(5) + (channels > 1 and rng.random() < .1))]
-        yield {"op": "wav.write", "a": "f" if bits == 32 and rng.random() < .5 else "i", "ys": [rate, channels, bits], "xs": [x % (1 << 32) for x in xs]}
-
-
 def _ogg_sum(data):
     r = 0
     for b in data:
@@ -326,3 +296,70 @@ def maxminddb():
         where = rng.random() < .3
         yield {"op": "maxminddb", "p": [*(body + head + _mmdb_value(("map", fields), None, 0))], "ss": [address(rng.random() < .3) for _ in range(3)] + around,
                "a": address(six and rng.random() < .5) if where else "", "n": rng.randrange(33) if where else 0}
+
+
+def terminfo():
+    text = (Path(__file__).parents[3] / "crates/terminfo_data.blood").read_text()
+    names = [re.findall(r'"(.+?)"', part) for part in text.split("priv const")[1:]]
+    # 本物は、termcap から来た短い名前を知らない。
+    known = [[n for n in part if not re.match("OT|meml|memu|box1", n)] for part in names]
+    for _ in range(2500):
+        wide, w = (True, "<i") if rng.random() < .5 else (False, "<h")
+        title = rng.choice(("xterm-256color|xterm with 256 colors", "xterm", "vt100|vt100-am|dec vt100 (w/advanced video)", "a|b|c|d e"))
+        flags = [int(rng.random() < .4) for _ in range(rng.randrange(45))]
+        numbers = [rng.choice((-1, -1, 80, 8, 32767, rng.randrange(65536) if wide else 5)) for _ in range(rng.randrange(40))]
+
+        def strings(count):
+            table, offsets = b"", []
+            for _ in range(count):
+                if rng.random() < .5:
+                    offsets.append(rng.choice((-1, -1, -2)))
+                else:
+                    offsets.append(len(table))
+                    table += bytes(rng.choice(b"\x1b[%p1d;Hmxyz") for _ in range(rng.randrange(8))) + b"\0"
+            return table, offsets
+        table, offsets = strings(rng.choice((0, 5, 40, 414, 420)))
+        head = title.encode() + b"\0"
+        data = bytes((0x1e, 2) if wide else (0x1a, 1)) + struct.pack("<5h", len(head), len(flags), len(numbers), len(offsets), len(table)) + head + bytes(flags)
+        data += bytes(len(data) % 2) + b"".join(struct.pack(w, n) for n in numbers) + b"".join(struct.pack("<h", o) for o in offsets) + table
+        if rng.random() < .3:
+            # 本物は、取り消された旗(254)を誤りとし、個数が合わずに残りが出ても黙って捨てる。
+            data = bytes(_damaged(data, [*range(2, 12), *range(12 + len(head), 12 + len(head) + len(flags))]))
+            if rng.random() < .1:
+                data = data[:4] + struct.pack("<h", -5) + data[6:]
+        elif rng.random() < .6:
+            data += bytes(len(data) % 2)
+            more, numbers2 = [int(rng.random() < .7) for _ in range(rng.randrange(4))], [rng.randrange(300) for _ in range(rng.randrange(3))]
+            table, offsets = strings(rng.randrange(5))
+            extra, at = [b"AX\0", b"XT\0", b"U8\0", b"RGB\0", b"Smulx\0", b"kDC5\0", b"E3\0", b"Cs\0", b"Ss\0", b"Tc\0"], 0
+            extra = rng.sample(extra, len(more) + len(numbers2) + len(offsets))
+            places = [sum(map(len, extra[:i])) for i in range(len(extra))]
+            table += b"".join(extra)
+            data += struct.pack("<5h", len(more), len(numbers2), len(offsets), len(offsets) + len(extra), len(table)) + bytes(more) + bytes(len(more) % 2)
+            data += b"".join(struct.pack(w, n) for n in numbers2) + b"".join(struct.pack("<h", o) for o in offsets + places) + table
+        yield {"op": "terminfo", "p": [*data], "ss": rng.sample(sum(known, []), 60) + known[2][:20] + ["AX", "XT", "U8", "RGB", "Smulx", "kDC5", "E3", "Cs", "Ss", "Tc"]}
+
+    real = ["\x1b[%i%p1%d;%p2%dH", "\x1b[%?%p1%{8}%<%t3%p1%d%e%p1%{16}%<%t9%p1%{8}%-%d%e38;5;%p1%d%;m", "%p1%s%l%d", "\x1b]4;%p1%d;rgb:%p2%{255}%*%{1000}%/%02X\x1b\\",
+            "%?%p9%t\x1b(0%e\x1b(B%;\x1b[0%?%p6%t;1%;%?%p2%t;4%;m", "%p1%'c'%+%c", "%p1%Pa%ga%gb%+%d", "%p1%PA%gA%d", "\x1bP%p1%d%%%p2%:+d", "%p1%#x%p2%#X"]
+    safe = ["%p1", "%p2", "%p3", "%d", "%02d", "%03d", "%x", "%X", "%o", "%:+d", "%c", "%{5}", "%{0}", "%'a'", "%+", "%-", "%*", "%/", "%m", "%&", "%|",
+            "%^", "%~", "%=", "%<", "%>", "%A", "%O", "%i", "%Pa", "%ga", "%PZ", "%gZ", "%%", "ab", ";", "%s", "%.2s", "%l"]
+    for _ in range(4000):
+        s = rng.choice(real)
+        if rng.random() < .7:
+            s = "".join(rng.choice(safe) for _ in range(rng.randrange(1, 12)))
+            if rng.random() < .4:
+                s += f"%?%p1%t{rng.choice(safe)}%e%p2{rng.choice(safe)}%;{rng.choice(safe)}"
+        # 本物は "%i" を 1 度しか数えない。知らない命令や途中で切れた命令では、無限に回り続ける。
+        if s.count("%i") > 1 or rng.random() < .05:
+            s = rng.choice(("%t", "%;", "%e", "%p1%?%t", "%p1%?%e", "%?%p4%tabc", "%?%p1%t%;%;"))
+        # 本物は整数の ".n" を無視し、条件が文字列でも真とする。0 に "#" を付けたとき、本物は printf と違って "0x0" とする。負の数の桁をそろえるときも、符号の前に 0 を置く。
+        number = rng.randrange(1, 127)
+        yield {"op": "terminfo.expand", "p": [*s.encode()], "xs": [x + 2**31 for x in (number, rng.randrange(1, 100), rng.randrange(1, 5), 0, 1, 0, 1, 1, 0)], "b": "" if "%t" in s else rng.choice(("", "", "text", "é"))}
+
+
+def _same_bytes(case, rust, blood):
+    """本物の "%c" は、127 より大きい数を 1 バイトではなく UTF-8 で書く。"""
+    return rust == blood or "error" not in (rust, blood) and bytes(rust).decode().encode("latin1", "replace") == bytes(blood)
+
+
+SAME = {"terminfo.expand": _same_bytes}

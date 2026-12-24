@@ -8,22 +8,6 @@ priv fn media_y4m(c: Case, mut out: str) fails { playground.y4m.Error } {
     put_bytes(mut out, back)
 }
 
-priv fn media_wav(c: Case, mut out: str) fails { playground.wav.Error } {
-    if c.op == "wav" {
-        let w = playground.wav.read(c.p)?
-        out.push("${w.rate} ${w.channels} ${w.bits} ")
-        match w.samples {
-            .Int(xs) => for x in xs { out.push("${x} ") }
-            .Float(xs) => for x in xs { out.push("f${x.to_bits()} ") }
-        }
-        return
-    }
-    let samples: playground.wav.Samples = if c.a == "f" { .Float([std.f32.from_bits(x.to_u32()) for x in c.xs]) }
-        else { .Int([(x.to_i64() - 2147483648).to_i32() for x in c.xs]) }
-    let w = playground.wav.Wav { rate: c.ys[0].to_u32(), channels: c.ys[1].to_u16(), bits: c.ys[2].to_u16(), samples }
-    put_bytes(mut out, w.write()?)
-}
-
 priv fn media_ogg(c: Case, mut out: str) fails { playground.ogg.Error } {
     let r = playground.ogg.Reader.new(c.p)
     while r.next()? is .Some(p) {
@@ -84,6 +68,26 @@ priv fn media_maxminddb(c: Case, mut out: str) fails { playground.maxminddb.Erro
     }
 }
 
+priv fn media_terminfo(c: Case, mut out: str) fails { playground.terminfo.Error } {
+    if c.op == "terminfo.expand" {
+        // 1 つでも文字列が渡されたら、最初の引数を文字列にする。
+        let params: Vec<playground.terminfo.Param> = [.Number((x.to_i64() - 2147483648).to_i32()) for x in c.xs]
+        if c.b != "" { params[0] = .Text(std.bytes.of_str(c.b)) }
+        put_bytes(mut out, playground.terminfo.expand(c.p, params)?)
+        return
+    }
+    let e = playground.terminfo.parse(c.p)?
+    out.push("${e.name} ${e.aliases} ${text(e.description)}")
+    for name in c.ss {
+        match e.get(name) {
+            .Some(.Flag) => out.push(" yes")
+            .Some(.Number(n)) => out.push(" ${n}")
+            .Some(.Text(s)) => put_bytes(mut out, s)
+            .None => out.push(" -")
+        }
+    }
+}
+
 // 途中まで書いた分は捨てて、失敗したことだけを残す。
 priv fn media_or<E>(mut out: str, body: str, r: std.Result<(), E>) { out.push(if r is .Ok(_) { body } else { "error" }) }
 
@@ -91,7 +95,6 @@ priv fn media(c: Case, mut out: str) -> bool {
     let body = ""
     match c.op {
         "y4m" => { let r = try media_y4m(c, mut body); media_or(mut out, body, r) }
-        "wav" | "wav.write" => { let r = try media_wav(c, mut body); media_or(mut out, body, r) }
         "ogg" => { let r = try media_ogg(c, mut body); media_or(mut out, body, r) }
         "ogg.write" => {
             let w = playground.ogg.Writer.new()
@@ -110,6 +113,7 @@ priv fn media(c: Case, mut out: str) -> bool {
             }
             .Err(_) => out.push("error")
         }
+        "terminfo" | "terminfo.expand" => { let r = try media_terminfo(c, mut body); media_or(mut out, body, r) }
         "maxminddb" => { let r = try media_maxminddb(c, mut body); media_or(mut out, body, r) }
         "spdx" => match try playground.spdx.parse(c.a, c.n == 1) {
             .Ok(e) => out.push("${e}")

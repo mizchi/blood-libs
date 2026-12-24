@@ -27,35 +27,6 @@ fn y4m(c: &Case) -> Result<String, y4m::Error> {
     Ok(bytes(&out))
 }
 
-fn wav(c: &Case) -> Result<String, hound::Error> {
-    let mut r = hound::WavReader::new(&c.p[..])?;
-    let s = r.spec();
-    let mut out = format!("{} {} {} ", s.sample_rate, s.channels, s.bits_per_sample);
-    if s.sample_format == hound::SampleFormat::Float {
-        for x in r.samples::<f32>() { out += &format!("f{} ", x?.to_bits()) }
-    } else {
-        for x in r.samples::<i32>() { out += &format!("{} ", x?) }
-    }
-    Ok(out)
-}
-
-fn wav_write(c: &Case) -> Result<String, hound::Error> {
-    let float = c.a == "f";
-    let spec = hound::WavSpec {
-        channels: c.ys[1] as u16,
-        sample_rate: c.ys[0] as u32,
-        bits_per_sample: c.ys[2] as u16,
-        sample_format: if float { hound::SampleFormat::Float } else { hound::SampleFormat::Int },
-    };
-    let mut out = Cursor::new(Vec::new());
-    let mut w = hound::WavWriter::new(&mut out, spec)?;
-    for &x in &c.xs {
-        if float { w.write_sample(f32::from_bits(x as u32))? } else { w.write_sample((x as i64 - (1 << 31)) as i32)? }
-    }
-    w.finalize()?;
-    Ok(bytes(out.get_ref()))
-}
-
 fn ogg(c: &Case) -> Result<String, ogg::OggReadError> {
     let mut r = ogg::PacketReader::new(Cursor::new(&c.p));
     let mut out = String::new();
@@ -225,11 +196,41 @@ fn maxminddb(c: &Case) -> Result<String, maxminddb::MaxMindDbError> {
     Ok(out)
 }
 
+fn terminfo(c: &Case) -> Option<String> {
+    use terminfo::Value;
+    // 本物は、文字列の位置が表の外を指していると panic し、名前が UTF-8 かどうかを確かめない。
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let db = std::panic::catch_unwind(|| terminfo::Database::from_buffer(&c.p));
+    std::panic::set_hook(hook);
+    let db = db.ok()?.ok()?;
+    if [db.name(), db.description()].into_iter().chain(db.aliases().iter().map(|s| &s[..])).any(|s| std::str::from_utf8(s.as_bytes()).is_err()) { return None }
+    let mut out = format!("{} [{}] {}", db.name(), db.aliases().join(", "), text(db.description()));
+    for name in &c.ss {
+        // 本物の別名の表には、kf2 から先がない。
+        let long = name.strip_prefix("kf").filter(|n| n.parse::<u8>().is_ok()).map(|n| format!("key_f{n}"));
+        out += &match db.raw(long.as_ref().unwrap_or(name)) {
+            Some(Value::True) => " yes".into(),
+            Some(Value::Number(n)) => format!(" {n}"),
+            Some(Value::String(s)) => bytes(s),
+            None => " -".into(),
+        };
+    }
+    Some(out)
+}
+
+fn terminfo_expand(c: &Case) -> Result<String, terminfo::Error> {
+    use terminfo::{expand::Parameter, Expand};
+    let mut params: Vec<Parameter> = c.xs.iter().map(|&x| Parameter::Number((x as i64 - (1 << 31)) as i32)).collect();
+    if !c.b.is_empty() { params[0] = c.b.as_str().into() }
+    let mut out = vec![];
+    c.p[..].expand(&mut out, &params, &mut Default::default())?;
+    Ok(bytes(&out))
+}
+
 pub fn run(c: &Case) -> Option<String> {
     Some(match c.op.as_str() {
         "y4m" => or_error(y4m(c)),
-        "wav" => or_error(wav(c)),
-        "wav.write" => or_error(wav_write(c)),
         "ogg" => or_error(ogg(c)),
         "ogg.write" => ogg_write(c),
         "cvss" => cvss(c).unwrap_or("error".into()),
@@ -239,6 +240,8 @@ pub fn run(c: &Case) -> Option<String> {
             format!("{} {} {} {} {} {} {}", l.name, l.full_name, l.is_fsf_free_libre(), l.is_osi_approved(), l.is_deprecated(), l.is_copyleft(), l.is_gnu())
         }),
         "maxminddb" => or_error(maxminddb(c)),
+        "terminfo" => terminfo(c).unwrap_or("error".into()),
+        "terminfo.expand" => or_error(terminfo_expand(c)),
         _ => return None,
     })
 }

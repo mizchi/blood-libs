@@ -390,8 +390,32 @@ fn spdx() {
     f.save("spdx");
 }
 
+fn terminfo() {
+    let source = std::fs::read_to_string(source_of("terminfo").parent().unwrap().with_file_name("build.rs")).unwrap();
+    let words = |name: &str| -> Vec<String> {
+        let body = source.split_once(&format!("const {name}: ")).unwrap().1.split_once("= &[").unwrap().1.split_once("];").unwrap().0;
+        body.split('"').skip(1).step_by(2).map(String::from).collect()
+    };
+    // termcap から来た名前は、本物の短い名前の表にない。
+    let old = "backspaces_with_bs OTbs crt_no_scrolling OTns no_correctly_working_cr OTnc gnu_has_meta_key OTMT linefeed_is_newline OTNL has_hardware_tabs OTpt \
+        return_does_clr_eol OTxr magic_cookie_glitch_ul OTug carriage_return_delay OTdC new_line_delay OTdN backspace_delay OTdB horizontal_tab_delay OTdT \
+        number_of_function_keys OTkn termcap_init2 OTi2 termcap_reset OTrs linefeed_if_not_lf OTnl backspace_if_not_bs OTbc other_non_function_keys OTko \
+        arrow_key_map OTma acs_ulcorner OTG2 acs_llcorner OTG3 acs_urcorner OTG1 acs_lrcorner OTG4 acs_ltee OTGR acs_rtee OTGL acs_btee OTGU acs_ttee OTGD \
+        acs_hline OTGH acs_vline OTGV acs_plus OTGC memory_lock meml memory_unlock memu box_chars_1 box1";
+    let mut short: HashMap<String, String> = old.split_whitespace().map(String::from).collect::<Vec<_>>().chunks(2).map(|p| (p[0].clone(), p[1].clone())).collect();
+    short.extend(words("TERMINFO").chunks(2).map(|p| (p[0].clone(), p[1].clone())));
+    let mut f = File::new("playground.terminfo", "terminfo");
+    for (name, from) in [("FLAGS", "BOOLEAN"), ("NUMBERS", "NUMBER"), ("STRINGS", "STRING")] {
+        let names: Vec<String> = words(from).iter().map(|w| short.get(w).cloned().unwrap_or_else(|| w.replace("key_f", "kf"))).collect();
+        write!(f.0, "\npriv const {name}: [str; {}] = [\n", names.len()).unwrap();
+        for row in names.chunks(16) { writeln!(f.0, "    {}", row.iter().map(|n| format!("\"{n}\",")).collect::<Vec<_>>().join(" ")).unwrap() }
+        f.0 += "]\n";
+    }
+    f.save("terminfo");
+}
+
 fn main() {
-    let all: [(&str, fn()); 9] = [("spdx", spdx), ("ucd", ucd), ("stringprep", stringprep), ("encoding", encodings), ("crc", crc), ("bidi", bidi), ("linebreak", linebreak), ("segmentation", segmentation), ("normalization", normalization)];
+    let all: [(&str, fn()); 10] = [("terminfo", terminfo), ("spdx", spdx), ("ucd", ucd), ("stringprep", stringprep), ("encoding", encodings), ("crc", crc), ("bidi", bidi), ("linebreak", linebreak), ("segmentation", segmentation), ("normalization", normalization)];
     let only: Vec<String> = std::env::args().skip(1).collect();
     let picked = all.iter().filter(|(name, _)| only.is_empty() || only.iter().any(|o| o == name));
     std::thread::scope(|s| picked.for_each(|(_, make)| { s.spawn(make); }));

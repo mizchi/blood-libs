@@ -13,19 +13,6 @@ std.bytes.to_str(frame.y)? // => "abcd"
 
 違い: 9・14・16 ビットの深さと白黒の 9 ビット以上も読む。知らない欄は `X` で始まらないものも残す。フレームの見出しの手前で切れたファイルを、終わりと区別する。
 
-### hound
-
-`playground.wav` · #2313 · WAV の整数と小数の標本を、丸めずに読み書きする。`pkg/audio` は 2 チャンネルまでの f32 に直すので、元の値や多チャンネルが要るときに使う。
-
-```blood
-let w = playground.wav.Wav { rate: 48000, channels: 3, bits: 24, samples: .Int([1, -1, 8388607]) }
-let back = playground.wav.read(w.write()?)?
-let .Int(xs) = back.samples else { assert false; return }
-xs // => [1, -1, 8388607]
-```
-
-違い: 有効なビットが入れ物より少ないとき、仕様どおり上の桁から読む(実物は 32 ビット中の 24 ビットを下の桁から読む)。奇数の長さの塊には詰め物を付け、読むときも飛ばす。途中で切れたデータは誤り。
-
 ### ogg
 
 `playground.ogg` · #2889 · Ogg の入れ物。Opus や Vorbis のパケットを取り出し、書き込む。
@@ -84,3 +71,16 @@ let .Some(place) = found.value else { assert false; return }
 ```
 
 違い: 値は型を決めずに `Value` として返す。ファイルの検査(`verify`)はない。
+
+### terminfo
+
+`playground.terminfo` · #1339 · 端末ごとの能力の表(コンパイル済みの terminfo)を読み、カーソル移動や色の制御文字列に値を入れる。
+
+```blood
+// setaf は、8 色・16 色・256 色を番号で使い分ける。
+let setaf = "\x1b[%?%p1%{8}%<%t3%p1%d%e%p1%{16}%<%t9%p1%{8}%-%d%e38;5;%p1%d%;m"
+std.bytes.to_str(playground.terminfo.expand(setaf, [.Number(12)])?)? // => "\x1b[94m"
+let missing = (try playground.terminfo.parse(b"not an entry")) is .Err(.Magic) // => true
+```
+
+違い: 能力は `colors` や `cup` のような短い名前で引く。書式は ncurses と同じ(実物は `%!` が逆、選択の入れ子が誤り、`%3d` を 0 で埋める、知らない命令で無限に回る)。壊れた位置の指定は panic ではなく誤り。環境変数やディスクからの探索と、`tic` の元になる書き方の読み取りはない。
