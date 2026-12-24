@@ -66,19 +66,19 @@ priv fn gather(t: [simd<f32, 4>], i: [u64; 8]) -> Lanes { transpose(t[i[0]], t[i
 @inline(always)
 priv fn load_run(t: [simd<f32, 4>], at: u64) -> Lanes { transpose(t[at], t[at + 1], t[at + 2], t[at + 3], t[at + 4], t[at + 5], t[at + 6], t[at + 7]) }
 
-@inline
+@inline(always)
 priv fn low(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
     std.simd.f32x8.from_array([a.lane(0), b.lane(0), a.lane(1), b.lane(1), a.lane(4), b.lane(4), a.lane(5), b.lane(5)])
 }
-@inline
+@inline(always)
 priv fn high(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
     std.simd.f32x8.from_array([a.lane(2), b.lane(2), a.lane(3), b.lane(3), a.lane(6), b.lane(6), a.lane(7), b.lane(7)])
 }
-@inline
+@inline(always)
 priv fn front(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
     std.simd.f32x8.from_array([a.lane(0), a.lane(1), b.lane(0), b.lane(1), a.lane(4), a.lane(5), b.lane(4), b.lane(5)])
 }
-@inline
+@inline(always)
 priv fn back(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
     std.simd.f32x8.from_array([a.lane(2), a.lane(3), b.lane(2), b.lane(3), a.lane(6), a.lane(7), b.lane(6), b.lane(7)])
 }
@@ -113,6 +113,79 @@ priv fn store_run(v: Lanes, mut t: [simd<f32, 4>], at: u64) {
     store_two(back(ef, gh), mut t, at + 3, at + 7)
 }
 
+// 3D は 1 物体を 8 要素で持つ。p が前半 (位置や並進)、q が後半 (向きや回転)。
+@derive(Copy)
+priv struct Twin {
+    p: Lanes
+    q: Lanes
+}
+@inline(always)
+priv fn gather_twin(t: [simd<f32, 8>], i: [u64; 8]) -> Twin {
+    let a = t[i[0]]
+    let b = t[i[1]]
+    let c = t[i[2]]
+    let d = t[i[3]]
+    let e = t[i[4]]
+    let f = t[i[5]]
+    let g = t[i[6]]
+    let h = t[i[7]]
+    Twin {
+        p: transpose(lower(a), lower(b), lower(c), lower(d), lower(e), lower(f), lower(g), lower(h))
+        q: transpose(upper(a), upper(b), upper(c), upper(d), upper(e), upper(f), upper(g), upper(h))
+    }
+}
+@inline(always) priv fn run(at: u64) -> [u64; 8] { [at, at + 1, at + 2, at + 3, at + 4, at + 5, at + 6, at + 7] }
+@inline(always)
+priv fn scatter_twin(v: Twin, mut t: [simd<f32, 8>], i: [u64; 8]) {
+    let zero = splat(0.0)
+    let ab = low(v.p.x, v.p.y) + zero
+    let cd = low(v.p.z, v.p.w) + zero
+    let ef = high(v.p.x, v.p.y) + zero
+    let gh = high(v.p.z, v.p.w) + zero
+    let ab_ = low(v.q.x, v.q.y) + zero
+    let cd_ = low(v.q.z, v.q.w) + zero
+    let ef_ = high(v.q.x, v.q.y) + zero
+    let gh_ = high(v.q.z, v.q.w) + zero
+    store_halves(front(ab, cd) + zero, front(ab_, cd_) + zero, mut t, i[0], i[4])
+    store_halves(back(ab, cd) + zero, back(ab_, cd_) + zero, mut t, i[1], i[5])
+    store_halves(front(ef, gh) + zero, front(ef_, gh_) + zero, mut t, i[2], i[6])
+    store_halves(back(ef, gh) + zero, back(ef_, gh_) + zero, mut t, i[3], i[7])
+}
+@inline(always)
+priv fn store_halves(p: simd<f32, 8>, q: simd<f32, 8>, mut t: [simd<f32, 8>], i: u64, j: u64) {
+    t[i] = join(lower(p), lower(q))
+    t[j] = join(upper(p), upper(q))
+}
+
+// 8 本の 3 次元ベクトル。
+@derive(Copy)
+priv struct V3 {
+    x: simd<f32, 8>
+    y: simd<f32, 8>
+    z: simd<f32, 8>
+}
+@inline(always) priv fn v3(x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8>) -> V3 { V3 { x, y, z } }
+@inline(always) priv fn head(a: Lanes) -> V3 { V3 { x: a.x, y: a.y, z: a.z } }
+@inline(always) priv fn sub3(a: V3, b: V3) -> V3 { V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline(always) priv fn mul3(a: V3, b: V3) -> V3 { V3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+@inline(always) priv fn scale3(k: simd<f32, 8>, a: V3) -> V3 { V3 { x: k * a.x, y: k * a.y, z: k * a.z } }
+// k * a + b
+@inline(always) priv fn axpy(k: simd<f32, 8>, a: V3, b: V3) -> V3 { V3 { x: fma(k, a.x, b.x), y: fma(k, a.y, b.y), z: fma(k, a.z, b.z) } }
+@inline(always) priv fn abs3(a: V3) -> V3 { V3 { x: abs(a.x), y: abs(a.y), z: abs(a.z) } }
+@inline(always) priv fn dot(a: V3, b: V3) -> simd<f32, 8> { fma(a.x, b.x, fma(a.y, b.y, a.z * b.z)) }
+@inline(always)
+priv fn cross(a: V3, b: V3) -> V3 {
+    V3 { x: fnma(a.z, b.y, a.y * b.z), y: fnma(a.x, b.z, a.z * b.x), z: fnma(a.y, b.x, a.x * b.y) }
+}
+@inline(always) priv fn pick3(m: simd<bool, 8>, a: V3, b: V3) -> V3 { V3 { x: pick(m, a.x, b.x), y: pick(m, a.y, b.y), z: pick(m, a.z, b.z) } }
+@inline(always) priv fn row3(r: [f32], k: u64) -> V3 { V3 { x: row(r, k), y: row(r, k + 1), z: row(r, k + 2) } }
+@inline(always)
+priv fn put3(mut r: [f32], k: u64, v: V3) {
+    put(mut r, k, v.x)
+    put(mut r, k + 1, v.y)
+    put(mut r, k + 2, v.z)
+}
+
 // 接触のばね。めり込みを 1 substep で消そうとせず、指定した周波数と減衰で戻す。
 @derive(Copy)
 priv struct Soft {
@@ -131,6 +204,9 @@ priv fn soften(hertz: f32, damping: f32, h: f32) -> Soft {
 priv const MOVING_COLORS: u64 = 40
 priv const FIXED_COLORS: u64 = 16
 priv const SPILL: u64 = MOVING_COLORS + FIXED_COLORS
+// 余白だけが重なっている組の待ち行列。解かないので色の制約はなく、行も持たない。
+priv const WAITING: u64 = SPILL + 1
+priv const LISTS: u64 = SPILL + 2
 
 // 1 色分の接触。同じ色の中では、動く物体は 1 度しか現れない。
 priv struct Color {
@@ -149,10 +225,12 @@ priv struct Color {
     spill: bool
 }
 
-priv fn color_list(rows: u64, extra: u64) -> Vec<Color> {
+// 色の一覧を sets 組つくる。
+priv fn color_list(rows: u64, extra: u64, sets: u64) -> Vec<Color> {
     let out: Vec<Color> = []
-    for i in 0..SPILL + 1 {
-        out.push(Color { rows: [], stride: rows * 8, extra: [], extra_stride: extra * 8, ids: [], live: [], count: 0, spill: i == SPILL })
+    for i in 0..LISTS * sets {
+        let solved: u64 = if i % LISTS == WAITING { 0 } else { 8 }
+        out.push(Color { rows: [], stride: rows * solved, extra: [], extra_stride: extra * solved, ids: [], live: [], count: 0, spill: i % LISTS == SPILL })
     }
     out
 }
@@ -165,6 +243,12 @@ priv fn choose_color(a_used: u64, b_used: u64, a_moves: bool, b_moves: bool) -> 
     let free = ((if a_moves { a_used } else { b_used }) ^ std.u64.MAX) & (((1u64 << FIXED_COLORS) - 1) << MOVING_COLORS)
     (free | (1u64 << SPILL)).trailing_zeros()
 }
+
+// 接触の行き先が変わる出来事。リスト番号・レーン番号・種類を 1 語に詰め、番号順に並ぶようにする。
+// LEAVE = 余白ごと離れたので組を外す。CHANGE = 待ち行列と色の間を移す。
+priv const LEAVE: u64 = 0
+priv const CHANGE: u64 = 1
+@inline(always) priv fn event(list: u64, at: u64, what: u64) -> u64 { (list << 40) | (at << 1) | what }
 
 // 空きレーンを 1 つ確保し、その番号を返す。中身はすべて 0。
 priv fn open_lane(mut c: Color, a: u32, b: u32) -> u64 {
