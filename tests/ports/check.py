@@ -119,15 +119,17 @@ def duckdb_roundtrip(tmp, exe):
     expected = {"id": list(range(6000)),
                 "y": [None if i % 3 == 0 else i * 1234 for i in range(6000)],
                 "num": [i % 10 for i in range(6000)]}
-    for version in ("v1", "v2"):
-        query(f"""copy (select i::int as id, if(i%3=0,null,i*1234)::bigint as y,
-                         (i%10)::int as num from range(6000) t(i))
-                   to '{version}.parquet' (format parquet, compression snappy,
-                   row_group_size 2048, parquet_version {version})""")
-        result = subprocess.check_output([exe, tmp / f"{version}.parquet", *expected])
-        assert [json.loads(line) for line in result.splitlines()] == [
-            dict(name=name, values=values) for name, values in expected.items()]
-    print("parquet: DuckDB read Blood output, Blood matched 2 × 6000 Snappy rows")
+    for codec in ("snappy", "zstd"):
+        for version in ("v1", "v2"):
+            path = tmp / f"{codec}-{version}.parquet"
+            query(f"""copy (select i::int as id, if(i%3=0,null,i*1234)::bigint as y,
+                             (i%10)::int as num from range(6000) t(i))
+                       to '{path.name}' (format parquet, compression {codec},
+                       row_group_size 2048, parquet_version {version})""")
+            result = subprocess.check_output([exe, path, *expected])
+            assert [json.loads(line) for line in result.splitlines()] == [
+                dict(name=name, values=values) for name, values in expected.items()], (codec, version)
+    print("parquet: DuckDB read Blood output, Blood matched 2 × 6000 Snappy and 2 × 6000 Zstd rows")
 
 
 if __name__ == "__main__":

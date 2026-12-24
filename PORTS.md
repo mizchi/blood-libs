@@ -92,9 +92,9 @@ just parquet "$sample" amount id   # 1 列ずつ JSON を出力
 ```
 
 - [読み込み](parquet.blood) では `open` がファイル全体のバイト列を借りてフッターを解析する。[`File.integers`](parquet_pages.blood) は選択した列の全行グループを順に復元し、`Vec<Option<i64>>` で返す。`physical` が 1 なら INT32、2 なら INT64。論理型の変換は行わない。列名は元実装に合わせて前後の空白と末尾の `:` を取り除く。
-- [ページの復元](parquet_encoding.blood) は DataPage V1/V2、非圧縮と Snappy、[PLAIN、辞書、RLE とビットパックの組み合わせ、DELTA_BINARY_PACKED](https://parquet.apache.org/docs/file-format/data-pages/encodings/) に対応する。1 ページあたり最大 16,777,216 値、展開後 256 MiB。
+- [ページの復元](parquet_encoding.blood) は DataPage V1/V2、非圧縮、Snappy、Zstd、[PLAIN、辞書、RLE とビットパックの組み合わせ、DELTA_BINARY_PACKED](https://parquet.apache.org/docs/file-format/data-pages/encodings/) に対応する。1 ページあたり最大 16,777,216 値、展開後 256 MiB。Zstd の展開には Blood 標準の `std.compress.zstd` を使う。
 - [書き込み](parquet_writer.blood) では `encode` に同じ行数の整数列を渡す。[JSON 例](examples/columns.json) の `bits` は 32 または 64 で、省略すると 64。NULL を含む列は optional になる。出力は 1 行グループ、各列 1 ページ、非圧縮 PLAIN。
-- フラットなスキーマに限る。文字列や浮動小数点の列が混在しても整数列を取得できる。ネスト、繰り返し列、整数以外の値の復元、Zstd、Gzip は未対応。
+- フラットなスキーマに限る。文字列や浮動小数点の列が混在しても整数列を取得できる。ネスト、繰り返し列、整数以外の値の復元、Gzip などほかの圧縮方式は未対応。
 
 ## 比較を再現する
 
@@ -106,6 +106,6 @@ just parquet "$sample" amount id   # 1 列ずつ JSON を出力
 | [mizchi/pixelmatch](https://github.com/mizchi/pixelmatch-mbt) 0.6.2 · `../pixelmatch-mbt` | 6 種類の画像 × 3 設定で差分画素数と RGBA 全バイト |
 | [mizchi/parquet](https://github.com/mizchi/parquet-mbt) 0.2.3 · `../parquet-mbt` | 同梱の Apache テストファイル 6 件で整数 95 列、NULL を含む 16,050 値 |
 
-`python3 tests/ports/check.py parquet` のように 1 件だけ照合できる。`duckdb` コマンドがあれば、Blood の出力を DuckDB で読み、逆方向は DuckDB の `PARQUET_VERSION` を V1 と V2 に変えて作った Snappy 圧縮ファイルを各 6,000 行比較する。
+`python3 tests/ports/check.py parquet` のように 1 件だけ照合できる。`duckdb` コマンドがあれば、Blood の出力を DuckDB で読み、逆方向は DuckDB の `PARQUET_VERSION` を V1 と V2、圧縮を Snappy と Zstd に変えて作った 4 ファイルを各 6,000 行比較する。
 
 移植元のライセンス表記は ripple が MIT、pixelmatch と parquet が [Apache-2.0](licenses/Apache-2.0.txt)。pixelmatch の元のアルゴリズムは [mapbox/pixelmatch](https://github.com/mapbox/pixelmatch) による。各ライブラリの対象機能を Blood で書き直した。
