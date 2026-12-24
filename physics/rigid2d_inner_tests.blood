@@ -1,0 +1,74 @@
+// 外からは見えない組の管理を、総当たりと比べて確かめる。
+namespace playground.rigid
+
+priv fn scatter_bodies2(n: u64) -> World2 {
+    let w = World2.new(0.0, -10.0)
+    let _ = w.add(Body2.fixed(0.0, -1.0, 40.0, 1.0))
+    let _ = w.add(Body2.fixed(-14.0, 10.0, 1.0, 10.0))
+    let _ = w.add(Body2.fixed(14.0, 10.0, 1.0, 10.0))
+    let seed: u32 = 11
+    for i in 0..n {
+        let v: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        for k in 0..4 {
+            seed = seed ^ (seed << 13)
+            seed = seed ^ (seed >> 17)
+            seed = seed ^ (seed << 5)
+            v[k] = (seed % 1000).to_f32() / 500.0 - 1.0
+        }
+        let x = (i % 16).to_f32() * 1.5 - 11.5
+        let y = (i / 16).to_f32() * 1.5 + 1.0
+        let b = if i % 5 == 0 { Body2.circle(x, y, 0.2 + v[0].abs() * 0.4) } else { Body2.box(x, y, 0.3 + v[0].abs() * 0.4, 0.2 + v[1].abs() * 0.4) }
+        let _ = w.add(Body2 { angle: v[2] * 3.0, vx: v[3] * 12.0, vy: v[1] * 12.0, ..b })
+    }
+    w
+}
+
+// 登録されている組の数え上げ。重なる AABB の組は 1 度だけ現れ、待っている組は必ず重なっている。
+priv fn pairs_match(w: World2) -> bool {
+    let seen: Pairs = Pairs { slots: [], len: 0 }
+    for c in 0..LISTS {
+        for i in 0..w.colors[c].ids.len() / 16 {
+            for lane in 0..8u64 {
+                let a = w.colors[c].ids[i * 16 + lane]
+                let b = w.colors[c].ids[i * 16 + lane + 8]
+                if b == 0 { continue }
+                if !insert_pair(mut seen, pair_key(a, b)) { return false }
+                if c == WAITING && !overlap2(w.was, a, b) { return false }
+            }
+        }
+    }
+    for a in 1..w.count.to_u32() {
+        for b in a + 1..w.count.to_u32() {
+            if w.vel[a.to_u64()].lane(3) == 0.0 && w.vel[b.to_u64()].lane(3) == 0.0 { continue }
+            if overlap2(w.was, a, b) && !has_pair(seen, pair_key(a, b)) { return false }
+        }
+    }
+    true
+}
+
+test "Rigid2: tracked pairs always equal the overlapping boxes found by brute force" {
+    for rest in [true, false] {
+        let w = scatter_bodies2(240)
+        w.rest = rest
+        for k in 0..400u64 {
+            w.step(0.016666667)
+            if k % 5 == 0 { assert pairs_match(w) }
+            // 途中で物体を足し、休んでいる物体にも速度を与える。
+            if k % 40 == 20 { let _ = w.add(Body2 { vy: -30.0, ..Body2.circle((k % 7).to_f32() * 2.0 - 6.0, 30.0, 0.4) }) }
+            if k % 60 == 50 { w.set_velocity(4 + k % 200, 15.0, 10.0, 3.0) }
+        }
+    }
+}
+
+test "Rigid2: forgetting the reuse baselines does not disturb a resting stack" {
+    let w = World2.new(0.0, -10.0)
+    let _ = w.add(Body2.fixed(0.0, -1.0, 40.0, 1.0))
+    for i in 0..8u64 { let _ = w.add(Body2.box(0.0, i.to_f32() + 0.5, 0.5, 0.5)) }
+    w.rest = false
+    for _ in 0..200 { w.step(0.016666667) }
+    let before = w.position(9)
+    w.steps = 4095
+    for _ in 0..200 { w.step(0.016666667) }
+    let after = w.position(9)
+    assert (after.0 - before.0).abs() < 0.001 && (after.1 - before.1).abs() < 0.001
+}

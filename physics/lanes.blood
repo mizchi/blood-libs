@@ -15,7 +15,7 @@ namespace playground.rigid
 @inline(always) priv fn sign(a: simd<f32, 8>) -> simd<f32, 8> { pick(a < splat(0.0), splat(-1.0), splat(1.0)) }
 
 // 物体 1 つの 4 要素。
-@inline priv fn quad(a: f32, b: f32, c: f32, d: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([a, b, c, d]) }
+@inline(always) priv fn quad(a: f32, b: f32, c: f32, d: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([a, b, c, d]) }
 
 // 8 物体分を要素ごとの 4 本に並べ替えたもの。
 @derive(Copy)
@@ -27,16 +27,16 @@ priv struct Lanes {
 }
 
 // 転置は 4 レーンずつ書いてから上下をつなぐ。8 レーンのまま書くと LLVM が転置と見抜けず、余計な命令を出す。
-@inline priv fn low4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { quad(a.lane(0), b.lane(0), a.lane(1), b.lane(1)) }
-@inline priv fn high4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { quad(a.lane(2), b.lane(2), a.lane(3), b.lane(3)) }
-@inline priv fn front4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { quad(a.lane(0), a.lane(1), b.lane(0), b.lane(1)) }
-@inline priv fn back4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { quad(a.lane(2), a.lane(3), b.lane(2), b.lane(3)) }
-@inline
+@inline(always) priv fn low4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { quad(a.lane(0), b.lane(0), a.lane(1), b.lane(1)) }
+@inline(always) priv fn high4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { quad(a.lane(2), b.lane(2), a.lane(3), b.lane(3)) }
+@inline(always) priv fn front4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { quad(a.lane(0), a.lane(1), b.lane(0), b.lane(1)) }
+@inline(always) priv fn back4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { quad(a.lane(2), a.lane(3), b.lane(2), b.lane(3)) }
+@inline(always)
 priv fn join(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 8> {
     std.simd.f32x8.from_array([a.lane(0), a.lane(1), a.lane(2), a.lane(3), b.lane(0), b.lane(1), b.lane(2), b.lane(3)])
 }
-@inline priv fn lower(v: simd<f32, 8>) -> simd<f32, 4> { quad(v.lane(0), v.lane(1), v.lane(2), v.lane(3)) }
-@inline priv fn upper(v: simd<f32, 8>) -> simd<f32, 4> { quad(v.lane(4), v.lane(5), v.lane(6), v.lane(7)) }
+@inline(always) priv fn lower(v: simd<f32, 8>) -> simd<f32, 4> { quad(v.lane(0), v.lane(1), v.lane(2), v.lane(3)) }
+@inline(always) priv fn upper(v: simd<f32, 8>) -> simd<f32, 4> { quad(v.lane(4), v.lane(5), v.lane(6), v.lane(7)) }
 
 @inline(always)
 priv fn transpose(
@@ -226,7 +226,7 @@ priv fn soften(hertz: f32, damping: f32, h: f32) -> Soft {
 priv const MOVING_COLORS: u64 = 40
 priv const FIXED_COLORS: u64 = 16
 priv const SPILL: u64 = MOVING_COLORS + FIXED_COLORS
-// 余白だけが重なっている組の待ち行列。解かないので色の制約はなく、行も持たない。
+// 余白だけが重なっている組の待ち行列。解かないので色の制約はない。
 priv const WAITING: u64 = SPILL + 1
 priv const LISTS: u64 = SPILL + 2
 
@@ -252,11 +252,11 @@ priv struct Color {
 }
 
 // 色の一覧を sets 組つくる。
-priv fn color_list(rows: u64, extra: u64, sets: u64) -> Vec<Color> {
+priv fn color_list(rows: u64, extra: u64, waiting: u64, sets: u64) -> Vec<Color> {
     let out: Vec<Color> = []
     for i in 0..LISTS * sets {
-        let solved: u64 = if i % LISTS == WAITING { 0 } else { 8 }
-        out.push(Color { rows: [], stride: rows * solved, extra: [], extra_stride: extra * solved, ids: [], live: [], busy: [], todo: [], count: 0, spill: i % LISTS == SPILL })
+        let waits = i % LISTS == WAITING
+        out.push(Color { rows: [], stride: if waits { waiting * 8 } else { rows * 8 }, extra: [], extra_stride: if waits { 0 } else { extra * 8 }, ids: [], live: [], busy: [], todo: [], count: 0, spill: i % LISTS == SPILL })
     }
     out
 }
@@ -329,6 +329,17 @@ priv struct Pairs {
 }
 @inline(always) priv fn pair_key(a: u32, b: u32) -> u64 { if a < b { (a.to_u64() << 32) | b.to_u64() } else { (b.to_u64() << 32) | a.to_u64() } }
 @overflow(wrap) @inline(always) priv fn home(key: u64, mask: u64) -> u64 { ((key * 0x9e3779b97f4a7c15) >> 32) & mask }
+
+priv fn has_pair(p: Pairs, key: u64) -> bool {
+    if p.len == 0 { return false }
+    let mask = p.slots.len() - 1
+    let i = home(key, mask)
+    while p.slots[i] != 0 {
+        if p.slots[i] == key { return true }
+        i = (i + 1) & mask
+    }
+    false
+}
 
 // 新しく入ったときだけ true。
 priv fn insert_pair(mut p: Pairs, key: u64) -> bool {
