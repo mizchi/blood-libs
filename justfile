@@ -41,6 +41,10 @@ sqlite-test:
     python3 tests/sqlite/files.py --bin dist/sqlite
     python3 tests/sqlite/fuzz.py --bin dist/sqlite
 
+# 公式の sqllogictest 全ファイル。初回だけ約 116 MB を取得する。
+sqlite-logic *args:
+    python3 tests/sqlite/logic.py "$@"
+
 # 未対応の機能も含めた監査。件数を報告するだけで、差があっても失敗しない。
 sqlite-audit *args:
     python3 tests/sqlite/check.py features --report dist/sqlite-audit.json "$@"
