@@ -229,7 +229,8 @@ def complex_():
     for n in range(6000):
         xs = [rng.uniform(-5, 5) if rng.random() < .8 else rng.choice(edge) for _ in range(4)]
         yield {"op": "complex", "xs": [*map(bits, xs)]}
-        yield {"op": "complex.near", "xs": [*map(bits, xs), rng.randrange(17)]}
+        # 1e200 乗の偏角は、最後の桁の違いだけで変わる。
+        yield {"op": "complex.near", "xs": [*map(bits, (min(x, 9.0) if x < math.inf else x for x in xs)), rng.randrange(17)]}
     for _ in range(4000):
         part = lambda: rng.choice(("", "1", "2.5", "-3", "1e3", "2e-2", "4E+1", ".5", "7.", "x")) + rng.choice(("", "i", "j"))
         yield {"op": "complex.parse", "a": part() + rng.choice(("+", "-", " + ", " - ", "", "+-")) + part()}
@@ -246,6 +247,52 @@ def bidi():
                 yield {"op": "bidi", "b": "a" + (opener + "א") * depth + "1" + (closer + "b") * depth, "n": n}
     for s in scalars():
         yield {"op": "bidi", "b": "".join(f"א1{c}1a{c}(\n" for c in s if ord(c) < 0x20000 or ord(c) > 0xDFFFF or ord(c) % 97 == 0)}
+
+
+def linebreak():
+    # 分類ごとの代表。組み合わせで規則を通す。
+    kinds = ("a\n\r\u0085\x0b \u200b\u2060\u00a0\u0301\u200d", "a-\u2010\t\u3005´\u2014\U0001f2ff\ufffc}）)!…,(「\"«»‘’/1%$א漢👍🏽",
+             "각가각🇯🇵aᬅ᭄ᬓ◌ᯀ᯲𑀫𑁆\u11f02\u11f42\u11f04", "$1,2.3(4)-5/6%£ ", "א-א a-b「”“漢”「", "a （漢)\"'!?.:;", "«‹ » › \"（漢a，1")
+    for n in range(30000):
+        pool = kinds[n % 7] if n % 3 else "".join(kinds)
+        yield {"op": "linebreak", "b": string(pool, (4, 9, 24)[n % 3])}
+    # icu_segmenter の分類は Unicode 17、こちらの表は 18。この間に決まった文字と、分類が変わった 3 文字は比べない。
+    for s in scalars():
+        yield {"op": "linebreak", "b": "".join(f"a{c}漢{c}1(" for c in s if unicodedata.category(c) != "Cn" and c not in "\xb7\u0387\ufe51")}
+
+
+def smawk():
+    for _ in range(2000):
+        xs = sorted(nums(40, rng.choice((5, 60, 1000)))) or [1]
+        yield {"op": "smawk", "xs": xs, "ys": sorted(nums(40, 60)) or [2], "n": rng.randrange(30)}
+
+
+def textwrap_():
+    # 幅の数え方が違う文字(国旗、結合絵文字、ソフトハイフン)は入れない。
+    prose = ["To", "be", "or", "not", "well-known", "a-", "-b", "1-2-3", "e\u0301tude", "internationalization", "今日は、", "晴れです。", "（笑）", "\x1b[31mred\x1b[0m",
+             "\x1b]8;;http://x-y.z\x1b\\link\x1b]8;;\x07", "", "", "$1,000", "👍", "\x1bM"]
+    for n in range(24000):
+        same = rng.randrange(4)
+        first, rest = rng.choice(((0, 0), (0, same), (same, same), (same, 0), (1, 2)))
+        ending = ("\n", "\r\n")[n % 2]
+        lines = [" ".join(rng.choice(prose) for _ in range(rng.randrange(9))) for _ in range(rng.choice((1, 1, 1, 2, 3)))]
+        # ハイフンで終わる行では、Rust 版は最後の空白での切れ目を落とす。
+        lines = [line + "." if line.endswith("-") else line for line in lines]
+        # 2 段落目の先頭行の幅を、Rust 版は initial_indent の分で決める。字下げの幅が違うと行からはみ出すので、比べない。
+        if len(lines) > 1 and (first, rest) != (1, 2):
+            first = rest
+        costs = [0] * 4 if rng.random() < .5 else [rng.randrange(1, 100), rng.randrange(1, 100), rng.randrange(1, 9), rng.randrange(100)]
+        options = [first, rest, rng.randrange(2), rng.randrange(2), rng.randrange(2), rng.randrange(4) + 4 * (n % 2), *costs]
+        width = rng.choice((1, 5, 10, 20, 40))
+        if width == 1:  # 字下げで幅が 0 になると、Rust 版は結合文字を切り離す
+            options[0] = options[1] = 0
+        case = {"b": ending.join(lines), "xs": options, "n": width}
+        yield {"op": "textwrap", **case}
+        if n % 4 == 0:
+            comment = ending.join(rng.choice(("// ", "// ", "  * ", "    ", "> ")) + rng.choice(("", " ")) + line for line in lines) + rng.choice(("", ending))
+            yield {"op": "textwrap.lines", **case, "a": rng.choice(("> ", "// ", "\t")), "b": comment, "n": max(width, 10)}
+            options[2], options[3], options[5] = 1, 0, options[5] & 5  # 列より広い行ができると、Rust 版は桁あふれで止まる
+            yield {"op": "textwrap.columns", **case, "ys": [rng.randrange(1, 5)], "n": rng.choice((40, 60, 80))}
 
 
 def floats(xs):
@@ -271,7 +318,7 @@ def same(case, want, got):
     return want == got
 
 
-SUITES = [itertools, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, half, humantime, encoding, winnow, complex_, bidi]
+SUITES = [itertools, shlex, heck, strsim, normalization, segmentation, crc, bs58, cobs, half, humantime, encoding, winnow, complex_, bidi, linebreak, smawk, textwrap_]
 
 
 def rust():
@@ -321,7 +368,8 @@ def main(only):
     with ProcessPoolExecutor() as pool:
         for counts, bad in pool.map(compare, suites, [exes] * len(suites)):
             for c, w, g in bad[:10]:
-                print(json.dumps(c, ensure_ascii=False), "rust :  " + w, "blood:  " + g, sep="\n", file=sys.stderr)
+                for line in (json.dumps(c, ensure_ascii=False), "rust :  " + w, "blood:  " + g):
+                    print(line if len(line) < 500 else line[:500] + " ...", file=sys.stderr)
             failed = Counter(c["op"] for c, _, _ in bad)
             for op, n in counts.items():
                 print(f"{op}: {n - failed[op]}/{n}")

@@ -172,6 +172,41 @@ fn bidi() {
     f.save("bidi");
 }
 
+/// UAX #14 の分類。下位 6 ビットは下の表の番号(規則 LB1 は済ませる)、上は規則が見る別の性質。
+fn linebreak() {
+    use icu_properties::{props::*, CodePointMapData, CodePointSetData, PropertyNamesShort};
+    const CLASSES: [&str; 44] = [
+        "AL", "BK", "CR", "LF", "NL", "SP", "ZW", "WJ", "GL", "CM", "ZWJ", "BA", "HY", "HH", "NS", "BB", "B2", "CB", "CL", "CP", "EX", "IN",
+        "IS", "OP", "QU", "SY", "NU", "PO", "PR", "HL", "ID", "EB", "EM", "JL", "JV", "JT", "H2", "H3", "RI", "AP", "AK", "AS", "VF", "VI",
+    ];
+    let breaks = CodePointMapData::<LineBreak>::new();
+    let names = PropertyNamesShort::<LineBreak>::new();
+    let category = CodePointMapData::<GeneralCategory>::new();
+    let width = CodePointMapData::<EastAsianWidth>::new();
+    let pictures = CodePointSetData::new::<ExtendedPictographic>();
+    let mut f = File::new("playground.linebreak", "icu_properties");
+    f.trie("CLASSES", "u16", &per_char(|c| {
+        let kind = category.get(c);
+        let name = match names.get(breaks.get(c)).unwrap() {
+            "AI" | "SG" | "XX" => "AL",
+            "SA" if matches!(kind, GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark) => "CM",
+            "SA" => "AL",
+            "CJ" => "NS",
+            name => name,
+        };
+        let flags = [
+            matches!(width.get(c), EastAsianWidth::Fullwidth | EastAsianWidth::Wide | EastAsianWidth::Halfwidth),
+            kind == GeneralCategory::InitialPunctuation,
+            kind == GeneralCategory::FinalPunctuation,
+            pictures.contains(c) && kind == GeneralCategory::Unassigned,
+            c == '\u{25cc}',
+        ];
+        let class = CLASSES.iter().position(|n| *n == name).unwrap_or_else(|| panic!("{name}"));
+        flags.iter().enumerate().fold(class as u64, |x, (i, &on)| x | u64::from(on) << (6 + i))
+    }));
+    f.save("linebreak");
+}
+
 fn crc() {
     let source = std::fs::read_to_string(source_of("crc-catalog").with_file_name("algorithm.rs")).unwrap();
     let mut f = File::new("playground.crc", "crc-catalog");
@@ -269,7 +304,7 @@ fn encodings() {
 }
 
 fn main() {
-    let all: [(&str, fn()); 5] = [("encoding", encodings), ("crc", crc), ("bidi", bidi), ("segmentation", segmentation), ("normalization", normalization)];
+    let all: [(&str, fn()); 6] = [("encoding", encodings), ("crc", crc), ("bidi", bidi), ("linebreak", linebreak), ("segmentation", segmentation), ("normalization", normalization)];
     let only: Vec<String> = std::env::args().skip(1).collect();
     let picked = all.iter().filter(|(name, _)| only.is_empty() || only.iter().any(|o| o == name));
     std::thread::scope(|s| picked.for_each(|(_, make)| { s.spawn(make); }));

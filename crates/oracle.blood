@@ -191,6 +191,25 @@ priv fn quoted(mut i: playground.winnow.Input) -> str fails { playground.winnow.
     "<$text>"
 }
 
+priv fn square(a: u64, b: u64) -> u64 { let d = std.num.max(a, b) - std.num.min(a, b); d * d }
+
+priv fn wrapping(width: u64, xs: [u64]) -> playground.textwrap.Options {
+    let indents = ["", "* ", "あ", "    "]
+    let penalties = if xs[6] == 0 { playground.textwrap.Penalties {} }
+        else { playground.textwrap.Penalties { line: xs[6], overflow: xs[7], short_last_line_fraction: xs[8], short_last_line: xs[9] } }
+    playground.textwrap.Options {
+        width
+        initial_indent: indents[xs[0]].clone()
+        subsequent_indent: indents[xs[1]].clone()
+        break_words: xs[2] == 1
+        algorithm: if xs[3] == 1 { .OptimalFit { penalties } } else { .FirstFit }
+        separator: if xs[4] == 1 { .Unicode } else { .AsciiSpace }
+        split_hyphens: xs[5] & 1 == 1
+        trailing_space: xs[5] & 2 == 2
+        line_ending: if xs[5] & 4 == 4 { "\r\n" } else { "\n" }
+    }
+}
+
 // start と end の中ほどの、文字の切れ目。
 priv fn middle(s: str, start: u64, end: u64) -> u64 {
     let at = start + (end - start) / 2
@@ -268,6 +287,31 @@ priv fn bytes(c: Case, mut out: str) -> bool {
                     if mixed { out.push(text(b.reorder_line(c.b, from, p.end))) }
                 }
             }
+        }
+        "linebreak" => {
+            for b in playground.linebreak.linebreaks(c.b) { put_row(mut out, [b.at, if b.hard { 1 } else { 0 }]) }
+        }
+        "smawk" => {
+            // xs と ys は昇順。差の平方は全単調な行列になる。
+            let gap = c.n
+            put_row(mut out, playground.smawk.column_minima<u64>(c.xs.len(), c.ys.len()) { i, j => square(c.xs[i], c.ys[j]) })
+            put_row(mut out, playground.smawk.row_minima<u64>(c.xs.len(), c.ys.len()) { i, j => square(c.xs[i], c.ys[j]) })
+            let found = playground.smawk.online_column_minima<u64>(gap, c.xs.len()) { known, i, j => known[i].1 + square(c.xs[j], c.xs[i] + gap) }
+            for (row, value) in found { put_row(mut out, [row, value]) }
+        }
+        "textwrap" => {
+            let options = wrapping(c.n, c.xs)
+            for line in playground.textwrap.wrap(c.b, options) { out.push(text(line)) }
+        }
+        "textwrap.lines" => {
+            out.push(text(playground.textwrap.indent(c.b, c.a)))
+            out.push(text(playground.textwrap.dedent(c.b)))
+            let (plain, options) = playground.textwrap.unfill(c.b)
+            out.push("${text(plain)}${options.width}${text(options.initial_indent)}${text(options.subsequent_indent)}${text(options.line_ending)}")
+            out.push(text(playground.textwrap.refill(c.b, wrapping(c.n, c.xs))))
+        }
+        "textwrap.columns" => {
+            for line in playground.textwrap.wrap_columns(c.b, c.ys[0], wrapping(c.n, c.xs), "| ", " | ", " |") { out.push(text(line)) }
         }
         "half.widen" => {
             for x in c.xs {

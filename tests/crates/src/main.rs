@@ -97,6 +97,31 @@ fn operand(i: &mut Text) -> Modal<String> {
     preceded(multispace0, alt((digits, group, call, quoted))).parse_next(i)
 }
 
+fn wrapping(c: &Case) -> textwrap::Options<'static> {
+    use textwrap::*;
+    let indents = ["", "* ", "あ", "    "];
+    let penalties = if c.xs[6] == 0 {
+        wrap_algorithms::Penalties::new()
+    } else {
+        wrap_algorithms::Penalties {
+            nline_penalty: c.xs[6] as usize,
+            overflow_penalty: c.xs[7] as usize,
+            short_last_line_fraction: c.xs[8] as usize,
+            short_last_line_penalty: c.xs[9] as usize,
+            hyphen_penalty: 25,
+        }
+    };
+    Options::new(c.n as usize)
+        .initial_indent(indents[c.xs[0] as usize])
+        .subsequent_indent(indents[c.xs[1] as usize])
+        .break_words(c.xs[2] == 1)
+        .wrap_algorithm(if c.xs[3] == 1 { WrapAlgorithm::OptimalFit(penalties) } else { WrapAlgorithm::FirstFit })
+        .word_separator(if c.xs[4] == 1 { WordSeparator::UnicodeBreakProperties } else { WordSeparator::AsciiSpace })
+        .word_splitter(if c.xs[5] & 1 == 1 { WordSplitter::HyphenSplitter } else { WordSplitter::NoHyphenation })
+        .preserve_trailing_space(c.xs[5] & 2 == 2)
+        .line_ending(if c.xs[5] & 4 == 4 { LineEnding::CRLF } else { LineEnding::LF })
+}
+
 fn run(c: &Case) -> String {
     let xs = || c.xs.iter().copied();
     let ys = || c.ys.iter().copied();
@@ -254,6 +279,49 @@ fn run(c: &Case) -> String {
             }
             out
         }
+        "linebreak" => {
+            // 既定の構築子は Unicode 15.1 の規則なので、17 の規則の方を使う。
+            thread_local! {
+                static LINES: icu_segmenter::LineSegmenter = icu_segmenter::LineSegmenter::try_new_17_for_non_complex_script_unstable(
+                    &icu_segmenter::provider::Baked, Default::default(),
+                ).unwrap();
+            }
+            LINES.with(|lines| {
+                let mut found = lines.as_borrowed().segment_str(&c.b);
+                let mut out = String::new();
+                while let Some(at) = found.next() {
+                    if at > 0 {
+                        // is_mandatory は、この規則の表ではいつも false を返す。
+                        let hard = c.b[..at].ends_with(['\n', '\r', '\x0b', '\x0c', '\u{85}', '\u{2028}', '\u{2029}']);
+                        out += &row([at as u64, u64::from(hard || at == c.b.len())]);
+                    }
+                }
+                out
+            })
+        }
+        "smawk" => {
+            let square = |a: u64, b: u64| a.abs_diff(b) * a.abs_diff(b);
+            let matrix: Vec<Vec<u64>> = c.xs.iter().map(|&x| c.ys.iter().map(|&y| square(x, y)).collect()).collect();
+            let index = |xs: Vec<usize>| row(xs.into_iter().map(|x| x as u64));
+            let found = smawk::online_column_minima(c.n as u64, c.xs.len(), |known, i, j| known[i].1 + square(c.xs[j], c.xs[i] + c.n as u64));
+            index(smawk::column_minima(&matrix)) + &index(smawk::row_minima(&matrix)) + &rows(found.iter().map(|&(row, value)| [row as u64, value]))
+        }
+        "textwrap" => textwrap::wrap(&c.b, wrapping(c)).iter().map(|line| text(line)).collect(),
+        "textwrap.lines" => {
+            let (plain, found) = textwrap::unfill(&c.b);
+            [
+                text(&textwrap::indent(&c.b, &c.a)),
+                text(&textwrap::dedent(&c.b)),
+                text(&plain),
+                found.width.to_string(),
+                text(found.initial_indent),
+                text(found.subsequent_indent),
+                text(found.line_ending.as_str()),
+                text(&textwrap::refill(&c.b, wrapping(c))),
+            ]
+            .concat()
+        }
+        "textwrap.columns" => textwrap::wrap_columns(&c.b, c.ys[0] as usize, wrapping(c), "| ", " | ", " |").iter().map(|line| text(line)).collect(),
         "half.widen" => rows(c.xs.iter().map(|&x| {
             let (f, b) = (half::f16::from_bits(x as u16), half::bf16::from_bits(x as u16));
             [f.to_f32().to_bits() as u64, f.to_f64().to_bits(), b.to_f32().to_bits() as u64, b.to_f64().to_bits()]
