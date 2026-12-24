@@ -1,0 +1,95 @@
+namespace playground.physbench
+
+priv struct Samples { ns: Vec<u64> }
+
+priv fn Samples.report(mut s: Samples, name: str, extra: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let sum: u64 = 0
+    for n in s.ns { sum += n }
+    let count = s.ns.len()
+    s.ns.sort()
+    let line = "{\"name\":\"$name\",\"steps\":$count,\"mean_ns\":${sum / count},\"median_ns\":${s.ns[count / 2]},\"p95_ns\":${s.ns[count * 95 / 100]}$extra}\n"
+    std.sys.Stdio.write_out(line)?
+}
+
+// sandengine の scenarios.rs と同じ配置。物質だけを合わせ、操作用のブロックは置かない。
+priv fn sand_scene(name: str, w: u64, h: u64) -> playground.sand.World {
+    let world = playground.sand.World.new(w, h, 1)
+    let sand = playground.sand.SAND
+    let stone = playground.sand.STONE
+    let water = playground.sand.WATER
+    if name == "circle" {
+        let r = std.num.min(std.num.min(w, h).to_f64() / 6.0, 120.0)
+        world.fill_circle((w / 2).to_i64(), (h / 4).to_i64(), r.to_i64(), sand)
+    }
+    if name == "hourglass" {
+        let mid = h / 2
+        let inset = w / 5
+        world.fill_rect(inset, 0, inset + 8, h, stone)
+        world.fill_rect(w - inset - 8, 0, w - inset, h, stone)
+        world.fill_rect(inset + 8, mid, w / 2 - 8, mid + 8, stone)
+        world.fill_rect(w / 2 + 9, mid, w - inset - 8, mid + 8, stone)
+        world.fill_rect(inset + 9, 8, w - inset - 9, mid, sand)
+    }
+    if name == "dam" {
+        let x = w / 3
+        world.fill_rect(x, h / 4, x + 8, h, stone)
+        world.fill_rect(0, h / 3, x, h, water)
+        world.fill_rect(x + 28, h * 3 / 4, w, h, sand)
+    }
+    if name == "flood" { world.fill_rect(0, h / 6, w / 3, h, water) }
+    // pixel-lab の createPixelScenario と同じ密度と棚。
+    if name == "lab" {
+        let state = 0x51f15e5du32
+        for y in h / 20..h {
+            for x in 0..w {
+                state = state ^ (state << 13)
+                state = state ^ (state >> 17)
+                state = state ^ (state << 5)
+                if state >= 0x40000000 { continue }
+                world.set(x, y, if (state >> 8) & 1 == 0 { sand } else { water })
+            }
+        }
+        world.fill_rect(w / 5, h * 62 / 100, w * 44 / 100, h * 62 / 100 + 1, playground.sand.METAL)
+    }
+    // 全チャンクが動き続ける最悪に近い場面。
+    if name == "storm" {
+        let state: u64 = 12345
+        for y in 0..h {
+            for x in 0..w {
+                state = (state ^ (state << 13)) ^ ((state ^ (state << 13)) >> 7)
+                state = state ^ (state << 17)
+                let r = state % 100
+                if r < 25 { world.set(x, y, sand) } else if r < 50 { world.set(x, y, water) }
+            }
+        }
+    }
+    world
+}
+
+priv fn sand(name: str, w: u64, h: u64, steps: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let world = sand_scene(name, w, h)
+    let s = Samples { ns: [] }
+    let chunks: u64 = 0
+    for _ in 0..steps {
+        chunks += world.active_chunks()
+        let t = std.perf.now_ns()
+        world.step()
+        s.ns.push(std.perf.now_ns() - t)
+    }
+    let c = world.census()
+    s.report("sand.$name.${w}x$h", ",\"threads\":${std.tasks.Tasks.width()},\"avg_active_chunks\":${chunks / steps},\"sand\":${c[8]},\"water\":${c[5]}")?
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    let suite = if args.len() > 0 { args[0].clone() } else { "sand" }
+    provide { std.tasks.PoolTasks } {
+        if suite == "sand" {
+            let steps = if args.len() > 1 { std.num.parse_u64(args[1])? } else { 600 }
+            for size in [(640u64, 360u64), (1280u64, 720u64)] {
+                for name in ["circle", "hourglass", "dam", "flood", "storm"] { sand(name, size.0, size.1, steps)? }
+            }
+            for size in [(512u64, 320u64), (1024u64, 640u64)] { sand("lab", size.0, size.1, steps)? }
+        }
+    }
+}
