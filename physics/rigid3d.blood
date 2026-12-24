@@ -201,8 +201,11 @@ priv fn place3(mut w: World3, i: u64, b: Body3, mass: f32, kx: f32, ky: f32, kz:
     w.vel[i] = eights(0.0, 0.0, 0.0, im, 0.0, 0.0, 0.0, im)
     w.hold[i] = BLANK
     w.spun[i] = 0.0
-    if moves || b.vx != 0.0 || b.vy != 0.0 || b.vz != 0.0 || b.wx != 0.0 || b.wy != 0.0 || b.wz != 0.0 { w.stir(i, 1) }
-    w.set_velocity(i, (b.vx, b.vy, b.vz), (b.wx, b.wy, b.wz))
+    if moves || b.vx != 0.0 || b.vy != 0.0 || b.vz != 0.0 || b.wx != 0.0 || b.wy != 0.0 || b.wz != 0.0 {
+        w.stir(i, 1)
+        w.quiet[i] = 0
+    }
+    w.launch(i, (b.vx, b.vy, b.vz), (b.wx, b.wy, b.wz))
     // 最初の step で必ず組を探すよう、点だけの AABB にしておく。
     w.fat[i] = eights(b.x, b.y, b.z, 0.0, b.x, b.y, b.z, 0.0)
     w.was[i] = NO_BOX
@@ -379,6 +382,13 @@ priv fn World3.warm(mut w: World3, i: u64) {
 }
 
 // 溜めた出来事を番号の大きい順に片付ける。この順なら、穴埋めに使う末尾の接触は必ず残るものになる。
+// 最後の接触が離れた物体から、引き継いだ力積の丸め残りを消す。残すと、触れるものがない間も毎回足され、少しずつ加速する。
+@inline(always)
+priv fn World3.let_go(mut w: World3, i: u64) {
+    if !w.holding || w.awake[i] == 0 { return }
+    for kind in 0..KINDS { if w.used[i * KINDS + kind] != 0 || w.colors[kind * LISTS + SPILL].count > 0 { return } }
+    w.vel[i] = w.base[i]
+}
 priv fn World3.settle_events(mut w: World3) {
     for k in 0..w.events.len() {
         let e = w.events[w.events.len() - 1 - k]
@@ -390,7 +400,10 @@ priv fn World3.settle_events(mut w: World3) {
         let b = w.colors[list].ids[at / 8 * 16 + at % 8 + 8]
         if color < SPILL {
             let bit = (1u64 << color) ^ std.u64.MAX
-            for i in [a, b] { w.used[i.to_u64() * KINDS + kind] = w.used[i.to_u64() * KINDS + kind] & bit }
+            for i in [a, b] {
+                w.used[i.to_u64() * KINDS + kind] = w.used[i.to_u64() * KINDS + kind] & bit
+                w.let_go(i.to_u64())
+            }
         }
         let hole = close_lane(mut w.colors[list], at)
         w.remember(list, at)
@@ -1325,10 +1338,13 @@ pub fn World3.spin(w: World3, i: u64) -> (f32, f32, f32) {
     (out[0], out[1], out[2])
 }
 pub fn World3.set_velocity(mut w: World3, i: u64, v: (f32, f32, f32), spin: (f32, f32, f32)) {
+    w.wake_up(i)
+    w.launch(i, v, spin)
+}
+priv fn World3.launch(mut w: World3, i: u64, v: (f32, f32, f32), spin: (f32, f32, f32)) {
     let m = axes(w.pose[i])
     let u: [f32; 3] = [0.0, 0.0, 0.0]
     for j in 0..3u64 { u[j] = (m[j][0] * spin.0 + m[j][1] * spin.1 + m[j][2] * spin.2) / w.shape[i].lane(4 + j) }
-    w.wake_up(i)
     w.vel[i] = eights(v.0, v.1, v.2, w.vel[i].lane(3), u[0], u[1], u[2], w.vel[i].lane(7))
     // 新しい速さで届く範囲の組を、次の step の前に探しておく。
     w.aim(i, w.last)
