@@ -1,8 +1,97 @@
 namespace playground.crates.oracle
 
+// 数は、64 ビットの整数ならそのまま、ほかは f64 のビット列で書く(formats.rs の Tree)。
+priv fn formats_number(t: str) -> str {
+    let n = std.json.Value.Number { value: std.json.Number { text: t.clone() } }
+    if t != "-0" && (n.as_u64() is .Some(_) || n.as_i64() is .Some(_)) { return t.clone() }
+    match t {
+        "NaN" => "NaN"
+        "Infinity" => "#7ff0000000000000"
+        "-Infinity" => "#fff0000000000000"
+        _ => "#${std.text.fmt_hex_u64((try std.num.parse_f64(t)).ok().unwrap_or(0.0).to_bits(), 16)}"
+    }
+}
+
+priv fn formats_tree(v: std.json.Value, mut out: str) {
+    match v {
+        .Number { value } => out.push(formats_number(value.text))
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() { formats_tree(items.get(i), mut out); out.push(",") }
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            out.push("{")
+            for i in 0..keys.len() { out.push(text(keys.get(i))); out.push(":"); formats_tree(values.get(i), mut out); out.push(",") }
+            out.push("}")
+        }
+        .Null | .Bool { .. } | .Str { .. } => out.push(std.json.encode(v))
+    }
+}
+
+priv fn formats_tree_or<E>(mut out: str, r: std.Result<std.json.Value, E>) {
+    match r { .Ok(v) => formats_tree(v, mut out), .Err(_) => out.push("error") }
+}
+
 priv fn formats(c: Case, mut out: str) -> bool {
     match c.op {
+        "json5" => formats_tree_or(mut out, try playground.json5.parse(c.a))
+        "json5.print" => match try playground.json5.parse(c.a) {
+            .Ok(v) => out.push(text(playground.json5.to_str(v)))
+            .Err(_) => out.push("error")
+        }
+        "json_comments" => put_str(mut out, try playground.json_comments.strip(c.a))
+        "json_canonical" => match try std.json.Value.parse(c.a) {
+            .Ok(v) => put_str(mut out, try playground.json_canonical.to_str(v))
+            .Err(_) => out.push("error")
+        }
+        "data_url" => match try playground.data_url.parse(c.a) {
+            .Ok(d) => {
+                out.push(text("${d.mime}"))
+                put_bytes(mut out, d.data)
+                out.push(if d.fragment is .Some(f) { text(f) } else { "-" })
+            }
+            .Err(_) => out.push("error")
+        }
+        "data_url.mime" => match playground.data_url.parse_mime(c.a) {
+            .Some(m) => out.push(text("$m ${m.param("charset") ?? "-"}"))
+            .None => out.push("error")
+        }
+        "http_range" => match try formats_ranges(c.a, c.n) {
+            .Ok(parts) => for p in parts { put_row(mut out, [p.start, p.end]) }
+            .Err(.Malformed { .. }) => out.push("error")
+            .Err(.Overlap) => out.push("overlap")
+            .Err(.OutOfBounds | .Reversed) => out.push("outside")
+        }
+        "http_auth" => match try playground.http_auth.parse(c.a) {
+            .Ok(all) => for x in all {
+                out.push(text(x.scheme))
+                for p in x.params { out.push("${text(p.0)}=${text(p.1)}") }
+                if !x.token.is_empty() { out.push("token ${x.token}") }
+            }
+            .Err(_) => out.push("error")
+        }
+        "http_auth.answer" => formats_answers(c, mut out)
         _ => return false
     }
     true
+}
+
+priv fn formats_ranges(header: str, size: u64) -> Vec<playground.http_range.Part> fails { playground.http_range.Error } {
+    playground.http_range.resolve(playground.http_range.parse(header)?, size)?
+}
+
+// 同じ問いに 2 度答えて、回数の進み方も見る。
+priv fn formats_answers(c: Case, mut out: str) {
+    let r = playground.http_auth.Request {
+        method: c.ss[0].clone(), uri: c.ss[1].clone(), user: c.ss[2].clone(), password: c.ss[3].clone()
+        body: if c.n == 1 { .Some(c.p.clone()) } else { .None }
+    }
+    put_str(mut out, try playground.http_auth.respond(c.a, r, c.b))
+    for x in (try playground.http_auth.parse(c.a)).ok() ?? [] {
+        if (try playground.http_auth.Digest.new(x)) is .Ok(d) {
+            let digest = d.clone()
+            for _ in 0..2 { put_str(mut out, try digest.answer(r, c.b)) }
+        }
+    }
 }

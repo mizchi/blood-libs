@@ -1,0 +1,72 @@
+/// The two small words of HTTP headers (RFC 9110): tokens and quoted strings.
+namespace playground.http_text
+
+priv const MARKS: [u8; 15] = b"!#$%&'*+-.^_`|~"
+
+pub fn is_token_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || std.bytes.find_byte(MARKS, 0, 15, b) < 15 }
+
+/// Whether `s` is a token: one or more letters, digits and marks, no blanks.
+pub fn is_token(s: str) -> bool {
+    let at: u64 = 0
+    !read_token(s, mut at).is_empty() && at == s.len()
+}
+
+/// Reads the token at `at`; it is empty when there is none.
+pub fn read_token(s: str, mut at: u64) -> view str from { s } {
+    let from = at
+    while at < s.len() && is_token_byte(s.byte(at)) { at += 1 }
+    s[from..at]
+}
+
+/// Reads the string whose opening quote is at `at`. On `.None`, `at` is where it goes wrong.
+pub fn read_quoted(s: str, mut at: u64) -> Option<str> {
+    let out: str = ""
+    let from = at + 1
+    at = from
+    while at < s.len() {
+        let c = s.byte(at)
+        if c == '"' {
+            out.push(s[from..at])
+            at += 1
+            return .Some(out)
+        }
+        if c == '\\' {
+            out.push(s[from..at])
+            at += 1
+            from = at
+            if at == s.len() { return .None }
+            c = s.byte(at)
+        }
+        if (c < 32 && c != '\t') || c == 127 { return .None }
+        at += 1
+    }
+    .None
+}
+
+/// Writes `value` as a token if it is one, otherwise between quotes.
+pub fn push_value(mut out: str, value: str) {
+    if is_token(value) { out.push(value) } else { push_quoted(mut out, value) }
+}
+
+pub fn push_quoted(mut out: str, value: str) {
+    out.push("\"")
+    out.push(value.replace("\\", "\\\\").replace("\"", "\\\""))
+    out.push("\"")
+}
+
+/// Moves past spaces and tabs.
+pub fn skip_blank(s: str, mut at: u64) {
+    while at < s.len() && (s.byte(at) == ' ' || s.byte(at) == '\t') { at += 1 }
+}
+
+/// Names of headers, parameters and media types do not mind the case; this is the spelling to compare.
+pub fn lower(s: view str) -> str {
+    let own = s.to_owned()
+    std.text.ascii_lower_str(own)
+}
+
+/// Writes one byte as `%` and two hexadecimal digits.
+pub fn push_percent(mut out: str, b: u8) {
+    out.push("%")
+    out.push_hex_u64_upper(b.to_u64(), 2)
+}
