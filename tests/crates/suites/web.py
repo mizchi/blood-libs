@@ -1,1 +1,516 @@
 """CSS・問い合わせ言語・シンボル名"""
+from cases import mutated, rng, string
+
+BASIC = "bceuaslxnihtmyojfdzpv"
+NAMES = ["core", "fmt", "a", "Vec", "x1", "_y", "9z", "", "std", "alloc", "Iterator", "next"]
+CODED = ["u8abc_lsa", "u7bcher_kva", "u9mnchen_3ya", "u30____7hkackfecea1cbdathfdh9hlq6y", "u4_zzz", "u6maana", "u3a_b", "u2zz", "u9_99999999"]
+
+
+def _base62(n):
+    if n == 0:
+        return "_"
+    n, out = n - 1, ""
+    while True:
+        out = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"[n % 62] + out
+        n //= 62
+        if n == 0:
+            return out + "_"
+
+
+class _Symbol:
+    """Rust の新しい名前を文法どおりに作る。参照(B)は、それまでに書いた同じ種類の場所を指す。"""
+
+    def __init__(self):
+        self.s, self.seen = "", {"path": [], "kind": [], "constant": []}
+
+    def put(self, s):
+        self.s += s
+
+    def back(self, sort):
+        if self.seen[sort] and rng.random() < .15:
+            self.put("B" + _base62(rng.choice(self.seen[sort])))
+            return True
+        self.seen[sort].append(len(self.s))
+        return False
+
+    def optional(self, tag):
+        if rng.random() < .2:
+            self.put(tag + _base62(rng.choice((0, 0, 1, rng.randrange(9999)))))
+
+    def ident(self):
+        self.optional("s")
+        if rng.random() < .1:
+            return self.put(rng.choice(CODED))
+        name = rng.choice(NAMES)
+        self.put(f"{len(name)}{'_' if name[:1].isdigit() or name[:1] == '_' else ''}{name}")
+
+    def path(self, d=0):
+        if self.back("path"):
+            return
+        k = rng.random() if d < 5 else 0
+        if k < .3:
+            self.put("C")
+            self.ident()
+        elif k < .7:
+            self.put("N" + rng.choice("vtCSvtmX"))
+            self.path(d + 1)
+            self.ident()
+        elif k < .8:
+            self.put("I")
+            self.path(d + 1)
+            self.arguments(d + 1)
+        else:
+            k = rng.choice("MXY")
+            self.put(k)
+            if k != "Y":
+                self.optional("s")
+                self.path(d + 1)
+            self.kind(d + 1)
+            if k != "M":
+                self.path(d + 1)
+
+    def arguments(self, d):
+        for _ in range(rng.randrange(4)):
+            k = rng.random()
+            if k < .15:
+                self.put("L" + _base62(rng.randrange(3)))
+            elif k < .4:
+                self.put("K")
+                self.constant(d)
+            else:
+                self.kind(d)
+        self.put("E")
+
+    def kind(self, d=0):
+        if d > 6 or rng.random() < .3:
+            return self.put(rng.choice(BASIC))
+        if self.back("kind"):
+            return
+        k = rng.choice("RQPOASTFDCNWw")
+        if k in "CN":
+            return self.path(d + 1)
+        self.put(k)
+        if k in "RQ":
+            if rng.random() < .3:
+                self.put("L" + _base62(rng.randrange(3)))
+            self.kind(d + 1)
+        elif k in "POSw":
+            self.kind(d + 1)
+        elif k == "A":
+            self.kind(d + 1)
+            self.constant(d + 1)
+        elif k == "T":
+            for _ in range(rng.randrange(4)):
+                self.kind(d + 1)
+            self.put("E")
+        elif k == "F":
+            self.optional("G")
+            self.put(rng.choice(("", "", "U")) + rng.choice(("", "", "KC", "K15rust_intrinsic")))
+            for _ in range(rng.randrange(4)):
+                self.kind(d + 1)
+            self.put("E")
+            self.put("u") if rng.random() < .4 else self.kind(d + 1)
+        elif k == "D":
+            self.optional("G")
+            for _ in range(rng.randrange(1, 3)):
+                if rng.random() < .5:
+                    self.put("I")
+                    self.path(d + 1)
+                    self.arguments(d + 1)
+                else:
+                    self.path(d + 1)
+                for _ in range(rng.randrange(3)):
+                    self.put("p4Item")
+                    self.kind(d + 1)
+            self.put("EL" + _base62(rng.randrange(2)))
+        else:
+            self.kind(d + 1)
+            self.pattern(d + 1)
+
+    def pattern(self, d):
+        k = rng.choice("RNO" if d < 6 else "RN")
+        self.put(k)
+        if k == "R":
+            self.constant(d)
+            self.constant(d)
+        elif k == "O":
+            for _ in range(rng.randrange(1, 3)):
+                self.pattern(d + 1)
+            self.put("E")
+
+    def constant(self, d=0):
+        if self.back("constant"):
+            return
+        k = rng.choice("phhajnobce" if d > 6 else "phajnobceRQATVe")
+        self.put(k)
+        if k in "hajno":
+            self.put((rng.choice(("", "n")) if k in "an" else "") + rng.choice(("0", "7b", "ffffffffffffffff", "123456789abcdef01", "")) + "_")
+        elif k == "b":
+            self.put(rng.choice(("0_", "1_", "1_", "2_")))
+        elif k == "c":
+            self.put(rng.choice(("61", "27", "22", "a", "5c", "0", "1f600", "301", "a0", "d800", "e000", "3042", "200b")) + "_")
+        elif k == "e":
+            self.put(rng.choice(("", "616263", "e38182", "22275c0a", "ff", "f09f9880", "616")) + "_")
+        elif k in "RQ":
+            self.constant(d + 1)
+        elif k in "AT":
+            for _ in range(rng.randrange(3)):
+                self.constant(d + 1)
+            self.put("E")
+        elif k == "V":
+            self.path(d + 1)
+            k = rng.choice("UTS")
+            self.put(k)
+            for _ in range(rng.randrange(3) if k != "U" else 0):
+                if k == "S":
+                    self.ident()
+                self.constant(d + 1)
+            if k != "U":
+                self.put("E")
+
+
+OLD = ["core", "fmt", "$LT$", "$GT$", "$u20$", "$RF$", "..", ".", "$u7b$", "_$LT$impl", "$C$", "$XX$", "$u0a$", "as", "h01ab", "$BP$", "$u3042$", "$", "$$", "_$$"]
+
+
+def _symbol():
+    if rng.random() < .3:
+        parts = ["".join(rng.choice(OLD) for _ in range(rng.randrange(1, 6))) for _ in range(rng.randrange(1, 5))]
+        parts += rng.choice(([], ["h0123456789abcdef"], ["h01234567"]))
+        s = rng.choice(("_ZN", "_ZN", "ZN", "__ZN")) + "".join(f"{len(p)}{p}" for p in parts) + "E"
+    else:
+        made = _Symbol()
+        made.path()
+        if rng.random() < .1:
+            made.path()
+        s = rng.choice(("_R", "_R", "_R", "R", "__R")) + made.s
+    s += rng.choice(("", "", "", "", ".llvm.1234ABCD", ".llvm.xyz", ".cold", "@plt", ".constprop.0.llvm.12"))
+    return s if rng.random() < .8 else mutated(s, "_ERCNuBKsv019$", 1)
+
+
+def demangle():
+    for _ in range(12000):
+        yield {"op": "demangle", "a": _symbol()}
+    for s in ("", "_R", "R", "_ZN", "_ZNE", "ZN3fooE", "_RNvC0", "_RYFG_FGyG_uEuEuC1a1b", "_RMC0" + "R" * 498 + "u", "_RMC0" + "R" * 499 + "u", "_RIC0" + "TT" * 200 + "E" * 401):
+        yield {"op": "demangle", "a": s}
+
+
+def demangle_all():
+    for _ in range(2000):
+        yield {"op": "demangle.all", "a": "".join(rng.choice((_symbol(), "at ", " ", "\n", "_start", "あ", "(", ")", "_", "0x12: ")) for _ in range(rng.randrange(9)))}
+
+
+LABELS = ["com", "co", "uk", "jp", "io", "a", "b", "www", "公司", "bücher", "x-y"]
+
+
+def _rules():
+    out = []
+    for name in rng.choice((["ICANN"], ["ICANN", "PRIVATE"], ["ICANN", "PRIVATE"], [])):
+        out.append(f"// ===BEGIN {name} DOMAINS===")
+        for _ in range(rng.randrange(9)):
+            rule = ".".join(rng.choice(LABELS) for _ in range(rng.randrange(1, 4)))
+            k = rng.random()
+            rule = f"*.{rule}" if k < .15 else f"!{rule}" if k < .25 and "." in rule else rule
+            out.append(rng.choice((rule, rule, rule, rule + " // note", "  " + rule, "", "// " + rule)))
+        out.append(f"// ===END {name} DOMAINS===")
+    if rng.random() < .05:
+        out.append(rng.choice(("a..b", "!com", ".", "com")))
+    return "\n".join(out)
+
+
+def suffix():
+    for _ in range(8000):
+        name = ".".join(rng.choice(LABELS + ["xn--55qx5d", "xn--bcher-kva"]) for _ in range(rng.randrange(1, 6)))
+        name = rng.choice((name, name, name, name, name + ".", mutated(name, "..ab", 1)))
+        yield {"op": "suffix", "a": name, "b": _rules(), "n": rng.choice((0, 0, 1))}
+
+
+WORDS = ["a", "b", "query", "type", "on2", "id", "_x", "Name", "null1", "fragment", "input"]
+STRINGS = ['""', '"a b"', '"\\n"', '"a\\nb"', '"\\u3042\\"\\\\"', '"あ\\t"', '"a\\n  b\\nc"', '"\\n a"', '"\\b"', '"""x"""', '"""\n  a\n    b\n\n  c\n"""', '""" \\""" """',
+           '"""a\n\tb"""', '"""a\r\n b\\n"""']
+PLACES = ["QUERY", "FIELD", "OBJECT", "ENUM_VALUE", "FIELD_DEFINITION"]
+
+
+class _Graphql:
+    """語の並びを文法どおりに作る。実物に誤りのある書き方(指数の先頭が 0 か 9、1.0 など)は避ける。"""
+
+    def __init__(self):
+        self.out = []
+
+    def put(self, *words):
+        self.out += words
+
+    def name(self):
+        self.put(rng.choice(WORDS))
+
+    def some(self, most, item, *around):
+        n = rng.randrange(most + 1)
+        if n:
+            self.put(*around[:1])
+            for _ in range(n):
+                item()
+            self.put(*around[1:])
+
+    def value(self, constant=False, d=0):
+        k = rng.randrange(9 if d < 3 else 7)
+        if k == 0 and not constant:
+            self.put("$")
+            self.name()
+        elif k <= 1:
+            self.put(rng.choice(("0", "-7", "123456789012", "1.5", "-0.25", "3.125")))
+        elif k <= 3:
+            self.put(rng.choice(STRINGS))
+        elif k <= 5:
+            self.put(rng.choice(("true", "false", "null", "RED")))
+        elif k == 6:
+            self.put("RED")
+        elif k == 7:
+            self.put("[")
+            self.some(3, lambda: self.value(constant, d + 1))
+            self.put("]")
+        else:
+            self.put("{")
+            for name in sorted(rng.sample(WORDS, rng.randrange(3))):
+                self.put(name, ":")
+                self.value(constant, d + 1)
+            self.put("}")
+
+    def argument(self, constant=False):
+        self.name()
+        self.put(":")
+        self.value(constant)
+
+    def directives(self, constant=False):
+        while rng.random() < .2:
+            self.put("@")
+            self.name()
+            self.some(2, lambda: self.argument(constant), "(", ")")
+
+    def kind(self, d=0):
+        if d < 3 and rng.random() < .3:
+            self.put("[")
+            self.kind(d + 1)
+            self.put("]")
+        else:
+            self.name()
+        if rng.random() < .3:
+            self.put("!")
+
+    def default(self):
+        if rng.random() < .3:
+            self.put("=")
+            self.value(True)
+
+    def variable(self):
+        self.put("$")
+        self.name()
+        self.put(":")
+        self.kind()
+        self.default()
+
+    def selections(self, d=0):
+        self.put("{")
+        for _ in range(rng.randrange(1, 4)):
+            k = rng.random()
+            if k < .15:
+                self.put("...")
+                self.name()
+                self.directives()
+            elif k < .3 and d < 4:
+                self.put("...")
+                if rng.random() < .7:
+                    self.put("on")
+                    self.name()
+                self.directives()
+                self.selections(d + 1)
+            else:
+                self.name()
+                if rng.random() < .2:
+                    self.put(":")
+                    self.name()
+                self.some(2, self.argument, "(", ")")
+                self.directives()
+                if d < 4 and rng.random() < .3:
+                    self.selections(d + 1)
+        self.put("}")
+
+    def operation(self):
+        k = rng.choice(("", "query", "mutation", "subscription", "fragment"))
+        if k:
+            self.put(k)
+            if k == "fragment":
+                self.name()
+                self.put("on")
+                self.name()
+            else:
+                if rng.random() < .7:
+                    self.name()
+                # 実物は subscription の変数の間に区切りを書かない。
+                self.some(1 if k == "subscription" else 3, self.variable, "(", ")")
+            self.directives()
+        self.selections()
+
+    def describe(self):
+        if rng.random() < .3:
+            self.put(rng.choice(STRINGS))
+
+    def input(self):
+        self.describe()
+        self.variable_like()
+        self.directives(True)
+
+    def variable_like(self):
+        self.name()
+        self.put(":")
+        self.kind()
+        self.default()
+
+    def member(self):
+        self.describe()
+        self.name()
+        self.some(2, self.input, "(", ")")
+        self.put(":")
+        self.kind()
+        self.directives(True)
+
+    def constant(self):
+        self.describe()
+        self.name()
+        self.directives(True)
+
+    def names(self, separator):
+        if rng.random() < .3:
+            self.put(separator)
+        self.name()
+        while rng.random() < .4:
+            self.put(separator)
+            self.name()
+
+    def definition(self):
+        k = rng.choice(("schema", "directive", "scalar", "type", "type", "interface", "union", "enum", "input"))
+        if k == "schema":
+            self.put(k)
+            self.directives(True)
+            self.put("{")
+            for name in [n for n in ("query", "mutation", "subscription") if n == "query" or rng.random() < .5]:
+                self.put(name, ":")
+                self.name()
+            return self.put("}")
+        if k == "directive":
+            self.describe()
+            self.put(k, "@")
+            self.name()
+            self.some(2, self.input, "(", ")")
+            self.put(*rng.choice(((), ("repeatable",))), "on", rng.choice(PLACES))
+            while rng.random() < .4:
+                self.put("|", rng.choice(PLACES))
+            return
+        self.put("extend") if rng.random() < .3 else self.describe()
+        self.put(k)
+        self.name()
+        if k in ("type", "interface") and rng.random() < .3:
+            self.put("implements")
+            self.names("&")
+            if k == "interface":
+                # 実物は、実装するものを足すだけの extend interface を断る。
+                self.put("@", "a")
+        self.directives(True)
+        if k == "union" and rng.random() < .8:
+            self.put("=")
+            self.names("|")
+        elif k in ("type", "interface", "enum", "input"):
+            self.some(3, self.constant if k == "enum" else self.input if k == "input" else self.member, "{", "}")
+
+    def text(self):
+        if rng.random() < .3:
+            at = rng.randrange(len(self.out))
+            self.out[at:at + rng.randrange(2)] = [rng.choice(("(", ")", "{", "}", ":", "on", "!", "...", "=", "1", '"', ".", "@", "?"))]
+        gap = [" ", " ", " ", "  ", "\n", ",", "\t", " # a\n", "\r\n"]
+        # 名前が on の fragment は規格にない。実物は受け入れる。
+        if any(self.out[i:i + 2] == ["fragment", "on"] for i in range(len(self.out))):
+            return ""
+        return rng.choice(("", "", "\ufeff")) + "".join(w + rng.choice(gap) for w in self.out)
+
+
+def graphql():
+    for _ in range(4000):
+        for n in (0, 1):
+            made = _Graphql()
+            for _ in range(rng.randrange(1, 3)):
+                made.definition() if n else made.operation()
+            yield {"op": "graphql", "a": made.text(), "n": n}
+
+
+def graphql_minify():
+    words = ["a", "b1", "1", "-2.5", "1e5", "1.5E-2", '"a"', '"""b"""', "{", "}", "(", ":", "$", "...", "@", "|"]
+    for _ in range(4000):
+        yield {"op": "graphql.minify", "a": "".join(rng.choice(words) + rng.choice((" ", ",", "\n", " ", "#c\n", " ")) for _ in range(rng.randrange(9)))}
+
+
+CSS = ["a", "b", "color", "--x", "-", "--", "-a", "_", "あ", "url(", "URL(", "f(", "(", ")", "[", "]", "{", "}", ":", ";", ",", " ", " ", "\n", "\r\n", "\t", "\f", "/*", "*/", "/**/", "/",
+       "*", '"', "'", '"s"', "'t'", "\\", "\\61 ", "\\", "\\0", "\\d800", "\\110000 ", "\\\n", "\0", "\x01", "\x7f", "#", "#a", "#1", "@", "@media", "!", "!important", "0", "1",
+       "12", ".5", "+", "+1", "-2.5", "1e3", "1e-", "1E+2", "e", "px", "%", ".", "<!--", "-->", "<", ">", "~=", "|=", "^=", "$=", "*=", "|", "=", "&", "😀", "n", "\u3000"]
+
+
+def css_tokens():
+    for i in range(8000):
+        css = "".join(rng.choice(CSS) for _ in range(rng.randrange(1, 4 + i % 9)))
+        # 実物は、- の後の \\ が改行を継ぐだけのときも名前の始まりと見なす。
+        yield {"op": "css.tokens", "a": css.replace("-\\\n", "-")}
+
+
+def _values(d=0):
+    out = []
+    for _ in range(rng.randrange(1, 5)):
+        k = rng.random()
+        if k < .12 and d < 3:
+            open_, close = rng.choice((("(", ")"), ("f(", ")"), ("[", "]"), ("{", "}")))
+            out.append(open_ + _values(d + 1) + close)
+        else:
+            out.append(rng.choice(("red", "1px", "50%", "a", "b", "--x", ":", ",", ".5", "#fff", '"s;"', "url(a;b)", "!important", "! important", "!", ":hover", "+", ">", "/*;*/")))
+        out.append(rng.choice((" ", " ", "")))
+    return "".join(out)
+
+
+def _rules_css(d=0):
+    out = []
+    for _ in range(rng.randrange(1, 4)):
+        k = rng.random()
+        if k < .4:
+            out.append(rng.choice(("color", "a", "--x", "B")) + rng.choice((":", ": ", " :", "")) + _values() + rng.choice((";", ";", "; ", "")))
+        elif k < .55:
+            out.append(rng.choice(("@media ", "@font-face", "@import ")) + _values() + rng.choice((";", ";", "")))
+        else:
+            head = rng.choice(("", "", "@media ", "a:hover ", "--x:")) + _values()
+            out.append(head + "{" + (_rules_css(d + 1) if d < 3 else "") + rng.choice(("}", "}", "}", "}\n", "")))
+    return "".join(out)
+
+
+def css_rules():
+    for _ in range(6000):
+        css = _rules_css() if rng.random() < .8 else mutated(_rules_css(), "{}();:! ", 2)
+        yield {"op": rng.choice(("css.sheet", "css.items")), "a": rng.choice(("", "", "<!--")) + css}
+
+
+def css_nth():
+    for s in ("even", "ODD", " odd ", "n", "-n", "+n", "+ n", "+-n", "2n+1", "2n-1", "2n - 1", "2n -1", "2n- 1", "2n -", "3", "+3", "-3", "1.5", "2n+ +1", "n-1", "n-1a", "99999999999n-99999999999", "+n-3", "even 1", "\\6e"):
+        yield {"op": "css.nth", "a": s}
+    for _ in range(3000):
+        yield {"op": "css.nth", "a": "".join(rng.choice(("2", "-", "+", "n", "N", "n-", "-n", " ", "1", "10", "/**/", "odd", "x")) for _ in range(rng.randrange(1, 6)))}
+
+
+def css_number():
+    for _ in range(1500):
+        yield {"op": "css.number", "a": rng.choice(("", "+", "-")) + rng.choice(("12", "0", "", "007")) + rng.choice((".5", ".125", ".000001")) + rng.choice(("", "e3", "E-2", "e+10"))}
+
+
+# 実物が壊れた名前を途中まで展開したものは、比べようがない。
+SAME = {
+    # 実物は値を 32 ビットの小数に丸める。
+    "css.number": lambda case, rust, blood: abs(rust - blood) <= 1e-6 * abs(blood),
+    "demangle.all": lambda case, rust, blood: rust == "broken",
+    # *.a と c.b.a があるとき、実物は b.a に *.a を当てない。
+    "suffix": lambda case, rust, blood: rust == blood or "*." in case["b"] and len(blood) > len(rust),
+    "graphql": lambda case, rust, blood: rust in ("lossy", blood),
+    # 1... は数として読めないので、間を空けるのが正しい。
+    "graphql.minify": lambda case, rust, blood: rust == blood.replace(" ...", "..."),
+}

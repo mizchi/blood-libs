@@ -2,7 +2,91 @@ namespace playground.crates.oracle
 
 priv fn web(c: Case, mut out: str) -> bool {
     match c.op {
+        "demangle" => {
+            out.push("${text(playground.demangle.demangle(c.a) ?? "-")} ${text(playground.demangle.demangle(c.a, true) ?? "-")}")
+        }
+        "demangle.all" => out.push(text(playground.demangle.demangle_all(c.a)))
+        "suffix" => {
+            match try playground.public_suffix.Rules.parse(c.b) {
+                .Ok(rules) => {
+                    let section = match rules.section(c.a, c.n == 0) { .Some(.Icann) => "icann", .Some(.Private) => "private", .None => "none" }
+                    out.push("${text(rules.suffix(c.a, c.n == 0) ?? "-")} ${text(rules.domain(c.a, c.n == 0) ?? "-")} $section")
+                }
+                .Err(.Rule { line: _ }) => out.push("rule")
+                .Err(.Empty) => out.push("empty")
+            }
+        }
+        "graphql" => match try playground.graphql.parse(c.a) { .Ok(d) => out.push(text(playground.graphql.print(d))), .Err(_) => out.push("error") }
+        "graphql.minify" => match try playground.graphql.minify(c.a) { .Ok(s) => out.push(text(s)), .Err(_) => out.push("error") }
+        "css.tokens" => {
+            let pieces = playground.css.tokenize(c.a)
+            for p in pieces { css_token(mut out, p.token) }
+            // 書き出したものを読み直して、同じ字句に戻るか。
+            let css = playground.css.to_css([p.token.clone() for p in pieces])
+            let kept = [p.token.clone() for p in pieces if p.token != .Comment("")]
+            let again = [p.token.clone() for p in playground.css.tokenize(css) if p.token != .Comment("")]
+            out.push(if again == kept { " ok" } else { " ${text(css)}" })
+        }
+        "css.sheet" => {
+            let rules = playground.css.parse(c.a)
+            css_items(mut out, [playground.css.Item.Rule(r.clone()) for r in rules])
+        }
+        "css.items" => { out.push("{"); css_items(mut out, playground.css.parse_items(c.a)); out.push("}") }
+        "css.nth" => match playground.css.parse_nth(c.a) { .Some(p) => out.push("${p.0} ${p.1}"), .None => out.push("error") }
+        "css.number" => out.push("${playground.css.number(c.a)}")
         _ => return false
     }
     true
+}
+
+priv fn css_token(mut out: str, t: playground.css.Token) {
+    let css = text(t.to_css())
+    match t {
+        .Ident(s) => out.push("i${text(s)}$css")
+        .Function(s) => out.push("f${text(s)}$css")
+        .At(s) => out.push("@${text(s)}$css")
+        .Hash { name, id } => out.push("${if id { "##" } else { "#" }}${text(name)}$css")
+        .Text(s) => out.push("s${text(s)}$css")
+        .BadText(s) => out.push("S${text(s)}")
+        .Url(s) => out.push("u${text(s)}$css")
+        .BadUrl(s) => out.push("U${text(s)}")
+        .Number(s) => out.push("n$s")
+        .Percentage(s) => out.push("$s%")
+        .Dimension { number, unit } => out.push("n$number${text(unit)}")
+        .Comment(s) => out.push("/${text(s)}")
+        .Delim(c) => {
+            let s: str = ""
+            s.push_char(std.text.Char(c))
+            out.push("d${text(s)}")
+        }
+        .Space | .Colon | .Semicolon | .Comma | .Open(_) | .Close(_) | .Cdo | .Cdc => out.push(t.to_css())
+    }
+}
+
+priv fn css_values(mut out: str, tokens: [playground.css.Token]) {
+    out.push("[")
+    for t in tokens { css_token(mut out, t) }
+    out.push("]")
+}
+
+priv fn css_items(mut out: str, items: [playground.css.Item]) {
+    for i in 0..items.len() {
+        if i > 0 { out.push(";") }
+        match items[i] {
+            .Declaration(d) => {
+                out.push("${text(d.name)}:")
+                css_values(mut out, d.value)
+                if d.important { out.push("!") }
+            }
+            .Rule(r) => {
+                if r.at is .Some(name) { out.push("@${text(name)}") }
+                css_values(mut out, r.prelude)
+                if r.body is .Some(body) {
+                    out.push("{")
+                    css_items(mut out, body)
+                    out.push("}")
+                }
+            }
+        }
+    }
 }
