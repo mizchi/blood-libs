@@ -257,7 +257,11 @@ def pretty():
         if kind < 8: return several(depth - 1)
         if kind < 10: return several(depth - 1) + ["g"]
         if kind == 10: return several(depth - 1) + [f"n{rng.choice((2, 4, 1, -2))}"]
-        if kind == 11: return several(depth - 1) + ["a"]
+        if kind == 11:
+            # 本物は、何も描かない Align でも、その直前の改行の字下げを変えてしまう。
+            inner = several(depth - 1)
+            while not any(x[0] in "lbh" or x[0] == "t" and len(x) > 1 for x in inner): inner = several(depth - 1)
+            return inner + ["a"]
         # 本物は、印や y の中が改行で終わると、その次のものまで中に入れてしまう。
         closed = lambda: several(depth - 1) + ["tz", "c2"]
         if kind == 12: return closed() + [f"m{rng.choice('pqr')}"]
@@ -265,9 +269,63 @@ def pretty():
 
     def several(depth):
         parts = [doc(depth) for _ in range(rng.randrange(1, 5))]
-        return [x for part in parts for x in part] + [f"c{len(parts)}"]
-    for _ in range(6000):
+        between = rng.choice(([], [], ["l"], ["t, "], ["t,", "l", "c2"])) if len(parts) > 1 else []
+        return [x for part in parts for x in part] + between + [f"{'j' if between else 'c'}{len(parts)}"]
+    for _ in range(12000):
         yield {"op": "pretty", "ss": several(rng.randrange(1, 5)), "n": rng.choice((0, 5, 10, 10, 20, 30, 80))}
+
+
+def diagnostic():
+    lines = ["fn main() {", "    let x = 1;", "", "}", "    // note", "\tfoo(bar, baz)", "        日本語 = é", "  a", "let value: Vec<String> = make(1, 2);", "{", "  )", "e\u0301 x\x1b y", "/// doc", " " * 34 + "deep(1)"]
+    label = lambda: rng.choice(("", "here", "expected `u8`, found `str`", "a", "x y"))
+
+    def excerpt(long):
+        rows = [rng.choice(lines) for _ in range(rng.choice((1, 2, 3, 5, 8, 14)))]
+        if long: rows = [" " * rng.choice((0, 4, 30)) + "word " * rng.randrange(1, 40) for _ in rows[:3]]
+        source = "".join(r + rng.choice(("\n", "\n", "\n", "\r\n")) for r in rows)
+        if rng.random() < .3: source = source[:-1].rstrip("\r")
+        first = rng.choice((1, 1, 1, 7, 95, 9998))
+        size = lambda k: len(source[:k].encode())
+        labels = []
+        for _ in range(rng.choice((0, 1, 1, 1, 2, 2, 3, 4)) if not long else 1):
+            at = rng.randrange(len(source) + 1)
+            to = min(len(source), at + rng.choice((0, 1, 3, 3, 6, 10, 40, rng.randrange(200))))
+            # 改行の直後で終わる範囲は、その次の行まで示す。本物は、その行番号の桁数を数えない。
+            while to and source[to - 1] == "\n" and len(str(first + source[:to].count("\n"))) > len(str(first)): at, to = min(at, to - 1), to - 1
+            labels.append((size(at), size(max(at, to)), rng.choice((0, 0, 0, 1, 1, 2)), label()))
+        return source, first, labels
+
+    def tangled(source, labels):
+        """本物が、重なる範囲に同じ深さを付けて、左の線を取り違えるもの。"""
+        data = source.encode()
+        line = lambda k: min(data[:k].count(b"\n"), max(0, len(source.splitlines()) - 1))
+        ranges = sorted((line(a), -line(b), a, b) for a, b, kind, _ in labels if kind < 2 and line(a) < line(b))
+        meet = lambda a, b: a[0] <= -b[1] and b[0] <= -a[1]
+        depth = [1] * len(ranges)
+        for i, a in enumerate(ranges):
+            for j in range(i):
+                if not meet(a, ranges[j]):
+                    if a in ranges[j:i]: return True
+                    break
+                depth[j] += a != ranges[j]
+        return any(meet(ranges[i], ranges[j]) and ranges[i] != ranges[j] and depth[i] == depth[j] for i in range(len(ranges)) for j in range(i))
+
+    for k in range(8000):
+        ops, ss, xs = "", [], [140 if k % 4 else rng.choice((20, 40, 60))]
+        for group in range(rng.choice((1, 1, 1, 2, 3))):
+            ops += "g"
+            ss += [rng.choice(("mismatched types", "two\nlines", "", "日本")) if group else rng.choice(("mismatched types", "two\nlines", "tab\there\x1b", "日本")), rng.choice(("", "E0308"))]
+            xs.append(rng.randrange(5))
+            for _ in range(rng.choice((0, 1, 1, 2, 3))):
+                op = rng.choice("cccn@")
+                ops += op
+                if op == "n": ss.append(rng.choice(("a note", "two\nlines\n\nmore"))); xs.append(rng.randrange(5)); continue
+                if op == "@": ss.append("src/other.rs"); xs += [rng.randrange(200), rng.randrange(1, 50)]; continue
+                source, first, labels = excerpt(k % 4 == 0)
+                while tangled(source, labels): source, first, labels = excerpt(False)
+                ss += [source, rng.choice(("src/main.rs", "src/main.rs", "日.rs", ""))] + [x[3] for x in labels]
+                xs += [first, int(rng.random() < .2), len(labels)] + [n for x in labels for n in x[:3]]
+        yield {"op": "diagnostic", "a": ops, "ss": ss, "xs": xs, "n": rng.randrange(4) if k % 2 else 0}
 
 
 _IRREGULAR = "ox man woman die yes foot eave goose tooth quiz mouse louse axis tie pie oxen men women dice yeses feet eaves geese teeth quizzes mice lice axes ties pies".split()
