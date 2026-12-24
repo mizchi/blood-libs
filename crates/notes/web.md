@@ -1,0 +1,74 @@
+# CSS・GraphQL・ドメイン・シンボル名
+
+### rustc-demangle
+
+`playground.demangle` · #382 · Rust のシンボル名を読める形に戻す。古い形式と v0 の両方。
+
+```blood
+playground.demangle.demangle("_RNvCskwGfYPst2Cb_3foo3bar") // => .Some("foo::bar")
+playground.demangle.demangle_all("at _ZN4core3fmt5write17h0123456789abcdefE+0x10") // => "at core::fmt::write+0x10"
+```
+
+違い: 壊れた後方参照や深すぎる入れ子は、途中まで書いたものではなく `.None` を返す。
+
+### cssparser
+
+`playground.css` · #715 · CSS の字句、規則と宣言、`2n+1` の読み取り。
+
+```blood
+let rules = playground.css.parse("@media print { a:hover { color: red ! important } }")
+rules[0].at // => .Some("media")
+playground.css.to_css(rules[0].prelude) // => "print"
+playground.css.parse_nth("odd") // => .Some((2, 1))
+```
+
+違い: 数は書かれた綴りのまま持ち、`number` で `f64` にする(実物は `f32`)。読み取り器を継承する形ではなく、木を返す。
+
+### selectors
+
+`playground.selectors` · #791 · CSS のセレクタで木を探す。`Tree` を実装した木なら何でもよい。
+
+```blood
+let list = playground.selectors.parse("#a .b[c] > d:is(e, #f)")?
+list[0].specificity() // => (2, 2, 1)
+playground.selectors.matches(playground.selectors.parse("li:first-child + li:not(.x)")?, Items {}, 2) // => true
+priv struct Items {}
+impl playground.selectors.Tree for Items {
+    // 0 番が ul で、1〜3 番がその中の li。
+    fn html(_: Items) -> bool { true }
+    fn name(_: Items, node: u64) -> str { if node == 0 { "ul" } else { "li" } }
+    fn attribute(_: Items, _: u64, _: str) -> Option<str> { .None }
+    fn parent(_: Items, node: u64) -> Option<u64> { if node == 0 { .None } else { .Some(0) } }
+    fn first_child(_: Items, node: u64) -> Option<u64> { if node == 0 { .Some(1) } else { .None } }
+    fn next(_: Items, node: u64) -> Option<u64> { if node == 0 || node == 3 { .None } else { .Some(node + 1) } }
+    fn previous(_: Items, node: u64) -> Option<u64> { if node < 2 { .None } else { .Some(node - 1) } }
+    fn has_text(_: Items, _: u64) -> bool { false }
+}
+```
+
+違い: 名前空間は `*|` だけ読む。`:hover` のような状態と疑似要素は読まない(scraper と同じ)。`:is` の中で括弧の種類が食い違うと、仕様どおり全体を無効にする。
+
+### publicsuffix
+
+`playground.public_suffix` · #1384 · 誰でも登録できるドメインの境目。Cookie の範囲などに使う。
+
+```blood
+let rules = playground.public_suffix.Rules.parse("// ===BEGIN ICANN DOMAINS===\ncom\njp\n*.kawasaki.jp\n!city.kawasaki.jp")?
+rules.domain("www.example.com") // => .Some("example.com")
+rules.domain("a.b.c.kawasaki.jp") // => .Some("b.c.kawasaki.jp")
+rules.suffix("city.kawasaki.jp") // => .Some("kawasaki.jp")
+```
+
+違い: 規則の一覧は付かないので、[publicsuffix.org](https://publicsuffix.org/list/) の本文を渡す。大文字と小文字は区別しない。
+
+### graphql-parser
+
+`playground.graphql` · #2274 · GraphQL の問い合わせとスキーマの読み書き。
+
+```blood
+let document = playground.graphql.parse("query Q($$id: ID!) { user(id: $$id) { name } }")?
+playground.graphql.print(document) // => "query Q($$id: ID!) {\n  user(id: $$id) {\n    name\n  }\n}\n"
+playground.graphql.minify("{ user { name, age } }")? // => "{user{name age}}"
+```
+
+違い: 数は書かれた綴りのまま持つ。仕様にあって実物が読まない形(`extend schema`、変数のディレクティブなど)を読み、`on` という名前のフラグメントは拒む。入れ子は 100 段まで。
