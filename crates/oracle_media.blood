@@ -1,8 +1,193 @@
 namespace playground.crates.oracle
 
+priv fn media_y4m(c: Case, mut out: str) fails { playground.y4m.Error } {
+    let r = playground.y4m.read(c.p, 1000000)?
+    let back: Vec<u8> = []
+    r.header.write(mut back)
+    while r.next()? is .Some(f) { r.header.write_frame(mut back, f)? }
+    put_bytes(mut out, back)
+}
+
+priv fn media_ogg(c: Case, mut out: str) fails { playground.ogg.Error } {
+    let r = playground.ogg.Reader.new(c.p)
+    while r.next()? is .Some(p) {
+        out.push("${p.stream} ${p.first} ${p.last} ")
+        match p.position { .Some(n) => out.push("${n}"), .None => out.push("-") }
+        put_bytes(mut out, p.data)
+    }
+}
+
+priv fn media_value(mut out: str, v: playground.maxminddb.Value) {
+    match v {
+        .Map(entries) => {
+            out.push("{")
+            for (k, x) in entries { out.push("${text(k)}:"); media_value(mut out, x); out.push(",") }
+            out.push("}")
+        }
+        .Array(items) => { out.push("["); for x in items { media_value(mut out, x); out.push(",") }; out.push("]") }
+        .Text(s) => out.push(text(s))
+        .Bytes(b) => { let b: Vec<u8> = b.clone(); put_bytes(mut out, b) }
+        .Double(x) => out.push("d${x.to_bits()}")
+        .Float(x) => out.push("f${x.to_bits()}")
+        .Uint(n) => out.push("${n}")
+        .Wide(w) => out.push("w${w.hi}:${w.lo}")
+        .Int(n) => out.push("i${n}")
+        .Bool(b) => out.push("${b}")
+    }
+}
+
+priv fn media_network(mut out: str, r: std.Result<playground.maxminddb.Network, playground.maxminddb.Error>) {
+    match r {
+        .Ok(n) => {
+            out.push("${n.address.text()}/${n.prefix} ")
+            if n.value is .Some(v) { media_value(mut out, v) }
+        }
+        .Err(_) => out.push("error")
+    }
+    out.push(" ")
+}
+
+priv fn media_maxminddb(c: Case, mut out: str) fails { playground.maxminddb.Error } {
+    let db = playground.maxminddb.read(c.p.clone())?
+    if db.metadata.get("database_type") is .Some(v) { media_value(mut out, v) }
+    let within: std.sys.IpAddr = std.sys.IpAddr.parse(c.a) ?? .V6(std.sys.Ipv6Addr.UNSPECIFIED)
+    for s in c.ss { if (try std.sys.IpAddr.parse(s)).ok() is .Some(a) { media_network(mut out, try db.lookup(a)) } }
+    match try db.networks(within, c.n) {
+        .Ok(w) => {
+            let w = w
+            for _ in 0..200 {
+                match try w.next(db) {
+                    .Ok(.Some(n)) => media_network(mut out, .Ok(n))
+                    .Ok(.None) => break
+                    // 誤りの後も続きを返せるが、並びの残りは比べない。
+                    .Err(_) => { out.push("error"); break }
+                }
+            }
+        }
+        .Err(_) => out.push("error")
+    }
+}
+
+priv fn media_terminfo(c: Case, mut out: str) fails { playground.terminfo.Error } {
+    if c.op == "terminfo.expand" {
+        // 1 つでも文字列が渡されたら、最初の引数を文字列にする。
+        let params: Vec<playground.terminfo.Param> = [.Number((x.to_i64() - 2147483648).to_i32()) for x in c.xs]
+        if c.b != "" { params[0] = .Text(std.bytes.of_str(c.b)) }
+        put_bytes(mut out, playground.terminfo.expand(c.p, params)?)
+        return
+    }
+    let e = playground.terminfo.parse(c.p)?
+    out.push("${e.name} ${e.aliases} ${text(e.description)}")
+    for name in c.ss {
+        match e.get(name) {
+            .Some(.Flag) => out.push(" yes")
+            .Some(.Number(n)) => out.push(" ${n}")
+            .Some(.Text(s)) => put_bytes(mut out, s)
+            .None => out.push(" -")
+        }
+    }
+}
+
+// 途中まで書いた分は捨てて、失敗したことだけを残す。
+priv fn media_or<E>(mut out: str, body: str, r: std.Result<(), E>) { out.push(if r is .Ok(_) { body } else { "error" }) }
+
 priv fn media(c: Case, mut out: str) -> bool {
+    let body = ""
     match c.op {
+        "y4m" => { let r = try media_y4m(c, mut body); media_or(mut out, body, r) }
+        "ogg" => { let r = try media_ogg(c, mut body); media_or(mut out, body, r) }
+        "ogg.write" => {
+            let w = playground.ogg.Writer.new()
+            for i in 0..c.xs.len() / 4 {
+                let data: Vec<u8> = [((i + k) & 255).to_u8() for k in 0..c.xs[4 * i + 1]]
+                w.push(c.xs[4 * i].to_u32(), data, c.xs[4 * i + 2], match c.xs[4 * i + 3] { 0 => .Packet, 1 => .Page, _ => .Stream })
+            }
+            put_bytes(mut out, w.finish())
+        }
+        "cvss" => match try playground.cvss.parse(c.a) {
+            .Ok(v) => {
+                out.push("${v} ")
+                for x in [v.base(), v.temporal(), v.environmental()] { out.push("${(x * 10.0).round().to_u64()} ") }
+                out.push("${v.severity()} ${v.version} ")
+                for m in c.ss { if v.get(m) is .Some(s) { out.push("${s} ") } }
+            }
+            .Err(_) => out.push("error")
+        }
+        "terminfo" | "terminfo.expand" => { let r = try media_terminfo(c, mut body); media_or(mut out, body, r) }
+        "maxminddb" => { let r = try media_maxminddb(c, mut body); media_or(mut out, body, r) }
+        "spdx" => match try playground.spdx.parse(c.a, c.n == 1) {
+            .Ok(e) => out.push("${e}")
+            .Err(e) => out.push(if c.n == 1 { "error" } else { "${e}" })
+        }
+        "spdx.decide" => {
+            let accepted: Vec<playground.spdx.Term> = []
+            for s in c.ss { match try playground.spdx.term(s) { .Ok(t) => accepted.push(t), .Err(_) => out.push("error ") } }
+            if (try playground.spdx.parse(c.a)).ok() is .Some(e) {
+                for t in e.terms { for a in accepted { out.push("${a.satisfies(t)} ") } }
+                out.push("${e.allows(accepted)}")
+            }
+        }
+        "spdx.license" => match playground.spdx.license(c.a) {
+            .Some(l) => out.push("${l.id} ${l.name} ${l.fsf_libre} ${l.osi_approved} ${l.deprecated} ${l.copyleft} ${l.gnu}")
+            .None => out.push("none")
+        }
+        "ixdtf" | "iso8601" => { let r = try media_moment(c, mut body); media_or(mut out, body, r) }
+        "iso8601.time" => { let r = try media_time(c, mut body); media_or(mut out, body, r) }
+        "iso8601.duration" => { let r = try media_duration(c, mut body); media_or(mut out, body, r) }
+        "sourcemap" => { let r = try media_sourcemap(c, mut body); media_or(mut out, body, r) }
+        "sourcemap.url" => { let r = try media_sourcemap_url(c, mut body); media_or(mut out, body, r) }
         _ => return false
     }
     true
+}
+
+priv fn put_time(mut out: str, t: playground.iso8601.Time) { out.push(" ${t.hour}:${t.minute}:${t.second}.${t.nano}") }
+
+priv fn put_offset(mut out: str, offset: Option<playground.iso8601.Offset>) {
+    match offset { .None => {}, .Some(.Unknown) => out.push(" Z"), .Some(.Seconds(n)) => out.push(" ${n}") }
+}
+
+priv fn media_moment(c: Case, mut out: str) fails { playground.iso8601.Error } {
+    let m = playground.iso8601.parse(c.a)?
+    out.push("${m.date.year} ${m.date.month.to_u64()} ${m.date.day.to_u64()}")
+    if m.time is .Some(t) { put_time(mut out, t) }
+    put_offset(mut out, m.offset)
+    if m.zone is .Some(zone) { out.push(" [${zone.critical} ${zone.name}]") }
+    if m.calendar is .Some(name) { out.push(" calendar ${name}") }
+    for (k, v) in m.tags { out.push(" ${k}=${v}") }
+    // iso8601 には時刻の値にする関数がない。
+    if c.op == "ixdtf" { if m.timestamp() is .Some(t) { out.push(" at ${t.ns}") } }
+}
+
+priv fn media_time(c: Case, mut out: str) fails { playground.iso8601.Error } {
+    let (time, offset) = playground.iso8601.parse_time(c.a)?
+    put_time(mut out, time)
+    put_offset(mut out, offset)
+}
+
+priv fn media_duration(c: Case, mut out: str) fails { playground.iso8601.Error } {
+    let d = playground.iso8601.parse_duration(c.a)?
+    out.push("${d.negative} ${d.years} ${d.months} ${d.weeks} ${d.days} ${d.hours} ${d.minutes} ${d.seconds} ${d.nanos}")
+    if c.n == 1 { out.push(" ${d.text()}") }
+}
+
+priv fn media_sourcemap(c: Case, mut out: str) fails { playground.sourcemap.Error } {
+    let m = playground.sourcemap.parse(c.a)?
+    out.push(m.to_json())
+    for i in 0..c.xs.len() / 2 {
+        out.push(" ")
+        if m.lookup(c.xs[2 * i].to_u32(), c.xs[2 * i + 1].to_u32()) is .Some(x) {
+            out.push("${x.line}:${x.column}")
+            if x.origin is .Some(o) {
+                out.push("=${o.line}:${o.column} ${m.source_name(o.source) ?? "-"}")
+                if o.name is .Some(n) { out.push(" ${m.names[n.to_u64()]}") }
+            }
+        }
+    }
+}
+
+priv fn media_sourcemap_url(c: Case, mut out: str) fails { playground.sourcemap.Error } {
+    let url = playground.sourcemap.find_url(c.a) ?? return
+    out.push(url)
+    if url.starts_with("data:") { out.push(playground.sourcemap.parse_data_url(url)?.to_json()) }
 }

@@ -1,1 +1,502 @@
 """画像・音声・文書・そのほかのファイル形式"""
+import base64
+import json
+import re
+import struct
+from pathlib import Path
+
+from cases import mutated, octets, rng, string
+
+
+def _damaged(data, spare=()):
+    """切るか、1 バイトを変える。spare の位置は変えない。"""
+    data = [*data]
+    if rng.random() < .3:
+        return data[:rng.randrange(len(data) + 1)]
+    data[rng.choice([i for i in range(len(data)) if i not in spare])] = rng.randrange(256)
+    return data
+
+
+def y4m():
+    for _ in range(3000):
+        w, h, color = rng.randrange(1, 6), rng.randrange(1, 6), rng.choice(("mono", "mono12", "420", "420p10", "420p12", "420jpeg", "420paldv", "420mpeg2", "422", "422p10", "422p12", "444", "444p10", "444p12"))
+        fields = [f"W{w}", f"H{h}", f"F{rng.randrange(99)}:{rng.randrange(9)}", *rng.sample(("A1:1", "A128:117", "Xabc", "XYSCSS=420", "X"), rng.randrange(3))]
+        # 本物は C を最後に書くので、X もそれに合わせた順に置く。
+        if color != "420" or rng.random() < .5:
+            fields.append("C" + color)
+        if rng.random() < .2:
+            fields[rng.randrange(len(fields))] = rng.choice(("W0", "Wx", "H", "F3", "F3:x", "Cxyz", "C420p", "A1", "W99999999", "", "C420p11"))
+        size = 1 if color in ("mono", "420", "422", "444", "420jpeg", "420paldv", "420mpeg2") else 2
+        chroma = {"m": 0, "0": (w + 1) // 2 * ((h + 1) // 2), "2": (w + 1) // 2 * h, "4": w * h}["m" if color[0] == "m" else color[2]]
+        data = ("YUV4MPEG2 " + " ".join(fields) + "\n").encode()
+        for _ in range(rng.randrange(4)):
+            data += rng.choice((b"FRAME\n", b"FRAME\n", b"FRAME Ixyz\n")) + rng.randbytes(size * (w * h + 2 * chroma))
+        # 見出しの未知の項目を、本物は X で始まるものしか書き戻せない。1 バイトの誤りはフレームの側だけに入れる。
+        at = data.index(b"\n")
+        yield {"op": "y4m", "p": _damaged(data, range(at)) if rng.random() < .3 else [*data]}
+
+
+def _ogg_sum(data):
+    r = 0
+    for b in data:
+        r ^= b << 24
+        for _ in range(8):
+            r = (r << 1 ^ (0x04c11db7 if r >> 31 else 0)) & 0xffffffff
+    return r
+
+
+def _ogg_page(flags, position, stream, number, lacing, body):
+    head = b"OggS" + struct.pack("<BBQIII", 0, flags, position, stream, number, 0) + bytes([len(lacing), *lacing])
+    return head[:22] + struct.pack("<I", _ogg_sum(head + body)) + head[26:] + body
+
+
+def ogg():
+    for _ in range(1500):
+        data, waits, begun = b"", {}, set()
+        for number in range(rng.randrange(1, 7)):
+            stream = rng.randrange(3)
+            lacing = [rng.choice((255, 0, 7, 254)) if rng.random() < .3 else rng.randrange(5) for _ in range(rng.randrange(6))]
+            flags = waits.get(stream, 0) | (0 if stream in begun else 2) | rng.choice((0, 0, 4))
+            if rng.random() < .04:
+                flags ^= rng.choice((1, 2))
+            page = _ogg_page(flags, rng.randrange(1 << 64), stream, number, lacing, rng.randbytes(sum(lacing)))
+            begun.add(stream)
+            waits[stream] = int(lacing[-1] == 255) if lacing else waits.get(stream, 0)
+            data += rng.choice((b"", b"", b"", b"junk OgOggO")) + page
+        yield {"op": "ogg", "p": _damaged(data) if rng.random() < .3 else [*data]}
+        packets = [[rng.randrange(3), rng.choice((0, 5, 254, 255, 256, 510, rng.randrange(2000), 70000 if rng.random() < .02 else 1)), rng.randrange(1 << 64), rng.choice((0, 0, 0, 1))] for _ in range(rng.randrange(12))]
+        packets += [[s, 3, 9, 2] for s in {p[0] for p in packets}]
+        yield {"op": "ogg.write", "xs": sum(packets, [])}
+
+
+CVSS_METRICS = {
+    "": (6, "AV:L,A,N AC:H,M,L Au:M,S,N C:N,P,C I:N,P,C A:N,P,C E:U,POC,F,H,ND RL:OF,TF,W,U,ND RC:UC,UR,C,ND CDP:N,L,LM,MH,H,ND TD:N,L,M,H,ND CR:L,M,H,ND IR:L,M,H,ND AR:L,M,H,ND"),
+    "CVSS:3.0/": (8, "AV:N,A,L,P AC:L,H PR:N,L,H UI:N,R S:U,C C:H,L,N I:H,L,N A:H,L,N E:X,H,F,P,U RL:X,U,W,T,O RC:X,C,R,U CR:X,H,M,L IR:X,H,M,L AR:X,H,M,L "
+                     "MAV:X,N,A,L,P MAC:X,L,H MPR:X,N,L,H MUI:X,N,R MS:X,U,C MC:X,H,L,N MI:X,H,L,N MA:X,H,L,N"),
+    "CVSS:4.0/": (11, "AV:N,A,L,P AC:L,H AT:N,P PR:N,L,H UI:N,P,A VC:H,L,N VI:H,L,N VA:H,L,N SC:H,L,N SI:H,L,N SA:H,L,N E:X,A,P,U CR:X,H,M,L IR:X,H,M,L AR:X,H,M,L "
+                      "MAV:X,N,A,L,P MAC:X,L,H MAT:X,N,P MPR:X,N,L,H MUI:X,N,P,A MVC:X,H,L,N MVI:X,H,L,N MVA:X,H,L,N MSC:X,H,L,N MSI:X,S,H,L,N MSA:X,S,H,L,N "
+                      "S:X,N,P AU:X,N,Y R:X,A,U,I V:X,D,C RE:X,L,M,H U:X,Clear,Green,Amber,Red"),
+}
+
+
+def cvss():
+    kinds = {k: (n, [(m.split(":")[0], m.split(":")[1].split(",")) for m in text.split()]) for k, (n, text) in CVSS_METRICS.items()}
+    kinds["CVSS:3.1/"] = kinds["CVSS:3.0/"]
+    for _ in range(12000):
+        head = rng.choice([*kinds])
+        needed, metrics = kinds[head]
+        some = rng.choice((0, 0, .2, .6))
+        parts = [f"{m}:{rng.choice(values)}" for i, (m, values) in enumerate(metrics) if i < needed or rng.random() < some]
+        if rng.random() < .2:
+            rng.shuffle(parts)
+        if rng.random() < .1:
+            parts[rng.randrange(len(parts))] = rng.choice(("", "AV", "AV:", "AV:N", "E:X:X", "ZZ:N", "C:Q", ":", "MAV:S"))
+        yield {"op": "cvss", "a": rng.choice((head,) * 30 + ("CVSS:3.2/", "CVSS:3/", "")) + "/".join(parts), "ss": rng.sample([m for m, _ in metrics], 5)}
+
+
+def _spdx_names(kind):
+    """crates/spdx_data.blood に書き出した、本物の一覧。"""
+    text = (Path(__file__).parents[3] / "crates/spdx_data.blood").read_text()
+    if kind == "exceptions":
+        return re.findall(r'^    "(.+)",$', text, re.M)
+    return re.findall(r'^    \("([^"]+)"', text, re.M)
+
+
+def spdx():
+    names, exceptions = _spdx_names("licenses"), _spdx_names("exceptions")
+    # 本物は LPPL の比較で WITH を見ず、"gnu gpl v2" を GPL-3.0 と読む。"-with-" の付く廃止名には、ありえない "-only" を付ける。どれも本物の誤り。
+    plain = [n for n in names if not n.startswith("LPPL") and not n.endswith("+")]
+    lasting = [n for n in plain if "-with-" not in n]
+    loose = "apache 2.0,Apache2,APACHE,asl2.0,bsd 2-clause,BSD3,bsd,cc0,gnu gpl v3,GPL v2,gpl v3,GPLv2,gplv3,GPL3,gpl2,gpl,LGPL,AGPLv3,agpl,mpl2,MPL,simplified bsd license,zlib,mit".split(",")
+    families = [[n for n in plain if n.startswith(p)] for p in ("GPL-", "LGPL-", "Apache-", "MPL-", "CC-BY-", "OLDAP-", "AFL-", "EUPL-", "BSD-", "Python-")]
+    common = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "GPL-3.0-only", "GPL-2.0-or-later", "MPL-2.0"]
+
+    def lic(lax, pick):
+        x = rng.random()
+        if lax and x < .4:
+            return rng.choice(loose)
+        if x < .1:
+            return rng.choice(("LicenseRef-a", "LicenseRef-b.1", "DocumentRef-x:LicenseRef-a", "DocumentRef-spdx-tool-1.2:LicenseRef-MIT"))
+        return rng.choice(rng.choice((common, lasting if lax else plain, pick)))
+
+    def term(lax, pick):
+        x, y = lic(lax, pick), rng.random()
+        plus = "+" if y < .15 and "Ref-" not in x and not (lax and x.endswith("later")) else ""
+        w = " WITH " + rng.choice(exceptions + ["AdditionRef-z", "DocumentRef-q:AdditionRef-z"] * 9) if rng.random() < .15 else ""
+        return x + plus + w
+
+    def expr(lax, pick, depth=0):
+        if depth > 3 or rng.random() < .35:
+            return term(lax, pick)
+        ops = (" AND ", " OR ", " and ", " or ") + (("/", " / ") if lax else ())
+        s = "".join(expr(lax, pick, depth + 1) + rng.choice(ops) for _ in range(rng.randrange(1, 4))) + term(lax, pick)
+        return f"({s})" if rng.random() < .5 else s
+
+    pieces = ["(", ")", "+", " ", " AND ", " OR ", " WITH ", "MIT", "GPL-2.0", "LLVM-exception", "LicenseRef-", ":", "/", "é", "_", "DocumentRef-a:", "\t", ""]
+    for _ in range(5000):
+        lax = rng.random() < .4
+        s = expr(lax, rng.choice(families[2:]))
+        # 緩い読み方では、名前の途中で切れたときの読み方が本物と違う。
+        if rng.random() < .3 and not lax:
+            i = rng.randrange(len(s) + 1)
+            s = s[:i] + rng.choice(pieces) + s[i + rng.randrange(3):]
+            # 本物は "LicenseRef-" の後が空でも受け入れるが、規格では 1 文字以上要る。
+            s = re.sub(r"Ref-(?![\w.-])|Ref-(?=[é_])", "Ref-0", s)
+            # 2 つ目の ":" は、本物では語の終わりになるので、誤りの位置がずれる。
+            if re.search(r":[\w.-]*:", s):
+                continue
+        yield {"op": "spdx", "a": rng.choice((s,) * 60 + ("", " ", "()", "AND")), "n": int(lax)}
+    for _ in range(3000):
+        pick = rng.choice(families)
+        yield {"op": "spdx.decide", "a": expr(False, pick), "ss": [term(False, pick).replace("+", "") for _ in range(rng.randrange(1, 5))]}
+    # "GPL-2.0+" も廃止された名前として一覧にあるが、本物は末尾の "+" を落としてから探す。
+    for n in [n for n in names if not n.endswith("+")] + ["", "MIT-", "Z", "0", "ISC2"]:
+        yield {"op": "spdx.license", "a": n}
+
+
+def _mmdb_value(v, known, width):
+    """値を 1 つ書く。known にある値は、位置を指すだけにする。width は指し示しの長さ。"""
+    key = repr(v)
+    if known is not None and key in known and rng.random() < .8:
+        to, w = known[key], width if width else rng.choice((1, 2, 3, 4))
+        bias = (0, 2048, 526336, 0)[w - 1]
+        if w == 4:
+            return bytes([1 << 5 | 3 << 3]) + to.to_bytes(4, "big")
+        if bias <= to < bias + (1 << 8 * w + 3):
+            to -= bias
+            return bytes([1 << 5 | w - 1 << 3 | to >> 8 * w]) + (to & (1 << 8 * w) - 1).to_bytes(w, "big")
+
+    def head(kind, size):
+        first, rest = (size, b"") if size < 29 else (29, bytes([size - 29])) if size < 285 else (30, (size - 285).to_bytes(2, "big"))
+        return bytes([kind << 5 | first]) + rest if kind < 8 else bytes([first, kind - 7]) + rest
+
+    def whole(kind, n):
+        b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+        return head(kind, len(b)) + b
+    kind, x = v
+    if kind == "map":
+        return head(7, len(x)) + b"".join(_mmdb_value(("text", k), known, width) + _mmdb_value(y, known, width) for k, y in x)
+    if kind == "array":
+        return head(11, len(x)) + b"".join(_mmdb_value(y, known, width) for y in x)
+    if kind in ("text", "bytes"):
+        b = x.encode() if kind == "text" else bytes(x)
+        return head(2 if kind == "text" else 4, len(b)) + b
+    if kind == "bool":
+        return head(14, int(x))
+    if kind == "double":
+        return head(3, 8) + struct.pack(">d", x)
+    if kind == "float":
+        return head(15, 4) + struct.pack(">f", x)
+    if kind == "int":
+        return head(8, 4) + struct.pack(">i", x) if x < 0 or rng.random() < .5 else whole(8, x)
+    return whole({"u16": 5, "u32": 6, "u64": 9, "u128": 10}[kind], x)
+
+
+def _mmdb_random(depth=0):
+    kind = rng.choice(("text", "text", "u16", "u32", "u64", "u128", "int", "bool", "double", "float", "bytes") + ("map", "array") * (2 if depth < 4 else 0))
+    if kind in ("map", "array"):
+        items = [_mmdb_random(depth + 1) for _ in range(rng.randrange(5))]
+        return kind, [(k, x) for k, x in zip(("country", "iso_code", "names", "en", "location"), items)] if kind == "map" else items
+    if kind in ("text", "bytes"):
+        n = rng.choice((0, 3, 8, 28, 29, 40, 284, 285, 300))
+        return kind, "".join(rng.choice("abcé東") for _ in range(n)) if kind == "text" else [rng.randrange(256) for _ in range(n)]
+    if kind == "bool":
+        return kind, rng.random() < .5
+    if kind in ("double", "float"):
+        return kind, rng.choice((0, 1.5, -37.25, 1e10))
+    if kind == "int":
+        return kind, rng.choice((0, 1, -1, -2**31, 2**31 - 1, rng.randrange(-1000, 1000)))
+    return kind, rng.getrandbits(rng.randrange(1 + {"u16": 16, "u32": 32, "u64": 64, "u128": 128}[kind]))
+
+
+def maxminddb():
+    marker = b"\xab\xcd\xefMaxMind.com"
+
+    def address(six):
+        if six:
+            words = [rng.choice((0, 0, 1, 0x2001, 0x2002, 0xffff, rng.randrange(65536))) for _ in range(8)]
+            return ":".join(f"{w:x}" for w in words)
+        return ".".join(str(rng.choice((0, 1, 10, 128, 255, rng.randrange(256)))) for _ in range(4))
+    for _ in range(3000):
+        six, bits = rng.random() < .6, rng.choice((24, 28, 32))
+        total = 128 if six else 32
+        # 木を [左, 右] の入れ子で作り、IPv6 では IPv4 の部分を ::/96 に置く。
+        tree, networks = [None, None], []
+        for _ in range(rng.randrange(1, 9)):
+            four = six and rng.random() < .6
+            n = rng.randrange(1, 33 if four or not six else 129)
+            path = [0] * 96 * four + [rng.randrange(2) if rng.random() < .5 or i > 8 else 0 for i in range(n)]
+            networks.append(path)
+        values = [_mmdb_random() if rng.random() < .5 else ("map", [("country", ("map", [("iso_code", ("text", rng.choice(("JP", "FR", "US"))))]))]) for _ in range(3)]
+        for path in networks:
+            at = tree
+            for b in path[:-1]:
+                if not isinstance(at[b], list):
+                    at[b] = [at[b], at[b]]
+                at = at[b]
+            at[path[-1]] = rng.randrange(3)
+        nodes, alias = [], None
+        if six and rng.random() < .5:
+            # ::ffff:0:0/96 と 2002::/16 からも、IPv4 の木へつなぐ。
+            four = tree
+            for _ in range(96):
+                four = four[0] if isinstance(four, list) else None
+            if isinstance(four, list):
+                for path in ([0] * 80 + [1] * 16, [int(b) for b in f"{0x2002:016b}"]):
+                    at = tree
+                    for b in path[:-1]:
+                        if not isinstance(at[b], list):
+                            at[b] = [at[b], at[b]]
+                        at = at[b]
+                    at[path[-1]] = four
+        seen = {}
+
+        def number(t):
+            if id(t) not in seen:
+                seen[id(t)] = len(nodes)
+                nodes.append(t)
+                for x in t:
+                    if isinstance(x, list):
+                        number(x)
+        number(tree)
+        section, places, known = b"", [], {}
+        for v in values:
+            for part in (("text", "country"), ("text", "iso_code"), v):
+                if rng.random() < .8 or part is v:
+                    known_here = dict(known)
+                    known.setdefault(repr(part), len(section))
+                    if part is v:
+                        places.append(len(section))
+                    section += _mmdb_value(part, known_here, 0)
+        if rng.random() < .1:
+            section = bytes(3000) + section
+            places = [p + 3000 for p in places]
+            section = section if rng.random() < .3 else section[:3000] + b"".join(_mmdb_value(v, None, 0) for v in values)
+
+        def record(x):
+            return len(nodes) if x is None else seen[id(x)] if isinstance(x, list) else len(nodes) + 16 + places[x]
+        out = b""
+        for t in nodes:
+            a, b = record(t[0]), record(t[1])
+            if bits == 28:
+                out += (a & 0xffffff).to_bytes(3, "big") + bytes([a >> 24 << 4 | b >> 24]) + (b & 0xffffff).to_bytes(3, "big")
+            else:
+                out += a.to_bytes(bits // 8, "big") + b.to_bytes(bits // 8, "big")
+        body = out + bytes(16) + section
+        if rng.random() < .3:
+            body = bytes(_damaged(body))
+        fields = [("binary_format_major_version", ("u16", 2)), ("binary_format_minor_version", ("u16", 0)), ("build_epoch", ("u64", 1700000000)),
+                  ("database_type", ("text", "Test-City")), ("description", ("map", [("en", ("text", "a test"))])), ("ip_version", ("u16", 6 if six else 4)),
+                  ("languages", ("array", [("text", "en")])), ("node_count", ("u32", len(nodes))), ("record_size", ("u16", bits))]
+        if rng.random() < .1:
+            i = rng.choice((0, 5, 7, 8))
+            fields[i] = (fields[i][0], (fields[i][1][0], rng.choice((0, 1, 3, 5, 26, 4000))))
+        elif rng.random() < .05:
+            del fields[rng.choice((0, 5, 7, 8))]
+        head = marker if rng.random() < .97 else marker[1:]
+        around = [".".join(str(int("".join(map(str, p))[-32:].ljust(32, "0")[i:i + 8], 2)) for i in (0, 8, 16, 24)) for p in networks[:2] if len(p) in range(33) or len(p) > 96]
+        where = rng.random() < .3
+        yield {"op": "maxminddb", "p": [*(body + head + _mmdb_value(("map", fields), None, 0))], "ss": [address(rng.random() < .3) for _ in range(3)] + around,
+               "a": address(six and rng.random() < .5) if where else "", "n": rng.randrange(33) if where else 0}
+
+
+def terminfo():
+    text = (Path(__file__).parents[3] / "crates/terminfo_data.blood").read_text()
+    names = [re.findall(r'"(.+?)"', part) for part in text.split("priv const")[1:]]
+    # 本物は、termcap から来た短い名前を知らない。
+    known = [[n for n in part if not re.match("OT|meml|memu|box1", n)] for part in names]
+    for _ in range(2500):
+        wide, w = (True, "<i") if rng.random() < .5 else (False, "<h")
+        title = rng.choice(("xterm-256color|xterm with 256 colors", "xterm", "vt100|vt100-am|dec vt100 (w/advanced video)", "a|b|c|d e"))
+        flags = [int(rng.random() < .4) for _ in range(rng.randrange(45))]
+        numbers = [rng.choice((-1, -1, 80, 8, 32767, rng.randrange(65536) if wide else 5)) for _ in range(rng.randrange(40))]
+
+        def strings(count):
+            table, offsets = b"", []
+            for _ in range(count):
+                if rng.random() < .5:
+                    offsets.append(rng.choice((-1, -1, -2)))
+                else:
+                    offsets.append(len(table))
+                    table += bytes(rng.choice(b"\x1b[%p1d;Hmxyz") for _ in range(rng.randrange(8))) + b"\0"
+            return table, offsets
+        table, offsets = strings(rng.choice((0, 5, 40, 414, 420)))
+        head = title.encode() + b"\0"
+        data = bytes((0x1e, 2) if wide else (0x1a, 1)) + struct.pack("<5h", len(head), len(flags), len(numbers), len(offsets), len(table)) + head + bytes(flags)
+        data += bytes(len(data) % 2) + b"".join(struct.pack(w, n) for n in numbers) + b"".join(struct.pack("<h", o) for o in offsets) + table
+        if rng.random() < .3:
+            # 本物は、取り消された旗(254)を誤りとし、個数が合わずに残りが出ても黙って捨てる。
+            data = bytes(_damaged(data, [*range(2, 12), *range(12 + len(head), 12 + len(head) + len(flags))]))
+            if rng.random() < .1:
+                data = data[:4] + struct.pack("<h", -5) + data[6:]
+        elif rng.random() < .6:
+            data += bytes(len(data) % 2)
+            more, numbers2 = [int(rng.random() < .7) for _ in range(rng.randrange(4))], [rng.randrange(300) for _ in range(rng.randrange(3))]
+            table, offsets = strings(rng.randrange(5))
+            extra, at = [b"AX\0", b"XT\0", b"U8\0", b"RGB\0", b"Smulx\0", b"kDC5\0", b"E3\0", b"Cs\0", b"Ss\0", b"Tc\0"], 0
+            extra = rng.sample(extra, len(more) + len(numbers2) + len(offsets))
+            places = [sum(map(len, extra[:i])) for i in range(len(extra))]
+            table += b"".join(extra)
+            data += struct.pack("<5h", len(more), len(numbers2), len(offsets), len(offsets) + len(extra), len(table)) + bytes(more) + bytes(len(more) % 2)
+            data += b"".join(struct.pack(w, n) for n in numbers2) + b"".join(struct.pack("<h", o) for o in offsets + places) + table
+        yield {"op": "terminfo", "p": [*data], "ss": rng.sample(sum(known, []), 60) + known[2][:20] + ["AX", "XT", "U8", "RGB", "Smulx", "kDC5", "E3", "Cs", "Ss", "Tc"]}
+
+    real = ["\x1b[%i%p1%d;%p2%dH", "\x1b[%?%p1%{8}%<%t3%p1%d%e%p1%{16}%<%t9%p1%{8}%-%d%e38;5;%p1%d%;m", "%p1%s%l%d", "\x1b]4;%p1%d;rgb:%p2%{255}%*%{1000}%/%02X\x1b\\",
+            "%?%p9%t\x1b(0%e\x1b(B%;\x1b[0%?%p6%t;1%;%?%p2%t;4%;m", "%p1%'c'%+%c", "%p1%Pa%ga%gb%+%d", "%p1%PA%gA%d", "\x1bP%p1%d%%%p2%:+d", "%p1%#x%p2%#X"]
+    safe = ["%p1", "%p2", "%p3", "%d", "%02d", "%03d", "%x", "%X", "%o", "%:+d", "%c", "%{5}", "%{0}", "%'a'", "%+", "%-", "%*", "%/", "%m", "%&", "%|",
+            "%^", "%~", "%=", "%<", "%>", "%A", "%O", "%i", "%Pa", "%ga", "%PZ", "%gZ", "%%", "ab", ";", "%s", "%.2s", "%l"]
+    for _ in range(4000):
+        s = rng.choice(real)
+        if rng.random() < .7:
+            s = "".join(rng.choice(safe) for _ in range(rng.randrange(1, 12)))
+            if rng.random() < .4:
+                s += f"%?%p1%t{rng.choice(safe)}%e%p2{rng.choice(safe)}%;{rng.choice(safe)}"
+        # 本物は "%i" を 1 度しか数えない。知らない命令や途中で切れた命令では、無限に回り続ける。
+        if s.count("%i") > 1 or rng.random() < .05:
+            s = rng.choice(("%t", "%;", "%e", "%p1%?%t", "%p1%?%e", "%?%p4%tabc", "%?%p1%t%;%;"))
+        # 本物は整数の ".n" を無視し、条件が文字列でも真とする。0 に "#" を付けたとき、本物は printf と違って "0x0" とする。負の数の桁をそろえるときも、符号の前に 0 を置く。
+        number = rng.randrange(1, 127)
+        yield {"op": "terminfo.expand", "p": [*s.encode()], "xs": [x + 2**31 for x in (number, rng.randrange(1, 100), rng.randrange(1, 5), 0, 1, 0, 1, 1, 0)], "b": "" if "%t" in s else rng.choice(("", "", "text", "é"))}
+
+
+def iso8601():
+    def date():
+        dash, year = rng.choice(("-", "")), rng.choice(("0000", "1900", "2000", "2023", "2024", "9999", f"{rng.randrange(1600, 2300)}", "+002024", "-000001", "+275760", "-000000"))
+        return f"{year}{dash}{rng.choice((1, 2, 2, 6, 10, 12, rng.randrange(14))):02}{dash}{rng.choice((1, 28, 29, 30, 31, rng.randrange(33))):02}"
+
+    def clock(digits=12):
+        colon = rng.choice((":", ":", ""))
+        s = f"{rng.choice((0, 10, 23, rng.randrange(25))):02}{colon}{rng.randrange(61):02}"
+        if rng.random() < .7:
+            s += f"{colon}{rng.choice((0, 59, 60, rng.randrange(62))):02}"
+            if rng.random() < .5:
+                s += rng.choice(".,") + "".join(rng.choice("0123456789") for _ in range(rng.randrange(1, digits + 1)))
+        return s
+
+    def offset():
+        return rng.choice(("Z", "z", "+00:00", "-00:00", "+09:00", "-0330", "+05", "+01:02:03", "-010203", "+24:00", "", ""))
+
+    keys = "[u-ca=hebrew]", "[u-ca=islamic-civil]", "[!u-ca=hebrew]", "[!u-ca=iso8601]", "[foo=bar]", "[_x-1=a-b2]", "[!foo=bar]", "[x=]", "[X=y]", "[x=a--b]", "[x=-a]", "[1x=a]"
+    zones = "[Asia/Tokyo]", "[!Europe/Paris]", "[UTC]", "[+09:00]", "[!-0330]", "[+05]", "[+01:02:03]", "[Etc/GMT+5]", "[America/Argentina/Buenos_Aires]", "[a//b]", "[/a]", "[]", "[.a]", "[Asia]"
+    for _ in range(6000):
+        s = date()
+        if rng.random() < .8:
+            s += rng.choice("TTTt x") + clock() + offset()
+        if rng.random() < .5:
+            s += rng.choice((*zones, ""))
+        s += "".join(rng.choice(keys[:6] if rng.random() < .8 else keys) for _ in range(rng.choice((0, 0, 1, 2, 3))))
+        yield {"op": "ixdtf", "a": mutated(s, "0123456789-+:TZ[]!=/a.é") if rng.random() < .2 else s}
+        s = rng.choice(("T", "", "t")) + clock() + offset()
+        yield {"op": "iso8601.time", "a": mutated(s, "0123456789-+:TZ.") if rng.random() < .2 else s}
+
+    for _ in range(3000):
+        year, dash = rng.choice((1900, 2000, 2015, 2020, 2023, 2024, 2026, rng.randrange(10000))), rng.choice(("-", ""))
+        # 本物は区切りの有無を混ぜてもよく、秒の後でなくても小数を読み、24 時も受け取る。
+        s = rng.choice((f"{year:04}{dash}W{rng.choice((1, 52, 53, 53, rng.randrange(55))):02}{dash}{rng.randrange(9)}", f"{year:04}{dash}{rng.choice((1, 365, 366, 366, rng.randrange(368))):03}",
+                        f"{year:04}{dash}{rng.randrange(1, 13):02}{dash}{rng.randrange(1, 32):02}"))
+        if rng.random() < .3:
+            s += "T" + clock(3).replace("24", "23", 1) + rng.choice(("+09:00", "-0330", "+05"))
+        yield {"op": "iso8601", "a": s}
+
+    for _ in range(4000):
+        n = lambda: rng.choice((1, 2, 30, 90, rng.randrange(10000)))
+        part = lambda units: "".join(f"{n()}{u}" for u in units if rng.random() < .4)
+        if rng.random() < .3:
+            # 本物が書き出せるのは 1000 分の 1 秒まで。
+            s = part("YMD") + rng.choice(("T1H", f"T{n()}M", f"T{part('HM')}{n()}.{rng.choice(('5', '25', '007', '125'))[:3].ljust(3, '1')}S", f"T{n()}S"))
+            yield {"op": "iso8601.duration", "a": "P" + s, "n": 1}
+            continue
+        time = part("HMS")
+        if time and rng.random() < .5:
+            time = time[:-1] + rng.choice(".,") + "".join(rng.choice("0123456789") for _ in range(rng.randrange(1, 13))) + time[-1]
+        s = rng.choice(("", "", "-", "+")) + "P" + part("YMWD") + ("T" + time if time else rng.choice(("", "", "T")))
+        s = rng.choice((s, s, s, s.lower(), mutated(s, "0123456789PYMWDTHS.,-"), "P4294967296Y", "P4294967295M", "P18446744073709551615D", "PT18446744073709551616S"))
+        yield {"op": "iso8601.duration", "a": s}
+
+
+def _vlq(n):
+    n, out = abs(n) << 1 | (n < 0), ""
+    while True:
+        out += "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[n & 31 | (32 if n > 31 else 0)]
+        n >>= 5
+        if not n:
+            return out
+
+
+def _source_map():
+    sources = rng.sample(("a.js", "b.js", "/c.ts", "https://x.example/d.js", "é \"\t\x01/日本", "", "a.js"), rng.randrange(5))
+    names, lines, last = rng.sample(("a", "$b", "名", "f", ""), rng.randrange(4)), [], [0] * 5
+    for _ in range(rng.randrange(5)):
+        last[0], line = 0, []
+        for _ in range(rng.randrange(5)):
+            # 桁は戻ってもよい。
+            new = [max(0, last[0] + rng.choice((0, 1, 5, 40, 100000, -3))), rng.randrange(len(sources) or 1), rng.choice((0, 3, 2**31 - 1, rng.randrange(1000))), rng.randrange(100), rng.randrange(len(names) or 1)]
+            size = rng.choice((1, 4, 4, *[5] * bool(names))) if sources else 1
+            line.append("".join(_vlq(b - a) for a, b in zip(last[:size], new)))
+            last[:size] = new[:size]
+        lines.append(",".join(line))
+    m = {"version": 3, "sources": sources, "names": names, "mappings": ";".join(lines)}
+    if rng.random() < .3:
+        m["file"] = rng.choice(("out.js", None))
+    if rng.random() < .3:
+        m["sourceRoot"] = rng.choice(("", "/", "src", "src/", "https://x.example/"))
+    if rng.random() < .3:
+        m["sourcesContent"] = [rng.choice((None, "let é\n")) for _ in range(rng.randrange(5))]
+    if rng.random() < .3:
+        m["ignoreList"] = sorted(rng.sample(range(5), rng.randrange(3)))
+    return m
+
+
+def sourcemap():
+    for _ in range(4000):
+        m = _source_map()
+        if rng.random() < .4:
+            sections = []
+            for i in range(rng.randrange(4)):
+                # 本物は、使われたソースについてだけ ignoreList を残す。
+                part = {k: v for k, v in _source_map().items() if k != "ignoreList"}
+                if rng.random() < .1:
+                    part = {"version": 3, "sections": [{"offset": {"line": 1, "column": 2}, "map": part}]}
+                sections.append({"offset": {"line": rng.choice((i * 6, i * 6, rng.randrange(9))), "column": rng.randrange(9)}, **({"map": part} if rng.random() < .95 else {"url": "x"})})
+            m = {"version": 3, "sections": sections, "file": "all.js"}
+        elif rng.random() < .3 and m["mappings"]:
+            m["mappings"] = mutated(m["mappings"], "ACDgz9,;+/")
+        s = json.dumps(m, ensure_ascii=rng.random() < .5)
+        if rng.random() < .2:
+            s = rng.choice((")]}'\n", ")]}'\r\n", ")]}'", "]\n\n", " ")) + s
+        elif rng.random() < .1:
+            s = rng.choice((s[:rng.randrange(len(s))], s.replace('"names"', '"nam"'), s.replace("[", "{", 1), s.replace('"version": 3', '"version": "3"')))
+        yield {"op": "sourcemap", "a": s, "xs": [x for _ in range(6) for x in (rng.randrange(7), rng.choice((0, 1, 5, 6, 40, rng.randrange(100), 2**32 - 1)))]}
+    for _ in range(1000):
+        data = base64.b64encode(json.dumps(_source_map()).encode()).decode()
+        url = rng.choice(("a.js.map", " https://x.example/a%20b.map ", "", f"data:application/json;base64,{data}", f"data:application/json;charset=utf-8;base64,{data}", f"data:application/json;base64,{data[:-3]}", f"data:text/plain;base64,{data}", "data:"))
+        yield {"op": "sourcemap.url", "a": rng.choice(("", "f();\n", "f()\r\n// x\n")) + rng.choice(("//# ", "//# ", "//@ ", "//", "// # ")) + "sourceMappingURL=" + url + rng.choice(("", "\n", "\r\n", "\n\n// end"))}
+
+
+def _same_bytes(case, rust, blood):
+    """本物の "%c" は、127 より大きい数を 1 バイトではなく UTF-8 で書く。"""
+    return rust == blood or "error" not in (rust, blood) and bytes(rust).decode().encode("latin1", "replace") == bytes(blood)
+
+
+def _same_moment(case, rust, blood):
+    """本物は、週の日付と通し番号の日付、小数のあるずれを扱わない(後者は受け取る)。時間帯の名前の部分が数字や記号で始まるのも許す。"""
+    a = case["a"]
+    return rust == blood or rust == "error" and re.match(r"([+-]\d\d)?\d{4}-?(\d{3}(?!\d)|W)", a) or blood == "error" and re.search(r"\d[+-][\d:]+[.,]\d|/[-+\d]|[[/]\.{1,2}[]/]", a)
+
+
+def _same_time(case, rust, blood):
+    """本物は、始めの部分が月と日や年と月とも読めるものを、その先を見ずに誤りとする。"""
+    return rust == blood or rust == "error" and re.match(r"\d\d-?\d\d|\d{4}-?\d\d", case["a"]) or blood == "error" and re.search(r"[+-][\d:]+[.,]\d", case["a"])
+
+
+def _same_duration(case, rust, blood):
+    """本物は、同じ単位が 2 つ続いても後のものを返し、"T" の前の小数点を読み飛ばす。"""
+    return rust == blood or blood == "error" and re.search(r"([YMWDHS])[\d.,]*\1", case["a"].upper())
+
+
+def _same_map(case, rust, blood):
+    """本物は、64 ビットまでの数を 32 ビットに切り詰める。"""
+    return rust == blood or blood == "error" and re.search(r"[g-z0-9+/]{6}", case["a"])
+
+
+SAME = {"terminfo.expand": _same_bytes, "ixdtf": _same_moment, "iso8601.time": _same_time, "iso8601.duration": _same_duration, "sourcemap": _same_map}

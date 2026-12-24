@@ -1,0 +1,241 @@
+/// MaxMind DB files (`.mmdb`), such as GeoLite2: finds what is known of an IP address, and lists the networks.
+namespace playground.maxminddb
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Not a MaxMind DB file.
+    NoMetadata
+    /// A format version, address family or record size that is not known.
+    Unsupported
+    Malformed { at: u64 }
+    /// One answer holds more than 65536 values or 2 MiB of text, or the search tree runs in circles.
+    TooLarge
+    /// The database knows only IPv4 addresses.
+    OnlyIpv4
+}
+
+pub enum Value {
+    /// In the order of the file.
+    Map(Vec<(str, Value)>)
+    Array(Vec<Value>)
+    Text(str)
+    Bytes(Vec<u8>)
+    Double(f64)
+    Float(f32)
+    Uint(u64)
+    Wide(std.u64.Wide)
+    Int(i32)
+    Bool(bool)
+}
+
+/// The value under a key of a map.
+pub fn Value.get(v: Value, key: str) -> Option<Value> {
+    if v is .Map(entries) { for (k, x) in entries { if k == key { return .Some(x.clone()) } } }
+    .None
+}
+
+/// The addresses that share their first `prefix` bits with `address`, and what is known of them.
+pub struct Network { address: std.sys.IpAddr, prefix: u64, value: Option<Value> }
+
+pub struct Database {
+    /// Says what the file is about: `database_type`, `build_epoch`, `description` and more.
+    metadata: Value
+    priv data: Vec<u8>
+    priv nodes: u64
+    priv record_bits: u64
+    // IPv4 だけの木は、IPv6 の木の 96 段目に根があるものとして扱う。
+    priv root_depth: u64
+    // IPv4 の木の根。途中で答えが出るなら、その答え。
+    priv ipv4_root: u64
+    priv start: u64
+    priv end: u64
+}
+
+priv const MARKER: [u8; 14] = [0xab, 0xcd, 0xef, 'M', 'a', 'x', 'M', 'i', 'n', 'd', '.', 'c', 'o', 'm']
+
+pub fn read(move data: Vec<u8>) -> Database fails { Error } {
+    let at = data.len()
+    loop {
+        if at < MARKER.len() { fail .NoMetadata }
+        if std.bytes.eq(data[at - MARKER.len()..at], MARKER) { break }
+        at -= 1
+    }
+    let decoder = Decoder { base: at, end: data.len(), at, values: 65535, bytes: 2097152 }
+    let metadata = decode(data, mut decoder, 0)?
+    let nodes = whole(metadata, "node_count") ?? fail .Malformed { at }
+    let record_bits = whole(metadata, "record_size") ?? fail .Malformed { at }
+    let version = whole(metadata, "ip_version") ?? fail .Malformed { at }
+    if whole(metadata, "binary_format_major_version") != .Some(2) || version != 4 && version != 6 { fail .Unsupported }
+    if record_bits != 24 && record_bits != 28 && record_bits != 32 { fail .Unsupported }
+    let end = at - MARKER.len()
+    // 木と値の間に 16 バイトの 0 がある。nodes が 0 なら、根になる節がない。
+    if nodes == 0 || nodes > end || nodes * record_bits / 4 + 16 > end { fail .Malformed { at } }
+    let start = nodes * record_bits / 4 + 16
+    let db = Database { metadata, data: move data, nodes, record_bits, root_depth: if version == 4 { 96 } else { 0 }, ipv4_root: 0, start, end }
+    for _ in db.root_depth..96 { if db.ipv4_root < nodes { db.ipv4_root = db.child(db.ipv4_root, 0) } }
+    db
+}
+
+priv fn whole(v: Value, key: str) -> Option<u64> { match v.get(key) { .Some(.Uint(n)) => .Some(n), _ => .None } }
+
+priv fn Database.child(db: Database, node: u64, side: u64) -> u64 {
+    let at = node * db.record_bits / 4
+    match db.record_bits {
+        24 => std.bytes.load_u24_be(db.data, at + 3 * side).to_u64()
+        28 => std.bytes.load_u24_be(db.data, at + 4 * side).to_u64() | (db.data[at + 3].to_u64() >> 4 * (1 - side) & 15) << 24
+        _ => std.bytes.load_u32_be(db.data, at + 4 * side).to_u64()
+    }
+}
+
+// 木の中の位置。IPv4 のアドレスは ::/96 にある。
+@derive(Copy)
+priv struct Place { node: u64, high: u64, low: u64, depth: u64 }
+
+priv fn Place.bit(p: Place, depth: u64) -> u64 { if depth < 64 { p.high >> 63 - depth & 1 } else { p.low >> 127 - depth & 1 } }
+
+// address の先頭 depth ビットに当たる節か、そこへ着く前に見つかった答え。
+priv fn Database.descend(db: Database, address: std.sys.IpAddr, depth: u64) -> Place fails { Error } {
+    let p = match address {
+        .V4(a) => Place { node: 0, high: 0, low: a.bits().to_u64(), depth: db.root_depth }
+        .V6(a) => { if db.root_depth > 0 { fail .OnlyIpv4 }; Place { node: 0, high: a.hi, low: a.lo, depth: 0 } }
+    }
+    while p.depth < std.num.min(depth, 128) && p.node < db.nodes {
+        p.node = db.child(p.node, p.bit(p.depth))
+        p.depth += 1
+    }
+    if p.depth < 64 { p.high &= ~(0xffffffffffffffffu64 >> p.depth); p.low = 0 }
+        else if p.depth < 128 { p.low &= ~(0xffffffffffffffffu64 >> p.depth - 64) }
+    p
+}
+
+priv fn Database.network(db: Database, p: Place, ipv4: bool) -> Network fails { Error } {
+    let value = db.value(p.node)?
+    if ipv4 && p.depth > 96 { return Network { address: .V4(std.sys.Ipv4Addr.from_bits(p.low.to_u32())), prefix: p.depth - 96, value } }
+    Network { address: .V6(std.sys.Ipv6Addr { hi: p.high, lo: p.low }), prefix: p.depth, value }
+}
+
+priv fn Database.value(db: Database, record: u64) -> Option<Value> fails { Error } {
+    if record == db.nodes { return .None }
+    // 番号のうち、節の数より 16 大きいものから先が、値の位置を指す。
+    let at = db.start + record - db.nodes - 16
+    if record < db.nodes + 16 || at >= db.end { fail .Malformed { at: db.start } }
+    let decoder = Decoder { base: db.start, end: db.end, at, values: 65535, bytes: 2097152 }
+    .Some(decode(db.data, mut decoder, 0)?)
+}
+
+/// The network an address belongs to. When an IPv4 address falls into one larger than all of IPv4, that is given as an IPv6 network.
+pub fn Database.lookup(db: Database, address: std.sys.IpAddr) -> Network fails { Error } {
+    let p = db.descend(address, 128)?
+    if p.node < db.nodes { fail .TooLarge }
+    db.network(p, address is .V4(_))?
+}
+
+pub struct Networks { priv waiting: Vec<Place>, priv steps: u64 }
+
+/// The networks with an answer inside `address/prefix`, or the one around it. `::/0` stands for all in either family.
+/// IPv4 networks are listed once, though databases tend to repeat them under several IPv6 prefixes.
+pub fn Database.networks(db: Database, address: std.sys.IpAddr, prefix: u64) -> Networks fails { Error } {
+    let p = if db.root_depth > 0 && prefix == 0 { Place { node: 0, high: 0, low: 0, depth: 96 } }
+        else { db.descend(address, prefix + (if address is .V4(_) { 96 } else { 0 }))? }
+    Networks { waiting: [p], steps: std.num.max(128 * db.nodes, 1048576) }
+}
+
+pub fn Networks.next(mut w: Networks, db: Database) -> Option<Network> fails { Error } {
+    while w.waiting.try_pop() is .Some(p) {
+        let in_ipv4 = p.high == 0 && p.low < 4294967296
+        if p.node == db.ipv4_root && db.ipv4_root != 0 && db.ipv4_root < db.nodes && !in_ipv4 { continue }
+        if p.node > db.nodes { return .Some(db.network(p, in_ipv4)?) }
+        if p.node == db.nodes { continue }
+        if p.depth == 128 || w.steps == 0 { w.waiting = []; fail .TooLarge }
+        w.steps -= 1
+        let right = Place { node: db.child(p.node, 1), high: p.high, low: p.low, depth: p.depth + 1 }
+        if p.depth < 64 { right.high |= 1u64 << 63 - p.depth } else { right.low |= 1u64 << 127 - p.depth }
+        w.waiting.push(right)
+        w.waiting.push(Place { node: db.child(p.node, 0), high: p.high, low: p.low, depth: p.depth + 1 })
+    }
+    .None
+}
+
+// 指し示しを重ねると、小さな入力から巨大な値が作れるので、残りの数を持ち歩く。
+priv struct Decoder { base: u64, end: u64, at: u64, values: u64, bytes: u64 }
+
+priv fn Decoder.need(mut d: Decoder, size: u64) -> u64 fails { Error } {
+    if size > d.end - d.at { fail .Malformed { at: d.at } }
+    d.at += size
+    d.at - size
+}
+
+priv fn whole_number(data: [u8], from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to { n = n << 8 | data[i].to_u64() }
+    n
+}
+
+priv fn decode(data: [u8], mut d: Decoder, depth: u64) -> Value fails { Error } {
+    let start = d.at
+    if depth > 512 { fail .TooLarge }
+    let control = data[d.need(1)?].to_u64()
+    let kind = control >> 5
+    let size = control & 31
+    if kind == 1 {
+        let extra = size >> 3
+        let from = d.need(extra + 1)?
+        let to = whole_number(data, from, d.at) + (match extra { 3 => 0, _ => (size & 7) << 8 * (extra + 1) }) + [0u64, 2048, 526336, 0][extra]
+        let back = d.at
+        // 指した先がまた指し示しであることは、仕様が禁じている。
+        if to >= d.end - d.base || data[d.base + to] >> 5 == 1 { fail .Malformed { at: start } }
+        d.at = d.base + to
+        let v = decode(data, mut d, depth + 1)?
+        d.at = back
+        return v
+    }
+    if kind == 0 {
+        kind = data[d.need(1)?].to_u64() + 7
+        if kind == 7 { fail .Malformed { at: start } }
+    }
+    if size > 28 {
+        let from = d.need(size - 28)?
+        size = whole_number(data, from, d.at) + [29u64, 285, 65821][size - 29]
+    }
+    if kind == 7 || kind == 11 {
+        let count = if kind == 7 { 2 * size } else { size }
+        if count > d.values { fail .TooLarge }
+        d.values -= count
+    }
+    match kind {
+        7 => {
+            let entries: Vec<(str, Value)> = []
+            for _ in 0..size {
+                let at = d.at
+                match decode(data, mut d, depth + 1)? {
+                    .Text(key) => entries.push((key.clone(), decode(data, mut d, depth + 1)?))
+                    _ => fail .Malformed { at }
+                }
+            }
+            return .Map(entries)
+        }
+        11 => {
+            let items: Vec<Value> = []
+            for _ in 0..size { items.push(decode(data, mut d, depth + 1)?) }
+            return .Array(items)
+        }
+        14 => { if size > 1 { fail .Malformed { at: start } }; return .Bool(size == 1) }
+        _ => {}
+    }
+    let most: u64 = match kind { 2 | 4 => d.bytes, 3 | 9 => 8, 5 => 2, 6 | 8 | 15 => 4, 10 => 16, _ => fail .Malformed { at: start } }
+    if size > most || (kind == 3 || kind == 15) && size < most { fail .Malformed { at: start } }
+    let from = d.need(size)?
+    let n = if size <= 8 { whole_number(data, from, d.at) } else { 0 }
+    match kind {
+        2 => { d.bytes -= size; .Text(std.bytes.to_str(data[from..d.at]) ?? fail .Malformed { at: start }) }
+        4 => { d.bytes -= size; .Bytes(data[from..d.at].to_vec()) }
+        3 => .Double(std.f64.from_bits(n))
+        15 => .Float(std.f32.from_bits(n.to_u32()))
+        8 => .Int((if n >= 2147483648 { n.to_i64() - 4294967296 } else { n.to_i64() }).to_i32())
+        10 => {
+            let split = if size > 8 { d.at - 8 } else { from }
+            .Wide(std.u64.Wide { hi: whole_number(data, from, split), lo: whole_number(data, split, d.at) })
+        }
+        _ => .Uint(n)
+    }
+}
