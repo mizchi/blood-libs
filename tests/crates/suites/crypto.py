@@ -120,7 +120,7 @@ def nanoid():
 
 def bip39():
     from pathlib import Path
-    text = (Path(__file__).resolve().parents[3] / "crates/bip39_data.blood").read_text()
+    text = (Path(__file__).resolve().parents[3] / "pkgs/bip39/bip39_data.blood").read_text()
     words = [w for line in text.splitlines() if line.startswith('    "') for w in line.strip(' ",').split()]
     phrases = ["abandon " * 11 + "about", "legal winner thank year wave sausage worth useful legal winner thank yellow", "zoo " * 11 + "wrong"]
     for _ in range(300):

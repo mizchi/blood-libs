@@ -1,0 +1,329 @@
+/// Finds, changes and compares places inside a JSON document: JSON Pointer (RFC 6901),
+/// JSON Patch (RFC 6902) and JSON Merge Patch (RFC 7396).
+namespace json_patch
+
+pub enum Error {
+    /// The pointer neither is empty nor starts with `/`, or has a `~` not followed by `0` or `1`.
+    Pointer
+    /// The document that should hold a patch does not. `index` is the operation at fault.
+    Patch { index: u64 }
+    /// Operation `index` names a place that is not there.
+    Missing { index: u64 }
+    /// Operation `index` tested for a value that is not the one there.
+    Differs { index: u64 }
+}
+
+pub enum Operation {
+    Add { path: str, value: std.json.Value }
+    Remove { path: str }
+    Replace { path: str, value: std.json.Value }
+    Move { from: str, path: str }
+    Copy { from: str, path: str }
+    Test { path: str, value: std.json.Value }
+}
+
+/// The steps a pointer takes, with `~1` and `~0` read as `/` and `~`.
+pub fn steps(pointer: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    if pointer == "" { return move out }
+    let b: [u8] = pointer
+    if b[0] != '/' { fail .Pointer }
+    for i in 0..b.len() {
+        if b[i] == '~' && (i + 1 == b.len() || b[i + 1] != '0' && b[i + 1] != '1') { fail .Pointer }
+    }
+    let rest = pointer[1..pointer.len()].clone()
+    for step in rest.split("/") { out.push(step.clone().replace("~1", "/").replace("~0", "~")) }
+    out
+}
+
+/// The pointer that takes the given steps.
+pub fn pointer(steps: [str]) -> str {
+    let out = ""
+    for step in steps {
+        out.push("/")
+        out.push(step.clone().replace("~", "~0").replace("/", "~1"))
+    }
+    out
+}
+
+/// The value at `pointer`, if the document has one there.
+pub fn find(document: std.json.Value, pointer: str) -> Option<std.json.Value> fails { Error } {
+    let at = document.clone()
+    for step in steps(pointer)? {
+        let next: Option<std.json.Value> = match at {
+            .Object { .. } => match try at.get(step) { .Ok(v) => .Some(v), .Err(_) => .None }
+            .List { items } => match index(step, items.len()) { .Some(i) => .Some(items[i].clone()), .None => .None }
+            _ => .None
+        }
+        match next { .Some(v) => { at = v }, .None => return .None }
+    }
+    .Some(at)
+}
+
+// 配列の番号。頭に余分な 0 の付いたものは番号ではない。
+priv fn index(step: str, limit: u64) -> Option<u64> {
+    let b: [u8] = step
+    if b.is_empty() || b.len() > 1 && b[0] == '0' { return .None }
+    let n: u64 = 0
+    for c in b {
+        if !std.text.is_ascii_digit(c) { return .None }
+        n = n * 10 + (c - '0').to_u64()
+        if n >= limit { return .None }
+    }
+    .Some(n)
+}
+
+/// Whether two documents mean the same: members in any order, and numbers by their exact value.
+pub fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool { value: x } => if b is .Bool { value: y } { x == y } else { false }
+        .Str { value: x } => if b is .Str { value: y } { x == y } else { false }
+        .Number { value: x } => if b is .Number { value: y } { x.text == y.text || decimal(x.text) == decimal(y.text) } else { false }
+        .List { items: x } => if b is .List { items: y } {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if !same(x[i], y[i]) { return false } }
+            true
+        } else { false }
+        .Object { keys, .. } => if b is .Object { keys: others, .. } {
+            for k in std.buf.view_of(keys) { if !(match try b.get(k) { .Ok(y) => match try a.get(k) { .Ok(x) => same(x, y), .Err(_) => false }, .Err(_) => false }) { return false } }
+            for k in std.buf.view_of(others) { if (try a.get(k)) is .Err(_) { return false } }
+            true
+        } else { false }
+    }
+}
+
+// 0 でない数字の並びと、その最後の桁の位。1.50e1 と 15 は同じ組になる。
+priv fn decimal(text: str) -> (bool, str, i64) {
+    let digits = ""
+    let place: i64 = 0
+    let b: [u8] = text
+    let i: u64 = if b[0] == '-' { 1 } else { 0 }
+    let point = false
+    while i < b.len() && b[i] | 32 != 'e' {
+        if b[i] == '.' { point = true } else {
+            if b[i] != '0' || digits != "" { digits.push_char(std.text.Char(b[i].to_u32())) }
+            if point { place -= 1 }
+        }
+        i += 1
+    }
+    if i < b.len() {
+        let written = if b[i + 1] == '+' { text[i + 2..b.len()] } else { text[i + 1..b.len()] }
+        // 桁あふれする指数は、端の値として扱う。
+        let size: Option<i64> = try std.num.parse_i64(written)
+        place = place.saturating_add(size ?? (if b[i + 1] == '-' { std.i64.MIN } else { std.i64.MAX }))
+    }
+    let kept = digits.len()
+    let d: [u8] = digits
+    while kept > 0 && d[kept - 1] == '0' { kept -= 1; place = place.saturating_add(1) }
+    if kept == 0 { return (false, "", 0) }
+    (b[0] == '-', digits[0..kept].clone(), place)
+}
+
+/// Reads a patch from its JSON form, an array of operations.
+pub fn parse(patch: std.json.Value) -> Vec<Operation> fails { Error } {
+    let out: Vec<Operation> = []
+    let items = match patch { .List { items } => items, _ => fail .Patch { index: 0 } }
+    for at in 0..items.len() {
+        let op = word(items[at], "op") ?? ""
+        let path = match word(items[at], "path") { .Some(s) => s, .None => fail .Patch { index: at } }
+        let value: Option<std.json.Value> = match try items[at].get("value") { .Ok(v) => .Some(v), .Err(_) => .None }
+        let from = word(items[at], "from")
+        if (try steps(path)) is .Err(_) { fail .Patch { index: at } }
+        if from is .Some(f) { if (try steps(f)) is .Err(_) { fail .Patch { index: at } } }
+        out.push(match op {
+            "add" => .Add { path, value: value ?? fail .Patch { index: at } }
+            "remove" => .Remove { path }
+            "replace" => .Replace { path, value: value ?? fail .Patch { index: at } }
+            "move" => .Move { from: from ?? fail .Patch { index: at }, path }
+            "copy" => .Copy { from: from ?? fail .Patch { index: at }, path }
+            "test" => .Test { path, value: value ?? fail .Patch { index: at } }
+            _ => fail .Patch { index: at }
+        })
+    }
+    out
+}
+
+priv fn word(object: std.json.Value, key: str) -> Option<str> {
+    match try object.get(key) { .Ok(.Str { value }) => .Some(value.clone()), _ => .None }
+}
+
+/// The JSON form of a patch.
+pub fn to_value(patch: [Operation]) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new()
+    for operation in patch {
+        let o = std.json.object()
+        let (op, path) = match operation {
+            .Add { path, .. } => ("add", path.clone())
+            .Remove { path } => ("remove", path.clone())
+            .Replace { path, .. } => ("replace", path.clone())
+            .Move { path, .. } => ("move", path.clone())
+            .Copy { path, .. } => ("copy", path.clone())
+            .Test { path, .. } => ("test", path.clone())
+        }
+        o.push("op", .Str { value: op })
+        match operation { .Move { from, .. } | .Copy { from, .. } => o.push("from", .Str { value: from.clone() }), _ => {} }
+        o.push("path", .Str { value: path })
+        match operation { .Add { value, .. } | .Replace { value, .. } | .Test { value, .. } => o.push("value", value), _ => {} }
+        items.push(o.finish())
+    }
+    .List { items }
+}
+
+/// The document after all operations in order. If one fails, none of them count.
+pub fn apply(document: std.json.Value, patch: [Operation]) -> std.json.Value fails { Error } {
+    let out = document.clone()
+    for i in 0..patch.len() {
+        match patch[i] {
+            .Add { path, value } => { out = changed(move out, steps(path)?, 0, .Add(value.clone()), i)? }
+            .Remove { path } => { out = changed(move out, steps(path)?, 0, .Remove, i)? }
+            .Replace { path, value } => { out = changed(move out, steps(path)?, 0, .Replace(value.clone()), i)? }
+            .Test { path, value } => match find(out, path)? {
+                .Some(found) => if !same(found, value) { fail .Differs { index: i } }
+                .None => fail .Missing { index: i }
+            }
+            .Move { from, path } => {
+                // 自分の中へは移せない。
+                if path.starts_with("$from/") { fail .Missing { index: i } }
+                let value = match find(out, from)? { .Some(v) => v, .None => fail .Missing { index: i } }
+                if from != path {
+                    out = changed(move out, steps(from)?, 0, .Remove, i)?
+                    out = changed(move out, steps(path)?, 0, .Add(move value), i)?
+                }
+            }
+            .Copy { from, path } => {
+                let value = match find(out, from)? { .Some(v) => v, .None => fail .Missing { index: i } }
+                out = changed(move out, steps(path)?, 0, .Add(move value), i)?
+            }
+        }
+    }
+    out
+}
+
+priv enum Change { Add(std.json.Value), Remove, Replace(std.json.Value) }
+
+// steps[at..] の先を変えた値。
+priv fn changed(move value: std.json.Value, steps: [str], at: u64, move change: Change, number: u64) -> std.json.Value fails { Error } {
+    if at == steps.len() {
+        return match move change { .Add(v) | .Replace(v) => v, .Remove => fail .Missing { index: number } }
+    }
+    let last = at + 1 == steps.len()
+    let step = steps[at]
+    match move value {
+        .Object { keys, values } => {
+            let found: Option<u64> = .None
+            for i in 0..keys.len() { if keys[i] == step { found = .Some(i) } }
+            let i = match found {
+                .Some(i) => i
+                .None => {
+                    if !last { fail .Missing { index: number } }
+                    match move change { .Add(v) => { keys.push(step.clone()); values.push(move v) }, _ => fail .Missing { index: number } }
+                    return .Object { keys, values }
+                }
+            }
+            if last && change is .Remove {
+                remove(mut keys, i)
+                remove(mut values, i)
+            } else {
+                let inner = std.mem.replace(mut values[i], .Null)
+                values[i] = changed(move inner, steps, at + 1, move change, number)?
+            }
+            .Object { keys, values }
+        }
+        .List { items } => {
+            if last && change is .Add(_) {
+                let i = if step == "-" { items.len() } else { index(step, items.len() + 1) ?? fail .Missing { index: number } }
+                match move change { .Add(v) => insert(mut items, i, move v), _ => {} }
+                return .List { items }
+            }
+            let i = index(step, items.len()) ?? fail .Missing { index: number }
+            if last && change is .Remove { remove(mut items, i) } else {
+                let inner = std.mem.replace(mut items[i], .Null)
+                items[i] = changed(move inner, steps, at + 1, move change, number)?
+            }
+            .List { items }
+        }
+        _ => fail .Missing { index: number }
+    }
+}
+
+priv fn insert<T>(mut b: buf<T>, at: u64, move x: T) {
+    b.push(move x)
+    for i in 0..b.len() - 1 - at { b.swap(b.len() - 1 - i, b.len() - 2 - i) }
+}
+
+priv fn remove<T>(mut b: buf<T>, at: u64) {
+    for i in at..b.len() - 1 { b.swap(i, i + 1) }
+    b.truncate(b.len() - 1)
+}
+
+/// A patch that turns `a` into `b`. Arrays are compared from both ends, so one insertion is one operation.
+pub fn diff(a: std.json.Value, b: std.json.Value) -> Vec<Operation> {
+    let out: Vec<Operation> = []
+    compare(a, b, "", mut out)
+    out
+}
+
+priv fn compare(a: std.json.Value, b: std.json.Value, path: str, mut out: Vec<Operation>) {
+    if same(a, b) { return }
+    if a is .Object { keys, .. } && b is .Object { keys: others, .. } {
+        for k in std.buf.view_of(keys) {
+            let at = "$path${pointer([k.clone()])}"
+            match (try a.get(k), try b.get(k)) {
+                (.Ok(x), .Ok(y)) => compare(x, y, at, mut out)
+                _ => out.push(.Remove { path: at })
+            }
+        }
+        for k in std.buf.view_of(others) {
+            if (try a.get(k)) is .Err(_) { if (try b.get(k)) is .Ok(v) { out.push(.Add { path: "$path${pointer([k.clone()])}", value: v }) } }
+        }
+        return
+    }
+    if a is .List { items: x } && b is .List { items: y } {
+        let head: u64 = 0
+        while head < x.len() && head < y.len() && same(x[head], y[head]) { head += 1 }
+        let tail: u64 = 0
+        while head + tail < x.len() && head + tail < y.len() && same(x[x.len() - 1 - tail], y[y.len() - 1 - tail]) { tail += 1 }
+        let (old, new) = (x.len() - tail, y.len() - tail)
+        for i in head..if old < new { old } else { new } { compare(x[i], y[i], "$path/$i", mut out) }
+        // 後ろから消せば、残りの番号は変わらない。
+        for i in new..old { out.push(.Remove { path: "$path/${old - 1 - (i - new)}" }) }
+        for i in old..new { out.push(.Add { path: "$path/$i", value: y[i].clone() }) }
+        return
+    }
+    out.push(.Replace { path: path.clone(), value: b.clone() })
+}
+
+/// The document with the members of `patch` laid over it: `null` removes a member, anything else that is
+/// not an object replaces it.
+pub fn merge(document: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    match patch {
+        .Object { keys, .. } => {
+            let out: std.json.Value = if document is .Object { .. } { document.clone() } else { std.json.object().finish() }
+            for k in std.buf.view_of(keys) {
+                let new = match try patch.get(k) { .Ok(v) => v, .Err(_) => std.json.Value.Null }
+                let old: Option<std.json.Value> = match try out.get(k) { .Ok(v) => .Some(v), .Err(_) => .None }
+                let under: std.json.Value = match old { .Some(v) => v.clone(), .None => .Null }
+                if !(new is .Null) { out = put(move out, k, .Add(merge(under, new))) } else if old is .Some(_) { out = put(move out, k, .Remove) }
+            }
+            out
+        }
+        _ => patch.clone()
+    }
+}
+
+// 一番上のメンバーを変える。消すのは、あると分かっているときだけ。
+priv fn put(move object: std.json.Value, key: str, move change: Change) -> std.json.Value {
+    match move object {
+        .Object { keys, values } => {
+            let at = keys.len()
+            for i in 0..keys.len() { if keys[i] == key { at = i } }
+            match move change {
+                .Add(v) | .Replace(v) => if at < keys.len() { values[at] = move v } else { keys.push(key.clone()); values.push(move v) }
+                .Remove => { remove(mut keys, at); remove(mut values, at) }
+            }
+            .Object { keys, values }
+        }
+        other => other
+    }
+}

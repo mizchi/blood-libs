@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""一括実行 (sqlite/batch.blood など) を狙ったファズ。
+"""一括実行 (pkgs/sqlite/batch.blood など) を狙ったファズ。
 
 列の型がそろった表を乱数で作り、同じ文を本家と Blood 版に流して比べる。
 

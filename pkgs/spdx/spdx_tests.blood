@@ -1,0 +1,20 @@
+namespace spdx
+
+test "decides whether a set of licenses is enough" {
+    let e = parse("MIT OR (Apache-2.0+ WITH LLVM-exception AND bsd-3-clause)")?
+    assert "${e}" == "MIT OR Apache-2.0+ WITH LLVM-exception AND BSD-3-Clause"
+    let accepted = [term("BSD-3-Clause")?, term("Apache-2.0 WITH LLVM-exception")?]
+    assert e.allows(accepted) && !e.allows(accepted[0..1])
+    let .Some(mit) = license("mit") else { assert false; return }
+    assert mit.osi_approved && !mit.copyleft && mit.name == "MIT License"
+}
+
+test "spdx corrects sloppy expressions only when asked" {
+    assert "${parse("Apache 2.0/GPL-2.0+ and (mpl or X11)", true)?}" == "Apache-2.0 OR GPL-2.0-or-later AND (MPL-2.0 OR X11)"
+    for (s, e) in [
+        ("", Error.Empty), ("MIT/X11", .Unknown { at: 3 }), ("MIT OR", .Unexpected { at: 6 }), ("(MIT", .Unclosed { at: 0 }), ("GPL-2.0", .Deprecated { at: 0 }),
+        ("GPL-2.0-only+", .Plus { at: 12 }), ("MIT)", .Unexpected { at: 3 }), ("MIT +", .Plus { at: 4 }),
+    ] {
+        match try parse(s) { .Ok(_) => assert false, .Err(got) => assert got == e }
+    }
+}

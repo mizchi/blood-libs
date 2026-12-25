@@ -1,0 +1,80 @@
+namespace flatbuffers
+
+@derive(Copy)
+pub struct TooLarge {}
+
+// 参照元の位置と、ベクタ内で共有できる vtable を保持する。
+// buf 自体はルートから子まで同じものを使う。
+@derive(Copy)
+pub struct Frame {
+    priv slot: u64
+    priv pos: u64 = 0
+    priv vtable: u64 = 0
+}
+
+priv const LIMIT: u64 = 0x7ffffffc
+
+pub fn encode<T: FlatBuffers>(value: T, identifier: str) -> std.bytes.Bytes fails { TooLarge }
+    requires identifier.len() == 4 {
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_le(0)
+    buf.push_str(identifier)
+    let frame = Frame { slot: 0 }
+    FlatBuffers.write_table(value, mut buf, mut frame)?
+    buf
+}
+
+priv fn link(mut buf: std.bytes.Bytes, slot: u64) {
+    buf.put_u32_le(slot, (buf.len() - slot).to_u32())
+}
+
+// 参照のみのテーブルは、ベクタ内で先頭要素の vtable を共有する。
+@inline(always)
+pub fn start_table(buf: std.bytes.Bytes, mut frame: Frame, vsize: u64, size: u64, shared: bool) -> bool fails { TooLarge } {
+    let emit = !shared || frame.vtable == 0
+    if buf.len() + size + (if emit { vsize } else { 0 }) > LIMIT { fail TooLarge {} }
+    if emit { frame.vtable = buf.len() }
+    emit
+}
+
+@inline(always)
+pub fn start_body(mut buf: std.bytes.Bytes, mut frame: Frame, size: u64) {
+    frame.pos = buf.len()
+    link(mut buf, frame.slot)
+    buf.push_u32_le((frame.pos - frame.vtable).to_u32())
+    if size == 12 { buf.push_u64_le(0) }
+    else if size == 8 { buf.push_u32_le(0) }
+    else if size > 4 { buf.resize(frame.pos + size, 0) }
+}
+
+pub fn put_uint64(mut buf: std.bytes.Bytes, frame: Frame, id: u16, value: u64, fallback: u64) fails { TooLarge } {
+    if value == fallback { return }
+    if buf.len() + 12 > LIMIT { fail TooLarge {} }
+    if buf.len() % 8 != 0 { buf.push_u32_le(0) }
+    buf.put_u16_le(frame.vtable + 4 + 2 * id.to_u64(), (buf.len() - frame.pos).to_u16())
+    buf.push_u64_le(value)
+    buf.put_u16_le(frame.vtable + 2, (buf.len() - frame.pos).to_u16())
+}
+
+pub fn put_string(mut buf: std.bytes.Bytes, frame: Frame, offset: u64, text: str) fails { TooLarge } {
+    if text.len() > LIMIT || buf.len() + 5 + text.len() > LIMIT { fail TooLarge {} }
+    link(mut buf, frame.pos + offset)
+    buf.push_u32_le(text.len().to_u32())
+    buf.push_str(text)
+    buf.push_byte(0)
+    while buf.len() % 4 != 0 { buf.push_byte(0) }
+}
+
+pub fn put_tables<T: FlatBuffers>(mut buf: std.bytes.Bytes, frame: Frame, offset: u64, items: Vec<T>) fails { TooLarge } {
+    let count = items.len()
+    if count > LIMIT / 4 || buf.len() + 4 + count * 4 > LIMIT { fail TooLarge {} }
+    link(mut buf, frame.pos + offset)
+    buf.push_u32_le(count.to_u32())
+    let slots = buf.len()
+    buf.resize(slots + count * 4, 0)
+    let child = Frame { slot: slots }
+    for i in 0..count {
+        child.slot = slots + 4 * i
+        FlatBuffers.write_table(items[i], mut buf, mut child)?
+    }
+}

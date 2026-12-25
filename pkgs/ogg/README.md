@@ -1,0 +1,26 @@
+# ogg
+
+The Ogg container. Takes out and writes the packets of Opus, Vorbis and others.
+
+A port of the Rust crate [`ogg`](https://crates.io/crates/ogg) 0.9.2. Written for [Blood](https://blood-lang.org/) 0.0.22.
+
+```sh
+blood pkg add github:mizchi/blood-playground@ogg-v0.1.0 --path pkgs/ogg
+```
+
+```blood
+let w = ogg.Writer.new()
+w.push(7, b"OpusHead", 0, .Page)
+w.push(7, b"sound", 960, .Stream)
+let r = ogg.Reader.new(w.finish())
+let .Some(head) = r.next()? else { assert false; return }
+std.bytes.to_str(head.data)? // => "OpusHead"
+```
+
+## Differences from the crate
+
+Only the last packet that ends in a page has a `position`. A file cut off inside a page header is an error (the crate ends silently). `finish` also writes what is left of streams that were not marked as ended (the crate loses it).
+
+## Licence
+
+BSD-3-Clause. The copyright notices of the original are in [LICENSE](LICENSE).

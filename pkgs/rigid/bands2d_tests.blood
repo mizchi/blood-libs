@@ -1,0 +1,285 @@
+// 帯に分けた世界が、分けない世界と同じ約束を守ることを確かめる。帯を小さくし、少ない物体でも継ぎ目がたくさんできるようにする。
+namespace rigid
+
+priv const TICK: f32 = 0.016666667
+
+priv fn banded2(move w: World2, size: u64) -> Bands2 {
+    let b = Bands2.of(move w)
+    b.size = size
+    b
+}
+priv fn floor_only2() -> World2 {
+    let w = World2.new(0.0, -10.0)
+    let _ = w.add(Body2.fixed(0.0, -1.0, 100.0, 1.0))
+    w
+}
+priv fn tower2(n: u64) -> World2 {
+    let w = floor_only2()
+    for i in 0..n { let _ = w.add(Body2.box(0.0, i.to_f32() + 0.5, 0.5, 0.5)) }
+    w
+}
+// 途中で物体を足し、突き飛ばす。
+priv fn meddle2(mut b: Bands2, k: u64) {
+    if k % 40 == 20 { let _ = b.add(Body2 { vy: -30.0, ..Body2.circle((k % 7).to_f32() * 2.0 - 6.0, 30.0, 0.4) }) }
+    if k % 60 == 50 { b.set_velocity(4 + k % 200, 15.0, 10.0, 3.0) }
+}
+// 写しは持ち主と同じ物体を表す。起きたか休んだばかりの物体は、次の step の初めに伝わるので除く。
+// 継ぎ目に渡した「AABB を取り直した」という知らせは、step が終われば片付いている。
+priv fn copies_match2(b: Bands2) -> bool {
+    for q in b.bands..b.parts.len() {
+        if b.parts[q].w.moved.len() > 0 { return false }
+        for f in b.parts[q].w.fresh { if f != 0 { return false } }
+    }
+    for i in 1..b.whole.count {
+        let h = b.home[i]
+        if b.parts[h.part.to_u64()].who[h.at.to_u64()] != i.to_u32() { return false }
+        for s in b.copies[i] {
+            if b.parts[s.part.to_u64()].who[s.at.to_u64()] != i.to_u32() || s.part.to_u64() == h.part.to_u64() { return false }
+            let mine = soul_of(b.parts[h.part.to_u64()].w, h.at.to_u64())
+            let copy = soul_of(b.parts[s.part.to_u64()].w, s.at.to_u64())
+            if !(mine.shape == copy.shape).all() || !(mine.fat == copy.fat).all() { return false }
+            // 固定物の写しは自分で進むので、位置がそろっていなければならない。
+            if mine.vel.lane(3) == 0.0 && !(mine.pose == copy.pose).all() { return false }
+            let late = mine.vel.lane(3) == 0.0
+            for j in b.parts[h.part.to_u64()].w.stirred { late = late || j == h.at }
+            // 休んでいる間は質量も変わる。
+            if !late && (mine.awake != copy.awake || mine.vel.lane(3) != copy.vel.lane(3)) { return false }
+        }
+    }
+    true
+}
+
+test "Bands2: the result does not depend on the number of threads" {
+    provide { std.tasks.PoolTasks } {
+        let ends: Vec<Bands2> = []
+        for threads in 1..5u64 {
+            let b = banded2(scatter_bodies2(240), 48)
+            b.threads = threads
+            for k in 0..240u64 {
+                b.step(TICK)
+                meddle2(mut b, k)
+            }
+            assert b.bands == 5
+            ends.push(move b)
+        }
+        for n in 1..4u64 {
+            assert ends[n].resting() == ends[0].resting()
+            for i in 1..ends[0].len() + 1 {
+                assert ends[n].position(i) == ends[0].position(i) && ends[n].angle(i) == ends[0].angle(i) && ends[n].velocity(i) == ends[0].velocity(i)
+            }
+        }
+    }
+}
+
+test "Bands2: every overlapping pair is held exactly once, and every list stays in order" {
+    provide { std.tasks.PoolTasks } {
+        for rest in [true, false] {
+            let b = banded2(scatter_bodies2(240), 48)
+            b.rest = rest
+            let slept: u64 = 0
+            for k in 0..400u64 {
+                b.step(TICK)
+                slept = std.num.max(slept, b.resting())
+                if k % 5 == 0 {
+                    assert copies_match2(b)
+                    for p in b.parts { assert lists_match2(p.w) }
+                }
+                if k % 25 == 24 {
+                    // 1 つに戻すと、分けない世界と同じ検査が使える。戻した世界からは、また分け直す。
+                    let threads = b.threads
+                    let w = Bands2.into_world(move b)
+                    assert pairs_match(w) && lists_match2(w)
+                    b = banded2(move w, 48)
+                    b.threads = threads
+                    assert b.resting() <= b.len()
+                }
+                meddle2(mut b, k)
+            }
+            assert if rest { slept > 40 } else { slept == 0 }
+        }
+    }
+}
+
+test "Bands2: one step moves bodies almost as an undivided world does" {
+    provide { std.tasks.PoolTasks } {
+        let a = scatter_bodies2(160)
+        a.rest = false
+        let sum: f32 = 0.0
+        for _ in 0..60 {
+            let b = banded2(a.clone(), 40)
+            a.step(TICK)
+            b.step(TICK)
+            let c = Bands2.into_world(move b)
+            for i in 1..a.count { sum += strayed2(a, c, i) }
+        }
+        assert sum / (60 * a.count).to_f32() < 0.0005
+    }
+}
+
+test "Bands2: a world too small to split runs exactly like World2" {
+    provide { std.tasks.PoolTasks } {
+        let w = scatter_bodies2(100)
+        let b = Bands2.of(w.clone())
+        for _ in 0..120 {
+            w.step(TICK)
+            b.step(TICK)
+        }
+        assert b.bands == 0
+        for i in 1..w.count { assert w.position(i) == b.position(i) && w.angle(i) == b.angle(i) }
+    }
+}
+
+test "Bands2: a tower cut into bands stands, rests, and wakes across the seams" {
+    provide { std.tasks.PoolTasks } {
+        let b = banded2(tower2(24), 5)
+        for _ in 0..400 { b.step(TICK) }
+        assert b.bands == 4 && b.axis == 1 && b.resting() == 24
+        for i in 3..26u64 { assert (b.position(i).1 - b.position(i - 1).1 - 1.0).abs() < 0.02 && b.position(i).0.abs() < 0.02 }
+        // 起きるかどうかの境目は、ほかの帯の接触が支える分も含めて決める。
+        let w = tower2(24)
+        for _ in 0..400 { w.step(TICK) }
+        for i in 2..26u64 {
+            let bear = b.parts[b.home[i].part.to_u64()].w.bear[b.home[i].at.to_u64()]
+            assert w.resting() == 24 && (bear / w.bear[i] - 1.0).abs() < 0.3
+        }
+        // 休んだまま動かない。
+        let top = b.position(25)
+        for _ in 0..100 { b.step(TICK) }
+        assert b.position(25) == top
+        // 一番下を抜くと、どの帯の箱も 1 段落ちる。
+        b.set_velocity(2, 60.0, 0.0, 0.0)
+        for _ in 0..240 { b.step(TICK) }
+        for i in 3..26u64 { assert b.position(i).1 < i.to_f32() - 1.9 && b.position(i).1 > 0.4 }
+        // 上向きの重力に変えると、全員が浮く。
+        b.gravity_y = 10.0
+        for _ in 0..60 { b.step(TICK) }
+        for i in 3..26u64 { assert b.velocity(i).1 > 5.0 }
+        assert b.resting() == 0
+    }
+}
+
+test "Bands2: a hit on a resting pile spreads into the neighbouring bands" {
+    provide { std.tasks.PoolTasks } {
+        let b = banded2(tower2(24), 5)
+        for s in [-1.0f32, 1.0] { let _ = b.add(Body2.fixed(s * 20.0, 10.0, 1.0, 12.0)) }
+        for _ in 0..400 { b.step(TICK) }
+        assert b.resting() == 24
+        let ball = b.add(Body2 { vx: 25.0, density: 6.0, ..Body2.circle(-4.0, 12.0, 0.8) })
+        for _ in 0..40 { b.step(TICK) }
+        let moved: u64 = 0
+        for i in 2..26u64 { if b.position(i).0.abs() > 0.1 { moved += 1 } }
+        assert moved >= 8
+        for _ in 0..1500 { b.step(TICK) }
+        assert b.resting() == 25 && b.position(ball).1 > 0.7
+        assert b.stats().depth < 0.05
+    }
+}
+
+test "Bands2: pins hold a chain together across the bands" {
+    provide { std.tasks.PoolTasks } {
+        let b = banded2(World2.new(0.0, -10.0), 4)
+        let last = b.add(Body2.fixed(0.0, 0.0, 0.1, 0.1))
+        for i in 0..20u64 {
+            let next = b.add(Body2.box(i.to_f32() + 0.5, 0.0, 0.4, 0.1))
+            b.pin(last, next, i.to_f32(), 0.0)
+            last = next
+        }
+        let low: f32 = 0.0
+        for k in 0..240u64 {
+            b.step(TICK)
+            assert k > 0 || b.bands == 5
+            low = std.num.min(low, b.position(21).1)
+            for i in 3..22u64 {
+                let p = b.position(i - 1)
+                let q = b.position(i)
+                assert ((p.0 - q.0) * (p.0 - q.0) + (p.1 - q.1) * (p.1 - q.1)).sqrt() < 1.1
+            }
+        }
+        // 先端は、鎖の長さだけ下まで振れる。
+        assert low < -18.0
+        let w = Bands2.into_world(move b)
+        assert w.pins.len() == 20
+    }
+}
+
+test "Bands2: a moving platform carries bodies in every band" {
+    provide { std.tasks.PoolTasks } {
+        let b = banded2(World2.new(0.0, -10.0), 5)
+        let floor = b.add(Body2.fixed(0.0, -1.0, 100.0, 1.0))
+        for i in 0..20u64 { let _ = b.add(Body2.box(i.to_f32() * 1.5 - 15.0, 0.5, 0.5, 0.5)) }
+        for _ in 0..30 { b.step(TICK) }
+        assert b.bands == 4
+        b.set_velocity(floor, 2.0, 0.0, 0.0)
+        for _ in 0..180 { b.step(TICK) }
+        assert copies_match2(b)
+        assert (b.position(floor).0 - 6.0).abs() < 0.01
+        for i in 2..22u64 { assert (b.velocity(i).0 - 2.0).abs() < 0.02 && (b.position(i).1 - 0.5).abs() < 0.01 }
+    }
+}
+
+test "Bands2: a body that has let go of everything keeps its velocity exactly" {
+    provide { std.tasks.PoolTasks } {
+        let b = banded2(World2.new(0.0, 0.0), 6)
+        for i in 0..24u64 { let _ = b.add(Body2 { vx: 9.0 - i.to_f32() * 0.8, vy: std.f32.sin(i.to_f32()), ..Body2.box(i.to_f32() * 1.3, 0.0, 0.5, 0.5) }) }
+        for _ in 0..240 { b.step(TICK) }
+        let free: u64 = 0
+        for i in 1..25u64 {
+            let h = b.home[i]
+            let touched = b.parts[h.part.to_u64()].w.used[h.at.to_u64()]
+            for s in b.copies[i] { touched = touched | b.parts[s.part.to_u64()].w.used[s.at.to_u64()] }
+            if touched != 0 { continue }
+            free += 1
+            assert (b.parts[h.part.to_u64()].w.hold[h.at.to_u64()] == std.simd.f32x4.splat(0.0)).all()
+        }
+        assert free >= 16
+    }
+}
+
+test "Bands2: fast bodies and long steps do not get through a thin wall" {
+    provide { std.tasks.PoolTasks } {
+        let b = banded2(World2.new(0.0, 0.0), 6)
+        let _ = b.add(Body2.fixed(0.0, 0.0, 0.02, 40.0))
+        for i in 0..24u64 { let _ = b.add(Body2.circle(-2.0 - (i % 3).to_f32(), i.to_f32() - 12.0, 0.1)) }
+        b.step(TICK)
+        assert b.bands == 4
+        for i in 2..26u64 { b.set_velocity(i, 60.0 * i.to_f32(), 0.0, 0.0) }
+        for _ in 0..4 { b.step(TICK) }
+        for _ in 0..4 { b.step(0.1) }
+        for i in 2..26u64 { assert b.position(i).0 < 0.0 }
+    }
+}
+
+test "Bands2: gravity that sets in over a long step does not carry bodies through a thin floor" {
+    provide { std.tasks.PoolTasks } {
+        for dt in [0.1f32, 0.25, 0.5] {
+            let b = banded2(World2.new(0.0, 0.0), 6)
+            let _ = b.add(Body2.fixed(0.0, 0.0, 40.0, 0.02))
+            for i in 0..24u64 { let _ = b.add(Body2.circle(i.to_f32(), 0.15 + (i % 4).to_f32() * 0.8, 0.1)) }
+            b.step(TICK)
+            assert b.bands == 4
+            b.gravity_y = -10.0
+            for _ in 0..12 {
+                b.step(dt)
+                for i in 2..26u64 { assert b.position(i).1 > 0.0 }
+            }
+        }
+    }
+}
+
+test "Bands2: copies stay up to date in seams that have lost every contact" {
+    provide { std.tasks.PoolTasks } {
+        let b = banded2(World2.new(0.0, 0.0), 6)
+        for i in 0..24u64 { let _ = b.add(Body2.box(i.to_f32() * 1.02, 0.0, 0.5, 0.5)) }
+        b.step(TICK)
+        assert b.bands == 4 && b.stats().pairs == 23
+        for i in 1..25u64 { b.set_velocity(i, (i.to_f32() - 12.5) * 2.0, 0.0, 0.0) }
+        for _ in 0..100 { b.step(TICK) }
+        assert b.stats().pairs == 0 && copies_match2(b)
+        for q in 0..3u64 { assert seen(b.crew.needed, q) == 0 && b.parts[4 + q].who.len() > 2 }
+        // また寄せ集めれば、同じ写しを使ってぶつかる。
+        for i in 1..25u64 { b.set_velocity(i, (i.to_f32() - 12.5) * -2.0, 0.0, 0.0) }
+        for _ in 0..160 { b.step(TICK) }
+        assert b.stats().pairs > 10 && b.stats().depth < 0.05 && copies_match2(b)
+        for i in 2..25u64 { assert b.position(i).0 > b.position(i - 1).0 + 0.95 }
+    }
+}

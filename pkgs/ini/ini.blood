@@ -1,0 +1,210 @@
+/// INI files: `key = value` lines under `[section]` names.
+///
+/// Comments are whole lines that start with `;` or `#`. A value may be in double or single quotes, and `\n`, `\t`, `\r`,
+/// `\0`, `\a`, `\b`, `\x0041` (always four digits) and a `\` at the end of a line (the next one continues it) are escapes.
+/// Blanks around names, keys and unquoted values are left out.
+namespace ini
+
+/// `name` is empty for the entries before the first section.
+pub struct Section { name: str, entries: Vec<(str, str)> }
+
+/// The sections in the order of the file; the same name can come back.
+pub struct Ini { sections: Vec<Section> }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A `[` or a quote without its other end.
+    Unclosed { at: u64 }
+    /// A line with neither `=` nor `:`.
+    NoEquals { at: u64 }
+    NoKey { at: u64 }
+    Escape { at: u64 }
+    /// Something other than blanks after `]`.
+    Leftover { at: u64 }
+}
+
+/// The value of the first `key` in the sections with this name.
+pub fn Ini.get(ini: Ini, section: str, key: str) -> Option<str> {
+    for s in ini.sections {
+        if s.name == section { for e in s.entries { if e.0 == key { return .Some(e.1.clone()) } } }
+    }
+    .None
+}
+
+pub fn parse(text: str) -> Ini fails { Error } {
+    let sections: Vec<Section> = []
+    let now = Section { name: "", entries: [] }
+    let named = false
+    let at: u64 = 0
+    while true {
+        skip_blank(text, mut at, true)
+        if at == text.len() { break }
+        let from = at
+        let c = text.byte(at)
+        if c == ';' || c == '#' {
+            at = text.find_from("\n", at) catch { std.NotFound { .. } => text.len() }
+        } else if c == '[' {
+            at += 1
+            let name = read_until(text, mut at, "]", from)?
+            at += 1
+            skip_blank(text, mut at, false)
+            if at < text.len() && !is_line_end(text.byte(at)) { fail .Leftover { at } }
+            if named || !now.entries.is_empty() { sections.push(now) }
+            named = true
+            now = Section { name: trim(name, true), entries: [] }
+        } else {
+            let key = read_until(text, mut at, "=:\r\n", from)?
+            if at == text.len() || is_line_end(text.byte(at)) { fail .NoEquals { at: from } }
+            key = trim(key, true)
+            if key.is_empty() { fail .NoKey { at: from } }
+            at += 1
+            now.entries.push((key, read_value(text, mut at)?))
+        }
+    }
+    if named || !now.entries.is_empty() { sections.push(now) }
+    Ini { sections }
+}
+
+priv fn is_line_end(b: u8) -> bool { b == '\r' || b == '\n' }
+
+priv fn skip_blank(text: str, mut at: u64, lines: bool) {
+    while at < text.len() {
+        let d = text.decode_char(at)
+        if !std.text.is_whitespace(d.c) || (!lines && is_line_end(text.byte(at))) { return }
+        at += d.len
+    }
+}
+
+/// Without the blanks at the end, and also those at the start if `both`. Unlike `std.text.trim`, any Unicode blank counts.
+priv fn trim(s: str, both: bool) -> str {
+    let from: u64 = 0
+    if both { skip_blank(s, mut from, true) }
+    let end = from
+    let at = from
+    while at < s.len() {
+        let d = s.decode_char(at)
+        at += d.len
+        if !std.text.is_whitespace(d.c) { end = at }
+    }
+    s[from..end].clone()
+}
+
+// 引用符の外では、行末と、文字列の終わりでも止まる。
+priv fn read_until(text: str, mut at: u64, stops: str, from: u64) -> str fails { Error } {
+    let out: str = ""
+    let run = at
+    while true {
+        if at == text.len() {
+            if stops.len() == 1 { fail .Unclosed { at: from } }
+            out.push(text[run..at])
+            return out
+        }
+        let c = text.byte(at)
+        if std.bytes.find_byte(stops, 0, stops.len(), c) < stops.len() {
+            out.push(text[run..at])
+            return out
+        }
+        at += 1
+        if c == '\\' {
+            out.push(text[run..at - 1])
+            read_escape(text, mut at, mut out)?
+            run = at
+        }
+    }
+    out
+}
+
+priv fn read_escape(text: str, mut at: u64, mut out: str) fails { Error } {
+    if at == text.len() { out.push("\\"); return }
+    let from = at - 1
+    let d = text.decode_char(at)
+    at += d.len
+    let c: u32 = d.c
+    match c {
+        '\n' => {}
+        '\r' => if at < text.len() && text.byte(at) == '\n' { at += 1 } else { out.push("\r") }
+        '0' => out.push("\0")
+        'a' => out.push("\x07")
+        'b' => out.push("\x08")
+        't' => out.push("\t")
+        'r' => out.push("\r")
+        'n' => out.push("\n")
+        'x' => {
+            let code: u32 = 0
+            for _ in 0..4 {
+                let digit: Option<u8> = if at < text.len() { std.enc.hex_nibble(text.byte(at)) } else { .None }
+                let .Some(x) = digit else { fail .Escape { at: from } }
+                code = code << 4 | x.to_u32()
+                at += 1
+            }
+            if code >= 0xd800 && code < 0xe000 { fail .Escape { at: from } }
+            out.push_char(std.text.Char(code))
+        }
+        _ => out.push_char(d.c)
+    }
+}
+
+/// Any number of quoted parts, and then the rest of the line.
+priv fn read_value(text: str, mut at: u64) -> str fails { Error } {
+    skip_blank(text, mut at, false)
+    let out: str = ""
+    let quoted = false
+    while at < text.len() && (text.byte(at) == '"' || text.byte(at) == '\'') {
+        let from = at
+        at += 1
+        out.push(read_until(text, mut at, if text.byte(from) == '"' { "\"" } else { "'" }, from)?)
+        at += 1
+        quoted = true
+    }
+    let rest = read_until(text, mut at, "\r\n", at)?
+    out.push(trim(rest, !quoted))
+    out
+}
+
+/// Writes a file that [[parse]] reads back. Values are put in quotes only when they would change otherwise.
+pub fn to_str(ini: Ini) -> str {
+    let out: str = ""
+    for s in ini.sections {
+        if !out.is_empty() { out.push("\n") }
+        if !s.name.is_empty() {
+            out.push("[")
+            push_escaped(mut out, s.name, "]")
+            out.push("]\n")
+        }
+        for e in s.entries {
+            if !e.0.is_empty() && std.bytes.find_byte(b";#[", 0, 3, e.0.byte(0)) < 3 { out.push("\\") }
+            push_escaped(mut out, e.0, "=:")
+            out.push("=")
+            let bare = trim(e.1, true) == e.1 && (e.1.is_empty() || (e.1.byte(0) != '"' && e.1.byte(0) != '\''))
+            if !bare { out.push("\"") }
+            push_escaped(mut out, e.1, if bare { "" } else { "\"" })
+            if !bare { out.push("\"") }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn push_escaped(mut out: str, s: str, marks: str) {
+    for d in s.chars() {
+        let c: u32 = d
+        match c {
+            '\0' => out.push("\\0")
+            '\x07' => out.push("\\a")
+            '\x08' => out.push("\\b")
+            '\t' => out.push("\\t")
+            '\r' => out.push("\\r")
+            '\n' => out.push("\\n")
+            '\\' => out.push("\\\\")
+            _ => {
+                if c < 32 || c == 127 {
+                    out.push("\\x")
+                    out.push(std.text.fmt_hex_u64(c.to_u64(), 4))
+                } else {
+                    if c < 128 && std.bytes.find_byte(marks, 0, marks.len(), c.to_u8()) < marks.len() { out.push("\\") }
+                    out.push_char(d)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,70 @@
+namespace playground.kv
+
+priv fn run(path: str, move cmd: kv_store.Command) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, kv_store.WalError } {
+    let (result, _) = kv_store.execute(path, move cmd, kv_store.DEFAULT_COMPACT_BYTES)?
+    move result
+}
+
+priv fn populate() needs { std.sys.Fs } fails { std.sys.IoError, kv_store.WalError } {
+    let db = kv_store.Store.open("/test.wal")?
+    defer db.close()
+    db.write(.Put { key: "x", value: "old" })?
+    db.write(.Put { key: "x", value: "new" })?
+    db.write(.Put { key: "empty", value: "" })?
+    db.write(.Put { key: "gone", value: "value" })?
+    db.write(.Delete { key: "gone" })?
+}
+
+test "CLI compact threshold can be lowered for small logs" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let _ = run("/db", .Write(.Put { key: "x", value: "old" }))?
+        for arg in ["--db", "/db", "--compact-bytes", "1", "delete", "x"] {
+            std.sys.Env.Test.push_arg(arg)
+        }
+        assert main()? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "OK\n"
+        assert std.sys.Fs.read("/db")?.len() == 8
+    }
+}
+
+test "CLI reports a full disk separately from a committed put and retries on the next write" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let _ = run("/db", .Write(.Put { key: "x", value: "old" }))?
+        let len = std.sys.Fs.read("/db")?.len()
+        // 2 つ目の Put は収まるが、一時ファイルの本体を置く空きはない。
+        std.sim.Disk.faults(.{ eio_at: 0, space: len * 2 })
+        for arg in ["--compact-bytes", "1", "--db", "/db", "put", "x", "new"] {
+            std.sys.Env.Test.push_arg(arg)
+        }
+        assert main()? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "OK\n"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("確定済み")
+        assert run("/db", .Get("x"))? == .Some("new")
+        assert std.sys.Fs.list("/")?.len() == 1
+        std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
+        let (_, report) = kv_store.execute("/db", .Write(.Put { key: "x", value: "end" }), 1)?
+        assert report is .Completed(_)
+        assert std.sys.Fs.read("/db")?.len() == len
+    }
+}
+
+test "compact keeps only the latest put for each live key" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        populate()?
+        let before = std.sys.Fs.read("/test.wal")?.len()
+        std.sys.Env.Test.push_arg("--db")
+        std.sys.Env.Test.push_arg("/test.wal")
+        std.sys.Env.Test.push_arg("compact")
+        assert main()? == 0
+        let after = std.sys.Fs.read("/test.wal")?
+        assert after.len() < before
+        assert std.sys.Stdio.Capture.stdout_text()? == "2 キー、$before → ${after.len()} バイト\n"
+        let _ = run("/fresh", .Write(.Put { key: "x", value: "new" }))?
+        let _ = run("/fresh", .Write(.Put { key: "empty", value: "" }))?
+        assert after == std.sys.Fs.read("/fresh")?
+        assert run("/test.wal", .Get("x"))? == .Some("new")
+        assert run("/test.wal", .Get("empty"))? == .Some("")
+        assert run("/test.wal", .Get("gone"))? == .None
+    }
+}

@@ -1,0 +1,33 @@
+namespace bincode
+
+priv fn sample(format: Format) -> Vec<u8> {
+    let w = Writer.new(format)
+    w.u32(300)
+    w.i16(-2)
+    w.str("hi")
+    w.finish()
+}
+
+test "bincode writes numbers at full width or as short as they go" {
+    assert sample(.Fixed) == [44, 1, 0, 0, 254, 255, 2, 0, 0, 0, 0, 0, 0, 0, 104, 105]
+    assert sample(.Standard) == [251, 44, 1, 3, 2, 104, 105]
+    assert sample(.Postcard) == [172, 2, 3, 2, 104, 105]
+}
+
+test "bincode reads back what it wrote" {
+    for format in [Format.Fixed, .Standard, .Postcard] {
+        let data = sample(format)
+        let r = Reader.new(data, format)
+        assert r.u32()? == 300 && r.i16()? == -2 && r.str()? == "hi"
+        r.finish()?
+    }
+}
+
+test "bincode refuses numbers too large for the type" {
+    let marked = Reader.new([252, 0, 0, 1, 0])
+    assert (try marked.u16()) == .Err(.Number { at: 0 })
+    let long = Reader.new([0xff, 0xff, 0x04], .Postcard)
+    assert (try long.u16()) == .Err(.Number { at: 0 })
+    let huge = Reader.new([253, 255, 255, 255, 255, 255, 255, 255, 255])
+    assert (try huge.bytes()) is .Err(.End { .. })
+}

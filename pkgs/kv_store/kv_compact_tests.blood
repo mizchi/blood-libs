@@ -1,0 +1,145 @@
+namespace kv_store
+
+priv fn compact_and_append() needs { std.sys.Fs, std.test.Asserts }
+    fails { std.sys.IoError, WalError } {
+    let db = Store.open("/test.wal")?
+    defer db.close()
+    let result = db.compact()?
+    assert result.keys == 2
+    assert result.after < result.before
+    let again = db.compact()?
+    assert again.before == result.after
+    assert again.after == result.after
+    let locked = try {
+        let _ = run("/test.wal", .Write(.Delete { key: "x" }))?
+        false
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => true
+        _ => ?
+    }
+    assert locked
+    db.write(.Put { key: "追加", value: "日本語" })?
+    assert db.get("x") == .Some("new")
+}
+
+test "WAL crash after repeated compact and append keeps the new version" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        populate()?
+        compact_and_append()?
+        std.sim.Disk.crash(seed)
+        let db = Store.open("/test.wal")?
+        defer db.close()
+        assert db.get("x") == .Some("new")
+        assert db.get("empty") == .Some("")
+        assert db.get("gone") == .None
+        assert db.get("追加") == .Some("日本語")
+    }
+}
+
+test "compact after the last delete leaves a valid empty WAL" {
+    provide { std.sys.MemFs } {
+        let _ = run("/db", .Write(.Put { key: "x", value: "gone" }))?
+        let _ = run("/db", .Write(.Delete { key: "x" }))?
+        let _ = run("/db", .Compact)?
+        assert std.sys.Fs.read_text("/db")? == "BKV-WAL1"
+        assert run("/db", .List)? == .Some("{}")
+        let _ = run("/db", .Write(.Put { key: "new", value: "ok" }))?
+        assert run("/db", .Get("new"))? == .Some("ok")
+    }
+}
+
+test "compact without enough space preserves the WAL and cleans up staging" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        populate()?
+        let original = std.sys.Fs.read("/test.wal")?
+        std.sim.Disk.faults(.{ eio_at: 0, space: original.len() + 16 })
+        let failed = try {
+            let _ = run("/test.wal", .Compact)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+            _ => ?
+        }
+        assert failed
+        assert std.sys.Fs.read("/test.wal")? == original
+        assert std.sys.Fs.list("/")?.len() == 1
+        std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
+        let _ = run("/test.wal", .Compact)?
+        assert run("/test.wal", .Get("x"))? == .Some("new")
+    }
+}
+
+// 一時ファイルの作成から親ディレクトリ同期まで、各操作の直前・直後で電源を切る。
+priv layer CompactSweep(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        populate() ?? fail std.sys.io(.Invalid, "/test.wal")
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let _ = run("/test.wal", .Compact) ?? fail std.sys.io(.Invalid, "/test.wal")
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let bytes = std.sys.Fs.read("/test.wal")?
+        let state = run("/test.wal", .List) ?? return false
+        state == .Some(r#"{"x":"new","empty":""}"#) && std.sys.Fs.read("/test.wal")? == bytes
+    }
+}
+
+test "compact survives cuts before and after each filesystem change" {
+    provide { std.sim.SimDisk, std.sys.SimFs, CompactSweep } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() > 0
+        assert sweep.passed()
+    }
+}
+
+test "compact blocks further writes when the final directory sync fails" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        populate()?
+        let before = std.sys.Fs.read("/test.wal")?.len()
+        let db = Store.open("/test.wal")?
+        defer db.close()
+        // 初期化 3 回、5 更新で 20 回、再オープン 1 回、書き出し 5 回、同期 2 回。
+        std.sim.Disk.faults(.{ eio_at: 31, space: 0 })
+        let failed = try {
+            let _ = db.compact()?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+            _ => ?
+        }
+        assert failed
+        assert std.sys.Fs.read("/test.wal")?.len() < before
+        assert db.get("x") == .Some("new")
+        let blocked = try {
+            db.write(.Delete { key: "x" })?
+            false
+        } catch {
+            WalError.NeedsReopen => true
+            _ => ?
+        }
+        assert blocked
+    }
+}
+
+priv fn rewrite_and_append(path: str) needs { std.sys.Fs } fails { std.sys.IoError, WalError } {
+    let db = Store.open(path)?
+    defer db.close()
+    db.write(.Put { key: "a", value: "old" })?
+    db.write(.Put { key: "a", value: "new" })?
+    let _ = db.compact()?
+    db.write(.Put { key: "b", value: "after" })?
+}
+
+test "compact keeps writing to the published file on the host filesystem" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let path = dir.join("sample.wal")?
+        rewrite_and_append(path)?
+        assert run(path, .Get("a"))? == .Some("new")
+        assert run(path, .Get("b"))? == .Some("after")
+    }
+}

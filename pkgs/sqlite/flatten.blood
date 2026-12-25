@@ -1,0 +1,896 @@
+namespace sqlite
+
+// 表値関数の隠し列を結果に出す副問い合わせ (ビューや WITH を含む) へ、外側の条件が引数として届くようにする。
+// 外側の FROM に埋め込めるものは埋め込み (flattenSubquery)、残りには条件を写す (pushDownWhereTerms)。
+// ほかの副問い合わせは、どちらをしても結果が変わらないので、実体化したまま読む。
+
+pub fn Comp.flatten_all(mut c: Comp) fails { Error } {
+    if !c.q.cores.any(|k| k.from.any(|f| !(f.virtual is .None) && f.cols.any(|x| x.hidden))) {
+        return
+    }
+    // 同じ副問い合わせを何度も読む FROM があれば、埋め込めない。
+    let uses: Vec<u32> = std.Vec.filled(c.q.selects.len(), 0u32)
+    for k in c.q.cores {
+        for f in k.from {
+            if f.sel != NONE {
+                uses[f.sel.to_u64()] += 1
+            }
+        }
+    }
+    let w = Walk { seen: std.Vec.filled(uses.len(), false), uses: move uses }
+    // 写した副問い合わせが、後ろに増えていく。
+    let i: u64 = 0
+    while i < w.uses.len() {
+        if w.uses[i] == 0 {
+            c.flatten(i.to_u32(), mut w)?
+        }
+        i += 1
+    }
+}
+
+/// 副問い合わせごとの、FROM で使う回数と、処理を始めたか
+priv struct Walk { uses: Vec<u32>, seen: Vec<bool> }
+
+/// 本家と同じく、外側の問い合わせから順に処理する。
+pub fn Comp.flatten(mut c: Comp, sel: u32, mut w: Walk) fails { Error } {
+    let s = sel.to_u64()
+    if w.seen[s] || !c.q.selects[s].resolved {
+        return
+    }
+    w.seen[s] = true
+    for core in c.q.selects[s].cores.clone() {
+        c.flatten_core(sel, core, mut w)?
+    }
+}
+
+pub fn Comp.flatten_core(mut c: Comp, sel: u32, core: u32, mut w: Walk) fails { Error } {
+    let k = core.to_u64()
+    if c.q.cores[k].plan.ready {
+        return
+    }
+    let i: u64 = 0
+    while i < c.q.cores[k].from.len() {
+        let sub = c.q.cores[k].from[i].sel
+        c.weaken_join(k, i)
+        if sub != NONE && !c.q.cores[k].from[i].recursive && w.uses[sub.to_u64()] == 1 && calls_table(c.q, sub) {
+            // 副問い合わせの ORDER BY を引き継ぐ場所を、ウィンドウ関数の内側や、分けた項ごとに作る。
+            let split = c.q.selects[sel.to_u64()].inside == 'f' && c.q.selects[sel.to_u64()].cores.len() > 1
+            if c.q.selects[sub.to_u64()].order.len() > 0 && (split || c.loose_window(sel, k)) {
+                c.wrap(sel, k, mut w)
+                i = 0
+                continue
+            }
+            if c.embed(sel, k, i) {
+                i = 0
+                continue
+            }
+            if c.splits(sel, k, i) {
+                // ウィンドウ関数や INTERSECT は、分けた項ごとには計算できない。
+                if c.q.cores[k].wins.len() > 0 || c.joiner(sel, core) == 'i' {
+                    c.wrap(sel, k, mut w)
+                    i = 0
+                    continue
+                }
+                for arm in c.embed_union(sel, core, i, mut w) {
+                    c.flatten_core(sel, arm, mut w)?
+                }
+                return
+            }
+        }
+        i += 1
+    }
+    c.spread_constants(k)
+    for i in 0..c.q.cores[k].from.len() {
+        let sub = c.q.cores[k].from[i].sel
+        if sub != NONE && !c.q.cores[k].from[i].recursive {
+            if w.uses[sub.to_u64()] == 1 && exposes(c.q, sub) {
+                c.push_terms(k, i)?
+            }
+            c.flatten(sub, mut w)?
+        }
+    }
+}
+
+/// 表値関数を、入れ子の副問い合わせの中も含めて読むか
+priv fn calls_table(q: Ast, sel: u32) -> bool {
+    for k in q.selects[sel.to_u64()].cores {
+        for f in q.cores[k.to_u64()].from {
+            if !(f.virtual is .None) || (f.sel != NONE && !f.recursive && calls_table(q, f.sel)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// 複合 SELECT の中で、core を前の項とつなぐ演算
+pub fn Comp.joiner(c: Comp, sel: u32, core: u32) -> u8 {
+    let s = c.q.selects[sel.to_u64()]
+    for i in 1..s.cores.len() {
+        if s.cores[i] == core {
+            return s.ops[i - 1]
+        }
+    }
+    'a'
+}
+
+/// 本家が、k の FROM の i 番目の UNION ALL の項ごとに、k を分けるか
+pub fn Comp.splits(mut c: Comp, sel: u32, k: u64, i: u64) -> bool {
+    let s = c.q.selects[sel.to_u64()]
+    let x = c.q.cores[k]
+    let f = x.from[i]
+    let sub = c.q.selects[f.sel.to_u64()]
+    if !union_all(c.q, sub) || sub.limit != NONE || sub.kept || s.recursive_from != 0 || x.aggregate || f.join is .Left || x.from.any(|y| y.join is .Right | .Full) {
+        return false
+    }
+    // ウィンドウ関数があれば、本家は FROM と WHERE だけの副問い合わせを内側に作る。
+    if x.wins.is_empty() && (x.distinct || s.order_cols.any(|at| at == NONE) || (sub.order.len() > 0 && (s.inside != 0 || (s.order.is_empty() && x.from.len() == 1)))) {
+        return false
+    }
+    if sub.cores.any(|y| x.from.len() + c.q.cores[y.to_u64()].from.len() > 60) {
+        c.q.selects[f.sel.to_u64()].stuck = true
+        return false
+    }
+    true
+}
+
+/// ウィンドウ関数のうち、本家が最初に計算するものに、並べ替えがないか。
+/// 本家は同じウィンドウの関数をまとめ、先に現れるものほど外側で計算する。
+pub fn Comp.loose_window(c: Comp, sel: u32, k: u64) -> bool {
+    let x = c.q.cores[k]
+    if x.wins.is_empty() || x.aggregate {
+        return false
+    }
+    let rest: Vec<u32> = [c.q.calls[f.to_u64()].window for f in x.wins]
+    let last = rest[0]
+    rest = other_windows(c.q, rest, last)
+    // ORDER BY が結果の列を指すと、その列のウィンドウ関数の写しが後ろに加わる。
+    // UNION などの項は、残りの列でも並べ替えてから併合する。
+    let s = c.q.selects[sel.to_u64()]
+    let order: Vec<u32> = [at for at in s.order_cols if at != NONE]
+    let at: u64 = 0
+    while s.cores[at].to_u64() != k {
+        at += 1
+    }
+    if s.ops.slice(if at == 0 { 0 } else { at - 1 }, s.ops.len()).any(|op| op != 'a') {
+        for i in 0..x.cols.len() {
+            if !order.contains(i.to_u32()) {
+                order.push(i.to_u32())
+            }
+        }
+    }
+    for i in order {
+        let f = last_node(c.q, x.cols[i.to_u64()].e, 'w')
+        if f != NONE {
+            rest.push(c.q.calls[f.to_u64()].window)
+        }
+    }
+    while rest.len() > 0 {
+        last = rest[0]
+        rest = other_windows(c.q, rest, last)
+    }
+    let win = c.q.windows[last.to_u64()]
+    win.partition.is_empty() && win.order.is_empty()
+}
+
+priv fn other_windows(q: Ast, all: [u32], w: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for x in all {
+        if !same_window(q, x, w) {
+            out.push(x)
+        }
+    }
+    out
+}
+
+/// k の FROM と WHERE を、内側の副問い合わせに移す。
+pub fn Comp.wrap(mut c: Comp, sel: u32, k: u64, mut w: Walk) {
+    let old = c.q.cores[k].clone()
+    let end = c.q.exprs.len()
+    let t = Twin { start: end, curs: [], sels: [], calls: [] }
+    let inner = c.copy_core(Core { cols: [], ..old })
+    c.finish_twin(mut t, mut w)
+    let own: Vec<bool> = std.Vec.filled(c.q.cursors.to_u64(), false)
+    for f in inner.from {
+        own[f.cur.to_u64()] = true
+    }
+    // 残る式が読む列を、副問い合わせの結果の列にする。
+    let top = c.q.cursor()
+    let cols: Vec<ResCol> = []
+    let known: Map<(u32, u32), u32> = Map.new()
+    for e in 0..end {
+        let (aff, coll) = (AFF_NONE, COLL_BINARY)
+        let at = NONE
+        match c.q.exprs[e] {
+            .Col { cur, col, aff: a, coll: b } => {
+                if !own[cur.to_u64()] {
+                    continue
+                }
+                aff = a
+                coll = b
+                at = known.lookup((cur, col)) ?? NONE
+                if at == NONE {
+                    known.insert((cur, col), cols.len().to_u32())
+                }
+            }
+            .Store { aff: a, coll: b, cur, .. } => {
+                if cur == NONE || !own[cur.to_u64()] {
+                    continue
+                }
+                aff = a
+                coll = b
+            }
+            _ => continue
+        }
+        if at == NONE {
+            at = cols.len().to_u32()
+            cols.push(ResCol { e: c.copy_expr(e.to_u32()), star: false, table: "", alias: "", has_alias: false, text: "" })
+        }
+        c.set(e.to_u32(), .Col { cur: top, col: at, aff, coll })
+    }
+    if cols.is_empty() {
+        cols.push(ResCol { e: c.q.lit(.Null), star: false, table: "", alias: "", has_alias: false, text: "" })
+    }
+    let sub = c.make_select(inner.from.clone(), inner.where_, move cols)
+    let at = sub.to_u64()
+    c.q.selects[at].resolved = true
+    c.q.selects[at].kept = true
+    c.q.selects[at].inside = if c.q.cores[k].wins.is_empty() { c.q.selects[sel.to_u64()].inside } else if c.loose_window(sel, k) { 'f' } else { 's' }
+    c.q.selects[at].correlated = c.q.selects[sel.to_u64()].correlated
+    c.finish_core(c.q.selects[at].cores[0])
+    w.uses.push(1)
+    w.seen.push(false)
+    let f = blank_source()
+    f.sel = sub
+    f.cur = top
+    f.cols = c.result_columns(sub, [], AFF_NONE)
+    f.fixed = !c.q.selects[at].correlated
+    c.q.cores[k].from = [move f]
+    c.q.cores[k].where_ = NONE
+}
+
+/// core の FROM の i 番目の UNION ALL を埋め込み、分けた問い合わせを返す。
+/// A UNION (B UNION ALL C) は A UNION B UNION C、A EXCEPT (B UNION ALL C) は A EXCEPT B EXCEPT C と同じ。
+pub fn Comp.embed_union(mut c: Comp, sel: u32, core: u32, i: u64, mut w: Walk) -> Vec<u32> {
+    let s = sel.to_u64()
+    let k = c.q.cores[core.to_u64()].clone()
+    let f = k.from[i].clone()
+    let sub = c.q.selects[f.sel.to_u64()].clone()
+    let joiner = c.joiner(sel, core)
+    let ids: Vec<u32> = []
+    let unused: Vec<u32> = [f.sel]
+    for arm in sub.cores {
+        // どの項も、外側の問い合わせを副問い合わせごと写してから埋め込む。
+        let t = Twin { start: c.q.exprs.len(), curs: [], sels: [], calls: [] }
+        let out = c.copy_core(k)
+        for n in 0..out.from.len() {
+            if n != i {
+                c.copy_source(mut out.from[n], mut t, mut w)
+            }
+        }
+        c.finish_twin(mut t, mut w)
+        for (old, _) in t.sels {
+            unused.push(old)
+        }
+        let inner = c.q.cores[arm.to_u64()].clone()
+        for e in t.start..c.q.exprs.len() {
+            if c.q.exprs[e] is .Col { cur, col, .. } && cur == f.cur {
+                let target = c.copy_expr(inner.cols[col.to_u64()].e)
+                c.set(e.to_u32(), c.q.expr(target))
+            }
+        }
+        let from: Vec<Source> = []
+        for n in 0..out.from.len() {
+            if n != i {
+                from.push(out.from[n].clone())
+                continue
+            }
+            for x in inner.from {
+                from.push(x.clone())
+            }
+            from[i].join = f.join
+            from[i].on = out.from[i].on
+        }
+        out.where_ = c.both(inner.where_, out.where_)
+        out.from = move from
+        if ids.is_empty() {
+            c.q.cores[core.to_u64()] = move out
+            ids.push(core)
+        } else {
+            c.q.cores.push(move out)
+            ids.push((c.q.cores.len() - 1).to_u32())
+        }
+    }
+    let cores: Vec<u32> = []
+    let ops: Vec<u8> = []
+    for n in 0..c.q.selects[s].cores.len() {
+        if n > 0 {
+            ops.push(c.q.selects[s].ops[n - 1])
+        }
+        if c.q.selects[s].cores[n] != core {
+            cores.push(c.q.selects[s].cores[n])
+            continue
+        }
+        for j in 0..ids.len() {
+            if j > 0 {
+                ops.push(joiner)
+            }
+            cores.push(ids[j])
+        }
+    }
+    c.q.selects[s].cores = move cores
+    c.q.selects[s].ops = move ops
+    for x in unused {
+        c.q.selects[x.to_u64()].resolved = false
+    }
+    ids
+}
+
+/// 問い合わせを写している間の、元の番号と写しの番号の対。start は写しの式の始まり。
+priv struct Twin { start: u64, curs: Vec<(u32, u32)>, sels: Vec<(u32, u32)>, calls: Vec<(u32, u32)> }
+
+priv fn twin_of(pairs: [(u32, u32)], old: u32) -> u32 {
+    for (a, b) in pairs {
+        if a == old {
+            return b
+        }
+    }
+    NONE
+}
+
+/// FROM と WHERE と結果の列の式を写した問い合わせ。副問い合わせは共有する。
+pub fn Comp.copy_core(mut c: Comp, k: Core) -> Core {
+    let out = k.clone()
+    for col in mut out.cols {
+        col.e = c.copy_expr(col.e)
+    }
+    for f in mut out.from {
+        for a in mut f.args {
+            a = c.copy_expr(a)
+        }
+        f.on = c.copy_expr(f.on)
+    }
+    out.where_ = c.copy_expr(out.where_)
+    out
+}
+
+/// 写した FROM の 1 項に新しいカーソルを割り当て、その副問い合わせも写す。
+pub fn Comp.copy_source(mut c: Comp, mut f: Source, mut t: Twin, mut w: Walk) {
+    let fresh = c.q.cursor()
+    t.curs.push((f.cur, fresh))
+    f.cur = fresh
+    if f.sel != NONE && !f.recursive && (c.q.selects[f.sel.to_u64()].correlated || calls_table(c.q, f.sel)) {
+        f.sel = c.copy_select(f.sel, mut t, mut w)
+        w.uses[f.sel.to_u64()] += 1
+    }
+}
+
+/// 副問い合わせの写し。中の式が読むカーソルは、finish_twin がまとめて直す。
+pub fn Comp.copy_select(mut c: Comp, sel: u32, mut t: Twin, mut w: Walk) -> u32 {
+    let made = twin_of(t.sels, sel)
+    if made != NONE {
+        return made
+    }
+    let s = c.q.selects[sel.to_u64()].clone()
+    let id = c.q.selects.len().to_u32()
+    t.sels.push((sel, id))
+    c.q.selects.push(s.clone())
+    w.uses.push(0)
+    w.seen.push(false)
+    for core in mut s.cores {
+        let k = c.q.cores[core.to_u64()].clone()
+        let out = c.copy_core(k)
+        for f in mut out.from {
+            c.copy_source(mut f, mut t, mut w)
+        }
+        out.having = c.copy_expr(out.having)
+        for e in mut out.group {
+            e = c.copy_expr(e)
+        }
+        for row in mut out.values {
+            for e in mut row {
+                e = c.copy_expr(e)
+            }
+        }
+        for f in mut out.aggs {
+            f = c.copy_call(f, mut t)
+        }
+        for f in mut out.wins {
+            f = c.copy_call(f, mut t)
+        }
+        c.q.cores.push(move out)
+        core = (c.q.cores.len() - 1).to_u32()
+    }
+    c.copy_order(mut s.order)
+    s.limit = c.copy_expr(s.limit)
+    s.offset = c.copy_expr(s.offset)
+    c.q.selects[id.to_u64()] = move s
+    id
+}
+
+pub fn Comp.copy_order(mut c: Comp, mut order: Vec<Order>) {
+    for o in mut order {
+        o.e = c.copy_expr(o.e)
+    }
+}
+
+/// 集約やウィンドウ関数の呼び出しの写し
+pub fn Comp.copy_call(mut c: Comp, f: u32, mut t: Twin) -> u32 {
+    let call = c.q.calls[f.to_u64()].clone()
+    for a in mut call.args {
+        a = c.copy_expr(a)
+    }
+    call.filter = c.copy_expr(call.filter)
+    c.copy_order(mut call.order)
+    call.slot = c.q.slot()
+    if call.window != NONE {
+        let win = c.q.windows[call.window.to_u64()].clone()
+        for a in mut win.partition {
+            a = c.copy_expr(a)
+        }
+        c.copy_order(mut win.order)
+        if win.start is .Offset(e) {
+            win.start = .Offset(c.copy_expr(e))
+        }
+        if win.end is .Offset(e) {
+            win.end = .Offset(c.copy_expr(e))
+        }
+        c.q.windows.push(move win)
+        call.window = (c.q.windows.len() - 1).to_u32()
+    }
+    c.q.calls.push(move call)
+    let id = (c.q.calls.len() - 1).to_u32()
+    t.calls.push((f, id))
+    id
+}
+
+/// 写した式の中の、外側の列を読む副問い合わせも写し、番号を写しのものに直す。
+pub fn Comp.finish_twin(mut c: Comp, mut t: Twin, mut w: Walk) {
+    let e = t.start
+    while e < c.q.exprs.len() {
+        let x = c.q.exprs[e]
+        match x {
+            .Sub(s) => x = .Sub(c.twin_select(s, mut t, mut w))
+            .Exists(s) => x = .Exists(c.twin_select(s, mut t, mut w))
+            .Pick { sel, at } => x = .Pick { sel: c.twin_select(sel, mut t, mut w), at }
+            .InSel { a, sel, neg, rules } => x = .InSel { a, sel: c.twin_select(sel, mut t, mut w), neg, rules }
+            _ => {}
+        }
+        c.set(e.to_u32(), x)
+        e += 1
+    }
+    for e in t.start..c.q.exprs.len() {
+        let x = c.q.exprs[e]
+        match x {
+            .Col { cur, col, aff, coll } => {
+                let new = twin_of(t.curs, cur)
+                if new != NONE {
+                    x = .Col { cur: new, col, aff, coll }
+                }
+            }
+            .Store { a, aff, coll, cur } => {
+                let new = twin_of(t.curs, cur)
+                if new != NONE {
+                    x = .Store { a, aff, coll, cur: new }
+                }
+            }
+            .Agg(f) => {
+                let new = twin_of(t.calls, f)
+                if new != NONE {
+                    x = .Agg(new)
+                }
+            }
+            .Win(f) => {
+                let new = twin_of(t.calls, f)
+                if new != NONE {
+                    x = .Win(new)
+                }
+            }
+            _ => {}
+        }
+        c.set(e.to_u32(), x)
+    }
+}
+
+/// 外側の列を読まない副問い合わせは共有する。
+pub fn Comp.twin_select(mut c: Comp, sel: u32, mut t: Twin, mut w: Walk) -> u32 {
+    if c.q.selects[sel.to_u64()].correlated { c.copy_select(sel, mut t, mut w) } else { sel }
+}
+
+/// WHERE が NULL の行を必ず落とす LEFT JOIN は、埋め込む前に内部結合に直す。
+pub fn Comp.weaken_join(mut c: Comp, k: u64, i: u64) {
+    if !(c.q.cores[k].from[i].join is .Left) || c.q.cores[k].from.any(|x| x.join is .Right | .Full) {
+        return
+    }
+    if drops_null_row(c.q, c.q.cores[k], c.q.cores[k].from[i].cur, true) {
+        c.q.cores[k].from[i].join = .Inner
+    }
+}
+
+/// 副問い合わせの結果の列に、表値関数の隠し列があるか
+priv fn exposes(q: Ast, sel: u32) -> bool {
+    for k in q.selects[sel.to_u64()].cores {
+        for r in q.cores[k.to_u64()].cols {
+            if is_hidden(q, k, r.e) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_hidden(q: Ast, core: u32, e: u32) -> bool {
+    let .Col { cur, col, .. } = q.expr(e) else { return false }
+    for f in q.cores[core.to_u64()].from {
+        if f.cur == cur {
+            return hides(q, f, col)
+        }
+    }
+    false
+}
+
+/// f の col 番目の列が、隠し列か、隠し列を出す副問い合わせの列か
+priv fn hides(q: Ast, f: Source, col: u32) -> bool {
+    if col.to_u64() >= f.cols.len() || f.recursive {
+        return false
+    }
+    if f.sel == NONE {
+        return !(f.virtual is .None) && f.cols[col.to_u64()].hidden
+    }
+    q.selects[f.sel.to_u64()].cores.any(|k| col.to_u64() < q.cores[k.to_u64()].cols.len() && is_hidden(q, k, q.cores[k.to_u64()].cols[col.to_u64()].e))
+}
+
+pub fn Comp.both(mut c: Comp, a: u32, b: u32) -> u32 {
+    if a == NONE { b } else if b == NONE { a } else { c.q.add(.Bin { op: .And, a, b }) }
+}
+
+/// k の FROM の i 番目にある副問い合わせを、k に埋め込む。
+pub fn Comp.embed(mut c: Comp, sel: u32, k: u64, i: u64) -> bool {
+    let f = c.q.cores[k].from[i].clone()
+    let sub = c.q.selects[f.sel.to_u64()].clone()
+    if sub.cores.len() != 1 || sub.recursive_from != 0 || sub.limit != NONE || sub.kept {
+        return false
+    }
+    let inner = c.q.cores[sub.cores[0].to_u64()].clone()
+    let left = f.join is .Left
+    let size = c.q.cores[k].from.len()
+    if inner.distinct || inner.aggregate || inner.wins.len() > 0 || inner.from.is_empty() || size + inner.from.len() > 60 {
+        return false
+    }
+    if c.q.cores[k].from.any(|x| x.join is .Right | .Full) || inner.from.any(|x| x.join is .Right | .Full) {
+        return false
+    }
+    // ウィンドウ関数があれば、DISTINCT と ORDER BY はその外側にかかる。
+    let windowed = c.q.cores[k].wins.len() > 0
+    if left && (inner.from.len() > 1 || (c.q.cores[k].distinct && !windowed)) {
+        return false
+    }
+    if c.q.exprs.any(|x| x is .Col { cur, col, .. } && cur == f.cur && col.to_u64() >= inner.cols.len()) {
+        return false
+    }
+    if sub.order.len() > 0 {
+        let s = sel.to_u64()
+        let sorted = c.q.selects[s].order.len() > 0
+        let inside = c.q.selects[s].inside
+        // 関数や副問い合わせの値は、本家と同じく並べ替えた後に計算する。
+        let costly = c.q.cores[k].cols.any(|r| find_node(c.q, r.e, 'f') || find_node(c.q, r.e, 's'))
+        let picky = c.q.cores[k].aggs.any(|a| !(c.q.calls[a.to_u64()].agg is .Count | .CountStar | .Min | .Max))
+        // 外側が並べ替えるか結合するなら、内側の並びに意味はない。
+        if picky || windowed || inside != 0 || !(sorted || size > 1) {
+            if sorted || (size > 1 && inside != 'f') || inside == 's' || windowed || costly || c.q.cores[k].aggregate {
+                return false
+            }
+            if c.q.selects[s].cores.len() > 1 {
+                // 複合 SELECT の項だけを並べる場所はないので、埋め込まない。本家が埋め込んだときと同じく、
+                // 並べ替えの項は結果の列とみなさない。
+                for j in 0..sub.order.len() {
+                    let at = sub.order_cols[j]
+                    if at != NONE {
+                        c.q.selects[f.sel.to_u64()].order[j].e = inner.cols[at.to_u64()].e
+                        c.q.selects[f.sel.to_u64()].order_cols[j] = NONE
+                    }
+                }
+                return false
+            }
+            for j in 0..sub.order.len() {
+                let at = sub.order_cols[j]
+                c.q.selects[s].order.push(Order { e: if at == NONE { sub.order[j].e } else { inner.cols[at.to_u64()].e }, ..sub.order[j] })
+                c.q.selects[s].order_cols.push(NONE)
+            }
+        }
+    }
+    let first = inner.from[0].cur
+    for e in 0..c.q.exprs.len() {
+        if c.q.exprs[e] is .Col { cur, col, .. } && cur == f.cur {
+            let target = c.copy_expr(inner.cols[col.to_u64()].e)
+            let x = c.q.expr(target)
+            if left && !(x is .Col { .. }) {
+                // 相手のない行では、計算式も NULL になる。
+                x = .Store { a: target, aff: c.q.affinity(target), coll: c.q.collation(target) ?? COLL_BINARY, cur: first }
+            }
+            c.set(e.to_u32(), x)
+        }
+    }
+    let from: Vec<Source> = []
+    for j in 0..size {
+        if j != i {
+            from.push(c.q.cores[k].from[j].clone())
+            continue
+        }
+        for x in inner.from {
+            from.push(x.clone())
+        }
+        from[i].join = f.join
+        from[i].using = f.using.clone()
+    }
+    if left {
+        from[i].on = c.both(inner.where_, f.on)
+    } else {
+        from[i].on = f.on
+        c.q.cores[k].where_ = c.both(inner.where_, c.q.cores[k].where_)
+    }
+    c.q.cores[k].from = move from
+    c.q.selects[f.sel.to_u64()].resolved = false
+    true
+}
+
+/// 列 = 定数 の条件から分かる、列の値。from はその条件の列の式。
+@derive(Copy)
+priv struct Known { cur: u32, col: u32, from: u32, value: u32 }
+
+/// 列 = 定数 の条件があれば、同じ列を読むほかの条件の列を定数に直す (propagateConstants)。
+pub fn Comp.spread_constants(mut c: Comp, k: u64) {
+    if c.q.cores[k].plan.ready || !c.q.cores[k].from.any(|f| f.sel != NONE || !(f.virtual is .None)) || c.q.cores[k].from.any(|f| f.join is .Right | .Full) {
+        return
+    }
+    let terms: Vec<u32> = []
+    if c.q.cores[k].where_ != NONE {
+        split_and(c.q, c.q.cores[k].where_, mut terms)
+    }
+    for f in c.q.cores[k].from {
+        if f.on != NONE && !(f.join is .Left) {
+            split_and(c.q, f.on, mut terms)
+        }
+    }
+    let known = known_values(c.q, terms)
+    // 親和性のない列は、比較の片側にじかにあるときだけ直せる。
+    let strict = known.any(|x| c.q.affinity(x.from) <= AFF_BLOB)
+    if known.len() > 0 {
+        for t in terms {
+            c.spread(t, known, strict)
+        }
+        // LEFT JOIN の ON には伝えないが、USING の等値条件 (ON の末尾にある) には伝える。
+        for f in c.q.cores[k].from.clone() {
+            if f.join is .Left && f.using.len() > 0 {
+                let ons: Vec<u32> = []
+                split_and(c.q, f.on, mut ons)
+                for t in ons.slice(ons.len() - f.using.len(), ons.len()) {
+                    c.spread(t, known, strict)
+                }
+            }
+        }
+    }
+}
+
+pub fn Comp.spread(mut c: Comp, e: u32, known: [Known], strict: bool) {
+    if e == NONE {
+        return
+    }
+    match c.q.expr(e) {
+        .Col { .. } => c.fix_column(e, known, strict)
+        .Un { a, .. } | .Cast { a, .. } | .Collate { a, .. } | .IsNull { a, .. } | .Truth { a, .. } | .InSel { a, .. } => c.spread(a, known, strict)
+        .Cmp { op, a, b, .. } => {
+            if strict && (op is .Eq | .Lt | .Le | .Gt | .Ge | .Is) {
+                let text = c.q.affinity(a) == AFF_TEXT
+                c.fix_column(a, known, false)
+                if !text {
+                    c.fix_column(b, known, false)
+                }
+            }
+            c.spread(a, known, strict)
+            c.spread(b, known, strict)
+        }
+        .Bin { a, b, .. } | .CmpRow { a, b, .. } => {
+            c.spread(a, known, strict)
+            c.spread(b, known, strict)
+        }
+        .InList { a, list, .. } | .Between { a, list, .. } => {
+            c.spread(a, known, strict)
+            c.spread_list(c.q.lists[list.to_u64()].clone(), known, strict)
+        }
+        .Row(l) => c.spread_list(c.q.lists[l.to_u64()].clone(), known, strict)
+        .Case { base, list, last, .. } => {
+            c.spread(base, known, strict)
+            c.spread_list(c.q.lists[list.to_u64()].clone(), known, strict)
+            c.spread(last, known, strict)
+        }
+        .Func(f) => c.spread_list(c.q.calls[f.to_u64()].args.clone(), known, strict)
+        _ => {}
+    }
+}
+
+pub fn Comp.spread_list(mut c: Comp, items: [u32], known: [Known], strict: bool) {
+    for x in items {
+        c.spread(x, known, strict)
+    }
+}
+
+pub fn Comp.fix_column(mut c: Comp, e: u32, known: [Known], strict: bool) {
+    let .Col { cur, col, aff, coll } = c.q.expr(e) else { return }
+    for x in known {
+        if x.cur == cur && x.col == col && x.from != e {
+            if !(strict && aff <= AFF_BLOB) {
+                c.set(e, .Store { a: x.value, aff, coll, cur: NONE })
+                c.q.fixed.insert(e, (cur, col))
+            }
+            return
+        }
+    }
+}
+
+/// k の条件のうち、FROM の i 番目の副問い合わせの隠し列を絞るものを、副問い合わせの WHERE に写す。
+pub fn Comp.push_terms(mut c: Comp, k: u64, i: u64) fails { Error } {
+    let f = c.q.cores[k].from[i].clone()
+    let sub = c.q.selects[f.sel.to_u64()].clone()
+    if sub.recursive_from != 0 || sub.limit != NONE || sub.kept || sub.many || f.join is .Right | .Full || c.q.cores[k].from[i + 1..].any(|x| x.join is .Right | .Full) {
+        return
+    }
+    let left = f.join is .Left
+    let terms: Vec<u32> = []
+    for j in 0..c.q.cores[k].from.len() {
+        let on = c.q.cores[k].from[j].on
+        if on != NONE && (j == i || !(left || c.q.cores[k].from[j].join is .Left)) {
+            split_and(c.q, on, mut terms)
+        }
+    }
+    if c.q.cores[k].where_ != NONE && !left {
+        split_and(c.q, c.q.cores[k].where_, mut terms)
+    }
+    let plain = union_all(c.q, sub)
+    // 重複をまとめる副問い合わせには、副問い合わせを含む条件を写さない。
+    let simple = sub.cores.len() == 1 && !c.q.cores[sub.cores[0].to_u64()].distinct && !c.q.cores[sub.cores[0].to_u64()].aggregate && c.q.cores[sub.cores[0].to_u64()].wins.is_empty()
+    for t in terms {
+        let cols: Vec<u32> = []
+        let near = reads_only(c.q, t, f.cur, plain || simple, mut cols)
+        if !near || !sub.cores.all(|core| c.accepts(core, cols, sub.cores.len() > 1)) {
+            if sub.stuck && gives_argument(c.q, t, f) {
+                fail sql_error("this use of a UNION ALL of table-valued functions with constraints on their arguments is not supported")
+            }
+            continue
+        }
+        if !cols.any(|x| hides(c.q, f, x)) {
+            continue
+        }
+        for core in sub.cores {
+            let start = c.q.exprs.len()
+            let copy = c.copy_expr(t)
+            for e in start..c.q.exprs.len() {
+                let .Col { cur, col, .. } = c.q.exprs[e] else { continue }
+                if cur == f.cur {
+                    let target = c.q.expr(c.q.cores[core.to_u64()].cols[col.to_u64()].e)
+                    c.set(e.to_u32(), target)
+                }
+            }
+            c.q.cores[core.to_u64()].where_ = c.both(c.q.cores[core.to_u64()].where_, copy)
+        }
+    }
+}
+
+/// 集約も重複の除去もない問い合わせの UNION ALL で、列の親和性がそろっているか
+priv fn union_all(q: Ast, sub: Select) -> bool {
+    if sub.cores.len() < 2 || sub.ops.any(|op| op != 'a') || sub.recursive_from != 0 {
+        return false
+    }
+    let first = q.cores[sub.cores[0].to_u64()]
+    for core in sub.cores {
+        let x = q.cores[core.to_u64()]
+        if x.distinct || x.aggregate || x.wins.len() > 0 || x.from.is_empty() {
+            return false
+        }
+        for i in 0..x.cols.len() {
+            if q.affinity(x.cols[i].e) != q.affinity(first.cols[i].e) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// 列 = 定数 の条件を集める (findConstInWhere)。
+priv fn known_values(q: Ast, terms: [u32]) -> Vec<Known> {
+    let out: Vec<Known> = []
+    let i = terms.len()
+    while i > 0 {
+        i -= 1
+        let .Cmp { op: .Eq, a, b, coll, .. } = q.expr(terms[i]) else { continue }
+        if coll != COLL_BINARY {
+            continue
+        }
+        for (x, y) in [(b, a), (a, b)] {
+            if q.expr(x) is .Col { cur, col, .. } && is_constant(q, y) && q.affinity(y) <= AFF_NONE && !out.any(|o| o.cur == cur && o.col == col) {
+                out.push(Known { cur, col, from: x, value: y })
+            }
+        }
+    }
+    out
+}
+
+/// 条件 t (か OR の項) が、f の隠し列への等値比較か IN か
+priv fn gives_argument(q: Ast, t: u32, f: Source) -> bool {
+    match q.expr(t) {
+        .Cmp { op: .Eq, a, b, .. } => is_column(q, a, f) || is_column(q, b, f)
+        .InList { a, neg: false, .. } | .InSel { a, neg: false, .. } => match q.expr(a) {
+            .Row(l) => {
+                for x in q.lists[l.to_u64()] {
+                    if is_column(q, x, f) {
+                        return true
+                    }
+                }
+                false
+            }
+            _ => is_column(q, a, f)
+        }
+        .Bin { op: .Or, a, b } | .Bin { op: .And, a, b } => gives_argument(q, a, f) || gives_argument(q, b, f)
+        _ => false
+    }
+}
+
+priv fn is_column(q: Ast, e: u32, f: Source) -> bool {
+    q.expr(e) is .Col { cur, col, .. } && cur == f.cur && hides(q, f, col)
+}
+
+/// 列 cols だけの条件を core の WHERE へ写しても、集約やウィンドウの結果が変わらないか
+pub fn Comp.accepts(c: Comp, core: u32, cols: [u32], compound: bool) -> bool {
+    let k = c.q.cores[core.to_u64()]
+    if cols.any(|x| x.to_u64() >= k.cols.len()) || (compound && k.wins.len() > 0) {
+        return false
+    }
+    for w in k.wins {
+        if !all_keys(c.q, k, cols, c.q.windows[c.q.calls[w.to_u64()].window.to_u64()].partition) {
+            return false
+        }
+    }
+    !k.aggregate || all_keys(c.q, k, cols, k.group)
+}
+
+/// 結果の列 cols が、どれも GROUP BY か PARTITION BY の式 keys にあるか
+priv fn all_keys(q: Ast, k: Core, cols: [u32], keys: [u32]) -> bool {
+    for x in cols {
+        if !keys.any(|e| q.same(e, k.cols[x.to_u64()].e)) {
+            return false
+        }
+    }
+    true
+}
+
+/// 式がカーソル cur の列と定数だけを使うか。使う列を cols に集める。subs なら、外側を参照しない副問い合わせも認める。
+priv fn reads_only(q: Ast, e: u32, cur: u32, subs: bool, mut cols: Vec<u32>) -> bool {
+    if e == NONE {
+        return true
+    }
+    match q.expr(e) {
+        .Lit(_) | .Param(_) => true
+        .Col { cur: at, col, .. } => {
+            cols.push(col)
+            at == cur
+        }
+        .Un { a, .. } | .Cast { a, .. } | .Collate { a, .. } | .IsNull { a, .. } | .Truth { a, .. } | .Store { a, cur: NONE, .. } => reads_only(q, a, cur, subs, mut cols)
+        .Cmp { a, b, .. } | .Bin { a, b, .. } | .CmpRow { a, b, .. } => reads_only(q, a, cur, subs, mut cols) && reads_only(q, b, cur, subs, mut cols)
+        .InList { a, list, .. } | .Between { a, list, .. } => reads_only(q, a, cur, subs, mut cols) && all_read(q, q.lists[list.to_u64()], cur, subs, mut cols)
+        .Row(l) => all_read(q, q.lists[l.to_u64()], cur, subs, mut cols)
+        .Case { base, list, last, .. } => reads_only(q, base, cur, subs, mut cols) && reads_only(q, last, cur, subs, mut cols) && all_read(q, q.lists[list.to_u64()], cur, subs, mut cols)
+        .Func(f) => !is_volatile(q.calls[f.to_u64()].f) && all_read(q, q.calls[f.to_u64()].args, cur, subs, mut cols)
+        .InSel { a, sel, .. } => subs && !q.selects[sel.to_u64()].correlated && reads_only(q, a, cur, subs, mut cols)
+        .Sub(s) | .Exists(s) => subs && !q.selects[s.to_u64()].correlated
+        _ => false
+    }
+}
+
+priv fn all_read(q: Ast, items: [u32], cur: u32, subs: bool, mut cols: Vec<u32>) -> bool {
+    for x in items {
+        if !reads_only(q, x, cur, subs, mut cols) {
+            return false
+        }
+    }
+    true
+}

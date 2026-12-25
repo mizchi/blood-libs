@@ -1,0 +1,129 @@
+/// A priority queue whose entries can be found again by key: raise, lower or remove one that is already waiting.
+namespace priority_queue
+
+pub struct PriorityQueue<K, P> {
+    priv slots: Vec<Slot<K, P>>,
+    // 優先度の順の二分ヒープ。中身は slots での番号。
+    priv heap: Vec<u64>,
+    priv index: Map<K, u64>,
+}
+
+// place は heap での位置。
+priv struct Slot<K, P> { key: K, priority: P, place: u64 }
+
+pub fn PriorityQueue.new<K, P>() -> PriorityQueue<K, P> { PriorityQueue { slots: [], heap: [], index: Map.new() } }
+
+pub fn PriorityQueue.len<K, P>(q: PriorityQueue<K, P>) -> u64 { q.slots.len() }
+pub fn PriorityQueue.is_empty<K, P>(q: PriorityQueue<K, P>) -> bool { q.slots.is_empty() }
+
+/// The priority of a waiting key.
+pub fn PriorityQueue.priority<K: Eq + Hash, P>(q: PriorityQueue<K, P>, key: K) -> Option<view P> from { q } {
+    match q.index.get_view(key) { .Some(i) => .Some(q.slots[i].priority), .None => .None }
+}
+
+/// The key with the highest priority.
+pub fn PriorityQueue.peek<K, P>(q: PriorityQueue<K, P>) -> Option<view K> from { q } {
+    if q.heap.is_empty() { .None } else { .Some(q.slots[q.heap[0]].key) }
+}
+
+/// Adds the key, or gives it a new priority. Returns the old one.
+pub fn PriorityQueue.push<K: Eq + Hash + Clone, P: Ord + Storable>(mut q: PriorityQueue<K, P>, move key: K, move priority: P) -> Option<P> {
+    if q.index.get_cloned(key) is .Some(i) {
+        let old = std.mem.replace(mut q.slots[i].priority, move priority)
+        q.settle(q.slots[i].place)
+        return .Some(old)
+    }
+    let n = q.slots.len()
+    q.index.insert(key.clone(), n)
+    q.slots.push(Slot { key: move key, priority: move priority, place: n })
+    q.heap.push(n)
+    q.rise(n)
+    .None
+}
+
+/// Gives a waiting key a new priority and returns the old one. A key that is not waiting is not added.
+pub fn PriorityQueue.change<K: Eq + Hash + Clone, P: Ord + Storable>(mut q: PriorityQueue<K, P>, move key: K, move priority: P) -> Option<P> {
+    if q.index.contains(key) { q.push(move key, move priority) } else { .None }
+}
+
+/// Like `push`, but never lowers a priority. Tells whether anything changed.
+pub fn PriorityQueue.raise<K: Eq + Hash + Clone, P: Ord + Storable>(mut q: PriorityQueue<K, P>, move key: K, move priority: P) -> bool {
+    if q.priority(key) is .Some(old) && priority <= old { return false }
+    let _ = q.push(move key, move priority)
+    true
+}
+
+/// Like `push`, but never raises a priority.
+pub fn PriorityQueue.lower<K: Eq + Hash + Clone, P: Ord + Storable>(mut q: PriorityQueue<K, P>, move key: K, move priority: P) -> bool {
+    if q.priority(key) is .Some(old) && priority >= old { return false }
+    let _ = q.push(move key, move priority)
+    true
+}
+
+/// Takes the key with the highest priority. Which of several equal ones comes first is not specified.
+pub fn PriorityQueue.pop<K: Eq + Hash, P: Ord>(mut q: PriorityQueue<K, P>) -> Option<(K, P)> {
+    if q.heap.is_empty() { .None } else { q.take(q.heap[0]) }
+}
+
+pub fn PriorityQueue.remove<K: Eq + Hash, P: Ord>(mut q: PriorityQueue<K, P>, key: K) -> Option<P> {
+    let .Some(i) = q.index.get_cloned(key) else { return .None }
+    match q.take(i) { .Some(gone) => { let (_, priority) = gone; .Some(priority) }, .None => .None }
+}
+
+/// All keys, the highest priority first.
+pub fn PriorityQueue.into_sorted<K: Eq + Hash, P: Ord>(move q: PriorityQueue<K, P>) -> Vec<K> {
+    let rest = move q
+    let out: Vec<K> = []
+    while rest.pop() is .Some(top) { let (key, _) = top; out.push(key) }
+    out
+}
+
+priv fn PriorityQueue.take<K: Eq + Hash, P: Ord>(mut q: PriorityQueue<K, P>, i: u64) -> Option<(K, P)> {
+    let last = q.heap.len() - 1
+    let hole = q.slots[i].place
+    q.exchange(hole, last)
+    q.heap.truncate(last)
+    let .Ok(gone) = try q.slots.swap_remove(i) else { return .None }
+    let _ = q.index.remove(gone.key)
+    // 末尾の項目が i へ移ったので、指しているものを直す。
+    if i < last {
+        q.heap[q.slots[i].place] = i
+        if q.index.index_of_opt(q.slots[i].key) is .Some(at) { let slots = q.index.values_view_mut(); slots[at] = i }
+    }
+    if hole < last { q.settle(hole) }
+    let Slot { key, priority, .. } = gone
+    .Some((key, priority))
+}
+
+priv fn PriorityQueue.exchange<K, P>(mut q: PriorityQueue<K, P>, a: u64, b: u64) {
+    q.heap.swap(a, b)
+    q.slots[q.heap[a]].place = a
+    q.slots[q.heap[b]].place = b
+}
+
+priv fn PriorityQueue.above<K, P: Ord>(q: PriorityQueue<K, P>, a: u64, b: u64) -> bool { q.slots[q.heap[a]].priority > q.slots[q.heap[b]].priority }
+
+priv fn PriorityQueue.settle<K, P: Ord>(mut q: PriorityQueue<K, P>, at: u64) {
+    q.rise(at)
+    q.sink(at)
+}
+
+priv fn PriorityQueue.rise<K, P: Ord>(mut q: PriorityQueue<K, P>, from: u64) {
+    let at = from
+    while at > 0 && q.above(at, (at - 1) / 2) {
+        q.exchange(at, (at - 1) / 2)
+        at = (at - 1) / 2
+    }
+}
+
+priv fn PriorityQueue.sink<K, P: Ord>(mut q: PriorityQueue<K, P>, from: u64) {
+    let at = from
+    loop {
+        let child = 2 * at + 1
+        if child >= q.heap.len() { return }
+        if child + 1 < q.heap.len() && q.above(child + 1, child) { child += 1 }
+        if !q.above(child, at) { return }
+        q.exchange(at, child)
+        at = child
+    }
+}

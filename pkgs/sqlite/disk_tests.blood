@@ -1,0 +1,368 @@
+namespace sqlite
+
+// ファイルへの書き込みが途中で止まっても、確定した内容だけが残ることを確かめる。
+
+priv fn texts(mut d: Db, sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    let out = ""
+    for row in d.execute(sql, [])?.rows {
+        for i in 0..row.len() {
+            if i > 0 {
+                out.push("|")
+            }
+            out.push(lossy(value_text(row[i])))
+        }
+        out.push(";")
+    }
+    out
+}
+
+priv const SETUP: str = "
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x);
+    CREATE INDEX tx ON t(x);
+    WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 300) INSERT INTO t SELECT i, 'old' || i FROM c;
+"
+
+/// 木をまとめて作り直す書き込みと、1 行ずつの書き込み
+priv const BOTH: [u64; 2] = [0, std.u64.MAX]
+
+priv const CHANGE: str = "UPDATE t SET x = 'new' || id WHERE id % 3 = 0"
+
+priv fn state(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let d = Db.open(path)?
+    texts(mut d, "SELECT count(*), sum(x LIKE 'new%'), (SELECT * FROM pragma_integrity_check) FROM t")?
+}
+
+test "sqlite: 書いた内容を開き直して読める" {
+    provide { std.sys.MemFs } {
+        let d = Db.open("/db")?
+        let _ = d.execute(SETUP, [])?
+        assert state("/db")? == "300|0|ok;"
+        let _ = d.execute(CHANGE, [])?
+        assert state("/db")? == "300|100|ok;"
+        assert !std.sys.Fs.exists("/db-journal")?
+    }
+}
+
+test "sqlite: ROLLBACK した変更はファイルに届かない" {
+    provide { std.sys.MemFs } {
+        let d = Db.open("/db")?
+        let _ = d.execute(SETUP, [])?
+        let before = std.sys.Fs.read("/db")?
+        let _ = d.execute("BEGIN; $CHANGE; DROP TABLE t; ROLLBACK", [])?
+        assert std.sys.Fs.read("/db")? == before
+        assert texts(mut d, "SELECT count(*) FROM t")? == "300;"
+    }
+}
+
+/// batch は一括実行を試みる行数の下限
+priv fn rewrite(path: str, sql: str, batch: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done = try {
+        let d = Db.open(path)?
+        d.batch = batch
+        let _ = d.execute(sql, [])?
+    }
+    if done is .Err(e) {
+        fail std.sys.IoError { kind: .Invalid, path: e.message.clone() }
+    }
+}
+
+/// 書き込みの前後のあらゆる地点で電源を落とし、開き直した内容を調べる。
+priv layer UpdateCut(batch: u64): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { rewrite("/db", SETUP, 0)? }
+    fn run() fails { std.sys.IoError } { rewrite("/db", CHANGE, batch)? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let after = state("/db") ?? "読めない"
+        after == "300|0|ok;" || after == "300|100|ok;"
+    }
+}
+
+/// ページの大きさが変わり、全ページを書き直す VACUUM
+priv layer VacuumCut(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { rewrite("/db", "$SETUP DELETE FROM t WHERE id > 100", 0)? }
+    fn run() fails { std.sys.IoError } { rewrite("/db", "PRAGMA page_size = 1024; VACUUM", 0)? }
+    fn verify() -> bool fails { std.sys.IoError } { (state("/db") ?? "読めない") == "100|0|ok;" }
+}
+
+test "sqlite: コミットのどこで電源が落ちても、変更は全部残るか全部消える" {
+    for batch in BOTH {
+        provide { std.sim.SimDisk, std.sys.SimFs, UpdateCut(batch) } {
+            let r = std.sim.sim_fs_cut_sweep()?
+            assert r.baseline()
+            assert r.edges() > 10
+            assert r.passed()
+        }
+    }
+}
+
+test "sqlite: VACUUM のどこで電源が落ちても、行は失われない" {
+    provide { std.sim.SimDisk, std.sys.SimFs, VacuumCut } {
+        let r = std.sim.sim_fs_cut_sweep()?
+        assert r.baseline()
+        assert r.passed()
+    }
+}
+
+test "sqlite: コミットが成功を返した変更は、直後の停電でも残る" (seed: u64) {
+    for batch in BOTH {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            rewrite("/db", SETUP, 0)?
+            rewrite("/db", CHANGE, batch)?
+            std.sim.Disk.crash(seed)
+            assert state("/db")? == "300|100|ok;"
+        }
+    }
+}
+
+test "sqlite: 書き込みに失敗した文は、その場で元に戻る" {
+    for batch in BOTH {
+        // eio_at は準備の書き込みも数えるので、失敗し始めてから失敗しなくなるまで進める。
+        let step: u64 = 1
+        let failures: u64 = 0
+        let finished = false
+        while !finished {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                let d = Db.open("/db")?
+                d.batch = batch
+                let _ = d.execute(SETUP, [])?
+                std.sim.Disk.faults(.{ eio_at: step, space: 0 })
+                let done = try d.execute(CHANGE, [])
+                std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
+                if done is .Err(e) {
+                    failures += 1
+                    assert e.code == IOERR
+                    assert texts(mut d, "SELECT sum(x LIKE 'new%') FROM t")? == "0;"
+                    assert state("/db")? == "300|0|ok;"
+                    // 同じ接続でそのまま続けられる。
+                    let _ = d.execute(CHANGE, [])?
+                } else {
+                    finished = failures > 0
+                }
+                assert state("/db")? == "300|100|ok;"
+            }
+            step += 1
+            assert step < 500
+        }
+        assert failures > 10
+    }
+}
+
+test "sqlite: 複数のファイルへのコミットは、途中で失敗するとどちらも元のまま残る" {
+    let step: u64 = 1
+    let failures: u64 = 0
+    let finished = false
+    while !finished {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let d = Db.open("/db")?
+            let _ = d.execute(SETUP, [])?
+            let _ = d.execute("ATTACH '/other' AS o; CREATE TABLE o.u(x); INSERT INTO o.u VALUES('old')", [])?
+            let _ = d.execute("BEGIN; $CHANGE; UPDATE o.u SET x = 'new'", [])?
+            std.sim.Disk.faults(.{ eio_at: step, space: 0 })
+            let done = try d.execute("COMMIT", [])
+            std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
+            if done is .Err(e) {
+                failures += 1
+                assert e.code == IOERR
+                assert state("/db")? == "300|0|ok;"
+                assert texts(mut Db.open("/other")?, "SELECT x FROM u")? == "old;"
+                if step % 2 == 0 {
+                    // トランザクションは続いているので、もう一度確定できる。
+                    let _ = d.execute("COMMIT", [])?
+                } else {
+                    let _ = d.execute("ROLLBACK", [])?
+                    assert texts(mut d, "SELECT (SELECT sum(x LIKE 'new%') FROM t), x FROM o.u")? == "0|old;"
+                    let _ = d.execute("$CHANGE; UPDATE o.u SET x = 'new'", [])?
+                }
+            } else {
+                finished = failures > 0
+            }
+            assert state("/db")? == "300|100|ok;"
+            assert texts(mut Db.open("/other")?, "SELECT x FROM u")? == "new;"
+        }
+        step += 1
+        assert step < 500
+    }
+    assert failures > 20
+}
+
+priv const PAIR_SETUP: [(str, str); 2] = [("/db", "CREATE TABLE t(x); INSERT INTO t VALUES('old')"), ("/other", "CREATE TABLE u(x); INSERT INTO u VALUES('old')")]
+
+priv const PAIR_CHANGE: str = "ATTACH '/other' AS o; BEGIN; UPDATE t SET x = 'new'; UPDATE o.u SET x = 'new'"
+
+/// 二つのファイルを別々の接続で開き直した内容
+priv fn pair() -> str needs { std.sys.Fs } fails { Error } {
+    let u = texts(mut Db.open("/other")?, "SELECT x, (SELECT * FROM pragma_integrity_check) FROM u")?
+    let t = texts(mut Db.open("/db")?, "SELECT x, (SELECT * FROM pragma_integrity_check) FROM t")?
+    "$t$u"
+}
+
+/// 親ジャーナルを使って二つのファイルを確定する。
+priv layer PairCut(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        for (path, sql) in PAIR_SETUP {
+            rewrite(path, sql, 0)?
+        }
+    }
+    fn run() fails { std.sys.IoError } { rewrite("/db", "$PAIR_CHANGE; COMMIT", 0)? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let after = pair() ?? "読めない"
+        after == "old|ok;old|ok;" || after == "new|ok;new|ok;"
+    }
+}
+
+test "sqlite: 複数のファイルへのコミットのどこで電源が落ちても、片方だけ残ることはない" {
+    provide { std.sim.SimDisk, std.sys.SimFs, PairCut } {
+        let r = std.sim.sim_fs_cut_sweep()?
+        assert r.baseline()
+        assert r.edges() > 20
+        assert r.passed()
+    }
+}
+
+/// eio 番目の書き込みや同期と、meta 番目の作成や削除を失敗させて確定する。失敗したかを返す。
+priv fn faulty_pair(eio: u64, meta: u64) -> bool needs { std.test.Asserts } fails { Error } {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        for (path, sql) in PAIR_SETUP {
+            let d = Db.open(path)?
+            let _ = d.execute(sql, [])?
+        }
+        let d = Db.open("/db")?
+        let _ = d.execute(PAIR_CHANGE, [])?
+        std.sim.Disk.faults(.{ eio_at: eio, space: 0, meta_eio_at: meta })
+        let done = try d.execute("COMMIT", [])
+        if done.is_err() {
+            let _ = try d.execute("ROLLBACK", [])
+        }
+        std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
+        let after = pair()?
+        assert after == "new|ok;new|ok;" || (done.is_err() && after == "old|ok;old|ok;")
+        // エラーになった変更は残らない。
+        assert !(done.is_err() && after.starts_with("new"))
+        assert texts(mut d, "SELECT t.x, 'ok;' || u.x, 'ok' FROM t, o.u")? == after
+        done.is_err()
+    }
+}
+
+/// 失敗し始める回と、失敗しなくなる回
+priv fn fault_range(meta: bool) -> (u64, u64) needs { std.test.Asserts } fails { Error } {
+    let from: u64 = 1
+    while !(if meta { faulty_pair(0, from)? } else { faulty_pair(from, 0)? }) {
+        from += 1
+        assert from < 500
+        continue()
+    }
+    let to = from
+    let quiet: u64 = 0
+    // 後片付けの失敗は表に出ないので、続けて成功するまで進める。
+    while quiet < 12 {
+        to += 1
+        quiet = if (if meta { faulty_pair(0, to)? } else { faulty_pair(to, 0)? }) { 0 } else { quiet + 1 }
+        continue()
+    }
+    (from, to)
+}
+
+test "sqlite: 複数のファイルへのコミットは、取り消しまで失敗しても片方だけ残らない" {
+    let (eio, eio_end) = fault_range(false)?
+    let (meta, meta_end) = fault_range(true)?
+    let failures: u64 = 0
+    for e in eio..eio_end + 20 {
+        for m in meta..meta_end + 6 {
+            if faulty_pair(e, m)? {
+                failures += 1
+            }
+        }
+    }
+    assert failures > 300
+}
+
+/// eio 番目の書き込みや同期が失敗した後始末の途中でも電源を落とす。
+priv layer PairFaultCut(eio: u64): std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Disk } {
+    fn setup() fails { std.sys.IoError } {
+        for (path, sql) in PAIR_SETUP {
+            rewrite(path, sql, 0)?
+        }
+    }
+    fn run() fails { std.sys.IoError } {
+        std.sim.Disk.faults(.{ eio_at: eio, space: 0 })
+        let _ = try rewrite("/db", "$PAIR_CHANGE; COMMIT", 0)
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
+        let after = pair() ?? "読めない"
+        after == "old|ok;old|ok;" || after == "new|ok;new|ok;"
+    }
+}
+
+test "sqlite: 複数のファイルへのコミットは、失敗の後始末の途中で電源が落ちても片方だけ残らない" {
+    // 全ファイルを書き終えた後の、親を空にする操作とその同期の失敗を調べる。最後の 12 回は失敗しない。
+    let last = fault_range(false)?.1 - 12
+    for eio in last - 1..last + 1 {
+        provide { std.sim.SimDisk, std.sys.SimFs, PairFaultCut(eio) } {
+            let r = std.sim.sim_fs_cut_sweep()?
+            assert r.baseline()
+            assert r.passed()
+        }
+    }
+}
+
+test "sqlite: 親ジャーナルは、他の接続が先に作った名前には書かない" {
+    provide { std.sys.MemFs } {
+        // 乱数の種が同じ接続は、同じ名前から試す。
+        let first = make_parent("/db", ["/db-journal", "/other-journal"], 7)?
+        let second = make_parent("/db", ["/db-journal", "/third-journal"], 7)?
+        assert second != first
+        assert parent_names(first)? == "/db-journal;/other-journal;"
+        assert parent_names(second)? == "/db-journal;/third-journal;"
+    }
+}
+
+priv fn parent_names(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { lossy(std.sys.Fs.read(path)?).replace("\0", ";") }
+
+test "sqlite: トランザクションは、最初に読み書きした時点の内容で始まる" {
+    for change in ["SELECT 1", "SELECT count(*) FROM t", "INSERT INTO t VALUES('mine')"] {
+        provide { std.sys.MemFs } {
+            let a = Db.open("/db")?
+            let _ = a.execute("CREATE TABLE t(x); BEGIN; SAVEPOINT s", [])?
+            let b = Db.open("/db")?
+            let _ = b.execute("INSERT INTO t VALUES('theirs'); CREATE TABLE later(y)", [])?
+            let _ = a.execute(change, [])?
+            let _ = b.execute("INSERT INTO t VALUES('too late')", [])?
+            let seen = if change == "SELECT 1" { "theirs;too late;" } else if change.starts_with("INSERT") { "theirs;mine;" } else { "theirs;" }
+            assert texts(mut a, "SELECT x FROM t")? == seen
+            assert texts(mut a, "SELECT count(*) FROM later")? == "0;"
+            let _ = a.execute("ROLLBACK TO s; RELEASE s", [])?
+            assert texts(mut a, "SELECT x FROM t")? == seen.replace("mine;", "")
+            let _ = a.execute("ROLLBACK", [])?
+            assert texts(mut a, "SELECT x FROM t")? == "theirs;too late;"
+        }
+    }
+}
+
+test "sqlite: 定義を読めないファイルに変わっても、古い定義で新しいページを読まない" {
+    provide { std.sys.MemFs } {
+        let d = Db.open("/db")?
+        let _ = d.execute(SETUP, [])?
+        let _ = d.execute("PRAGMA max_page_count = 1000", [])?
+        let good = std.sys.Fs.read("/db")?
+        let e = Db.open("/db")?
+        let _ = e.execute("CREATE TABLE later(x); INSERT INTO later VALUES(1)", [])?
+        assert texts(mut d, "SELECT * FROM later")? == "1;"
+        assert texts(mut d, "PRAGMA max_page_count")? == "1000;"
+        // sqlite_schema の "CREATE TABLE" を壊す。
+        let bad = std.sys.Fs.read("/db")?
+        for i in 100..4090 {
+            if lossy(bad[i..i + 6]) == "CREATE" {
+                bad[i] = 'X'
+            }
+        }
+        bad[27] += 1
+        std.sys.Fs.write("/db", bad)?
+        for _ in 0..3 {
+            assert (try texts(mut d, "SELECT count(*) FROM t")) is .Err(_)
+        }
+        good[27] += 9
+        std.sys.Fs.write("/db", good)?
+        assert texts(mut d, "SELECT count(*) FROM t")? == "300;"
+        assert (try texts(mut d, "SELECT * FROM later")) is .Err(_)
+    }
+}

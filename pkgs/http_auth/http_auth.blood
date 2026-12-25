@@ -1,0 +1,241 @@
+/// Logging in over HTTP: `WWW-Authenticate` challenges (RFC 9110) and the answers for the Basic and Digest schemes.
+namespace http_auth
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Not a list of challenges.
+    Syntax { at: u64 }
+    /// A challenge without its realm or nonce, or with one of them twice.
+    Challenge
+    /// A digest algorithm other than MD5 and SHA-256.
+    Algorithm
+    /// No quality of protection that can be answered.
+    Qop
+    /// No challenge with a known scheme.
+    NoScheme
+    /// A control character in a value to send.
+    Value
+}
+
+/// One offer of the server. The names of `params` are in lower case.
+pub struct Challenge {
+    scheme: str
+    params: Vec<(str, str)>
+    /// The lone value some schemes use instead of parameters, as in `Negotiate YII=`.
+    token: str = ""
+}
+
+pub fn Challenge.param(c: Challenge, name: str) -> Option<view str> {
+    for i in 0..c.params.len() { if c.params[i].0 == name { return .Some(c.params[i].1) } }
+    .None
+}
+
+/// Reads the value of `WWW-Authenticate` or `Proxy-Authenticate`.
+pub fn parse(header: str) -> Vec<Challenge> fails { Error } {
+    let out: Vec<Challenge> = []
+    let at: u64 = 0
+    loop {
+        let from = at
+        next_item(header, mut at)
+        if at == header.len() { break }
+        // 前の項目との間には、必ずコンマが要る。
+        if from > 0 && !header[from..at].contains(",") { fail .Syntax { at } }
+        let name = http_text.read_token(header, mut at)
+        if name.is_empty() { fail .Syntax { at } }
+        let after = at
+        http_text.skip_blank(header, mut at)
+        if at < header.len() && header.byte(at) == '=' {
+            let last = out.pop() ?? fail Error.Syntax { at }
+            // コンマで切れた後の「名前 = 値」は、引数を持つ方式の続きに限る。
+            if last.params.is_empty() { fail .Syntax { at } }
+            last.params.push((http_text.lower(name), value(header, mut at)?))
+            out.push(last)
+        } else {
+            let c = Challenge { scheme: name.to_owned(), params: [] }
+            if at > after && at < header.len() && header.byte(at) != ',' {
+                let start = at
+                let key = http_text.read_token(header, mut at)
+                http_text.skip_blank(header, mut at)
+                let lone = token68(header, start)
+                if lone > start {
+                    c.token = header[start..lone].clone()
+                    at = lone
+                } else {
+                    if key.is_empty() || at == header.len() || header.byte(at) != '=' { fail .Syntax { at } }
+                    c.params.push((http_text.lower(key), value(header, mut at)?))
+                }
+            }
+            out.push(c)
+        }
+    }
+    if out.is_empty() { fail .Syntax { at } }
+    out
+}
+
+priv fn next_item(s: str, mut at: u64) {
+    http_text.skip_blank(s, mut at)
+    while at < s.len() && s.byte(at) == ',' {
+        at += 1
+        http_text.skip_blank(s, mut at)
+    }
+}
+
+// = の位置から値を読む。
+priv fn value(s: str, mut at: u64) -> str fails { Error } {
+    at += 1
+    http_text.skip_blank(s, mut at)
+    if at < s.len() && s.byte(at) == '"' { return http_text.read_quoted(s, mut at) ?? fail Error.Syntax { at } }
+    let v = http_text.read_token(s, mut at)
+    if v.is_empty() { fail .Syntax { at } }
+    v.to_owned()
+}
+
+// 引数の代わりに置ける 1 語なら、その終わり。項目の終わりまで続いていなければ from を返す。
+priv fn token68(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (std.text.is_ascii_alnum(s.byte(i)) || std.bytes.find_byte(b"-._~+/", 0, 6, s.byte(i)) < 6) { i += 1 }
+    if i == from { return from }
+    while i < s.len() && s.byte(i) == '=' { i += 1 }
+    let end = i
+    http_text.skip_blank(s, mut i)
+    if i == s.len() || s.byte(i) == ',' { end } else { from }
+}
+
+/// The value of `Authorization` for the Basic scheme. The user's name must not hold a `:`.
+pub fn basic(user: str, password: str) -> str { "Basic ${std.enc.base64_str(std.bytes.of_str("$user:$password"), .Standard)}" }
+
+pub struct Request {
+    method: str
+    /// Path and query, as in the request line.
+    uri: str
+    user: str
+    password: str
+    /// Lets `auth-int` protect the body as well, if the server offers it.
+    body: Option<Vec<u8>> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Algorithm { Md5, Sha256 }
+
+/// A Digest challenge (RFC 7616) that can be answered again for each request, until the server sends a new one.
+pub struct Digest {
+    realm: str
+    nonce: str
+    opaque: Option<str>
+    algorithm: Algorithm
+    priv session: bool
+    priv auth: bool
+    priv auth_int: bool
+    priv hash_user: bool
+    priv count: u32 = 0
+}
+
+pub fn Digest.new(c: Challenge) -> Digest fails { Error } {
+    if !std.text.eq_ignore_ascii_case(c.scheme, "digest") { fail .NoScheme }
+    for i in 0..c.params.len() { for k in 0..i { if c.params[k].0 == c.params[i].0 { fail .Challenge } } }
+    let name = (c.param("algorithm") ?? "MD5").to_owned()
+    let (algorithm, session): (Algorithm, bool) = match http_text.lower(name) {
+        "md5" => (.Md5, false)
+        "md5-sess" => (.Md5, true)
+        "sha-256" => (.Sha256, false)
+        "sha-256-sess" => (.Sha256, true)
+        _ => fail .Algorithm
+    }
+    let d = Digest {
+        realm: (c.param("realm") ?? fail Error.Challenge).to_owned()
+        nonce: (c.param("nonce") ?? fail Error.Challenge).to_owned()
+        opaque: match c.param("opaque") { .Some(o) => .Some(o.to_owned()), .None => .None }
+        algorithm, session, auth: false, auth_int: false
+        hash_user: std.text.eq_ignore_ascii_case(c.param("userhash") ?? "", "true")
+    }
+    if c.param("qop") is .Some(list) {
+        for word in http_text.lower(list).split(",") {
+            if word.trim() == "auth" { d.auth = true }
+            if word.trim() == "auth-int" { d.auth_int = true }
+        }
+        if !d.auth && !d.auth_int { fail .Qop }
+    } else if session {
+        // 端末の乱数を送る場所が無いので、サーバーは検算できない。
+        fail .Qop
+    }
+    d
+}
+
+priv fn Digest.hash(d: Digest, parts: [view str]) -> str {
+    let all: Vec<u8> = []
+    for i in 0..parts.len() {
+        if i > 0 { all.push(':') }
+        for b in std.bytes.of_str(parts[i]) { all.push(b) }
+    }
+    d.hash_bytes(all)
+}
+
+priv fn Digest.hash_bytes(d: Digest, data: [u8]) -> str {
+    match d.algorithm { .Md5 => std.enc.hex_str(std.crypto.md5(data)), .Sha256 => std.enc.hex_str(std.crypto.sha256(data)) }
+}
+
+/// The value of `Authorization` for the next request. `cnonce` must be fresh random text each time.
+pub fn Digest.answer(mut d: Digest, r: Request, cnonce: str) -> str fails { Error } {
+    if !is_plain("${r.uri}$cnonce${d.realm}${d.nonce}") { fail .Value }
+    let secret = d.hash([r.user, d.realm, r.password])
+    if d.session { secret = d.hash([secret, d.nonce, cnonce]) }
+    let qop: str = if d.auth_int && (r.body is .Some(_) || !d.auth) { "auth-int" } else if d.auth { "auth" } else { "" }
+    let target = "${r.method}:${r.uri}"
+    if qop == "auth-int" { target.push(":${match r.body { .Some(b) => d.hash_bytes(b), .None => d.hash_bytes([]) }}") }
+    let hashed = d.hash([target])
+    d.count = d.count.checked_add(1) catch { std.Overflow { .. } => fail Error.Challenge }
+    let count = std.text.fmt_hex_u64(d.count.to_u64(), 8)
+    let response = if qop.is_empty() { d.hash([secret, d.nonce, hashed]) } else { d.hash([secret, d.nonce, count, cnonce, qop, hashed]) }
+
+    let out = "Digest "
+    if d.hash_user {
+        out.push("username=\"${d.hash([r.user, d.realm])}\", userhash=true")
+    } else if std.text.is_ascii(r.user) && is_plain(r.user) {
+        out.push("username=")
+        http_text.push_quoted(mut out, r.user)
+    } else {
+        out.push("username*=UTF-8''")
+        for b in std.bytes.of_str(r.user) {
+            // RFC 5987 の値に裸で書ける字は、トークンから * ' % を除いたもの。
+            let plain = http_text.is_token_byte(b) && b != '*' && b != '\'' && b != '%'
+            if plain { out.push_char(std.text.Char(b.to_u32())) } else { http_text.push_percent(mut out, b) }
+        }
+    }
+    push_param(mut out, "realm", d.realm)
+    push_param(mut out, "uri", r.uri)
+    push_param(mut out, "nonce", d.nonce)
+    let name = match d.algorithm { .Md5 => "MD5", .Sha256 => "SHA-256" }
+    if !qop.is_empty() || d.algorithm == .Sha256 { out.push(", algorithm=$name${if d.session { "-sess" } else { "" }}") }
+    if !qop.is_empty() {
+        out.push(", nc=$count")
+        push_param(mut out, "cnonce", cnonce)
+        out.push(", qop=$qop")
+    }
+    push_param(mut out, "response", response)
+    if d.opaque is .Some(o) { push_param(mut out, "opaque", o) }
+    out
+}
+
+priv fn is_plain(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if c < 32 && c != '\t' || c == 127 { return false } }
+    true
+}
+
+priv fn push_param(mut out: str, name: str, value: str) {
+    out.push(", $name=")
+    http_text.push_quoted(mut out, value)
+}
+
+/// Answers the best challenge of a header once: Digest if it is offered and usable, else Basic.
+pub fn respond(header: str, r: Request, cnonce: str) -> str fails { Error } {
+    let offers = parse(header)?
+    for c in offers {
+        if (try Digest.new(c)) is .Ok(d) {
+            let digest = d.clone()
+            return digest.answer(r, cnonce)?
+        }
+    }
+    for c in offers { if std.text.eq_ignore_ascii_case(c.scheme, "basic") { return basic(r.user, r.password) } }
+    fail .NoScheme
+}

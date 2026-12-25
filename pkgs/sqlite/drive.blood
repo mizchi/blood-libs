@@ -1,0 +1,1339 @@
+namespace sqlite
+
+// 一括実行の本体。外側の段の行のまとまり (Frame) から内側の段の行を求め、
+// 条件で絞り、最後の段まで通った行を Haul が集計・並べ替え・出力する。
+
+/// 索引や rowid を引くキー 1 列分
+pub struct Part {
+    /// Probe.how と同じ
+    how: u8
+    /// 段の表の列。rowid なら ROWID_COL
+    col: u32
+    code: Stage
+    /// IN の値。重複を除いて昇順に並ぶ。
+    set: Strip
+    /// rowid の集合を行番号に直したもの (direct のとき)
+    rows: Vec<u32>
+    direct: bool
+    desc: bool
+}
+
+/// 範囲の端
+pub struct Edge { code: Stage, open: bool }
+
+pub struct Rung {
+    kind: u8
+    left: bool
+    reverse: bool
+    on: Vec<Stage>
+    where_: Vec<Stage>
+    parts: Vec<Part>
+    lo: Option<Edge>
+    hi: Option<Edge>
+    /// 範囲を掛ける列とその向き
+    edge_col: u32
+    edge_desc: bool
+    /// 索引の順に並べた行番号の在りか
+    root: u32
+    auto: Vec<u32>
+    rows: u64
+    /// 読み飛ばす行に 1。消した行と、この段だけで決まる条件に合わない行。なければ空
+    skip: Vec<u8>
+    /// 等しい値で引くキーの型
+    sets: Vec<u8>
+}
+
+/// 集約 1 つ分の、グループごとの途中結果
+pub struct Meter {
+    agg: Agg
+    distinct: bool
+    /// 引数・区切り・FILTER の番号。なければ NONE
+    arg: u32
+    sep: u32
+    mask: u32
+    kind: u8
+    /// 引数を late で読むか
+    late: bool
+    /// late で読む引数が表の列そのものなら、その段と列。なければ NONE
+    seat: u32
+    col: u32
+    /// 最大・最小の文字列の先頭 8 バイト
+    tops: u64
+    counts: Vec<i64>
+    ints: Vec<i64>
+    reals: Vec<f64>
+    errs: Vec<f64>
+    texts: Vec<Vec<u8>>
+    seen: Grouper
+}
+
+/// 最後の段を通った行の行き先
+pub struct Haul {
+    slots: u64
+    need: u64
+    /// 結果の行数の見込み。分からなければ 0
+    hint: u64
+    grid: Grid
+    /// 結果列と並べ替えのキー
+    cols: Stage
+    /// 重複を調べる列。残りの列はこれらから決まる。
+    uniq: Stage
+    keys: Stage
+    ranks: Vec<Rank>
+    distinct: bool
+    seen: Grouper
+    marks: Vec<Strip>
+    /// 並べ替えた後で結果列を計算するための、段ごとの行番号
+    picks: Vec<Vec<u32>>
+    held: u64
+    /// 先頭 need 件だけが要るときの、1 番目のキーの順位の上位
+    best: Vec<u64>
+    /// 集約
+    grouped: bool
+    keyed: bool
+    group: Stage
+    /// 列をそのまま集約する引数の読み込み。続いた行なら省ける。
+    late: Stage
+    groups: Grouper
+    ngroups: u64
+    meters: Vec<Meter>
+    shots: Vec<Vec<u32>>
+    keep_shots: bool
+    /// 行を選ぶ min / max の番号。なければ NONE
+    picker: u32
+    extreme: bool
+}
+
+priv fn no_stage() -> Stage { Stage { from: 0, to: 0, outs: [] } }
+
+// ---- 入口 ----
+
+/// 問い合わせを一括で実行する。
+priv fn batch_select(q: Ast, d: Db, mut x: Exec, sel: u32, want: u64) -> Grid fails { Bail } {
+    let s = q.selects[sel.to_u64()]
+    let skip: u64 = 0
+    let most = want
+    if s.limit != NONE {
+        let n = batch_limit(q, d, mut x, s.limit)?
+        if n >= 0 {
+            most = std.num.min(most, n.to_u64())
+        }
+        if s.offset != NONE {
+            skip = std.num.max(batch_limit(q, d, mut x, s.offset)?, 0).to_u64()
+        }
+    }
+    let need = if most > std.u64.MAX - skip { std.u64.MAX } else { most + skip }
+    if most == 0 {
+        need = 0
+    }
+    x.depth += 1
+    if x.depth > 100 {
+        fail bail("深い入れ子")
+    }
+    let g: Grid = if s.recursive_from != 0 {
+        batch_series(q, d, mut x, sel, need)?
+    } else if s.cores.len() > 1 {
+        batch_union(q, d, mut x, sel, need)?
+    } else {
+        batch_core(q, d, mut x, sel, s.cores[0], true, need)?
+    }
+    x.depth -= 1
+    if skip > 0 {
+        let rows: Vec<u32> = [i.to_u32() for i in std.num.min(skip, g.rows)..g.rows]
+        for c in mut g.cols {
+            c = pick_rows(c, c.heap, rows)
+        }
+        g.rows = rows.len()
+    }
+    if g.rows > most {
+        for c in mut g.cols {
+            c.cut(most)
+        }
+        g.rows = most
+    }
+    g
+}
+
+priv fn batch_limit(q: Ast, d: Db, mut x: Exec, e: u32) -> i64 fails { Bail } {
+    let m = Machine.new()
+    let l = compile(q, d, mut x, mut m, e)?
+    let .Some(v) = m.fixed.lookup(l) else { fail bail("定数でない LIMIT") }
+    limit_value(move v) ?? { fail bail("LIMIT の型") }
+}
+
+/// 行番号に従って列を作り直す。
+priv fn pick_rows(s: Strip, heap: [u8], rows: [u32]) -> Strip {
+    let out = Strip.new(s.kind)
+    if s.kind == 'n' {
+        out.n = rows.len()
+        return out
+    }
+    for r in rows {
+        let _ = out.push_from(s, heap, r.to_u64())
+    }
+    out
+}
+
+/// UNION ALL だけの複合問い合わせ
+priv fn batch_union(q: Ast, d: Db, mut x: Exec, sel: u32, need: u64) -> Grid fails { Bail } {
+    let s = q.selects[sel.to_u64()]
+    if s.order.len() > 0 {
+        fail bail("複合問い合わせの並べ替え")
+    }
+    for o in s.ops {
+        if o != 'a' {
+            fail bail("UNION ALL 以外の複合問い合わせ")
+        }
+    }
+    let out = Grid { cols: [], rows: 0 }
+    for i in 0..s.cores.len() {
+        if out.rows >= need && i > 0 {
+            break
+        }
+        let more = batch_core(q, d, mut x, sel, s.cores[i], false, need - out.rows)?
+        if i == 0 {
+            out = move more
+            continue
+        }
+        let Grid { cols, rows } = move more
+        let k: u64 = 0
+        for c in move cols {
+            if c.kind == 'n' {
+                c.n = rows
+            }
+            if out.cols[k].kind == 'n' {
+                out.cols[k].n = out.rows
+            }
+            if !out.cols[k].append(move c) {
+                fail bail("型の違う複合問い合わせ")
+            }
+            k += 1
+        }
+        out.rows += rows
+    }
+    out
+}
+
+/// 1 列の整数を一定の幅で増やすだけの再帰 CTE を、等差数列として作る。
+priv fn batch_series(q: Ast, d: Db, mut x: Exec, sel: u32, need: u64) -> Grid fails { Bail } {
+    let s = q.selects[sel.to_u64()]
+    if s.recursive_from != 1 || s.cores.len() != 2 || s.ops[0] != 'a' || s.order.len() > 0 {
+        fail bail("一般の再帰")
+    }
+    let c = q.cores[s.cores[1].to_u64()]
+    if c.from.len() != 1 || !c.from[0].recursive || c.aggregate || c.distinct || c.wins.len() > 0 || c.plan.first.len() > 0 || c.plan.levels.len() != 1 {
+        fail bail("一般の再帰")
+    }
+    let me = c.from[0].cur
+    let v = c.plan.levels[0]
+    if v.on.len() + v.where_.len() != 1 {
+        fail bail("一般の再帰")
+    }
+    // 条件: 列 <(=) 定数
+    let .Cmp { op, a, b, .. } = q.expr(if v.on.len() > 0 { v.on[0] } else { v.where_[0] }) else { fail bail("一般の再帰") }
+    let .Col { cur, col: guard, .. } = q.expr(a) else { fail bail("一般の再帰") }
+    if cur != me || !(op is .Lt | .Le) {
+        fail bail("一般の再帰")
+    }
+    // 数値でない上限との比較は、値ではなく型の順で決まる。
+    let m = Machine.new()
+    let bound = compile(q, d, mut x, mut m, b)?
+    let .Some(.Int(limit)) = m.fixed.lookup(bound) else { fail bail("整数でない再帰の上限") }
+    // 各列: そのまま、または自分 + 定数
+    let steps: Vec<i64> = []
+    for i in 0..c.cols.len() {
+        let e = q.expr(c.cols[i].e)
+        if e is .Col { cur: k, col, .. } && k == me && col.to_u64() == i {
+            steps.push(0)
+            continue
+        }
+        let .Bin { op: .Add, a: l, b: r } = e else { fail bail("一般の再帰") }
+        let .Col { cur: k, col, .. } = q.expr(l) else { fail bail("一般の再帰") }
+        if k != me || col.to_u64() != i {
+            fail bail("一般の再帰")
+        }
+        let .Lit(z) = q.expr(r) else { fail bail("一般の再帰") }
+        let .Int(by) = q.lits[z.to_u64()] else { fail bail("一般の再帰") }
+        steps.push(by)
+    }
+    let seed = batch_core(q, d, mut x, sel, s.cores[0], false, std.u64.MAX)?
+    if seed.rows != 1 {
+        fail bail("一般の再帰")
+    }
+    for k in seed.cols {
+        if k.kind != 'i' || k.nulls.len() > 0 {
+            fail bail("整数でない再帰")
+        }
+    }
+    let from = seed.cols[guard.to_u64()].ints[0]
+    let by = steps[guard.to_u64()]
+    if by <= 0 || by > 0x40000000 || limit > 0x3fffffffffffffff || from < -0x3fffffffffffffff {
+        fail bail("止まらない再帰")
+    }
+    let end = if op is .Le { limit + 1 } else { limit }
+    let more: u64 = if from >= end { 0 } else { ((end - from - 1) / by).to_u64() + 1 }
+    let rows = std.num.min(need, more + 1)
+    if rows > 1000000000 {
+        fail bail("長い再帰")
+    }
+    let out = Grid { cols: [], rows }
+    for i in 0..steps.len() {
+        let k = Strip.new('i')
+        let last = (try steps[i].checked_mul(rows.to_i64())).ok()
+        if last is .None || (try (last ?? 0).checked_add(seed.cols[i].ints[0])).is_err() {
+            fail bail("整数のあふれ")
+        }
+        k.ints = arithmetic_series(seed.cols[i].ints[0], steps[i], rows)
+        k.n = rows
+        out.cols.push(move k)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn arithmetic_series(from: i64, by: i64, n: u64) -> Vec<i64> {
+    let out: Vec<i64> = std.Vec.filled(n, 0i64)
+    for i in 0..n {
+        out[i] = from + by * i.to_i64()
+    }
+    out
+}
+
+// ---- 単独の SELECT ----
+
+priv fn batch_core(q: Ast, d: Db, mut x: Exec, sel: u32, core: u32, ordered: bool, need: u64) -> Grid fails { Bail } {
+    let c = q.cores[core.to_u64()]
+    let s = q.selects[sel.to_u64()]
+    let m = Machine.new()
+    if c.values.len() > 0 {
+        if ordered && s.order.len() > 0 {
+            fail bail("VALUES の並べ替え")
+        }
+        return batch_values(q, d, mut x, mut m, c)?
+    }
+    if c.wins.len() > 0 || c.plan.outer || d.reverse_unordered || !c.plan.ready {
+        fail bail("ウィンドウ関数か RIGHT JOIN")
+    }
+    m.place = std.Vec.filled(q.cursors.to_u64(), NONE)
+    m.frames.push(Frame { n: 1, slots: [] })
+    let pass = need > 0
+    let firsts = filter_stages(q, d, mut x, mut m, c.plan.first)?
+    for f in firsts {
+        m.run(d, f.from, f.to, 1)?
+        let l = m.lanes[f.outs[0].to_u64()]
+        pass = pass && !l.is_hole(0) && l.bits[0] != 0
+    }
+    let rungs: Vec<Rung> = []
+    if c.plan.levels.len() > 15 {
+        fail bail("表が多すぎる")
+    }
+    let want = std.u64.MAX
+    if need != std.u64.MAX && cuttable(q, c) && !c.aggregate && (!ordered || s.order.is_empty() || c.plan.ordered) {
+        let v = c.plan.levels[0]
+        if c.plan.levels.len() > 1 || v.on.len() + v.where_.len() > 0 || c.distinct {
+            fail bail("LIMIT で打ち切る再帰")
+        }
+        want = need
+    }
+    for i in 0..c.plan.levels.len() {
+        prepare_seat(q, d, mut x, mut m, c, c.plan.levels[i], if pass { want } else { 0 })?
+    }
+    for i in 0..c.plan.levels.len() {
+        m.frames.push(Frame { n: 0, slots: [] })
+        rungs.push(prepare_rung(q, d, mut x, mut m, c, i)?)
+    }
+    if pass {
+        for i in 1..rungs.len() {
+            filter_ahead(d, mut m, mut rungs, i)?
+        }
+    }
+    let h = prepare_haul(q, d, mut x, mut m, sel, c, ordered, need)?
+    if rungs.len() == 1 && rungs[0].kind is 's' | 'q' && rungs[0].on.len() + rungs[0].where_.len() == 0 && !h.distinct && !h.grouped {
+        h.hint = std.num.min(rungs[0].rows, need)
+    }
+    if pass {
+        let _ = drive(d, mut m, rungs, 0, mut h)?
+    }
+    if h.grouped {
+        finish_haul(q, d, mut x, mut m, sel, c, ordered, mut h)?
+    }
+    emit_sorted(d, mut m, mut h)?
+    let out = std.mem.replace(mut h.grid, Grid { cols: [], rows: 0 })
+    for k in mut out.cols {
+        if k.kind == 'n' {
+            k.n = out.rows
+        }
+    }
+    out
+}
+
+priv fn batch_values(q: Ast, d: Db, mut x: Exec, mut m: Machine, c: Core) -> Grid fails { Bail } {
+    m.frames.push(Frame { n: 1, slots: [] })
+    let out = Grid { cols: [], rows: c.values.len() }
+    for i in 0..c.values[0].len() {
+        out.cols.push(Strip.new('n'))
+    }
+    for row in c.values {
+        for i in 0..row.len() {
+            let st = stage_of(q, d, mut x, mut m, [row[i]])?
+            m.run(d, st.from, st.to, 1)?
+            let l = m.lanes[st.outs[0].to_u64()]
+            if !out.cols[i].push_value(l.value(heap_of(d, m, l), 0)) {
+                fail bail("型の混じる VALUES")
+            }
+        }
+        m.lanes.clear()
+        m.codes.clear()
+        m.fixed.clear()
+        m.bags.clear()
+        m.shapes.clear()
+        m.slow.clear()
+    }
+    out
+}
+
+/// 段が読む表か副問い合わせの結果を用意する。
+priv fn prepare_seat(q: Ast, d: Db, mut x: Exec, mut m: Machine, c: Core, v: Level, want: u64) fails { Bail } {
+    let f = c.from[v.src.to_u64()]
+    let seat = Seat { file: NONE, at: 0 }
+    if f.table != NONE {
+        let t = q.tables[f.table.to_u64()]
+        let at = d.files[t.db.to_u64()].pager.sheet_at(t.root)
+        if at == std.u64.MAX {
+            fail bail("列の写しがない表")
+        }
+        seat = Seat { file: t.db, at: at.to_u32() }
+    } else {
+        if f.sel == NONE || f.recursive || !(f.virtual is .None) || q.selects[f.sel.to_u64()].correlated {
+            fail bail("特別な FROM")
+        }
+        let g = batch_select(q, d, mut x, f.sel, want)?
+        seat.at = m.grids.len().to_u32()
+        m.grids.push(move g)
+    }
+    m.place[v.cur.to_u64()] = m.seats.len().to_u32()
+    m.seats.push(seat)
+}
+
+priv fn prepare_rung(q: Ast, d: Db, mut x: Exec, mut m: Machine, c: Core, i: u64) -> Rung fails { Bail } {
+    let v = c.plan.levels[i]
+    let f = c.from[v.src.to_u64()]
+    let r = Rung {
+        kind: v.kind, left: false, reverse: v.reverse, on: [], where_: [], parts: [], lo: .None, hi: .None, edge_col: NONE, edge_desc: false, root: NONE, auto: [], rows: 0, skip: [], sets: [],
+    }
+    if v.join is .Right | .Full || v.unmatched {
+        fail bail("RIGHT JOIN")
+    }
+    r.left = v.join is .Left
+    let seat = m.seats[i]
+    if seat.file == NONE {
+        r.rows = m.grids[seat.at.to_u64()].rows
+    } else {
+        let s = d.files[seat.file.to_u64()].pager.sheets[seat.at.to_u64()]
+        r.rows = s.rows
+        r.skip = s.dead.clone()
+    }
+    let cols: Vec<u32> = []
+    let descs: Vec<bool> = []
+    match v.kind {
+        's' => {}
+        'r' => {
+            cols.push(ROWID_COL)
+            descs.push(false)
+        }
+        'i' => {
+            let ix = q.tables[f.table.to_u64()].indexes[v.index.to_u64()]
+            r.root = ix.root
+            let ipk = q.tables[f.table.to_u64()].ipk
+            for k in ix.keys {
+                cols.push(if k.col == ipk { ROWID_COL } else { k.col })
+                descs.push(k.desc)
+            }
+            cols.push(ROWID_COL)
+            descs.push(false)
+        }
+        'a' => {
+            cols = v.auto_cols.clone()
+            descs = std.Vec.filled(cols.len(), false)
+            for e in v.eq {
+                if e.coll != COLL_BINARY {
+                    fail bail("照合順序")
+                }
+            }
+            r.auto = auto_order(d, m, i.to_u32(), cols)?
+        }
+        _ => if v.kind != 'q' {
+            fail bail("未対応の段")
+        }
+    }
+    for k in 0..v.eq.len() {
+        let p = prepare_part(q, d, mut x, mut m, v.eq[k], cols[k], descs[k], i, v.kind == 'r')?
+        r.sets.push(if p.how is '=' | 'i' { lane_kind(m, p.code.outs[0]) } else { p.set.kind })
+        r.parts.push(move p)
+    }
+    if v.kind == 'r' && r.parts.len() > 0 && r.parts[0].how is 'l' | 's' && r.parts[0].set.kind is 'i' | 'n' {
+        // rowid の集合は、行番号の並びに直しておく。
+        r.kind = 'a'
+        if r.parts[0].direct {
+            r.auto = std.mem.replace(mut r.parts[0].rows, [])
+            if r.skip.len() > 0 {
+                r.auto.retain(|k| r.skip[k.to_u64()] == 0)
+            }
+        } else {
+            r.auto = rows_of_ids(d.files[seat.file.to_u64()].pager.sheets[seat.at.to_u64()], r.parts[0].set.ints, r.skip)
+        }
+        r.skip = []
+        r.parts.clear()
+    }
+    let n = v.eq.len()
+    if n < cols.len() {
+        r.edge_col = cols[n]
+        r.edge_desc = descs[n]
+    }
+    if v.lo is .Some(b) {
+        r.lo = .Some(prepare_edge(q, d, mut x, mut m, b, v.kind == 'r')?)
+    }
+    if v.hi is .Some(b) {
+        r.hi = .Some(prepare_edge(q, d, mut x, mut m, b, v.kind == 'r')?)
+    }
+    r.on = filter_stages(q, d, mut x, mut m, [e for e in v.on if !implied(q, d, m, v, r, cols, i, e)])?
+    r.where_ = filter_stages(q, d, mut x, mut m, [e for e in v.where_ if !implied(q, d, m, v, r, cols, i, e)])?
+    r
+}
+
+/// 条件 e が、索引や rowid で絞ったことで必ず成り立つか。
+/// 整数どうしか、BINARY の文字列どうしの場合だけを調べる。
+priv fn implied(q: Ast, d: Db, m: Machine, v: Level, r: Rung, cols: [u32], i: u64, e: u32) -> bool {
+    match q.expr(e) {
+        .InSel { a, sel, neg: false, .. } => {
+            for k in 0..v.eq.len() {
+                if v.eq[k].how == 's' && v.eq[k].list == sel && keyed_column(q, d, m, v, cols[k], i, a, r.sets[k]) {
+                    return true
+                }
+            }
+            false
+        }
+        .InList { a, list, neg: false, .. } => {
+            for k in 0..v.eq.len() {
+                if v.eq[k].how == 'l' && v.eq[k].list == list && keyed_column(q, d, m, v, cols[k], i, a, r.sets[k]) {
+                    return true
+                }
+            }
+            false
+        }
+        .Cmp { op, a, b, .. } => {
+            for k in 0..v.eq.len() {
+                if v.eq[k].how == '=' && op is .Eq && ((v.eq[k].e == b && keyed_column(q, d, m, v, cols[k], i, a, r.sets[k])) || (v.eq[k].e == a && keyed_column(q, d, m, v, cols[k], i, b, r.sets[k]))) {
+                    return true
+                }
+            }
+            if !(op is .Lt | .Le | .Gt | .Ge) || r.edge_col == NONE {
+                return false
+            }
+            // 列が左なら <, <= は上限、>, >= は下限になる。
+            let up = op is .Lt | .Le
+            if r.lo is .Some(z) && v.lo is .Some(p) {
+                let kind = lane_kind(m, z.code.outs[0])
+                if (!up && p.e == b && keyed_column(q, d, m, v, r.edge_col, i, a, kind)) || (up && p.e == a && keyed_column(q, d, m, v, r.edge_col, i, b, kind)) {
+                    return p.open == (op is .Lt | .Gt)
+                }
+            }
+            if r.hi is .Some(z) && v.hi is .Some(p) {
+                let kind = lane_kind(m, z.code.outs[0])
+                if (up && p.e == b && keyed_column(q, d, m, v, r.edge_col, i, a, kind)) || (!up && p.e == a && keyed_column(q, d, m, v, r.edge_col, i, b, kind)) {
+                    return p.open == (op is .Lt | .Gt)
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// e が段 v の列 col そのもので、型 kind のキーと同じ型か
+priv fn keyed_column(q: Ast, d: Db, m: Machine, v: Level, col: u32, i: u64, e: u32, kind: u8) -> bool {
+    let .Col { cur, col: c, .. } = q.expr(e) else { return false }
+    if cur != v.cur || c != col || !(kind is 'i' | 't') {
+        return false
+    }
+    if col == ROWID_COL { kind == 'i' } else { seat_column(d, m, i.to_u32(), col).kind == kind }
+}
+
+/// 連番の rowid を持つ表で、ids にある行を昇順に並べる。
+@overflow(wrap)
+priv fn marked_rows(s: Sheet, ids: [i64]) -> Vec<u32> {
+    let words: Vec<u64> = std.Vec.filled(s.rows / 64 + 1, 0u64)
+    let base = s.base
+    let n = s.rows
+    for id in ids {
+        let k = (id - base).to_u64()
+        if k < n {
+            let w = k >> 6
+            words[w] = words[w] | (1u64 << (k & 63))
+        }
+    }
+    let out: Vec<u32> = Vec.with_capacity(ids.len())
+    for w in 0..words.len() {
+        let bits = words[w]
+        while bits != 0 {
+            out.push((w * 64 + bits.trailing_zeros()).to_u32())
+            bits = bits & (bits - 1)
+        }
+    }
+    out
+}
+
+/// 昇順の rowid を行番号に直す。
+@overflow(wrap)
+priv fn rows_of_ids(s: Sheet, ids: [i64], skip: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(ids.len())
+    for id in ids {
+        let k = if s.dense { (id - s.base).to_u64() } else { s.lower(id) }
+        if k < s.rows && (s.dense || s.rowid(k) == id) && (skip.is_empty() || skip[k] == 0) {
+            out.push(k.to_u32())
+        }
+    }
+    out
+}
+
+/// i 段目の表だけで決まる条件を、先に全行について計算する。
+/// 行ごとの実行では計算しない行で失敗しても、行ごとの実行に戻るだけで結果は変わらない。
+priv fn filter_ahead(d: Db, mut m: Machine, mut rungs: Vec<Rung>, i: u64) fails { Bail } {
+    if rungs[i].rows == 0 || rungs[i].rows > rungs[0].rows {
+        return
+    }
+    let tests: Vec<Stage> = []
+    let on: Vec<Stage> = []
+    for t in rungs[i].on {
+        if own_stage(m, t, i) { tests.push(t.clone()) } else { on.push(t.clone()) }
+    }
+    let where_: Vec<Stage> = []
+    for t in rungs[i].where_ {
+        if !rungs[i].left && own_stage(m, t, i) { tests.push(t.clone()) } else { where_.push(t.clone()) }
+    }
+    if tests.is_empty() {
+        return
+    }
+    let rows = rungs[i].rows
+    let skip: Vec<u8> = if rungs[i].skip.is_empty() { std.Vec.filled(rows, 0u8) } else { rungs[i].skip.clone() }
+    let at = m.frames.len()
+    m.frames.push(Frame { n: 0, slots: [] })
+    let lo: u64 = 0
+    while lo < rows {
+        let n = std.num.min(d.chunk, rows - lo)
+        let slots: Vec<Slot> = []
+        for j in 0..i + 1 {
+            slots.push(Slot { seq: true, lo: lo.to_u32(), rows: [], holes: false })
+        }
+        m.frames[at] = Frame { n, slots: move slots }
+        m.now = at
+        for t in tests {
+            m.run(d, t.from, t.to, n)?
+            let l = m.lanes[t.outs[0].to_u64()]
+            for k in 0..n {
+                if l.bits[k] == 0 || l.is_hole(k) { skip[lo + k] = 1 }
+            }
+        }
+        lo += n
+    }
+    m.frames.truncate(at)
+    rungs[i].on = move on
+    rungs[i].where_ = move where_
+    if rungs[i].kind is 's' | 'q' {
+        rungs[i].auto = [k.to_u32() for k in 0..rows if skip[k] == 0]
+        rungs[i].kind = 'a'
+        rungs[i].skip = []
+    } else if rungs[i].kind == 'a' {
+        rungs[i].auto.retain(|k| skip[k.to_u64()] == 0)
+        rungs[i].skip = []
+    } else {
+        rungs[i].skip = move skip
+    }
+}
+
+/// i 段目の表の列しか読まない条件か
+priv fn own_stage(m: Machine, t: Stage, i: u64) -> bool {
+    let any = false
+    for k in t.from..t.to {
+        if m.codes[k].f == .Load {
+            if m.codes[k].a.to_u64() != i {
+                return false
+            }
+            any = true
+        }
+    }
+    any
+}
+
+/// 索引を引く値に親和性を掛ける。
+priv fn probe_code(mut m: Machine, l: u32, aff: u8) -> u32 fails { Bail } {
+    if m.fixed.lookup(l) is .Some(v) {
+        return constant(mut m, apply_affinity(move v, aff))?
+    }
+    let k = as_number(mut m, l)
+    if aff == AFF_TEXT {
+        return as_text(mut m, k)?
+    }
+    if aff >= AFF_NUMERIC && lane_kind(m, k) == 't' {
+        fail bail("文字列の列で数値の索引を引く")
+    }
+    k
+}
+
+priv fn prepare_edge(q: Ast, d: Db, mut x: Exec, mut m: Machine, b: Probe, rowid: bool) -> Edge fails { Bail } {
+    m.memo.clear()
+    let from = m.codes.len()
+    let l = compile(q, d, mut x, mut m, b.e)?
+    let k = if rowid { l } else { probe_code(mut m, l, b.aff)? }
+    if lane_kind(m, k) == 't' && (rowid || b.coll != COLL_BINARY) {
+        fail bail("文字列の範囲")
+    }
+    m.memo.clear()
+    Edge { code: Stage { from, to: m.codes.len(), outs: [k] }, open: b.open }
+}
+
+priv fn prepare_part(q: Ast, d: Db, mut x: Exec, mut m: Machine, p: Probe, col: u32, desc: bool, level: u64, rowid: bool) -> Part fails { Bail } {
+    let part = Part { how: p.how, col, code: no_stage(), set: Strip.new('n'), rows: [], direct: false, desc }
+    let aff = if col == ROWID_COL { AFF_NUMERIC } else { p.aff }
+    if p.how == '=' || p.how == 'i' {
+        m.memo.clear()
+        let from = m.codes.len()
+        let l = compile(q, d, mut x, mut m, p.e)?
+        let k = probe_code(mut m, l, aff)?
+        if lane_kind(m, k) == 't' && p.coll != COLL_BINARY {
+            fail bail("照合順序")
+        }
+        m.memo.clear()
+        part.code = Stage { from, to: m.codes.len(), outs: [k] }
+        return part
+    }
+    if p.how == 'n' {
+        return part
+    }
+    let set = Strip.new('n')
+    if p.how == 'l' {
+        for e in q.lists[p.list.to_u64()] {
+            let l = compile(q, d, mut x, mut m, e)?
+            let .Some(v) = m.fixed.lookup(l) else { fail bail("定数でない IN") }
+            let w = apply_affinity(move v, aff)
+            if !w.is_null() && !set.push_value(w) {
+                fail bail("型の混じる IN")
+            }
+        }
+    } else {
+        if q.selects[p.list.to_u64()].correlated {
+            fail bail("相関のある IN")
+        }
+        set = compared_strip(single_column(q, d, mut x, p.list)?, aff)?
+    }
+    if set.kind == 't' && p.coll != COLL_BINARY {
+        fail bail("照合順序")
+    }
+    if rowid && set.kind == 'i' && set.nulls.is_empty() {
+        let s = m.seats[level]
+        let sheet = d.files[s.file.to_u64()].pager.sheets[s.at.to_u64()]
+        if sheet.dense && sheet.rows <= 64 * set.n + 65536 {
+            part.rows = marked_rows(sheet, set.ints)
+            part.set.kind = 'i'
+            part.direct = true
+            return part
+        }
+    }
+    part.set = sorted_set(move set)
+    part
+}
+
+/// NULL と重複を除き、昇順に並べる。
+priv fn sorted_set(move s: Strip) -> Strip {
+    if s.kind == 'n' {
+        return Strip.new('n')
+    }
+    if s.kind == 'i' && s.nulls.is_empty() {
+        let (lo, hi) = int_range(s, s.n)
+        if hi >= lo && fits_span(lo, hi, 64 * s.n + 1024) {
+            // 狭い範囲の整数は、ビット列に印を付けて順に拾う。
+            let bag = make_bag(s, false) ?? { return move s }
+            s.ints = bag_values(bag)
+            s.n = s.ints.len()
+            return move s
+        }
+    }
+    let rows: Vec<u32> = []
+    for i in 0..s.n {
+        if !s.is_hole(i) {
+            rows.push(i.to_u32())
+        }
+    }
+    let one: Vec<Strip> = [move s]
+    arrange(one, [Rank { col: 0, desc: false, nulls_last: false }], mut rows)
+    let out = Strip.new(one[0].kind)
+    for r in rows {
+        if out.n > 0 && strip_order(out, out.heap, out.n - 1, one[0], one[0].heap, r.to_u64()) is .Equal {
+            continue
+        }
+        let _ = out.push_from(one[0], one[0].heap, r.to_u64())
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn bag_values(b: Bag) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for w in 0..b.words.len() {
+        let bits = b.words[w]
+        while bits != 0 {
+            out.push(b.lo + (w * 64 + bits.trailing_zeros()).to_i64())
+            bits = bits & (bits - 1)
+        }
+    }
+    out
+}
+
+/// 自動索引の順に並べた行番号
+priv fn auto_order(d: Db, m: Machine, seat: u32, cols: [u32]) -> Vec<u32> fails { Bail } {
+    let s = m.seats[seat.to_u64()]
+    let keys: Vec<Strip> = []
+    let ranks: Vec<Rank> = []
+    for c in cols {
+        if c == ROWID_COL {
+            fail bail("自動索引の rowid")
+        }
+        ranks.push(Rank { col: keys.len().to_u32(), desc: false, nulls_last: false })
+        keys.push(seat_column(d, m, seat, c).to_owned())
+    }
+    let rows: Vec<u32> = if s.file == NONE { [i.to_u32() for i in 0..m.grids[s.at.to_u64()].rows] } else { d.files[s.file.to_u64()].pager.sheets[s.at.to_u64()].living() }
+    arrange(keys, ranks, mut rows)
+    rows
+}
+
+// ---- 段をたどる ----
+
+/// 内側の行の候補。外側の行番号と組にしてためる。
+pub struct Pairs { outer: Vec<u32>, inner: Vec<u32>, next: u64, hit: u64 }
+
+/// depth 段目の行をたどる。打ち切ってよければ真を返す。
+priv fn drive(d: Db, mut m: Machine, rungs: [Rung], depth: u64, mut h: Haul) -> bool fails { Bail } {
+    if depth == rungs.len() {
+        return if h.grouped { take_groups(d, mut m, mut h, depth)? } else { take_rows(d, mut m, mut h, depth)? }
+    }
+    let r = rungs[depth]
+    let n = m.frames[depth].n
+    m.now = depth
+    for p in r.parts {
+        m.run(d, p.code.from, p.code.to, n)?
+    }
+    if r.lo is .Some(e) {
+        m.run(d, e.code.from, e.code.to, n)?
+    }
+    if r.hi is .Some(e) {
+        m.run(d, e.code.from, e.code.to, n)?
+    }
+    if r.kind == 'r' && !r.left && r.parts.len() == 1 && r.parts[0].how == '=' {
+        let l = m.lanes[r.parts[0].code.outs[0].to_u64()]
+        if l.kind == 'i' && l.nulls.is_empty() {
+            // rowid の一致は高々 1 行なので、まとめて引く。
+            let outer: Vec<u32> = Vec.with_capacity(n)
+            let inner: Vec<u32> = Vec.with_capacity(n)
+            let s = m.seats[depth]
+            match_ids(d.files[s.file.to_u64()].pager.sheets[s.at.to_u64()], l.ints[0..n], r.skip, mut outer, mut inner)
+            if inner.is_empty() {
+                return false
+            }
+            fill_frame(mut m, depth, outer, inner, false)
+            if keep_rows(d, mut m, depth + 1, r.on)? && keep_rows(d, mut m, depth + 1, r.where_)? {
+                return drive(d, mut m, rungs, depth + 1, mut h)?
+            }
+            return false
+        }
+    }
+    if depth == 0 && !r.left {
+        // いちばん外側の段は、行番号の並びを切り出しながら進める。
+        let spans: Vec<(u64, u64)> = []
+        find_spans(d, m, r, 0, 0, mut spans)?
+        for (from, to) in spans {
+            let lo = from
+            let hi = to
+            while lo < hi {
+                let k = std.num.min(d.chunk, hi - lo)
+                if r.reverse { hi -= k }
+                let slot = cut_slot(d, m, r, if r.reverse { hi } else { lo }, k)
+                if !r.reverse { lo += k }
+                m.frames[1].n = if slot.seq { k } else { slot.rows.len() }
+                m.frames[1].slots = [move slot]
+                if m.frames[1].n > 0 && keep_rows(d, mut m, 1, r.on)? && keep_rows(d, mut m, 1, r.where_)? {
+                    if drive(d, mut m, rungs, 1, mut h)? {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+    let pairs = Pairs { outer: [], inner: [], next: 0, hit: std.u64.MAX }
+    let spans: Vec<(u64, u64)> = []
+    for i in 0..n {
+        spans.clear()
+        find_spans(d, m, r, depth, i, mut spans)?
+        for k in 0..spans.len() {
+            let (lo, hi) = spans[k]
+            while lo < hi {
+                let room = d.chunk - pairs.inner.len()
+                let take = std.num.min(room, hi - lo)
+                if r.reverse {
+                    push_span(d, m, r, depth, i, hi - take, hi, mut pairs)
+                    hi -= take
+                } else {
+                    push_span(d, m, r, depth, i, lo, lo + take, mut pairs)
+                    lo += take
+                }
+                if pairs.inner.len() >= d.chunk {
+                    if flush_pairs(d, mut m, rungs, depth, i, mut pairs, mut h)? {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    flush_pairs(d, mut m, rungs, depth, n, mut pairs, mut h)?
+}
+
+/// 並びの [lo, lo + n) にある行。reverse なら逆順にする。
+priv fn piece(a: [u32], lo: u64, n: u64) -> Vec<u32> {
+    let out: Vec<u32> = std.Vec.filled(n, 0u32)
+    copy_rows(a[lo..lo + n], mut out[0..n])
+    out
+}
+
+priv fn copy_rows(from: [u32], mut o: [u32]) requires from.len() == o.len() {
+    for i in 0..o.len() { o[i] = from[i] }
+}
+
+priv fn cut_slot(d: Db, m: Machine, r: Rung, lo: u64, n: u64) -> Slot {
+    let rows: Vec<u32> = []
+    if r.kind == 'a' {
+        rows = piece(r.auto, lo, n)
+    } else if r.kind == 'i' {
+        let s = m.seats[0]
+        let sheet = d.files[s.file.to_u64()].pager.sheets[s.at.to_u64()]
+        rows = piece(sheet.orders[sheet.order_at(r.root)].rows, lo, n)
+    } else if r.skip.is_empty() && !r.reverse {
+        return Slot { seq: true, lo: lo.to_u32(), rows: [], holes: false }
+    } else {
+        rows = [k.to_u32() for k in lo..lo + n]
+    }
+    if r.skip.len() > 0 {
+        let j: u64 = 0
+        for i in 0..rows.len() {
+            let k = rows[i]
+            rows[j] = k
+            if r.skip[k.to_u64()] == 0 { j += 1 }
+        }
+        rows.truncate(j)
+    }
+    if r.reverse {
+        rows.reverse()
+    }
+    Slot { seq: false, lo: 0, rows: move rows, holes: false }
+}
+
+/// ids の各行に、その rowid を持つ行を組にする。
+@overflow(wrap)
+priv fn match_ids(s: Sheet, ids: [i64], skip: [u8], mut outer: Vec<u32>, mut inner: Vec<u32>) {
+    if s.dense && skip.is_empty() {
+        for i in 0..ids.len() {
+            let k = (ids[i] - s.base).to_u64()
+            if k < s.rows {
+                outer.push(i.to_u32())
+                inner.push(k.to_u32())
+            }
+        }
+        return
+    }
+    if s.dense {
+        for i in 0..ids.len() {
+            let k = (ids[i] - s.base).to_u64()
+            if k < skip.len() && skip[k] == 0 {
+                outer.push(i.to_u32())
+                inner.push(k.to_u32())
+            }
+        }
+        return
+    }
+    for i in 0..ids.len() {
+        let k = s.lower(ids[i])
+        if k < s.rows && s.rowid(k) == ids[i] && (skip.is_empty() || skip[k] == 0) {
+            outer.push(i.to_u32())
+            inner.push(k.to_u32())
+        }
+    }
+}
+
+/// 候補の行番号を、消した行を除いて足す。
+priv fn push_span(d: Db, m: Machine, r: Rung, depth: u64, i: u64, lo: u64, hi: u64, mut p: Pairs) {
+    let s = m.seats[depth]
+    let before = p.inner.len()
+    if r.kind == 'a' {
+        p.inner.append_copy(r.auto.slice(lo, hi))
+    } else if r.kind == 'i' {
+        let sheet = d.files[s.file.to_u64()].pager.sheets[s.at.to_u64()]
+        let rows = sheet.orders[sheet.order_at(r.root)].rows[lo..hi]
+        if r.skip.is_empty() {
+            for k in rows { p.inner.push(k) }
+        } else {
+            for k in rows { if r.skip[k.to_u64()] == 0 { p.inner.push(k) } }
+        }
+    } else if r.skip.is_empty() {
+        for k in lo..hi { p.inner.push(k.to_u32()) }
+    } else {
+        for k in lo..hi { if r.skip[k] == 0 { p.inner.push(k.to_u32()) } }
+    }
+    if r.reverse {
+        let a = before
+        let b = p.inner.len()
+        while a + 1 < b {
+            p.inner.swap(a, b - 1)
+            a += 1
+            b -= 1
+        }
+    }
+    for k in before..p.inner.len() {
+        p.outer.push(i.to_u32())
+    }
+}
+
+/// ためた組を次の段の Frame にして、条件で絞り、内側へ進む。外側の行 upto より前は出そろっている。
+priv fn flush_pairs(d: Db, mut m: Machine, rungs: [Rung], depth: u64, upto: u64, mut p: Pairs, mut h: Haul) -> bool fails { Bail } {
+    let r = rungs[depth]
+    if p.inner.is_empty() && !r.left {
+        return false
+    }
+    let next = depth + 1
+    fill_frame(mut m, depth, p.outer, p.inner, r.left)
+    let any = p.inner.len() > 0
+    if any {
+        any = keep_rows(d, mut m, next, r.on)?
+    }
+    if r.left {
+        // 相手のなかった外側の行を、NULL の行と組にして順に挟む。
+        let outer: Vec<u32> = []
+        let inner: Vec<u32> = []
+        let k: u64 = 0
+        let f = m.frames[next]
+        let count = if any { f.n } else { 0 }
+        let o = p.next
+        while o < upto || k < count {
+            let found = p.hit == o
+            while k < count && f.slots[next].rows[k].to_u64() == o {
+                outer.push(o.to_u32())
+                inner.push(f.slots[depth].rows[k])
+                found = true
+                k += 1
+            }
+            if o >= upto {
+                if found {
+                    p.hit = o
+                }
+                break
+            }
+            if !found {
+                outer.push(o.to_u32())
+                inner.push(NONE)
+            }
+            o += 1
+        }
+        p.next = upto
+        p.outer.clear()
+        p.inner.clear()
+        let at: u64 = 0
+        while at < inner.len() {
+            let to = std.num.min(at + d.chunk, inner.len())
+            fill_frame(mut m, depth, outer[at..to], inner[at..to], false)
+            m.frames[next].slots[depth].holes = true
+            at = to
+            if keep_rows(d, mut m, next, r.where_)? {
+                if drive(d, mut m, rungs, next, mut h)? {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    p.outer.clear()
+    p.inner.clear()
+    if any && keep_rows(d, mut m, next, r.where_)? {
+        return drive(d, mut m, rungs, next, mut h)?
+    }
+    false
+}
+
+/// 外側の Frame を outer で集め直し、内側の行番号を足す。tagged なら外側の番号も残す。
+priv fn fill_frame(mut m: Machine, depth: u64, outer: [u32], inner: [u32], tagged: bool) {
+    let slots: Vec<Slot> = []
+    for s in m.frames[depth].slots {
+        let rows: Vec<u32> = Vec.with_capacity(outer.len())
+        if s.seq {
+            for o in outer { rows.push(s.lo + o) }
+        } else {
+            for o in outer { rows.push(s.rows[o.to_u64()]) }
+        }
+        slots.push(Slot { seq: false, lo: 0, rows: move rows, holes: s.holes })
+    }
+    slots.push(Slot { seq: false, lo: 0, rows: inner.to_vec(), holes: false })
+    if tagged {
+        slots.push(Slot { seq: false, lo: 0, rows: outer.to_vec(), holes: false })
+    }
+    m.frames[depth + 1] = Frame { n: inner.len(), slots: move slots }
+}
+
+/// 条件に合う行だけを残す。1 行も残らなければ偽
+priv fn keep_rows(d: Db, mut m: Machine, at: u64, terms: [Stage]) -> bool fails { Bail } {
+    for t in terms {
+        let n = m.frames[at].n
+        m.now = at
+        m.run(d, t.from, t.to, n)?
+        let l = m.lanes[t.outs[0].to_u64()]
+        let keep: Vec<u32> = Vec.with_capacity(n)
+        if l.nulls.is_empty() {
+            let sum: u64 = 0
+            for b in l.bits[0..n] { sum += b.to_u64() }
+            if sum == n {
+                continue
+            }
+            for i in 0..n { if l.bits[i] != 0 { keep.push(i.to_u32()) } }
+        } else {
+            for i in 0..n { if l.bits[i] != 0 && l.nulls[i] == 0 { keep.push(i.to_u32()) } }
+        }
+        narrow_frame(mut m.frames[at], keep)
+        if keep.is_empty() {
+            return false
+        }
+    }
+    m.frames[at].n > 0
+}
+
+priv fn narrow_frame(mut f: Frame, keep: [u32]) {
+    for s in mut f.slots {
+        if s.seq {
+            s.rows = [s.lo + k for k in keep]
+            s.seq = false
+        } else {
+            let j: u64 = 0
+            for k in keep {
+                s.rows[j] = s.rows[k.to_u64()]
+                j += 1
+            }
+            s.rows.truncate(keep.len())
+        }
+    }
+    f.n = keep.len()
+}
+
+// ---- 行の範囲を求める ----
+
+/// 外側の i 行目に対応する、内側の行の範囲。reverse なら後ろから読む。
+priv fn find_spans(d: Db, m: Machine, r: Rung, depth: u64, i: u64, mut out: Vec<(u64, u64)>) fails { Bail } {
+    if r.kind is 's' | 'q' {
+        if r.rows > 0 {
+            out.push((0, r.rows))
+        }
+        return
+    }
+    if r.kind == 'r' {
+        find_rowids(d, m, r, depth, i, mut out)
+        return
+    }
+    let total: u64 = if r.kind == 'a' { r.auto.len() } else {
+        let s = m.seats[depth]
+        let sheet = d.files[s.file.to_u64()].pager.sheets[s.at.to_u64()]
+        let at = sheet.order_at(r.root)
+        if at == std.u64.MAX {
+            fail bail("並びのない索引")
+        }
+        sheet.orders[at].rows.len()
+    }
+    narrow_span(d, m, r, depth, i, 0, 0, total, mut out)?
+}
+
+/// k 番目のキーで範囲を狭める。
+priv fn narrow_span(d: Db, m: Machine, r: Rung, depth: u64, i: u64, k: u64, lo: u64, hi: u64, mut out: Vec<(u64, u64)>) fails { Bail } {
+    if lo >= hi {
+        return
+    }
+    if k < r.parts.len() {
+        let p = r.parts[k]
+        if p.how == 'n' {
+            let none = Strip.new('n')
+            none.n = 1
+            let a = search(d, m, r, depth, p.col, p.desc, none, none.heap, 0, lo, hi, false)
+            let b = search(d, m, r, depth, p.col, p.desc, none, none.heap, 0, a, hi, true)
+            narrow_span(d, m, r, depth, i, k + 1, a, b, mut out)?
+            return
+        }
+        if p.how == '=' || p.how == 'i' {
+            let l = m.lanes[p.code.outs[0].to_u64()]
+            if p.how == '=' && l.is_hole(i) {
+                return
+            }
+            let heap = heap_of(d, m, l)
+            let a = search(d, m, r, depth, p.col, p.desc, l, heap, i, lo, hi, false)
+            let b = search(d, m, r, depth, p.col, p.desc, l, heap, i, a, hi, true)
+            narrow_span(d, m, r, depth, i, k + 1, a, b, mut out)?
+            return
+        }
+        for j in 0..p.set.n {
+            let at = if r.reverse != p.desc { p.set.n - 1 - j } else { j }
+            let a = search(d, m, r, depth, p.col, p.desc, p.set, p.set.heap, at, lo, hi, false)
+            let b = search(d, m, r, depth, p.col, p.desc, p.set, p.set.heap, at, a, hi, true)
+            narrow_span(d, m, r, depth, i, k + 1, a, b, mut out)?
+        }
+        return
+    }
+    let a = lo
+    let b = hi
+    if r.lo is .Some(e) {
+        let l = m.lanes[e.code.outs[0].to_u64()]
+        if l.is_hole(i) {
+            return
+        }
+        // 降順の列では、下限が範囲の終わりになる。
+        let at = search(d, m, r, depth, r.edge_col, r.edge_desc, l, heap_of(d, m, l), i, a, b, e.open != r.edge_desc)
+        if r.edge_desc { b = at } else { a = at }
+    }
+    if r.hi is .Some(e) {
+        let l = m.lanes[e.code.outs[0].to_u64()]
+        if l.is_hole(i) {
+            return
+        }
+        let at = search(d, m, r, depth, r.edge_col, r.edge_desc, l, heap_of(d, m, l), i, a, b, e.open == r.edge_desc)
+        if r.edge_desc { a = at } else { b = at }
+    }
+    if a < b && (r.lo is .Some(_) || r.hi is .Some(_)) && r.edge_col != ROWID_COL {
+        // 範囲の条件に NULL は合わない。
+        let none = Strip.new('n')
+        none.n = 1
+        if r.edge_desc {
+            b = search(d, m, r, depth, r.edge_col, true, none, none.heap, 0, a, b, false)
+        } else {
+            a = search(d, m, r, depth, r.edge_col, false, none, none.heap, 0, a, b, true)
+        }
+    }
+    if a < b {
+        out.push((a, b))
+    }
+}
+
+/// 並びの [lo, hi) の中で、列の値が key 以上 (after なら key より後) になる最初の位置
+priv fn search(d: Db, m: Machine, r: Rung, depth: u64, col: u32, desc: bool, key: Strip, kh: [u8], i: u64, lo: u64, hi: u64, after: bool) -> u64 {
+    let a = lo
+    let b = hi
+    let s = m.seats[depth]
+    if s.file == NONE || r.kind == 'a' {
+        let c = seat_column(d, m, depth.to_u32(), col)
+        while a < b {
+            let mid = (a + b) / 2
+            let o = strip_order(c, c.heap, r.auto[mid].to_u64(), key, kh, i)
+            if o is .Less || (after && o is .Equal) { a = mid + 1 } else { b = mid }
+        }
+        return a
+    }
+    let sheet = d.files[s.file.to_u64()].pager.sheets[s.at.to_u64()]
+    let rows = sheet.orders[sheet.order_at(r.root)].rows[0..]
+    if col == ROWID_COL {
+        let one = Strip.new('i')
+        let _ = one.push_value(.Int(0))
+        while a < b {
+            let mid = (a + b) / 2
+            one.ints[0] = sheet.rowid(rows[mid].to_u64())
+            let o = strip_order(one, one.heap, 0, key, kh, i)
+            if desc {
+                o = o.reverse()
+            }
+            if o is .Less || (after && o is .Equal) { a = mid + 1 } else { b = mid }
+        }
+        return a
+    }
+    let c = sheet.cols[col.to_u64()]
+    if c.kind == 'i' && key.kind == 'i' && c.nulls.is_empty() && !desc {
+        let v = key.ints[i]
+        while a < b {
+            let mid = (a + b) / 2
+            let z = c.ints[rows[mid].to_u64()]
+            if z < v || (after && z == v) { a = mid + 1 } else { b = mid }
+        }
+        return a
+    }
+    while a < b {
+        let mid = (a + b) / 2
+        let o = strip_order(c, c.heap, rows[mid].to_u64(), key, kh, i)
+        if desc {
+            o = o.reverse()
+        }
+        if o is .Less || (after && o is .Equal) { a = mid + 1 } else { b = mid }
+    }
+    a
+}
+
+/// rowid で絞った行の範囲
+priv fn find_rowids(d: Db, m: Machine, r: Rung, depth: u64, i: u64, mut out: Vec<(u64, u64)>) {
+    let s = m.seats[depth]
+    let sheet = d.files[s.file.to_u64()].pager.sheets[s.at.to_u64()]
+    if r.parts.len() > 0 {
+        let p = r.parts[0]
+        if p.how is 'l' | 's' {
+            for j in 0..p.set.n {
+                let at = if r.reverse { p.set.n - 1 - j } else { j }
+                let id: i64 = 0
+                match p.set.kind {
+                    'i' => { id = p.set.ints[at] }
+                    _ => {
+                        let .Some(v) = as_rowid(p.set.value(p.set.heap, at)) else { continue }
+                        id = v
+                    }
+                }
+                let k = sheet.lower(id)
+                if k < sheet.rows && sheet.rowid(k) == id {
+                    // 続いた行は 1 つの範囲にまとめる。
+                    let last = out.len()
+                    if last > 0 && !r.reverse && out[last - 1].1 == k {
+                        out[last - 1].1 = k + 1
+                    } else {
+                        out.push((k, k + 1))
+                    }
+                }
+            }
+            return
+        }
+        if p.how == 'n' {
+            return
+        }
+        let l = m.lanes[p.code.outs[0].to_u64()]
+        let .Some(id) = as_rowid(l.value(heap_of(d, m, l), i)) else { return }
+        let k = sheet.lower(id)
+        if k < sheet.rows && sheet.rowid(k) == id {
+            out.push((k, k + 1))
+        }
+        return
+    }
+    let a: u64 = 0
+    let b = sheet.rows
+    if r.lo is .Some(e) {
+        let l = m.lanes[e.code.outs[0].to_u64()]
+        let .Some(v) = rowid_bound(l.value(heap_of(d, m, l), i), true) else { return }
+        if e.open && l.kind == 'i' && v == std.i64.MAX {
+            return
+        }
+        a = sheet.lower(if e.open && l.kind == 'i' { v + 1 } else { v })
+    }
+    if r.hi is .Some(e) {
+        let l = m.lanes[e.code.outs[0].to_u64()]
+        let .Some(v) = rowid_bound(l.value(heap_of(d, m, l), i), false) else { return }
+        if e.open && l.kind == 'i' {
+            b = sheet.lower(v)
+        } else if v < std.i64.MAX {
+            b = sheet.lower(v + 1)
+        }
+    }
+    if a < b {
+        out.push((a, b))
+    }
+}

@@ -1,0 +1,337 @@
+/// JSON5: JSON that people write by hand, with comments, bare keys, single quotes and trailing commas.
+namespace json5
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The text stops in the middle of a value, a string or a comment.
+    End
+    Unexpected { at: u64 }
+    Escape { at: u64 }
+    Number { at: u64 }
+    /// More than [[std.json.MAX_DEPTH]] lists and objects inside one another.
+    TooDeep { at: u64 }
+}
+
+/// Reads one value. Numbers are rewritten the way JSON spells them (`.5` is `0.5`, `0xff` is `255`), so the result
+/// can be printed as JSON; only `NaN` and `Infinity` keep their names, which the JSON writer turns into `null`.
+pub fn parse(text: str) -> std.json.Value fails { Error } {
+    let at: u64 = 0
+    let v = value(text, mut at, 0)?
+    skip_blank(text, mut at)?
+    if at < text.len() { fail .Unexpected { at } }
+    v
+}
+
+priv fn value(text: str, mut at: u64, depth: u64) -> std.json.Value fails { Error } {
+    skip_blank(text, mut at)?
+    let c = peek(text, at)?
+    if (c == '[' || c == '{') && depth == std.json.MAX_DEPTH { fail .TooDeep { at } }
+    match c {
+        '[' => list(text, mut at, depth)?
+        '{' => object(text, mut at, depth)?
+        '"' | '\'' => .Str { value: string(text, mut at)? }
+        'n' => { word(text, mut at, "null")?; .Null }
+        't' => { word(text, mut at, "true")?; .Bool { value: true } }
+        'f' => { word(text, mut at, "false")?; .Bool { value: false } }
+        _ => .Number { value: std.json.Number { text: number(text, mut at)? } }
+    }
+}
+
+priv fn peek(text: str, at: u64) -> u8 fails { Error } { if at < text.len() { text.byte(at) } else { fail .End } }
+
+priv fn word(text: str, mut at: u64, want: str) fails { Error } {
+    for i in 0..want.len() { if peek(text, at + i)? != want.byte(i) { fail .Unexpected { at: at + i } } }
+    at += want.len()
+}
+
+priv fn list(text: str, mut at: u64, depth: u64) -> std.json.Value fails { Error } {
+    let items: buf<std.json.Value> = std.buf.new()
+    at += 1
+    while !closes(text, mut at, ']', items.len() > 0)? { items.push(value(text, mut at, depth + 1)?) }
+    .List { items }
+}
+
+priv fn object(text: str, mut at: u64, depth: u64) -> std.json.Value fails { Error } {
+    let keys: buf<str> = std.buf.new()
+    let values: buf<std.json.Value> = std.buf.new()
+    at += 1
+    while !closes(text, mut at, '}', keys.len() > 0)? {
+        let c = peek(text, at)?
+        keys.push(if c == '"' || c == '\'' { string(text, mut at)? } else { identifier(text, mut at)? })
+        skip_blank(text, mut at)?
+        word(text, mut at, ":")?
+        values.push(value(text, mut at, depth + 1)?)
+    }
+    .Object { keys, values }
+}
+
+// 次の要素の頭まで進む。閉じ括弧ならそれを読んで true。コンマは要素の後に 1 つだけ許す。
+priv fn closes(text: str, mut at: u64, close: u8, after: bool) -> bool fails { Error } {
+    skip_blank(text, mut at)?
+    if after && peek(text, at)? != close {
+        word(text, mut at, ",")?
+        skip_blank(text, mut at)?
+    }
+    if peek(text, at)? != close { return false }
+    at += 1
+    true
+}
+
+priv fn skip_blank(text: str, mut at: u64) fails { Error } {
+    while at < text.len() {
+        let d = text.decode_char(at)
+        let c: u32 = d.c
+        if c == '/' {
+            comment(text, mut at)?
+        } else if (c >= 9 && c <= 13) || c == ' ' || c == 0xa0 || c == 0xfeff || is_line_end(c) || (c > 127 && ucd.category(c) == .SpaceSeparator) {
+            at += d.len
+        } else {
+            return
+        }
+    }
+}
+
+priv fn is_line_end(c: u32) -> bool { c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029 }
+
+priv fn comment(text: str, mut at: u64) fails { Error } {
+    match peek(text, at + 1)? {
+        '/' => {
+            at += 2
+            while at < text.len() {
+                let d = text.decode_char(at)
+                at += d.len
+                if is_line_end(d.c) { return }
+            }
+        }
+        '*' => at = (text.find_from("*/", at + 2) catch { NotFound { .. } => fail Error.End }) + 2
+        _ => fail .Unexpected { at: at + 1 }
+    }
+}
+
+priv fn string(text: str, mut at: u64) -> str fails { Error } {
+    let quote = text.byte(at)
+    let out: str = ""
+    at += 1
+    let start = at
+    loop {
+        let c = peek(text, at)?
+        if c == quote || c == '\\' {
+            out.push(text[start..at])
+            at += 1
+            if c == quote { return out }
+            escape(text, mut at, mut out)?
+            start = at
+        } else if c == '\n' || c == '\r' {
+            fail .Unexpected { at }
+        } else {
+            at += 1
+        }
+    }
+}
+
+// \ の次から読む。
+priv fn escape(text: str, mut at: u64, mut out: str) fails { Error } {
+    let c = peek(text, at)?
+    let next = if at + 1 < text.len() { text.byte(at + 1) } else { 0 }
+    let one: u32 = match c {
+        'b' => 8
+        't' => 9
+        'n' => 10
+        'v' => 11
+        'f' => 12
+        'r' => 13
+        '0' => if std.text.is_ascii_digit(next) { fail .Escape { at: at - 1 } } else { 0 }
+        '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => fail .Escape { at: at - 1 }
+        'x' => { at += 1; hex(text, mut at, 2)? }
+        'u' => unicode(text, mut at)?
+        _ => {
+            let d = text.decode_char(at)
+            at += if c == '\r' && next == '\n' { 2 } else { d.len }
+            if !is_line_end(d.c) { out.push_char(d.c) }
+            return
+        }
+    }
+    if c != 'x' && c != 'u' { at += 1 }
+    out.push_char(std.text.Char(one))
+}
+
+priv fn hex(text: str, mut at: u64, digits: u64) -> u32 fails { Error } {
+    let x: u32 = 0
+    for _ in 0..digits {
+        let c = peek(text, at)?
+        if !std.text.is_ascii_hexdigit(c) { fail .Escape { at } }
+        x = x * 16 + (if c <= '9' { c - '0' } else { (c | 32) - 'a' + 10 }).to_u32()
+        at += 1
+    }
+    x
+}
+
+// u の位置から読む。\ud83d\ude00 のような 2 つで 1 文字の書き方も、片割れだけでは文字にならない。
+priv fn unicode(text: str, mut at: u64) -> u32 fails { Error } {
+    let from = at - 1
+    at += 1
+    let high = hex(text, mut at, 4)?
+    if high < 0xd800 || high > 0xdfff { return high }
+    if high > 0xdbff { fail .Escape { at: from } }
+    if peek(text, at)? != '\\' || peek(text, at + 1)? != 'u' { fail .Escape { at: from } }
+    at += 2
+    let low = hex(text, mut at, 4)?
+    if low < 0xdc00 || low > 0xdfff { fail .Escape { at: from } }
+    0x10000 + (high - 0xd800 << 10) + (low - 0xdc00)
+}
+
+priv fn identifier(text: str, mut at: u64) -> str fails { Error } {
+    let out: str = ""
+    loop {
+        let from = at
+        let _ = peek(text, at)?
+        let d = text.decode_char(at)
+        let c: u32 = d.c
+        at += d.len
+        if c == '\\' {
+            if peek(text, at)? != 'u' { fail .Escape { at: from } }
+            c = unicode(text, mut at)?
+        }
+        if !(if out.is_empty() { starts_name(c) } else { continues_name(c) }) {
+            if out.is_empty() || d.c == '\\' { fail .Unexpected { at: from } }
+            at = from
+            return out
+        }
+        out.push_char(std.text.Char(c))
+    }
+}
+
+priv fn starts_name(c: u32) -> bool {
+    if c < 128 { return c == '$' || c == '_' || std.text.is_ascii_alpha(c.to_u8()) }
+    ucd.category(c) is .UppercaseLetter | .LowercaseLetter | .TitlecaseLetter | .ModifierLetter | .OtherLetter | .LetterNumber
+}
+
+priv fn continues_name(c: u32) -> bool {
+    starts_name(c) || (c >= '0' && c <= '9') || c == 0x200c || c == 0x200d
+        || (c > 127 && ucd.category(c) is .NonspacingMark | .SpacingMark | .DecimalNumber | .ConnectorPunctuation)
+}
+
+priv fn number(text: str, mut at: u64) -> str fails { Error } {
+    let start = at
+    let out: str = ""
+    let sign = peek(text, at)?
+    if sign == '-' { out.push("-") }
+    if sign == '-' || sign == '+' { at += 1 }
+    match peek(text, at)? {
+        'I' => { word(text, mut at, "Infinity")?; out.push("Infinity"); return out }
+        'N' => { word(text, mut at, "NaN")?; return "NaN" }
+        '0' => if at + 1 < text.len() && text.byte(at + 1) | 32 == 'x' {
+            at += 2
+            let from = at
+            while at < text.len() && std.text.is_ascii_hexdigit(text.byte(at)) { at += 1 }
+            let _ = if from == at { peek(text, at)? } else { 0 }
+            while from + 1 < at && text.byte(from) == '0' { from += 1 }
+            // 10 進へ直す手間が桁数の 2 乗なので、128 ビットまでとする。
+            if from == at || at - from > 32 { fail .Number { at: start } }
+            out.push((try std.bigint.BigInt.parse_radix(text[from..at], 16)).ok().unwrap_or(std.bigint.BigInt.zero()).to_str())
+            return out
+        }
+        _ => {}
+    }
+    let whole = digits(text, mut at)
+    if whole.len() > 1 && whole.starts_with("0") { fail .Number { at: start } }
+    if whole.is_empty() { out.push("0") } else { out.push(whole) }
+    let bare = whole.is_empty()
+    if at < text.len() && text.byte(at) == '.' {
+        at += 1
+        let part = digits(text, mut at)
+        if bare && part.is_empty() { fail .Number { at: start } }
+        out.push(".")
+        if part.is_empty() { out.push("0") } else { out.push(part) }
+    } else if bare {
+        fail .Unexpected { at }
+    }
+    if at < text.len() && text.byte(at) | 32 == 'e' {
+        at += 1
+        out.push("e")
+        let c = peek(text, at)?
+        if c == '+' || c == '-' { out.push(text[at..at + 1]); at += 1 }
+        let part = digits(text, mut at)
+        if part.is_empty() { fail .Number { at: start } }
+        out.push(part)
+    }
+    out
+}
+
+priv fn digits(text: str, mut at: u64) -> view str from { text } {
+    let from = at
+    while at < text.len() && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+    text[from..at]
+}
+
+/// Writes one item per line with two spaces of indentation, bare keys where possible and a comma after every item.
+pub fn to_str(v: std.json.Value) -> str {
+    let out: str = ""
+    write(v, 1, mut out)
+    out
+}
+
+priv fn write(v: std.json.Value, depth: u64, mut out: str) {
+    match v {
+        .Null => out.push("null")
+        .Bool { value } => out.push("$value")
+        .Number { value } => out.push(value.text)
+        .Str { value } => write_str(value, mut out)
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                new_line(depth, mut out)
+                write(items.get(i), depth + 1, mut out)
+                out.push(",")
+            }
+            if items.len() > 0 { new_line(depth - 1, mut out) }
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            out.push("{")
+            for i in 0..keys.len() {
+                new_line(depth, mut out)
+                if is_name(keys.get(i)) { out.push(keys.get(i)) } else { write_str(keys.get(i), mut out) }
+                out.push(": ")
+                write(values.get(i), depth + 1, mut out)
+                out.push(",")
+            }
+            if keys.len() > 0 { new_line(depth - 1, mut out) }
+            out.push("}")
+        }
+    }
+}
+
+priv fn new_line(depth: u64, mut out: str) {
+    out.push("\n")
+    for _ in 0..depth { out.push("  ") }
+}
+
+priv fn is_name(s: str) -> bool {
+    let first = true
+    for c: u32 in s.chars() {
+        if !(if first { starts_name(c) } else { continues_name(c) }) { return false }
+        first = false
+    }
+    !first
+}
+
+// 逆斜線が少なくて済むほうの引用符で囲む。
+priv fn write_str(s: str, mut out: str) {
+    let quote: str = if s.contains("\"") && !s.contains("'") { "'" } else { "\"" }
+    out.push(quote)
+    for c: u32 in s.chars() {
+        match c {
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            0x2028 => out.push("\\u2028")
+            0x2029 => out.push("\\u2029")
+            _ => {
+                if c == '"' && quote == "\"" { out.push("\\") }
+                out.push_char(std.text.Char(c))
+            }
+        }
+    }
+    out.push(quote)
+}

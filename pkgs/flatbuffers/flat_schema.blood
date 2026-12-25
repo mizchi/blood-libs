@@ -1,0 +1,72 @@
+namespace flatbuffers
+
+// ファイルの属性はルートとして選んだ型からだけ取得する。
+pub struct FileAttrs {
+    pub fbs_namespace: str = ""
+    pub identifier: str = ""
+    pub extension: str = ""
+}
+
+priv fn check_name(name: str) fails { std.meta.Refused } {
+    if name.is_empty() { fail std.meta.Refused { field: "", reason: "empty FlatBuffers name" } }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { continue }
+        if i > 0 && c >= '0' && c <= '9' { continue }
+        fail std.meta.Refused { field: name.clone(), reason: "invalid FlatBuffers name" }
+    }
+}
+
+// 先に訪問済みと記録し、共有先や再帰するテーブルを一度だけ出力する。
+priv fn append_table(s: std.meta.Schema, def: std.meta.Def, mut seen: Map<str, u64>, mut out: str)
+    fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, def)
+    if seen.lookup(info.name) is .Some(previous) {
+        if previous == def.id { return }
+        fail std.meta.Refused { field: info.name.clone(), reason: "duplicate FlatBuffers table name" }
+    }
+    check_name(info.name)?
+    let _ = seen.insert(info.name.clone(), def.id)
+    let .Struct { fields, .. } = info.shape else {
+        fail std.meta.Refused { field: info.name.clone(), reason: "expected a FlatBuffers table" }
+    }
+    let body = "table ${info.name} {\n"
+    for field in fields {
+        check_name(field.name)?
+        body.push("  ${field.name}:")
+        match field_kind(s, field)? {
+            .Number(n) => body.push("ulong = $n")
+            .Text => body.push("string (required)")
+            .Tables { def: child, .. } => {
+                append_table(s, child, mut seen, mut out)?
+                body.push("[${s.defs[child.id].name}] (required)")
+            }
+        }
+        body.push(";\n")
+    }
+    out.push(body)
+    out.push("}\n\n")
+}
+
+priv fn file_schema(s: std.meta.Schema) -> (str, str) fails { std.meta.Refused } {
+    let attrs = std.meta.def_attrs(s, s.target)
+    let ns = std.meta.attr_str(attrs, "fbs_namespace", "")?
+    let identifier = std.meta.attr_str(attrs, "identifier", "")?
+    let extension = std.meta.attr_str(attrs, "extension", "")?
+    let out = ""
+    if !ns.is_empty() {
+        for part in ns.split(".") { check_name(part)? }
+        out.push("namespace $ns;\n\n")
+    }
+    let seen: Map<str, u64> = Map.new()
+    append_table(s, s.target, mut seen, mut out)?
+    out.push("root_type ${s.defs[s.target.id].name};\n")
+    if std.meta.has_attr(attrs, "identifier")? {
+        if identifier.len() != 4 {
+            fail std.meta.Refused { field: "identifier", reason: "expected a 4-byte file identifier" }
+        }
+        out.push("file_identifier ${std.json.encode(identifier)};\n")
+    }
+    if !extension.is_empty() { out.push("file_extension ${std.json.encode(extension)};\n") }
+    (move out, move identifier)
+}

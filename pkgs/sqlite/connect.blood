@@ -1,0 +1,301 @@
+namespace sqlite
+
+// 接続: SQL 文を 1 つずつ読んで実行する。
+
+pub struct Answer {
+    /// 結果の列名。行を返さない文では空。
+    pub names: Vec<str>
+    pub rows: Vec<Vec<Value>>
+}
+
+priv fn no_rows() -> Answer { Answer { names: [], rows: [] } }
+
+/// SQL を実行し、最後の文の結果を返す。
+pub fn Db.execute(mut d: Db, sql: str, params: [Value]) -> Answer needs { std.sys.Fs } fails { Error } {
+    let p = Parser.new(sql)
+    let last = no_rows()
+    loop {
+        let .Some(a) = d.step(mut p, params, sql)? else { break }
+        last = move a
+        continue()
+    }
+    last
+}
+
+/// 次の一文を実行する。文が残っていなければ None。
+pub fn Db.step(mut d: Db, mut p: Parser, params: [Value], sql: str) -> Option<Answer> needs { std.sys.Fs } fails { Error } {
+    let .Some(s) = p.statement()? else { return .None }
+    let c = Comp.new(std.mem.replace(mut p.q, Ast.new()))
+    if p.explain == 1 {
+        fail sql_error("unsupported statement: EXPLAIN")
+    }
+    if p.explain == 2 {
+        d.refresh()
+        return .Some(d.explain_plan(mut c, move s)?)
+    }
+    .Some(d.statement(mut c, move s, params, sql)?)
+}
+
+pub fn Db.statement(mut d: Db, mut c: Comp, move s: Stmt, params: [Value], sql: str) -> Answer needs { std.sys.Fs } fails { Error } {
+    d.refresh()
+    let aims = d.aims(s)
+    let define = s is .CreateTable(_) | .CreateIndex(_) | .CreateView(_) | .CreateTrigger(_) | .CreateVirtual { .. } | .Drop { .. } | .RenameTable { .. } | .RenameColumn { .. }
+        | .AddColumn(_) | .DropColumn { .. } | .AddCheck { .. } | .DropCheck { .. } | .SetNotNull { .. }
+    if define {
+        // 定義を変える文は、ロックされたファイルでも前に読んだ定義で組み立てる。ロックは組み立ての後で確かめる (Db.start)。
+        for i in aims {
+            if d.files[i.to_u64()].trouble is .Some(e) && e.code != BUSY {
+                fail e.clone()
+            }
+        }
+    } else {
+        d.start_all(aims)?
+    }
+    let done = d.dispatch(mut c, move s, params, sql)?
+    if !define {
+        // BEGIN IMMEDIATE は、始めたトランザクションに固定する。
+        d.pin(aims)
+    }
+    done
+}
+
+/// 使うファイルが読めているかを確かめる。
+pub fn Db.check_readable(d: Db, files: [u32]) fails { Error } {
+    for i in files {
+        if d.files[i.to_u64()].trouble is .Some(e) {
+            fail e.clone()
+        }
+    }
+}
+
+/// トランザクションの中なら、使ったファイルの内容を終わりまで固定する。
+pub fn Db.pin(mut d: Db, files: [u32]) {
+    if d.explicit {
+        for i in files {
+            d.files[i.to_u64()].used = true
+        }
+    }
+}
+
+/// 組み立ての済んだ文がファイル i を使い始める。この後で失敗しても、読んだ内容はトランザクションの終わりまで固定する。
+pub fn Db.start(mut d: Db, i: u32) fails { Error } {
+    d.check_readable([i])?
+    d.pin([i])
+}
+
+/// ファイルは番号の順に使い始める。途中で断られても、それより前のファイルは固定したまま残る。
+pub fn Db.start_all(mut d: Db, files: [u32]) fails { Error } {
+    for i in 0..d.files.len() {
+        if files.any(|f| f == i.to_u32()) {
+            d.start(i.to_u32())?
+        }
+    }
+}
+
+/// 名前のないものを IF EXISTS で消す文は、探したファイルを使ったことになる。
+pub fn Db.start_named(mut d: Db, db: str) fails { Error } {
+    if db.is_empty() {
+        d.start_all(d.every_file())?
+    } else if d.schema_index(db) != NONE {
+        d.start(d.schema_index(db))?
+    }
+}
+
+/// コンパイルした問い合わせが使うファイルを確かめて固定する。実行の前に呼ぶ。
+pub fn Db.touch(mut d: Db, q: Ast) fails { Error } { d.start_all(files_of(q))? }
+
+pub fn files_of(q: Ast) -> Vec<u32> {
+    let files = q.others.clone()
+    for t in q.tables {
+        files.push(t.db)
+    }
+    files
+}
+
+priv fn Db.every_file(d: Db) -> Vec<u32> { [i.to_u32() for i in 0..d.files.len()] }
+
+/// SELECT, INSERT, UPDATE, DELETE のほかの文が使うファイル。文が失敗する名前なら、空か広めに答える。
+pub fn Db.aims(d: Db, s: Stmt) -> Vec<u32> {
+    let one = match s {
+        .Begin(mode) => return if mode > 0 { d.every_file() } else { [] }
+        .CreateTable(t) => if t.temp { 1 } else { d.named_file(t.db) }
+        .CreateView(v) => if v.temp { 1 } else { d.named_file(v.db) }
+        .CreateVirtual { db, .. } => d.named_file(db)
+        .CreateIndex(i) => {
+            // 修飾のない名前は main と temp の表にだけ作れる。
+            let at = if i.db.is_empty() { d.home_of("", i.table) } else { d.schema_index(i.db) }
+            if i.db.is_empty() && at > 1 { NONE } else { at }
+        }
+        .CreateTrigger(t) => if t.temp { 1 } else if t.db.is_empty() { d.home_of(t.table_db, t.table) } else { d.schema_index(t.db) }
+        .Drop { kind, db, name, .. } => {
+            let at = if !db.is_empty() {
+                d.schema_index(db)
+            } else if kind == "index" {
+                d.home_of_index(name)
+            } else if kind == "trigger" {
+                d.home_of_trigger(name)
+            } else {
+                d.home_of("", name)
+            }
+            at
+        }
+        .RenameTable { db, table, .. } => d.home_of(db, table)
+        .RenameColumn { db, table, .. } => d.home_of(db, table)
+        .AddColumn(a) => d.home_of(a.db, a.table)
+        .DropColumn { db, table, .. } => d.home_of(db, table)
+        .AddCheck { db, table, .. } => d.home_of(db, table)
+        .DropCheck { db, table, .. } => d.home_of(db, table)
+        .SetNotNull { db, table, .. } => d.home_of(db, table)
+        // トランザクションの中では、ファイルを使う前に断る。
+        .Vacuum { db, .. } => if d.explicit { NONE } else { d.named_file(db) }
+        .Reindex { db, name } => return match try d.reindexed(db, name) {
+            .Ok(list) => [x.0 for x in list]
+            .Err(_) => []
+        }
+        .Analyze { db, name } => {
+            if name.is_empty() {
+                return d.every_file()
+            }
+            if db.is_empty() && d.schema_index(name) != NONE { d.schema_index(name) } else { d.home_of_any(db, name) }
+        }
+        .Pragma { db, name, arg, .. } => return d.pragma_files(db, lower_name(name), arg)
+        _ => NONE
+    }
+    if one == NONE { [] } else { [one] }
+}
+
+/// PRAGMA が使うファイル
+pub fn Db.pragma_files(d: Db, db: str, name: str, arg: str) -> Vec<u32> {
+    let one = match name {
+        "integrity_check" | "quick_check" | "table_info" | "table_xinfo" | "table_list" | "optimize" => {
+            if db.is_empty() {
+                return d.every_file()
+            }
+            d.schema_index(db)
+        }
+        "index_list" | "foreign_key_list" => d.home_of(db, arg)
+        "index_info" | "index_xinfo" => d.home_of_any(db, arg)
+        "foreign_key_check" => if arg.is_empty() { d.named_file(db) } else { d.home_of(db, arg) }
+        "application_id" | "data_version" | "default_cache_size" | "freelist_count" | "incremental_vacuum" | "max_page_count" | "page_count" | "schema_version" | "user_version" => d.named_file(db)
+        _ => NONE
+    }
+    if one == NONE { [] } else { [one] }
+}
+
+priv fn Db.named_file(d: Db, db: str) -> u32 { if db.is_empty() { 0 } else { d.schema_index(db) } }
+
+/// 表かビューのあるデータベース。なければ NONE。
+priv fn Db.home_of(d: Db, db: str, name: str) -> u32 {
+    match d.find(db, name, NONE) {
+        .Table { db: i, .. } => i
+        .View { db: i, .. } => i
+        .Master(i) => i
+        .Nothing => NONE
+    }
+}
+
+priv fn Db.home_of_index(d: Db, name: str) -> u32 {
+    match d.find_index("", name) {
+        .Some(x) => x.0
+        .None => NONE
+    }
+}
+
+priv fn Db.home_of_trigger(d: Db, name: str) -> u32 {
+    for i in search_order(d, "", NONE) {
+        if d.files[i.to_u64()].schema.triggers.any(|t| same_name(t.name, name)) {
+            return i
+        }
+    }
+    NONE
+}
+
+/// 索引か表のあるデータベース
+priv fn Db.home_of_any(d: Db, db: str, name: str) -> u32 {
+    match d.find_index(db, name) {
+        .Some(x) => x.0
+        .None => d.home_of(db, name)
+    }
+}
+
+pub fn Db.dispatch(mut d: Db, mut c: Comp, move s: Stmt, params: [Value], sql: str) -> Answer needs { std.sys.Fs } fails { Error } {
+    let paged = match s {
+        .Empty | .Select(_) | .Insert(_) | .Update(_) | .Delete(_) => false
+        // 表を作るだけなら、ほかの表のページは読まない。
+        .CreateTable(t) => t.sel != NONE
+        .CreateIndex(ci) => d.has_loose() && (try d.order_ahead(ci)).is_err()
+        _ => true
+    }
+    if paged {
+        d.settle()?
+    }
+    match s {
+        .Select(sel) => {
+            c.select(d, sel)?
+            c.plan_all(d)?
+            d.touch(c.q)?
+            if d.most == std.u64.MAX && d.batch_rows(c.q, sel, params) is .Some(rows) {
+                return Answer { names: c.first_core(sel).names.clone(), rows }
+            }
+            d.settle()?
+            let x = Exec.new(c.q, d, params.to_vec())
+            if d.most != std.u64.MAX {
+                x.capped = sel
+            }
+            let rows = try run_select(c.q, d, mut x, sel, d.most)
+            d.pin(x.opened)
+            d.random = x.random
+            let rows = rows?
+            Answer { names: c.first_core(sel).names.clone(), rows: move rows }
+        }
+        .Empty => no_rows()
+        .Insert(_) | .Update(_) | .Delete(_) => d.modify(mut c, move s, params)?
+        .Begin(_) => {
+            d.begin_transaction()?
+            no_rows()
+        }
+        .Commit => {
+            d.commit_transaction()?
+            no_rows()
+        }
+        .Rollback => {
+            d.rollback_transaction()?
+            no_rows()
+        }
+        .Savepoint(name) => {
+            d.open_savepoint(name)
+            no_rows()
+        }
+        .Release(name) => {
+            d.release_savepoint(name)?
+            no_rows()
+        }
+        .RollbackTo(name) => {
+            d.rollback_to(name)?
+            no_rows()
+        }
+        .CreateTable(_) | .CreateIndex(_) | .CreateView(_) | .CreateTrigger(_) | .CreateVirtual { .. } | .Drop { .. } | .RenameTable { .. } | .RenameColumn { .. }
+        | .AddColumn(_) | .DropColumn { .. } | .AddCheck { .. } | .DropCheck { .. } | .SetNotNull { .. } => d.define(mut c, s, params, sql)?
+        .Pragma { db, name, arg, has_arg } => d.pragma(db, name, arg, has_arg)?
+        .Attach { file, name } => {
+            d.attach(mut c, file, name, params)?
+            no_rows()
+        }
+        .Detach(name) => {
+            d.detach(mut c, name, params)?
+            no_rows()
+        }
+        .Vacuum { db, into } => {
+            d.vacuum(mut c, db, into, params)?
+            no_rows()
+        }
+        .Reindex { db, name } => {
+            d.reindex(db, name)?
+            no_rows()
+        }
+        .Analyze { db, name } => {
+            d.analyze(db, name)?
+            no_rows()
+        }
+    }
+}

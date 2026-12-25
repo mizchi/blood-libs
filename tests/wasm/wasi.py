@@ -13,7 +13,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 SUITE = ROOT.parent / "webassembly" / "wasi-testsuite" / "tests"
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--wasm", required=True, type=pathlib.Path, help="ビルド済みの playground.wasm.cli.main")
+parser.add_argument("--wasm", required=True, type=pathlib.Path, help="ビルド済みの playground.wasm.main")
 parser.add_argument("--only", default="", help="名前にこの文字列を含むテストだけを実行する")
 parser.add_argument("--quick", action="store_true", help="C を経ずに機械語を作る段だけを試す")
 parser.add_argument("--run", action="store_true", help="compile の代わりに run を使う。初回用の段だけを試す")

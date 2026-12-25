@@ -1,0 +1,31 @@
+namespace lzw
+
+test "lzw writes the codes that GIF and TIFF readers expect" {
+    // GIF の解説でよく使われる 10×10 の見本。
+    let picture: Vec<u8> = []
+    for row in ["1111122222", "1111122222", "1111122222", "1110000222", "1110000222", "2220000111", "2220000111", "2222211111", "2222211111", "2222211111"] {
+        let bytes: [u8] = row
+        for b in bytes { picture.push(b - 48) }
+    }
+    let gif = Format { order: .Lsb, size: 2 }
+    assert std.text.to_hex(encode(picture, gif)?) == "8c2d99872a1cdc33a00275ec95faa8de608c04914c01"
+    // TIFF 6.0 の仕様書の例。
+    assert encode([7, 7, 7, 8, 8, 7, 7, 6, 6], TIFF)? == [0x80, 0x01, 0xe0, 0x40, 0x80, 0x44, 0x08, 0x0c, 0x06, 0x80, 0x80]
+    assert encode([], GIF)? == [0x00, 0x03, 0x02]
+}
+
+test "lzw round-trips past a full table" (seed: u64, mut t: std.Tape) {
+    let format = Format { order: if t.pick(2) == 0 { .Msb } else { .Lsb }, size: 8, early: t.pick(2) == 0 }
+    let x: u64 = t.pick(1000) + 1
+    let data: Vec<u8> = []
+    for _ in 0..12000 { x = x * 48271 % 2147483647; data.push((x >> 7 & 255).to_u8()) }
+    assert decode(encode(data, format)?, format, 12000)? == data
+}
+
+test "lzw reports broken data" {
+    let packed = encode(b"abcabcabc", GIF)?
+    assert (try decode(packed[..packed.len() - 1], GIF, 99)) is .Err(.Truncated)
+    assert (try decode(packed, GIF, 8)) is .Err(.TooLarge)
+    assert (try decode([0xff, 0xff], GIF, 99)) is .Err(.Corrupt)
+    assert (try encode([4], Format { order: .Lsb, size: 2 })) is .Err(.Corrupt)
+}

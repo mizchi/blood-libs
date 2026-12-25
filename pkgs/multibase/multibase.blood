@@ -1,0 +1,236 @@
+/// Multibase, multihash and unsigned varints: data that says how it is written, as IPFS and libp2p use it. Also base 62 numbers.
+namespace multibase
+
+@derive(Copy, Eq)
+pub enum Base {
+    Base2, Base8, Base10, Base16, Base16Upper, Base32, Base32Upper, Base32Pad, Base32PadUpper,
+    Base32Hex, Base32HexUpper, Base32HexPad, Base32HexPadUpper, Base32Z, Base36, Base36Upper,
+    Base58Btc, Base58Flickr, Base64, Base64Pad, Base64Url, Base64UrlPad
+}
+
+@derive(Copy)
+pub enum Error {
+    /// The first character names no known base.
+    Unknown
+    Invalid
+    /// The data ends inside a number, or is shorter than it says.
+    Truncated
+    /// A number above 64 bits, or written with needless bytes.
+    Overlong
+}
+
+priv const LOWER: str = "0123456789abcdefghijklmnopqrstuvwxyz"
+priv const UPPER: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+priv const FEW: str = "abcdefghijklmnopqrstuvwxyz234567"
+priv const FEW_UPPER: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+priv const MANY: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+priv const MANY_URL: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+priv const ALL: [Base; 22] = [
+    .Base2, .Base8, .Base10, .Base16, .Base16Upper, .Base32, .Base32Upper, .Base32Pad, .Base32PadUpper,
+    .Base32Hex, .Base32HexUpper, .Base32HexPad, .Base32HexPadUpper, .Base32Z, .Base36, .Base36Upper,
+    .Base58Btc, .Base58Flickr, .Base64, .Base64Pad, .Base64Url, .Base64UrlPad,
+]
+
+// 印の文字、文字の表、1 文字のビット数(0 は全体を 1 つの数とみなす)、= で埋めるか、大文字小文字を区別しないか。
+priv struct Shape { mark: str, digits: str, bits: u64, pad: bool, folds: bool }
+
+priv fn Base.shape(b: Base) -> Shape {
+    match b {
+        .Base2 => .{ mark: "0", digits: "01", bits: 1, pad: false, folds: false }
+        .Base8 => .{ mark: "7", digits: "01234567", bits: 3, pad: false, folds: false }
+        .Base10 => .{ mark: "9", digits: "0123456789", bits: 0, pad: false, folds: false }
+        .Base16 => .{ mark: "f", digits: LOWER[0..16].clone(), bits: 4, pad: false, folds: true }
+        .Base16Upper => .{ mark: "F", digits: UPPER[0..16].clone(), bits: 4, pad: false, folds: true }
+        .Base32 => .{ mark: "b", digits: FEW, bits: 5, pad: false, folds: true }
+        .Base32Upper => .{ mark: "B", digits: FEW_UPPER, bits: 5, pad: false, folds: true }
+        .Base32Pad => .{ mark: "c", digits: FEW, bits: 5, pad: true, folds: true }
+        .Base32PadUpper => .{ mark: "C", digits: FEW_UPPER, bits: 5, pad: true, folds: true }
+        .Base32Hex => .{ mark: "v", digits: LOWER[0..32].clone(), bits: 5, pad: false, folds: true }
+        .Base32HexUpper => .{ mark: "V", digits: UPPER[0..32].clone(), bits: 5, pad: false, folds: true }
+        .Base32HexPad => .{ mark: "t", digits: LOWER[0..32].clone(), bits: 5, pad: true, folds: true }
+        .Base32HexPadUpper => .{ mark: "T", digits: UPPER[0..32].clone(), bits: 5, pad: true, folds: true }
+        .Base32Z => .{ mark: "h", digits: "ybndrfg8ejkmcpqxot1uwisza345h769", bits: 5, pad: false, folds: false }
+        .Base36 => .{ mark: "k", digits: LOWER, bits: 0, pad: false, folds: true }
+        .Base36Upper => .{ mark: "K", digits: UPPER, bits: 0, pad: false, folds: true }
+        .Base58Btc => .{ mark: "z", digits: "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz", bits: 0, pad: false, folds: false }
+        .Base58Flickr => .{ mark: "Z", digits: "123456789abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ", bits: 0, pad: false, folds: false }
+        .Base64 => .{ mark: "m", digits: MANY, bits: 6, pad: false, folds: false }
+        .Base64Pad => .{ mark: "M", digits: MANY, bits: 6, pad: true, folds: false }
+        .Base64Url => .{ mark: "u", digits: MANY_URL, bits: 6, pad: false, folds: false }
+        .Base64UrlPad => .{ mark: "U", digits: MANY_URL, bits: 6, pad: true, folds: false }
+    }
+}
+
+/// The text starts with the character that names the base.
+pub fn encode(data: [u8], base: Base) -> str {
+    let shape = base.shape()
+    let out: str = shape.mark.clone()
+    if shape.bits == 0 { push_number(mut out, data, shape.digits) } else { push_bits(mut out, data, shape) }
+    out
+}
+
+priv fn push_bits(mut out: str, data: [u8], shape: Shape) {
+    let held: u64 = 0
+    let bits: u64 = 0
+    for b in data {
+        held = (held << 8 | b.to_u64()) & 0xffff
+        bits += 8
+        while bits >= shape.bits {
+            bits -= shape.bits
+            let v = held >> bits & (1 << shape.bits) - 1
+            out.push(shape.digits[v..v + 1])
+        }
+    }
+    if bits > 0 {
+        let v = held << shape.bits - bits & (1 << shape.bits) - 1
+        out.push(shape.digits[v..v + 1])
+    }
+    if shape.pad {
+        let group: u64 = if shape.bits == 6 { 4 } else { 8 }
+        while (out.len() - 1) % group != 0 { out.push("=") }
+    }
+}
+
+priv fn push_number(mut out: str, data: [u8], digits: str) {
+    // 下の桁から並べる。
+    let values: Vec<u64> = []
+    let zeros: u64 = 0
+    while zeros < data.len() && data[zeros] == 0 { zeros += 1 }
+    for b in data[zeros..data.len()] {
+        let carry = b.to_u64()
+        for i in 0..values.len() {
+            carry += values[i] << 8
+            values[i] = carry % digits.len()
+            carry /= digits.len()
+        }
+        while carry > 0 { values.push(carry % digits.len()); carry /= digits.len() }
+    }
+    for _ in 0..zeros { out.push(digits[0..1]) }
+    for i in 0..values.len() {
+        let v = values[values.len() - 1 - i]
+        out.push(digits[v..v + 1])
+    }
+}
+
+pub struct Decoded { base: Base, data: Vec<u8> }
+
+pub fn decode(s: str) -> Decoded fails { Error } {
+    if s.is_empty() { fail .Unknown }
+    for base in ALL {
+        let shape = base.shape()
+        if !s.starts_with(shape.mark) { continue }
+        let b: [u8] = s
+        let digits: [u8] = shape.digits
+        let end = s.len()
+        if shape.pad {
+            let group: u64 = if shape.bits == 6 { 4 } else { 8 }
+            if (s.len() - 1) % group != 0 { fail .Invalid }
+            while end > 1 && b[end - 1] == '=' { end -= 1 }
+            // = の数は、残った文字が要る数ちょうどでなければならない。
+            if s.len() - end >= group { fail .Invalid }
+        }
+        let values: Vec<u64> = []
+        for c in b[1..end] {
+            let v = std.bytes.find_byte(digits, 0, digits.len(), c)
+            if v == digits.len() && shape.folds { v = std.bytes.find_byte(digits, 0, digits.len(), c ^ 32) }
+            if v == digits.len() || c >= '0' && c <= '9' && digits[v] != c { fail .Invalid }
+            values.push(v)
+        }
+        return Decoded { base, data: if shape.bits == 0 { from_number(values, digits.len()) } else { from_bits(values, shape.bits)? } }
+    }
+    fail .Unknown
+}
+
+priv fn from_bits(values: [u64], size: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let held: u64 = 0
+    let bits: u64 = 0
+    for v in values {
+        held = (held << size | v) & 0xffff
+        bits += size
+        if bits >= 8 { bits -= 8; out.push((held >> bits & 255).to_u8()) }
+    }
+    // 余ったビットは 0 で、1 文字分より少ないはず。
+    if bits >= size || held & (1 << bits) - 1 != 0 { fail .Invalid }
+    out
+}
+
+priv fn from_number(values: [u64], base: u64) -> Vec<u8> {
+    let bytes: Vec<u64> = []
+    let zeros: u64 = 0
+    while zeros < values.len() && values[zeros] == 0 { zeros += 1 }
+    for v in values[zeros..values.len()] {
+        let carry = v
+        for i in 0..bytes.len() {
+            carry += bytes[i] * base
+            bytes[i] = carry & 255
+            carry >>= 8
+        }
+        while carry > 0 { bytes.push(carry & 255); carry >>= 8 }
+    }
+    let out: Vec<u8> = [0 for _ in 0..zeros]
+    for i in 0..bytes.len() { out.push(bytes[bytes.len() - 1 - i].to_u8()) }
+    out
+}
+
+/// Appends a number in 7-bit groups, the lowest first.
+pub fn push_varint(mut out: Vec<u8>, n: u64) {
+    let rest = n
+    while rest >= 128 { out.push((rest & 127 | 128).to_u8()); rest >>= 7 }
+    out.push(rest.to_u8())
+}
+
+/// Reads a number at `at`, and returns it with the place after it. Refuses numbers written longer than needed.
+pub fn read_varint(data: [u8], at: u64 = 0) -> (u64, u64) fails { Error } {
+    let n: u64 = 0
+    for k: u64 in 0..10 {
+        if at + k >= data.len() { fail .Truncated }
+        let b = data[at + k].to_u64()
+        if k == 9 && b > 1 { fail .Overlong }
+        n |= (b & 127) << 7 * k
+        if b < 128 {
+            if b == 0 && k > 0 { fail .Overlong }
+            return (n, at + k + 1)
+        }
+    }
+    fail .Overlong
+}
+
+/// A digest with the number of its hash function: 0x12 is SHA2-256, 0x13 SHA2-512, 0x16 SHA3-256, 0x1e BLAKE3.
+pub struct Multihash { code: u64, digest: Vec<u8> }
+
+pub fn Multihash.to_bytes(m: Multihash) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_varint(mut out, m.code)
+    push_varint(mut out, m.digest.len())
+    for b in m.digest { out.push(b) }
+    out
+}
+
+pub fn Multihash.from_bytes(data: [u8]) -> Multihash fails { Error } {
+    let (code, at) = read_varint(data)?
+    let (size, start) = read_varint(data, at)?
+    if data.len() - start < size { fail .Truncated }
+    if data.len() - start > size { fail .Invalid }
+    Multihash { code, digest: data[start..data.len()].to_vec() }
+}
+
+/// A number with digits, then upper case and lower case letters.
+pub fn base62(n: u64) -> str {
+    let digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    if n < 62 { return digits[n..n + 1].clone() }
+    "${base62(n / 62)}${digits[n % 62..n % 62 + 1]}"
+}
+
+pub fn from_base62(s: str) -> u64 fails { Error } {
+    let b: [u8] = s
+    if b.is_empty() { fail .Invalid }
+    let n: u64 = 0
+    for c in b {
+        let v: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() + 10 } else if c >= 'a' && c <= 'z' { (c - 'a').to_u64() + 36 } else { fail .Invalid }
+        if n > (std.u64.MAX - v) / 62 { fail .Overlong }
+        n = n * 62 + v
+    }
+    n
+}

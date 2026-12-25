@@ -1,0 +1,171 @@
+namespace kv_store
+
+priv fn run(path: str, move cmd: Command) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, WalError } {
+    let (result, _) = execute(path, move cmd, DEFAULT_COMPACT_BYTES)?
+    move result
+}
+
+test "round trip a UTF-8 value and detect a damaged length" {
+    let change = Change.Put { key: "name", value: "あ\nい" }
+    let frame = encode(change)?
+    let n = payload_size(frame.view_of()[..16], 0)?
+    assert frame.len() == 16 + n
+    let crc = std.bytes.load_u32_le(frame.view_of(), 8)
+    assert decode(frame.view_of()[16..], crc, 0)? == change
+    frame.put_u32_le(4, 5000)
+    assert (try payload_size(frame.view_of()[..16], 0)) is .Err(.Corrupt { offset: 0 })
+}
+
+priv fn populate() needs { std.sys.Fs } fails { std.sys.IoError, WalError } {
+    let db = Store.open("/test.wal")?
+    defer db.close()
+    db.write(.Put { key: "x", value: "old" })?
+    db.write(.Put { key: "x", value: "new" })?
+    db.write(.Put { key: "empty", value: "" })?
+    db.write(.Put { key: "gone", value: "value" })?
+    db.write(.Delete { key: "gone" })?
+}
+
+test "WAL crash preserves acknowledged updates and tombstones" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        populate()?
+        std.sim.Disk.crash(seed)
+        let db = Store.open("/test.wal")?
+        defer db.close()
+        assert db.get("x") == .Some("new")
+        assert db.get("empty") == .Some("")
+        assert db.get("gone") == .None
+    }
+}
+
+test "every cut in the last frame preserves the prefix and allows another append" {
+    provide { std.sys.MemFs } {
+        let _ = run("/full", .Write(.Put { key: "x", value: "old" }))?
+        let first = std.sys.Fs.read("/full")?
+        let _ = run("/full", .Write(.Put { key: "x", value: "更新" }))?
+        let file = std.sys.Fs.read("/full")?
+        for cut in (first.len() + 1)..file.len() {
+            std.sys.Fs.write("/cut", file.slice(0, cut))?
+            assert run("/cut", .Get("x"))? == .Some("old")
+            assert std.sys.Fs.read("/cut")? == first
+            let _ = run("/cut", .Write(.Put { key: "y", value: "new" }))?
+            assert run("/cut", .Get("y"))? == .Some("new")
+            assert run("/cut", .Get("x"))? == .Some("old")
+        }
+    }
+}
+
+test "a bad checksum stops recovery without discarding later records" {
+    provide { std.sys.MemFs } {
+        populate()?
+        let bytes = std.sys.Fs.read("/test.wal")?
+        bytes[30] ^= 1
+        std.sys.Fs.write("/test.wal", bytes)?
+        let rejected = try {
+            let _ = run("/test.wal", .Write(.Delete { key: "x" }))?
+            false
+        } catch {
+            WalError.Corrupt { offset } => offset == 8
+            _ => ?
+        }
+        assert rejected
+        assert std.sys.Fs.read("/test.wal")? == bytes
+    }
+}
+
+priv fn fail_update(faults: std.sim.SimFsFaults)
+    needs { std.sys.Fs, std.sim.Disk, std.test.Asserts } fails { std.sys.IoError, WalError } {
+    let db = Store.open("/test.wal")?
+    defer db.close()
+    db.write(.Put { key: "x", value: "durable" })?
+    std.sim.Disk.faults(faults)
+    let failed = try {
+        db.write(.Put { key: "x", value: "unsynced" })?
+        false
+    } catch {
+        std.sys.IoError { .. } => true
+        _ => ?
+    }
+    assert failed
+    assert db.get("x") == .Some("durable")
+    let blocked = try {
+        db.write(.Delete { key: "x" })?
+        false
+    } catch {
+        WalError.NeedsReopen => true
+        _ => ?
+    }
+    assert blocked
+}
+
+test "short write cannot publish a partial update" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        fail_update(.{ eio_at: 0, space: 0, short_write_at: 4 })?
+        assert run("/test.wal", .Get("x"))? == .Some("durable")
+    }
+}
+
+test "failed sync cannot publish the update in memory" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        // 初期化 3 回、最初の更新 4 回、次の本体の書き込みと同期で 9 回。
+        fail_update(.{ eio_at: 9, space: 0, drop_dirty_on_sync_eio: true })?
+        assert run("/test.wal", .Get("x"))? == .Some("durable")
+    }
+}
+
+test "WAL crash during body sync always leaves the previous value" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        fail_update(.{ eio_at: 9, space: 0, subsector_tear: true })?
+        std.sim.Disk.crash(seed)
+        assert run("/test.wal", .Get("x"))? == .Some("durable")
+        let _ = run("/test.wal", .Write(.Put { key: "y", value: "next" }))?
+        assert run("/test.wal", .Get("x"))? == .Some("durable")
+        assert run("/test.wal", .Get("y"))? == .Some("next")
+    }
+}
+
+test "WAL crash during commit sync recovers either complete version" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        fail_update(.{ eio_at: 11, space: 0, subsector_tear: true })?
+        std.sim.Disk.crash(seed)
+        let value = run("/test.wal", .Get("x"))?
+        assert value == .Some("durable") || value == .Some("unsynced")
+        let _ = run("/test.wal", .Write(.Put { key: "x", value: "next" }))?
+        assert run("/test.wal", .Get("x"))? == .Some("next")
+    }
+}
+
+test "a second writer cannot open the locked WAL" {
+    provide { std.sys.MemFs } {
+        let db = Store.open("/test.wal")?
+        defer db.close()
+        let locked = try {
+            let _ = run("/test.wal", .Write(.Put { key: "x", value: "racing" }))?
+            false
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => true
+            _ => ?
+        }
+        assert locked
+        assert db.get("x") == .None
+    }
+}
+
+test "WAL crash after retrying interrupted initialization preserves the new filename" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sim.Disk.faults(.{ eio_at: 3, space: 0 })
+        let failed = try {
+            let _ = run("/test.wal", .List)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+            _ => ?
+        }
+        assert failed
+        std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
+        let _ = run("/test.wal", .Write(.Put { key: "x", value: "durable" }))?
+        std.sim.Disk.crash(seed)
+        assert run("/test.wal", .Get("x"))? == .Some("durable")
+    }
+}

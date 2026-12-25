@@ -1,0 +1,216 @@
+// 帯に分けた世界を、複数のスレッドで順番どおりに進める仕組み。2D と 3D で共有する。
+// 仕事は「帯」「隣り合う帯の継ぎ目」「残り全部をまたぐ仕事」の 3 種類で、それぞれ同じ回数の工程をくり返す。
+// 帯ごとに順番札を持ち、1 つの工程の中では 帯 → 偶数番の継ぎ目 → 奇数番の継ぎ目 → 残り の順に進む。
+// どのスレッドがどれを受け持っても帯から見た順番は変わらないので、結果はスレッド数によらない。
+// 全員の足並みをそろえる必要がなく、手の空いたスレッドがなければ 1 本でも最後まで進む。
+namespace rigid
+
+// 物体の居場所。part 番目の世界の at 番。
+@derive(Copy)
+priv struct Seat {
+    part: u32
+    at: u32
+}
+// 写しの番号と、持ち主の帯での番号。
+@derive(Copy)
+priv struct Pull {
+    here: u32
+    there: u32
+}
+
+// a と b の接触を受け持つ場所。固定物は相手のいる帯に写す。
+priv fn meeting(a: Seat, b: Seat, a_moves: bool, b_moves: bool, bands: u64) -> u64 {
+    let p = a.part.to_u64()
+    let q = b.part.to_u64()
+    if p == q || !b_moves { return p }
+    if !a_moves { return q }
+    if std.num.max(p, q) - std.num.min(p, q) == 1 { bands + std.num.min(p, q) } else { bands * 2 - 1 }
+}
+// q 番目の世界にいる本人か写しの番号。いなければ 0。
+priv fn spot(copies: [Seat], h: Seat, q: u64) -> u32 {
+    if h.part.to_u64() == q { return h.at }
+    for s in copies { if s.part.to_u64() == q { return s.at } }
+    0
+}
+// 帯でない q の中で、帯 from から写す物体の一覧の番号。
+priv fn channel(q: u64, from: u64, bands: u64) -> u64 { if q == bands * 2 - 1 { from } else { from + bands - q } }
+
+// 別々のスレッドが書き合っても互いに遅くならないよう、離して置く数。
+@align(128)
+priv struct Tally { n: std.sync.Atomic<u64> }
+
+priv fn tally() -> Tally { Tally { n: std.sync.Atomic.new(0u64) } }
+priv fn counters(n: u64) -> Vec<Tally> {
+    let out: Vec<Tally> = []
+    for _ in 0..n { out.push(tally()) }
+    out
+}
+@inline(always)
+priv fn seen(t: [Tally], i: u64) -> u64 { t[i].n.load(.Acquire) }
+@inline(always)
+priv fn note(t: [Tally], i: u64, x: u64) { t[i].n.store(x, .Release) }
+// 1 増やし、増やす前の数を返す。
+@inline(always)
+priv fn bump(t: [Tally], i: u64) -> u64 { t[i].n.fetch_add(1, .AcqRel) }
+@inline(always)
+priv fn sink(t: [Tally], i: u64) { let _ = t[i].n.fetch_sub(1, .AcqRel) }
+// 数が was のままなら now にする。できたら true。
+@inline(always)
+priv fn grab(t: [Tally], i: u64, was: u64, now: u64) -> bool { t[i].n.compare_exchange(was, now, .AcqRel, .Relaxed).1 }
+
+priv struct Crew {
+    bands: u64
+    passes: u64
+    // 帯だけが、最後にもう 1 つ仕上げの工程を持つか。
+    last: bool
+    // 始める前に手分けして進める下調べの数。
+    scouts: u64
+    // 継ぎ目 (帯の数より 1 少ない) と、残りの仕事があるか。
+    needed: Vec<Tally>
+    // 帯ごとの、済んだ仕事の数。
+    turn: Vec<Tally>
+    // 仕事ごとの、済んだ工程の数 × 2。奇数の間は誰かが進めている。
+    state: Vec<Tally>
+    // 持ち場ごとの、前回そこにいたスレッドと、今回もう埋まったか。
+    // 帯のデータはスレッドが動くコアのキャッシュに残っているので、毎回同じ持ち場に就かせる。
+    owner: Vec<Tally>
+    filled: Vec<Tally>
+    // 全体で 1 つの数。NEXT, DONE, OPEN, LEFT を見よ。
+    total: Vec<Tally>
+}
+// 次に手を付ける下調べ、済んだ下調べ、下調べがすべて片付いたか、まだ終わっていない仕事の数。
+priv const NEXT: u64 = 0
+priv const DONE: u64 = 1
+priv const OPEN: u64 = 2
+priv const LEFT: u64 = 3
+
+// work に渡す仕事の番号のうち、下調べと、その結果をまとめる仕事。
+priv const SCOUT: u64 = 1000000
+priv const GATHER: u64 = 1000001
+
+priv fn crew_of(bands: u64) -> Crew {
+    Crew {
+        bands, passes: 0, last: false, scouts: 0, needed: counters(bands), turn: counters(bands), state: counters(bands * 2), owner: counters(bands), filled: counters(bands)
+        total: counters(4)
+    }
+}
+// 次の回の準備をする。needed を先に決めておく。scouts があるときは、GATHER の中で決め直してよい。
+priv fn ready_for(mut c: Crew, passes: u64, last: bool, scouts: u64) {
+    c.passes = passes
+    c.last = last
+    c.scouts = scouts
+    for t in [c.turn.view_of(), c.state.view_of(), c.filled.view_of(), c.total.view_of()] { for i in 0..t.len() { note(t, i, 0) } }
+    if scouts == 0 { open_crew(c) }
+}
+priv fn open_crew(c: Crew) {
+    let left: u64 = 0
+    for k in 0..c.bands * 2 { if c.goal(k) > 0 { left += 1 } }
+    note(c.total, LEFT, left)
+    note(c.total, OPEN, 1)
+}
+
+// 帯 b が 1 つの工程で済ませる仕事の数。
+@inline(always)
+priv fn Crew.share(c: Crew, b: u64) -> u64 { 1 + (if b > 0 { seen(c.needed, b - 1) } else { 0 }) + seen(c.needed, b) + (if b + 1 < c.bands { seen(c.needed, c.bands - 1) } else { 0 }) }
+// 継ぎ目 s が帯 b の中で何番目か。偶数番が先。
+@inline(always)
+priv fn Crew.rank(c: Crew, s: u64, b: u64) -> u64 {
+    if s % 2 == 0 { return 1 }
+    let other = if s == b { if b > 0 { seen(c.needed, b - 1) } else { 0 } } else if b + 1 < c.bands { seen(c.needed, b) } else { 0 }
+    1 + other
+}
+// 仕事 k の、pass 番目の工程を始めてよいか。
+priv fn Crew.ready(c: Crew, k: u64, pass: u64) -> bool {
+    if k < c.bands { return seen(c.turn, k) == pass * c.share(k) }
+    if k < c.bands * 2 - 1 {
+        let s = k - c.bands
+        for b in [s, s + 1] { if seen(c.turn, b) != pass * c.share(b) + c.rank(s, b) { return false } }
+        return true
+    }
+    for b in 0..c.bands { if seen(c.turn, b) != (pass + 1) * c.share(b) - 1 { return false } }
+    true
+}
+priv fn Crew.finish(c: Crew, k: u64, pass: u64) {
+    note(c.state, k, pass * 2 + 2)
+    if pass + 1 == c.goal(k) { sink(c.total, LEFT) }
+    if k < c.bands { let _ = bump(c.turn, k) } else if k < c.bands * 2 - 1 {
+        let _ = bump(c.turn, k - c.bands)
+        let _ = bump(c.turn, k - c.bands + 1)
+    } else { for b in 0..c.bands { let _ = bump(c.turn, b) } }
+}
+// 仕事 k がすべて済むまでの工程の数。
+priv fn Crew.goal(c: Crew, k: u64) -> u64 { if k < c.bands { c.passes + (if c.last { 1 } else { 0 }) } else { c.passes * seen(c.needed, k - c.bands) } }
+
+// このスレッドの持ち場を、from 番から to 番の手前までの中から決める。前回と同じ場所が空いていれば、そこに就く。
+priv fn take_post(owner: [Tally], filled: [Tally], from: u64, to: u64) -> u64 {
+    let id = std.perf.thread_id()
+    for w in from..to { if seen(owner, w) == id && grab(filled, w, 0, 1) { return w } }
+    // 持ち主の決まっていない場所から先に埋める。
+    for fresh in [true, false] {
+        for w in from..to {
+            if (seen(owner, w) == 0) != fresh || !grab(filled, w, 0, 1) { continue }
+            note(owner, w, id)
+            return w
+        }
+    }
+    from
+}
+
+// 自分の持ち場にできることがない時間 (ns) がこれだけ続いたら、よその仕事も手伝う。
+// 帯を手伝うと、その帯のデータがコアの間を往復して余計に遅くなる。帯の持ち主が来ていないときだけ引き取りたいので、長く待つ。
+priv const SEAM_PATIENCE: u64 = 3000
+priv const BAND_PATIENCE: u64 = 50000
+// それでもすることがなければ、少しずつ眠る。コアが足りないときに回り続けると、仕事を持つスレッドから CPU を奪ってしまう。
+priv const NAP_PATIENCE: u64 = 200000
+priv fn nap(since: u64) needs { std.tasks.Tasks } {
+    if std.perf.now_ns() - since > NAP_PATIENCE { std.tasks.sleep(std.time.nanos(20000)) ?? () }
+}
+
+// workers 本のうちの post 番として、仕事がなくなるまで進める。work は (仕事, 工程) を受け取る。
+priv fn toil(c: Crew, post: u64, workers: u64, work: |u64, u64| -> ()) needs { std.tasks.Tasks } {
+    while true {
+        let n = bump(c.total, NEXT)
+        if n >= c.scouts { break }
+        work(SCOUT, n)
+        if bump(c.total, DONE) + 1 == c.scouts {
+            work(GATHER, 0)
+            open_crew(c)
+        }
+    }
+    let start = std.perf.now_ns()
+    while seen(c.total, OPEN) == 0 { if workers > 1 { nap(start) } }
+    let items = c.bands * 2
+    // 手が空いた時刻。0 なら空いていない。
+    let since: u64 = 0
+    // 引き取った仕事の印。持ち主はしばらく戻らないので、次の工程からは待たずに進める。
+    let taken: u64 = 0
+    while seen(c.total, LEFT) != 0 {
+        let bored = if since == 0 { 0 } else { std.perf.now_ns() - since }
+        let ran = false
+        for k in 0..items {
+            let b = if k < c.bands { k } else if k < items - 1 { k - c.bands } else { 0 }
+            let mine = b * workers / c.bands == post || (taken >> k) & 1 == 1
+            if !mine && bored < (if k < c.bands { BAND_PATIENCE } else { SEAM_PATIENCE }) { continue }
+            let s = seen(c.state, k)
+            if s % 2 == 1 || s / 2 >= c.goal(k) || !c.ready(k, s / 2) || !grab(c.state, k, s, s + 1) { continue }
+            work(k, s / 2)
+            c.finish(k, s / 2)
+            if k < c.bands { taken = taken | (1u64 << k) }
+            ran = true
+        }
+        if ran { since = 0 } else if since == 0 { since = std.perf.now_ns() } else if workers > 1 { nap(since) }
+    }
+}
+
+// 下調べ 1 回分の結果。near は同じ帯の中の組で、帯と、帯の中の番号 2 つ。across は帯をまたぐ組で、物体の番号 2 つ。
+priv struct Find {
+    hits: Vec<u32>
+    near: Vec<(u32, u32, u32)>
+    across: Vec<(u32, u32)>
+}
+
+// 1 回の下調べで受け持つ物体の数。
+priv const SCOUT_SIZE: u64 = 32
+
+// 動く物体が movable 個あるときの帯の数。1 帯に size 個ほど入れ、limit 個までに抑える。
+priv fn band_count(movable: u64, size: u64, limit: u64) -> u64 { std.num.max(std.num.min(movable / size, limit), 1) }

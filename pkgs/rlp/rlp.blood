@@ -1,0 +1,101 @@
+/// RLP, the encoding of Ethereum: nested lists of byte strings, with exactly one way to write each.
+namespace rlp
+
+pub enum Value { Bytes { data: Vec<u8> }, List { items: Vec<Value> } }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The data stops before the item at `at` does.
+    End { at: u64 }
+    /// A length or a small byte written longer than needed.
+    NotShortest { at: u64 }
+    Leftover { at: u64 }
+    /// Over 128 lists inside one another.
+    TooDeep { at: u64 }
+}
+
+/// A number: big-endian bytes without zeros in front.
+pub fn uint(n: u64) -> Value { .Bytes { data: big_endian(n) } }
+
+/// The number in `v`, unless it is a list, is over 8 bytes long or starts with a zero.
+pub fn Value.as_u64(v: Value) -> Option<u64> {
+    let .Bytes { data } = v else { return .None }
+    if data.len() > 8 || (data.len() > 0 && data[0] == 0) { return .None }
+    .Some(number(data))
+}
+
+priv fn big_endian(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i: u32 in 0..8 { if n >> 56 - 8 * i != 0 { out.push((n >> 56 - 8 * i & 255).to_u8()) } }
+    out
+}
+
+priv fn number(data: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in data { n = n << 8 | b.to_u64() }
+    n
+}
+
+pub fn encode(v: Value) -> Vec<u8> {
+    let out: Vec<u8> = []
+    write(v, mut out)
+    out
+}
+
+priv fn write(v: Value, mut out: Vec<u8>) {
+    match v {
+        .Bytes { data } => {
+            if data.len() != 1 || data[0] >= 0x80 { write_head(0x80, data.len(), mut out) }
+            for b in data { out.push(b) }
+        }
+        .List { items } => {
+            let body: Vec<u8> = []
+            for x in items { write(x, mut body) }
+            write_head(0xc0, body.len(), mut out)
+            out.append_copy(body)
+        }
+    }
+}
+
+priv fn write_head(base: u8, len: u64, mut out: Vec<u8>) {
+    if len < 56 { out.push(base + len.to_u8()); return }
+    let size = big_endian(len)
+    out.push(base + 55 + size.len().to_u8())
+    out.append_copy(size)
+}
+
+/// Reads one item that takes up all of `data`.
+pub fn decode(data: [u8]) -> Value fails { Error } {
+    let at: u64 = 0
+    let v = read(data, mut at, data.len(), 0)?
+    if at < data.len() { fail .Leftover { at } }
+    v
+}
+
+priv fn read(data: [u8], mut at: u64, end: u64, depth: u64) -> Value fails { Error } {
+    let from = at
+    if from == end { fail .End { at: from } }
+    let head = data[from]
+    if head < 0x80 { at += 1; return .Bytes { data: [head] } }
+    let base: u8 = if head < 0xc0 { 0x80 } else { 0xc0 }
+    let len = (head - base).to_u64()
+    at += 1
+    if len > 55 {
+        let size = len - 55
+        if size > end - at { fail .End { at: from } }
+        len = number(data[at..at + size])
+        if data[at] == 0 || len < 56 { fail .NotShortest { at: from } }
+        at += size
+    }
+    if len > end - at { fail .End { at: from } }
+    let stop = at + len
+    if base == 0x80 {
+        if len == 1 && data[at] < 0x80 { fail .NotShortest { at: from } }
+        at = stop
+        return .Bytes { data: data[stop - len..stop].to_vec() }
+    }
+    if depth == 128 { fail .TooDeep { at: from } }
+    let items: Vec<Value> = []
+    while at < stop { items.push(read(data, mut at, stop, depth + 1)?) }
+    .List { items }
+}

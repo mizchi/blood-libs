@@ -1,0 +1,175 @@
+/// The binary formats Rust programs use with serde: bincode 1, bincode 2 and postcard.
+///
+/// Values stand one after another with no names, so read them in the order they were written. An option is a `bool`
+/// and then the value, an enum the number of its variant and then its fields, a list or a map its length and then the items.
+namespace bincode
+
+/// How numbers are written. Everything else is the same.
+@derive(Copy, Eq)
+pub enum Format {
+    /// bincode 1: every number takes its full width, lengths eight bytes and variants four.
+    Fixed
+    /// bincode 2 with its standard settings: numbers below 251 take one byte.
+    Standard
+    /// postcard: seven bits to a byte.
+    Postcard
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    End { at: u64 }
+    /// A number that does not fit its type.
+    Number { at: u64 }
+    /// A `bool` other than 0 and 1.
+    Bool { at: u64 }
+    /// Text that is not UTF-8.
+    Text { at: u64 }
+    Leftover { at: u64 }
+}
+
+pub struct Writer { priv format: Format, priv out: Vec<u8> }
+
+pub fn Writer.new(format: Format = .Standard) -> Writer { Writer { format, out: Vec.new() } }
+pub fn Writer.finish(move w: Writer) -> Vec<u8> { w.out }
+
+pub fn Writer.u8(mut w: Writer, x: u8) { w.out.push(x) }
+pub fn Writer.u16(mut w: Writer, x: u16) { w.number(x.to_u64(), 2) }
+pub fn Writer.u32(mut w: Writer, x: u32) { w.number(x.to_u64(), 4) }
+pub fn Writer.u64(mut w: Writer, x: u64) { w.number(x, 8) }
+pub fn Writer.i8(mut w: Writer, x: i8) { w.out.push((x.to_i64().cast_unsigned() & 0xff).to_u8()) }
+pub fn Writer.i16(mut w: Writer, x: i16) { w.signed(x.to_i64(), 2) }
+pub fn Writer.i32(mut w: Writer, x: i32) { w.signed(x.to_i64(), 4) }
+pub fn Writer.i64(mut w: Writer, x: i64) { w.signed(x, 8) }
+pub fn Writer.f32(mut w: Writer, x: f32) { w.fixed(x.to_bits().to_u64(), 4) }
+pub fn Writer.f64(mut w: Writer, x: f64) { w.fixed(x.to_bits(), 8) }
+pub fn Writer.bool(mut w: Writer, x: bool) { w.out.push(if x { 1 } else { 0 }) }
+
+/// How many items follow.
+pub fn Writer.len(mut w: Writer, n: u64) { w.number(n, 8) }
+
+/// Which variant of an enum follows, counted from zero.
+pub fn Writer.variant(mut w: Writer, n: u32) { w.number(n.to_u64(), 4) }
+
+pub fn Writer.bytes(mut w: Writer, data: [u8]) {
+    w.len(data.len())
+    for b in data { w.out.push(b) }
+}
+
+pub fn Writer.str(mut w: Writer, s: str) { w.bytes(s) }
+
+priv fn Writer.fixed(mut w: Writer, x: u64, width: u64) { for i in 0..width { w.out.push((x >> 8 * i & 0xff).to_u8()) } }
+
+priv fn Writer.number(mut w: Writer, x: u64, width: u64) {
+    match w.format {
+        .Fixed => w.fixed(x, width)
+        .Standard => {
+            if x < 251 { w.out.push(x.to_u8()); return }
+            let (mark, size): (u8, u64) = if x < 1 << 16 { (251, 2) } else if x < 1 << 32 { (252, 4) } else { (253, 8) }
+            w.out.push(mark)
+            w.fixed(x, size)
+        }
+        .Postcard => {
+            let rest = x
+            while rest >= 128 {
+                w.out.push((rest & 127 | 128).to_u8())
+                rest >>= 7
+            }
+            w.out.push(rest.to_u8())
+        }
+    }
+}
+
+// 0 に近い数が短くなるように、符号を最下位のビットへ移す。
+priv fn Writer.signed(mut w: Writer, x: i64, width: u64) {
+    let bits = x.cast_unsigned()
+    if w.format == .Fixed { w.fixed(bits, width) } else { w.number(bits << 1 ^ (if x < 0 { ~0 } else { 0 }), width) }
+}
+
+/// Reads values in the order they were written. End with [[Reader.finish]] to be sure nothing was left out.
+pub struct Reader { priv format: Format, priv data: [u8], priv at: u64 }
+
+pub fn Reader.new(data: [u8], format: Format = .Standard) -> Reader { Reader { format, data, at: 0 } }
+pub fn Reader.finish(r: Reader) fails { Error } { if r.at < r.data.len() { fail .Leftover { at: r.at } } }
+
+pub fn Reader.u8(mut r: Reader) -> u8 fails { Error } { r.fixed(1)?.to_u8() }
+pub fn Reader.u16(mut r: Reader) -> u16 fails { Error } { r.number(2)?.to_u16() }
+pub fn Reader.u32(mut r: Reader) -> u32 fails { Error } { r.number(4)?.to_u32() }
+pub fn Reader.u64(mut r: Reader) -> u64 fails { Error } { r.number(8)? }
+pub fn Reader.i8(mut r: Reader) -> i8 fails { Error } {
+    let x = r.u8()?.to_i64()
+    (if x < 128 { x } else { x - 256 }).to_i8()
+}
+pub fn Reader.i16(mut r: Reader) -> i16 fails { Error } { r.signed(2)?.to_i16() }
+pub fn Reader.i32(mut r: Reader) -> i32 fails { Error } { r.signed(4)?.to_i32() }
+pub fn Reader.i64(mut r: Reader) -> i64 fails { Error } { r.signed(8)? }
+pub fn Reader.f32(mut r: Reader) -> f32 fails { Error } { std.f32.from_bits(r.fixed(4)?.to_u32()) }
+pub fn Reader.f64(mut r: Reader) -> f64 fails { Error } { std.f64.from_bits(r.fixed(8)?) }
+
+pub fn Reader.bool(mut r: Reader) -> bool fails { Error } {
+    let b = r.u8()?
+    if b > 1 { fail .Bool { at: r.at - 1 } }
+    b == 1
+}
+
+pub fn Reader.len(mut r: Reader) -> u64 fails { Error } { r.number(8)? }
+pub fn Reader.variant(mut r: Reader) -> u32 fails { Error } { r.number(4)?.to_u32() }
+
+pub fn Reader.bytes(mut r: Reader) -> Vec<u8> fails { Error } {
+    let n = r.len()?
+    let at = r.take(n)?
+    r.data[at..at + n].to_vec()
+}
+
+pub fn Reader.str(mut r: Reader) -> str fails { Error } {
+    let from = r.at
+    let data = r.bytes()?
+    std.text.from_utf8(data) catch { std.Malformed { .. } => fail Error.Text { at: from } }
+}
+
+priv fn Reader.take(mut r: Reader, n: u64) -> u64 fails { Error } {
+    let from = r.at
+    if n > r.data.len() - from { fail .End { at: from } }
+    r.at += n
+    from
+}
+
+priv fn Reader.fixed(mut r: Reader, width: u64) -> u64 fails { Error } {
+    let at = r.take(width)?
+    let x: u64 = 0
+    for i in 0..width { x |= r.data[at + i].to_u64() << 8 * i }
+    x
+}
+
+priv fn Reader.number(mut r: Reader, width: u64) -> u64 fails { Error } {
+    let from = r.at
+    match r.format {
+        .Fixed => r.fixed(width)?
+        .Standard => {
+            let first = r.fixed(1)?
+            if first < 251 { return first }
+            // 印は 251 から順に 2・4・8 バイト。254 は 16 バイトの数で、ここでは収まらない。
+            let size: u64 = 1 << first - 250
+            if size > width { fail .Number { at: from } }
+            r.fixed(size)?
+        }
+        .Postcard => {
+            let x: u64 = 0
+            for i in 0..(8 * width + 6) / 7 {
+                let b = r.fixed(1)?
+                let room = 8 * width - 7 * i
+                if room < 7 && b >> room != 0 { fail .Number { at: from } }
+                x |= (b & 127) << 7 * i
+                if b < 128 { return x }
+            }
+            fail .Number { at: from }
+        }
+    }
+}
+
+priv fn Reader.signed(mut r: Reader, width: u64) -> i64 fails { Error } {
+    let x = r.number(width)?
+    if r.format != .Fixed { return (x >> 1 ^ (if x & 1 == 1 { ~0 } else { 0 })).cast_signed() }
+    // 上の空きに寄せてから戻すと、符号が付く。
+    let empty = (64 - 8 * width).to_i64()
+    (x << empty.to_u64()).cast_signed() >> empty
+}

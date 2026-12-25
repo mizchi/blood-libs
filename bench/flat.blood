@@ -1,4 +1,4 @@
-namespace playground.snapshot.bench
+namespace playground.flatbench
 
 // Bencher は校正後に 3 バッチをウォームアップし、15 バッチを計測する。
 priv fn measure(name: str, expected: u64, run: () -> u64 fails E)
@@ -15,13 +15,13 @@ priv fn consume(result: Option<[u8]>) -> u64 fails { std.Malformed } {
     value.len() + value[value.len() - 1].to_u64()
 }
 
-priv fn lookup_many(view: playground.snapshot.SortedSnapshotView, keys: Vec<str>) -> u64 fails { std.Malformed } {
+priv fn lookup_many(view: snapshot.SortedSnapshotView, keys: Vec<str>) -> u64 fails { std.Malformed } {
     let sum: u64 = 0
     for key in keys { sum += consume(view.lookup(key)?)? }
     sum
 }
 
-priv fn lookup_owned(snapshot: playground.snapshot.Snapshot, key: str) -> u64 fails { std.Malformed } {
+priv fn lookup_owned(snapshot: snapshot.Snapshot, key: str) -> u64 fails { std.Malformed } {
     for item in snapshot.entries {
         if item.key == key { return item.value.len() + item.value.byte(item.value.len() - 1).to_u64() }
     }
@@ -29,34 +29,34 @@ priv fn lookup_owned(snapshot: playground.snapshot.Snapshot, key: str) -> u64 fa
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
-    fails { std.sys.IoError, std.Malformed, std.json.Bad, playground.flatbuffers.TooLarge, playground.snapshot.NotSorted } {
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, flatbuffers.TooLarge, snapshot.NotSorted } {
     let args = std.os.args()
     if args.len() != 2 { return 2 }
     let json = std.sys.Fs.read_text(args[0])?
-    let snapshot = std.json.decode<playground.snapshot.Snapshot>(json)?
-    let count = snapshot.entries.len()
-    let bytes = playground.snapshot.encode(snapshot)?
+    let value = std.json.decode<snapshot.Snapshot>(json)?
+    let count = value.entries.len()
+    let bytes = snapshot.encode(value)?
     let data = bytes.view_of()
-    if count == 0 || std.json.encode(snapshot) != json || playground.snapshot.decode(data)? != snapshot { return 1 }
+    if count == 0 || std.json.encode(value) != json || snapshot.decode(data)? != value { return 1 }
     std.sys.Fs.write(args[1], data.to_vec())?
 
-    measure("flat.encode", data.len()) { playground.snapshot.encode(snapshot)?.len() }?
-    measure("json.encode", json.len()) { std.json.encode(snapshot).len() }?
-    measure("flat.decode", count) { playground.snapshot.decode(data)?.entries.len() }?
-    measure("json.decode", count) { std.json.decode<playground.snapshot.Snapshot>(json)?.entries.len() }?
-    measure("sorted.check", count) { playground.snapshot.open(data)?.sorted()?.len() }?
-    let sorted = playground.snapshot.open(data)?.sorted()?
+    measure("flat.encode", data.len()) { snapshot.encode(value)?.len() }?
+    measure("json.encode", json.len()) { std.json.encode(value).len() }?
+    measure("flat.decode", count) { snapshot.decode(data)?.entries.len() }?
+    measure("json.decode", count) { std.json.decode<snapshot.Snapshot>(json)?.entries.len() }?
+    measure("sorted.check", count) { snapshot.open(data)?.sorted()?.len() }?
+    let sorted = snapshot.open(data)?.sorted()?
     for index in [0u64, count - 1] {
-        let item = snapshot.entries[index]
+        let item = value.entries[index]
         if item.value.is_empty() { return 1 }
         let expected = item.value.len() + item.value.byte(item.value.len() - 1).to_u64()
         let position = if index == 0 { "first" } else { "last" }
-        measure("flat.$position", expected) { consume(playground.snapshot.open(data)?.lookup(item.key)?)? }?
+        measure("flat.$position", expected) { consume(snapshot.open(data)?.lookup(item.key)?)? }?
         measure("sorted.$position", expected) { consume(sorted.lookup(item.key)?)? }?
         measure("json.$position", expected) {
-            lookup_owned(std.json.decode<playground.snapshot.Snapshot>(json)?, item.key)?
+            lookup_owned(std.json.decode<snapshot.Snapshot>(json)?, item.key)?
         }?
-        measure("parsed.$position", expected) { lookup_owned(snapshot, item.key)? }?
+        measure("parsed.$position", expected) { lookup_owned(value, item.key)? }?
     }
 
     // 64 等分した各区間の中央を、順序を入れ替えて 1 回ずつ検索する。
@@ -64,18 +64,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
     let keys: Vec<str> = []
     let expected: u64 = 0
     for i in 0..64 {
-        let item = snapshot.entries[((i * 37 % 64) * count + count / 2) / 64]
+        let item = value.entries[((i * 37 % 64) * count + count / 2) / 64]
         keys.push(item.key.clone())
         expected += item.value.len() + item.value.byte(item.value.len() - 1).to_u64()
     }
     measure("flat.batch64", expected) {
-        let view = playground.snapshot.open(data)?
+        let view = snapshot.open(data)?
         let sum: u64 = 0
         for key in keys { sum += consume(view.lookup(key)?)? }
         sum
     }?
     measure("sorted.batch64", expected) {
-        lookup_many(playground.snapshot.open(data)?.sorted()?, keys)?
+        lookup_many(snapshot.open(data)?.sorted()?, keys)?
     }?
     measure("sorted.warm64", expected) { lookup_many(sorted, keys)? }?
     0

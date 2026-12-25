@@ -1,0 +1,313 @@
+namespace sqlite
+
+// EXPLAIN QUERY PLAN。この処理系が実際に使う経路を、本家と同じ言い回しで示す。
+// 本家は id に仮想機械の命令番号を使うが、ここでは 1 からの連番にする。
+
+priv struct Report { rows: Vec<Vec<Value>>, count: i64, subqueries: u32 }
+
+pub fn Report.line(mut r: Report, parent: i64, text: str) -> i64 {
+    r.count += 1
+    r.rows.push([.Int(r.count), .Int(parent), .Int(0), text_value(text)])
+    r.count
+}
+
+/// 文を実行せずに、問い合わせの経路を返す。
+pub fn Db.explain_plan(mut d: Db, mut c: Comp, move s: Stmt) -> Answer fails { Error } {
+    let r = Report { rows: [], count: 0, subqueries: 0 }
+    match s {
+        .Select(sel) => {
+            c.select(d, sel)?
+            c.plan_all(d)?
+            describe_select(c.q, mut r, sel, 0)
+        }
+        .Insert(_) | .Update(_) | .Delete(_) => {
+            let ps = Programs.new()
+            let work = c.step(d, mut ps, move s)?
+            c.plan_all(d)?
+            match work {
+                .Insert(p) => if p.sel != NONE && !one_row(c.q, p.sel) {
+                    describe_select(c.q, mut r, p.sel, 0)
+                }
+                .Update(p) => describe_select(c.q, mut r, p.scan, 0)
+                .Delete(p) => if !p.all {
+                    describe_select(c.q, mut r, p.scan, 0)
+                }
+                .Select(_) => {}
+            }
+        }
+        _ => {}
+    }
+    Answer { names: ["id", "parent", "notused", "detail"], rows: move r.rows }
+}
+
+priv fn describe_select(q: Ast, mut r: Report, sel: u32, parent: i64) {
+    let s = q.selects[sel.to_u64()]
+    if s.recursive_from > 0 {
+        let setup = r.line(parent, "SETUP")
+        describe_compound(q, mut r, sel, s.recursive_from.to_u64(), setup)
+        let step = r.line(parent, "RECURSIVE STEP")
+        for k in s.recursive_from.to_u64()..s.cores.len() {
+            describe_core(q, mut r, sel, s.cores[k], step, false)
+        }
+        return
+    }
+    if s.cores.len() == 1 {
+        describe_core(q, mut r, sel, s.cores[0], parent, true)
+        return
+    }
+    if !resorts(q, sel) {
+        describe_compound(q, mut r, sel, s.cores.len(), parent)
+        return
+    }
+    let inner = r.line(parent, "CO-ROUTINE (subquery)")
+    describe_compound(q, mut r, sel, s.cores.len(), inner)
+    let _ = r.line(parent, "SCAN (subquery)")
+    let _ = r.line(parent, "USE TEMP B-TREE FOR ORDER BY")
+}
+
+/// 複合問い合わせの先頭 count 個 (run_compound と同じ分け方)
+priv fn describe_compound(q: Ast, mut r: Report, sel: u32, count: u64, parent: i64) {
+    let s = q.selects[sel.to_u64()]
+    if count == 1 {
+        describe_core(q, mut r, sel, s.cores[0], parent, false)
+        return
+    }
+    let first = s.recursive_from == 0 && union_first(q, sel) && s.limit != NONE && literal_one(q, s.limit)
+    if !first && merge_keys(q, sel, count) is .Some(_) {
+        describe_merge(q, mut r, sel, 0, count, parent)
+        return
+    }
+    let top = r.line(parent, "COMPOUND QUERY")
+    let left = r.line(top, "LEFT-MOST SUBQUERY")
+    describe_core(q, mut r, sel, s.cores[0], left, false)
+    for i in 1..count {
+        let next = r.line(top, "UNION ALL")
+        describe_core(q, mut r, sel, s.cores[i], next, false)
+    }
+}
+
+priv fn describe_merge(q: Ast, mut r: Report, sel: u32, lo: u64, hi: u64, parent: i64) {
+    let s = q.selects[sel.to_u64()]
+    if hi - lo == 1 {
+        describe_core(q, mut r, sel, s.cores[lo], parent, false)
+        let c = q.cores[s.cores[lo].to_u64()]
+        if c.from.len() > 0 && !c.plan.ordered && !(c.aggregate && c.group.is_empty()) {
+            let _ = r.line(parent, "USE TEMP B-TREE FOR ORDER BY")
+        }
+        return
+    }
+    let name = match s.ops[hi - 2] {
+        'a' => "UNION ALL"
+        'u' => "UNION"
+        'i' => "INTERSECT"
+        _ => "EXCEPT"
+    }
+    let split = merge_split(s.ops, lo, hi)
+    let top = r.line(parent, "MERGE ($name)")
+    let left = r.line(top, "LEFT")
+    describe_merge(q, mut r, sel, lo, split, left)
+    let right = r.line(top, "RIGHT")
+    describe_merge(q, mut r, sel, split, hi, right)
+}
+
+priv fn source_name(f: Source) -> str {
+    if !f.alias.is_empty() { f.alias.clone() } else if !f.name.is_empty() { f.name.clone() } else { "(subquery)" }
+}
+
+priv fn describe_core(q: Ast, mut r: Report, sel: u32, core: u32, parent: i64, sorts: bool) {
+    let c = q.cores[core.to_u64()]
+    if c.values.len() > 1 {
+        let _ = r.line(parent, "SCAN ${c.values.len()}-ROW VALUES CLAUSE")
+    } else if c.from.is_empty() {
+        let _ = r.line(parent, "SCAN CONSTANT ROW")
+    }
+    for f in c.from {
+        if f.sel != NONE && !f.recursive {
+            let at = r.line(parent, "${if f.fixed { "MATERIALIZE" } else { "CO-ROUTINE" }} ${if f.name.is_empty() { source_name(f) } else { f.name.clone() }}")
+            describe_select(q, mut r, f.sel, at)
+        }
+    }
+    for v in c.plan.levels {
+        if v.alts.is_empty() {
+            let _ = r.line(parent, describe_level(q, c, v, false))
+        } else {
+            describe_alts(q, mut r, c, v, v.alts, parent)
+        }
+    }
+    for (_, v) in c.plan.rights {
+        let f = c.from[v.src.to_u64()]
+        let _ = r.line(parent, "RIGHT-JOIN ${if f.name.is_empty() { "(subquery)" } else { f.name.clone() }}")
+        let _ = r.line(parent, describe_level(q, c, v, true))
+    }
+    let subs: Vec<(u32, u8)> = []
+    for x in c.cols {
+        sub_selects(q, x.e, mut subs)
+    }
+    for row in c.values {
+        for e in row {
+            sub_selects(q, e, mut subs)
+        }
+    }
+    for f in c.from {
+        sub_selects(q, f.on, mut subs)
+        for e in f.args {
+            sub_selects(q, e, mut subs)
+        }
+    }
+    sub_selects(q, c.where_, mut subs)
+    for e in c.group {
+        sub_selects(q, e, mut subs)
+    }
+    sub_selects(q, c.having, mut subs)
+    if sorts {
+        for o in q.selects[sel.to_u64()].order {
+            sub_selects(q, o.e, mut subs)
+        }
+    }
+    for x in subs {
+        r.subqueries += 1
+        let at = r.line(parent, "${if q.selects[x.0.to_u64()].correlated { "CORRELATED " } else { "" }}${if x.1 == 'l' { "LIST" } else { "SCALAR" }} SUBQUERY ${r.subqueries}")
+        describe_select(q, mut r, x.0, at)
+    }
+    if c.group.len() > 0 && !c.plan.ordered {
+        let _ = r.line(parent, "USE TEMP B-TREE FOR GROUP BY")
+    }
+    for a in c.aggs {
+        let f = q.calls[a.to_u64()]
+        if f.distinct {
+            let _ = r.line(parent, "USE TEMP B-TREE FOR ${f.name}(DISTINCT)")
+        }
+    }
+    for w in c.wins {
+        let _ = r.line(parent, "USE TEMP B-TREE FOR ${q.calls[w.to_u64()].name} OVER")
+    }
+    let order = q.selects[sel.to_u64()].order.len() > 0
+    if c.distinct && !c.plan.unique && !(c.plan.ordered && !order) {
+        let _ = r.line(parent, "USE TEMP B-TREE FOR DISTINCT")
+    }
+    if sorts && order && !(c.plan.ordered && !c.aggregate && c.wins.is_empty()) {
+        let _ = r.line(parent, "USE TEMP B-TREE FOR ORDER BY")
+    }
+}
+
+priv fn describe_alts(q: Ast, mut r: Report, c: Core, v: Level, alts: [Alt], parent: i64) {
+    let top = r.line(parent, "MULTI-INDEX OR")
+    for i in 0..alts.len() {
+        let at = r.line(top, "INDEX ${i + 1}")
+        if alts[i].alts.is_empty() {
+            let _ = r.line(at, describe_level(q, c, Level { args: alts[i].args.clone(), ..v.clone() }, false))
+        } else {
+            describe_alts(q, mut r, c, v, alts[i].alts, at)
+        }
+    }
+}
+
+priv fn describe_level(q: Ast, c: Core, v: Level, right: bool) -> str {
+    let f = c.from[v.src.to_u64()]
+    let name = source_name(f)
+    let seek = v.eq.len() > 0 || !(v.lo is .None) || !(v.hi is .None) || c.plan.extreme > 0
+    let out = "${if seek { "SEARCH" } else { "SCAN" }} $name"
+    if !(f.virtual is .None) {
+        out.push(" VIRTUAL TABLE INDEX ${if f.virtual is .Pragma { 0 } else { (1u64 << v.args.len()) - 1 }}:")
+    }
+    let keys: Vec<str> = []
+    if v.kind == 'r' {
+        if seek {
+            out.push(" USING INTEGER PRIMARY KEY")
+            keys = ["rowid"]
+        }
+    } else if v.kind == 'i' {
+        let t = q.tables[f.table.to_u64()]
+        let ix = t.indexes[v.index.to_u64()]
+        if t.without_rowid && ix.origin is .Primary {
+            if seek {
+                out.push(" USING PRIMARY KEY")
+            }
+        } else {
+            out.push(" USING ${if v.covering { "COVERING " } else { "" }}INDEX ${ix.name}")
+        }
+        for k in ix.keys {
+            keys.push(key_label(t, k))
+        }
+        for k in ix.rest {
+            keys.push(key_label(t, k))
+        }
+    } else if v.kind == 'a' {
+        out.push(" USING AUTOMATIC COVERING INDEX")
+        for k in v.auto_cols {
+            keys.push(if k.to_u64() < f.cols.len() { f.cols[k.to_u64()].name.clone() } else { "rowid" })
+        }
+    }
+    let parts: Vec<str> = []
+    for i in 0..v.eq.len() {
+        if i < keys.len() {
+            parts.push("${keys[i]}=?")
+        }
+    }
+    let n = v.eq.len()
+    if n < keys.len() {
+        if !(v.lo is .None) {
+            parts.push("${keys[n]}>?")
+        }
+        if !(v.hi is .None) {
+            parts.push("${keys[n]}<?")
+        }
+    }
+    if parts.len() > 0 {
+        out.push(" (${std.text.join(parts, " AND ")})")
+    }
+    if v.join is .Left | .Full && !right {
+        out.push(" LEFT-JOIN")
+    }
+    out
+}
+
+priv fn key_label(t: Table, k: IndexKey) -> str {
+    if k.col == NONE { "<expr>" } else if k.col == ROWID_COL { "rowid" } else { t.cols[k.col.to_u64()].name.clone() }
+}
+
+/// 式の中の副問い合わせを、値を取るもの ('s') と IN の右辺 ('l') に分けて集める。
+priv fn sub_selects(q: Ast, e: u32, mut out: Vec<(u32, u8)>) {
+    if e == NONE {
+        return
+    }
+    match q.expr(e) {
+        .Store { a, .. } | .Strict { a, .. } | .Un { a, .. } | .Truth { a, .. } | .IsNull { a, .. } | .Cast { a, .. } | .Collate { a, .. } => sub_selects(q, a, mut out)
+        .Bin { a, b, .. } | .Cmp { a, b, .. } | .CmpRow { a, b, .. } | .Merge { a, b } => {
+            sub_selects(q, a, mut out)
+            sub_selects(q, b, mut out)
+        }
+        .Between { a, list, .. } | .InList { a, list, .. } => {
+            sub_selects(q, a, mut out)
+            for x in q.lists[list.to_u64()] {
+                sub_selects(q, x, mut out)
+            }
+        }
+        .InSel { a, sel, .. } => {
+            sub_selects(q, a, mut out)
+            out.push((sel, 'l'))
+        }
+        .Case { base, list, last, .. } => {
+            sub_selects(q, base, mut out)
+            for x in q.lists[list.to_u64()] {
+                sub_selects(q, x, mut out)
+            }
+            sub_selects(q, last, mut out)
+        }
+        .Func(f) | .Agg(f) | .Win(f) => {
+            let c = q.calls[f.to_u64()]
+            for x in c.args {
+                sub_selects(q, x, mut out)
+            }
+            sub_selects(q, c.filter, mut out)
+        }
+        .Sub(s) | .Exists(s) => out.push((s, 's'))
+        .Pick { sel, .. } => out.push((sel, 's'))
+        .Row(l) => {
+            for x in q.lists[l.to_u64()] {
+                sub_selects(q, x, mut out)
+            }
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,201 @@
+/// `/etc/resolv.conf`: which name servers to ask, and how.
+namespace resolv_conf
+
+/// A name server. `scope` is the interface of a link-local IPv6 address, after `%`.
+@derive(Eq)
+pub struct Server { address: std.sys.IpAddr, scope: Option<str> = .None }
+
+/// One entry of `sortlist`.
+@derive(Copy, Eq)
+pub struct Network { address: std.sys.IpAddr, mask: std.sys.IpAddr }
+
+/// Options that are either there or not.
+@derive(Copy, Eq)
+pub enum Flag {
+    Debug, Rotate, NoCheckNames, Inet6, Ip6Bytestring, Ip6Dotint, Edns0, SingleRequest, SingleRequestReopen, NoTldQuery, UseVc, NoReload,
+    TrustAd, NoAaaa,
+}
+
+const FLAGS: [(str, Flag); 14] = [
+    ("debug", .Debug), ("rotate", .Rotate), ("no-check-names", .NoCheckNames), ("inet6", .Inet6), ("ip6-bytestring", .Ip6Bytestring),
+    ("ip6-dotint", .Ip6Dotint), ("edns0", .Edns0), ("single-request", .SingleRequest), ("single-request-reopen", .SingleRequestReopen),
+    ("no-tld-query", .NoTldQuery), ("use-vc", .UseVc), ("no-reload", .NoReload), ("trust-ad", .TrustAd), ("no-aaaa", .NoAaaa),
+]
+
+pub struct Config {
+    servers: Vec<Server> = Vec.new(),
+    domain: Option<str> = .None,
+    search: Option<Vec<str>> = .None,
+    /// `domain` came after `search`, so it is the one that counts.
+    domain_wins: bool = false,
+    sortlist: Vec<Network> = Vec.new(),
+    flags: Vec<Flag> = Vec.new(),
+    ndots: u32 = 1,
+    timeout: u32 = 5,
+    attempts: u32 = 2,
+    /// OpenBSD's `lookup`: `file`, `bind` and others.
+    lookup: Vec<str> = Vec.new(),
+    /// OpenBSD's `family`: `inet4` or `inet6`.
+    family: Vec<str> = Vec.new(),
+}
+
+@derive(Copy, Eq)
+pub enum Reason { Utf8, Value, OptionValue, UnknownOption, UnknownDirective, Address, Extra }
+
+/// What is wrong, and on which line, counted from 1.
+@derive(Copy, Eq)
+pub struct Problem { line: u64, reason: Reason }
+
+/// Reads the whole file, or fails with the first problem in it.
+pub fn parse(text: [u8]) -> Config fails { Problem } {
+    let (config, problems) = read(text)
+    if !problems.is_empty() { fail problems[0] }
+    config
+}
+
+/// Reads what can be read, as the C library does, and tells what was passed over.
+pub fn read(text: [u8]) -> (Config, Vec<Problem>) {
+    let config = Config {}
+    let problems: Vec<Problem> = Vec.new()
+    let (number, start): (u64, u64) = (0, 0)
+    for end in 0..=text.len() {
+        if end < text.len() && text[end] != '\n' { continue }
+        let line = text[start..end]
+        start = end + 1
+        number += 1
+        // 注釈だけの行は、UTF-8 でなくてもよい。
+        let first: u64 = 0
+        while first < line.len() && (line[first] == ' ' || line[first] == '\t') { first += 1 }
+        if first < line.len() && (line[first] == ';' || line[first] == '#') { continue }
+        match try std.text.from_utf8_slice(line) {
+            .Ok(whole) => {
+                let cut: u64 = 0
+                while cut < line.len() && line[cut] != ';' && line[cut] != '#' { cut += 1 }
+                let words = std.text.split_whitespace(whole[0..cut])
+                if words.is_empty() { continue }
+                let name = words.remove(0) ?? ""
+                for reason in config.directive(name, words) { problems.push(Problem { line: number, reason }) }
+            }
+            .Err(_) => problems.push(Problem { line: number, reason: .Utf8 })
+        }
+    }
+    (config, problems)
+}
+
+priv fn Config.directive(mut c: Config, name: str, words: Vec<str>) -> Vec<Reason> {
+    let bad: Vec<Reason> = Vec.new()
+    match name {
+        "nameserver" | "domain" => {
+            if words.is_empty() { return [.Value] }
+            if name == "domain" {
+                c.domain = .Some(words[0].clone())
+                c.domain_wins = true
+            } else if server(words[0]) is .Some(s) { c.servers.push(s) } else { bad.push(.Address) }
+            if words.len() > 1 { bad.push(.Extra) }
+        }
+        "search" => {
+            // 名前をコンマで区切るのは、よくある書き間違い。その語は使わない。
+            c.search = .Some([w.clone() for w in words if !w.contains(",")])
+            c.domain_wins = false
+        }
+        "sortlist" => {
+            c.sortlist = Vec.new()
+            for w in words { if network(w) is .Some(n) { c.sortlist.push(n) } else { bad.push(.Address) } }
+        }
+        "options" => for w in words { if c.option(w) is .Some(reason) { bad.push(reason) } }
+        "lookup" => for w in words { c.lookup.push(w.clone()) }
+        "family" => for w in words { if w == "inet4" || w == "inet6" { c.family.push(w.clone()) } else { bad.push(.Value) } }
+        _ => bad.push(.UnknownDirective)
+    }
+    bad
+}
+
+priv fn Config.option(mut c: Config, word: str) -> Option<Reason> {
+    let (key, value): (str, Option<str>) = match try std.text.split_once(word, ":") { .Ok(p) => (p.before, .Some(p.after)), .Err(_) => (word.clone(), .None) }
+    if key == "no-ip6-dotint" {
+        c.flags = [f for f in c.flags if f != .Ip6Dotint]
+        return .None
+    }
+    for (name, flag) in FLAGS {
+        if key == name {
+            if !c.has(flag) { c.flags.push(flag) }
+            return .None
+        }
+    }
+    if value is .Some(v) && (key == "ndots" || key == "timeout" || key == "attempts") {
+        let number: Option<u32> = try std.num.parse_u32(v)
+        if number is .Some(n) { match key { "ndots" => c.ndots = n, "timeout" => c.timeout = n, _ => c.attempts = n } }
+        return if number == .None { .Some(.OptionValue) } else { .None }
+    }
+    .Some(.UnknownOption)
+}
+
+/// Whether the option is set.
+pub fn Config.has(c: Config, flag: Flag) -> bool { c.flags.contains(flag) }
+
+/// The suffixes to try after a short name: `search` or `domain`, whichever came last.
+pub fn Config.suffixes(c: Config) -> Vec<str> {
+    if c.domain_wins { return if c.domain is .Some(d) { [d.clone()] } else { [] } }
+    c.search.clone() ?? []
+}
+
+/// The name servers, or this machine when the file names none.
+pub fn Config.servers_or_local(c: Config) -> Vec<Server> {
+    if !c.servers.is_empty() { return c.servers.clone() }
+    [Server { address: .V4(std.sys.Ipv4Addr.LOCALHOST) }, Server { address: .V6(std.sys.Ipv6Addr.LOCALHOST) }]
+}
+
+/// Drops what glibc would not look at: servers after the third and suffixes after the sixth.
+pub fn Config.limit(mut c: Config) {
+    c.servers.truncate(3)
+    if c.search is .Some(names) { c.search = .Some([names[i].clone() for i in 0..std.num.min(names.len(), 6)]) }
+}
+
+/// The file as text, leaving out what is at its default.
+pub fn Config.to_text(c: Config) -> str {
+    let out = ""
+    for s in c.servers { out.push("nameserver ${s.address.text()}${if s.scope is .Some(scope) { "%$scope" } else { "" }}\n") }
+    // 後に書いたほうが効くので、順番を保つ。
+    let domain = if c.domain is .Some(d) { "domain $d\n" } else { "" }
+    if !c.domain_wins { out.push(domain) }
+    c.words(mut out, "search", c.search.clone() ?? [])
+    if c.domain_wins { out.push(domain) }
+    c.words(mut out, "sortlist", ["${n.address.text()}/${n.mask.text()}" for n in c.sortlist])
+    c.words(mut out, "lookup", c.lookup)
+    c.words(mut out, "family", c.family)
+    if c.ndots != 1 { out.push("options ndots:${c.ndots}\n") }
+    if c.timeout != 5 { out.push("options timeout:${c.timeout}\n") }
+    if c.attempts != 2 { out.push("options attempts:${c.attempts}\n") }
+    for (name, flag) in FLAGS { if c.has(flag) { out.push("options $name\n") } }
+    out
+}
+
+priv fn Config.words(_: Config, mut out: str, name: str, words: Vec<str>) { if !words.is_empty() { out.push("$name ${std.text.join(words, " ")}\n") } }
+
+priv fn server(word: str) -> Option<Server> {
+    let (address, scope): (str, Option<str>) = match try std.text.split_once(word, "%") { .Ok(p) => (p.before, .Some(p.after)), .Err(_) => (word.clone(), .None) }
+    let ip = match try std.sys.IpAddr.parse(address) { .Ok(ip) => ip, .Err(_) => return .None }
+    if scope is .Some(s) && (ip is .V4(_) || s == "") { return .None }
+    .Some(Server { address: ip, scope })
+}
+
+priv fn network(word: str) -> Option<Network> {
+    let (address, mask): (str, Option<str>) = match try std.text.split_once(word, "/") { .Ok(p) => (p.before, .Some(p.after)), .Err(_) => (word.clone(), .None) }
+    let ip = match try std.sys.IpAddr.parse(address) { .Ok(ip) => ip, .Err(_) => return .None }
+    if ip == .V4(std.sys.Ipv4Addr.UNSPECIFIED) { return .None }
+    if mask is .Some(m) {
+        let bits = match try std.sys.IpAddr.parse(m) { .Ok(bits) => bits, .Err(_) => return .None }
+        return if ip.family() == bits.family() { .Some(Network { address: ip, mask: bits }) } else { .None }
+    }
+    // 範囲を書かないときは、末尾に並ぶ 0 の数で決める。
+    .Some(Network {
+        address: ip,
+        mask: match ip {
+            .V4(v4) => {
+                let zeros = v4.bits().trailing_zeros() / 8 * 8
+                .V4(std.sys.Ipv4Addr.from_bits(0xffff_ffff << zeros))
+            }
+            .V6(_) => .V6(std.sys.Ipv6Addr { hi: ~0, lo: ~0 })
+        },
+    })
+}

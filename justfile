@@ -4,7 +4,7 @@ run *args:
     blood run -- "$@"
 
 ripple:
-    blood run playground.ripple.demo.main
+    blood run playground.ripple.main
 
 pixelmatch *args:
     blood run --release playground.pixelmatch.main -- "$@"
@@ -29,8 +29,8 @@ ports-test:
     python3 tests/ports/check.py
 
 crates-test:
-    BLOOD_NO_VERDICT_CACHE=1 blood test crates
-    python3 tests/crates/notes.py
+    BLOOD_NO_VERDICT_CACHE=1 blood test pkgs
+    python3 tests/crates/examples.py
     python3 tests/crates/check.py
 
 crates-tables *args:
@@ -43,17 +43,8 @@ physics-demo *args:
     blood run --release playground.physdemo.main -- "$@"
 
 physics-test:
-    BLOOD_NO_VERDICT_CACHE=1 blood test physics/sand_tests.blood --engine native
-    BLOOD_NO_VERDICT_CACHE=1 blood test physics/rigid2d_tests.blood --engine native
-    BLOOD_NO_VERDICT_CACHE=1 blood test physics/rigid2d_inner_tests.blood --engine native
-    BLOOD_NO_VERDICT_CACHE=1 blood test physics/rigid3d_tests.blood --engine native
-    BLOOD_NO_VERDICT_CACHE=1 blood test physics/rigid3d_inner_tests.blood --engine native
-    BLOOD_NO_VERDICT_CACHE=1 blood test physics/voxel_tests.blood --engine native
-    BLOOD_NO_VERDICT_CACHE=1 blood test physics/crew.blood --engine native
-    BLOOD_NO_VERDICT_CACHE=1 blood test physics/bands2d_tests.blood --engine native
-    BLOOD_NO_VERDICT_CACHE=1 blood test physics/bands3d_tests.blood --engine native
-    BLOOD_NO_VERDICT_CACHE=1 blood test physics/tiles_tests.blood --engine native
-    BLOOD_NO_VERDICT_CACHE=1 blood test physics/strips_tests.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test pkgs/sand --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test pkgs/rigid --engine native
 
 physics-bench *args:
     python3 bench/physics.py "$@"
@@ -93,13 +84,13 @@ flat *args:
     blood run playground.snapshot.main -- "$@"
 
 flat-derive:
-    blood show playground.snapshot.Entry playground.snapshot.Snapshot --expanded | sed -n '/^impl playground\.flatbuffers\.FlatBuffers /,/^}/p'
+    blood show snapshot.Entry snapshot.Snapshot --expanded | sed -n '/^impl flatbuffers\.FlatBuffers /,/^}/p'
 
 flat-schema:
     schema=$(blood run playground.snapshot.main -- schema) && printf '%s\n' "$schema" > examples/snapshot.fbs
 
 flat-test:
-    BLOOD_NO_VERDICT_CACHE=1 blood test flat_snapshot_tests.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test pkgs/snapshot/flat_snapshot_tests.blood --engine native
     python3 tests/flat_interop.py
 
 flat-bench:
@@ -121,9 +112,9 @@ kv-linear:
     from pathlib import Path
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        (root / 'package.blood').write_text('Package { name: "playground" }\n')
+        (root / 'package.blood').write_text('Package { name: "kv_store" }\n')
         for src in ['kv.blood', 'kv_compact.blood', 'kv_wal.blood']:
-            shutil.copy(src, root)
+            shutil.copy(Path('pkgs/kv_store') / src, root)
         shutil.copy('examples/linear.blood.fail', root / 'linear_tests.blood')
         result = subprocess.run(['blood', 'check', '--all-errors', '--json'], cwd=root, stdout=subprocess.PIPE)
         diagnostics = json.loads(result.stdout)['diagnostics']
@@ -172,7 +163,7 @@ _build-wasm name:
         fi
     fi
     if [[ "$1" == checker ]]; then
-        blood build playground --emit cdylib --target wasm32-unknown-unknown --release --opt z -o web/checker.wasm
+        blood build wal_model --emit cdylib --target wasm32-unknown-unknown --release --opt z -o web/checker.wasm
     else
         mkdir -p dist
         blood build playground.kv.wasm.main --target wasm32-wasip1 --release --opt z -o dist/kv.wasm
@@ -194,9 +185,9 @@ wasm-test: wasm
     test "$(wasmtime dist/kv.wasm < "$wal")" = '{"language":"日本語"}'
     echo "WASI とネイティブの出力が一致し、WAL の読み込みに成功しました"
 
-# Wasm ランタイム（WASM.md）。
+# Wasm ランタイム（pkgs/wasm/README.md）。
 wasm-rt *args:
-    blood run --release playground.wasm.cli.main -- "$@"
+    blood run --release playground.wasm.main -- "$@"
 
 wasm-rt-test:
     #!/usr/bin/env bash
@@ -205,7 +196,7 @@ wasm-rt-test:
     tools=$(mktemp -d)
     trap 'rm -rf "$tools"' EXIT
     blood build playground.wasm.wast.main --release -o "$tools/wast"
-    blood build playground.wasm.cli.main --release -o "$tools/wasm"
+    blood build playground.wasm.main --release -o "$tools/wasm"
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast"
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --strict
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --ordered
@@ -234,6 +225,10 @@ wasm-rt-bench *args:
 
 wasm-rt-bench-async *args:
     python3 bench/wasm_async.py "$@"
+
+# 公開用のタグ。引数なしでは並べるだけで、--push で全パッケージにまとめて付ける。
+tags *args:
+    python3 tools/tags.py "$@"
 
 test:
     blood test

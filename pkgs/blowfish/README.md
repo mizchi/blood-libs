@@ -1,0 +1,33 @@
+# blowfish
+
+- `blowfish`: Blowfish. Keys are 4 to 56 bytes.
+- `bcrypt`: Password hashes. For new work, the standard `argon2id` is recommended.
+
+Ports of the Rust crates [`blowfish`](https://crates.io/crates/blowfish) 0.10.0 and [`bcrypt`](https://crates.io/crates/bcrypt) 0.19.3. Written for [Blood](https://blood-lang.org/) 0.0.22.
+
+```sh
+blood pkg add github:mizchi/blood-playground@blowfish-v0.1.0 --path pkgs/blowfish
+```
+
+## blowfish
+
+```blood
+let key = blowfish.Blowfish.new(b"secret")?
+let sealed = cipher.ecb_encrypt<blowfish.Blowfish>(key, b"old data")
+cipher.ecb_decrypt<blowfish.Blowfish>(key, sealed)? // => b"old data"
+```
+
+## bcrypt
+
+```blood
+let hash = blowfish.bcrypt(b"password", [5u8; 16], 4)?
+hash.starts_with("$$2b$$04$$") // => true
+blowfish.bcrypt_verify(b"password", hash)? // => true
+blowfish.bcrypt_verify(b"Password", hash)? // => false
+```
+
+Differences: Refuses passwords that contain a zero byte. Anything after 72 bytes is ignored, as with `hash` in the crate.
+
+## Licence
+
+MIT. The copyright notices of the originals are in [LICENSE](LICENSE).

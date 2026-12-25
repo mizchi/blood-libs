@@ -1,0 +1,48 @@
+namespace plist
+
+priv fn body(inner: str) -> str { "<?xml version=\"1.0\"?><plist version=\"1.0\">$inner</plist>" }
+
+test "settings in XML and back" {
+    let more = "<key>Since</key><date>2001-01-02T00:00:00Z</date><key>Icon</key><data> aGk= </data>"
+    let v = parse(body("<dict><key>Name</key><string>A &amp; B</string><key>Size</key><integer>0x10</integer>$more</dict>"))?
+    let .Dict { entries } = v else { fail Error.End }
+    assert entries.get("Size")? is .Int { size: 16, .. } && entries.get("Since")? is .Date { at } && at == 86400.0
+    let xml = to_xml(v)?
+    assert xml.contains("<dict>\n\t<key>Name</key>\n\t<string>A &amp; B</string>\n\t<key>Size</key>\n\t<integer>16</integer>")
+    assert xml.contains("<date>2001-01-02T00:00:00Z</date>\n\t<key>Icon</key>\n\t<data>\n\taGk=\n\t</data>\n</dict>\n</plist>")
+    assert to_xml(parse(xml)?)? == xml && to_xml(parse(to_binary(v))?)? == xml
+}
+
+test "dates far from today" {
+    for text in ["0001-01-01T00:00:00Z", "1970-01-01T00:00:00Z", "4001-01-01T12:34:56.5Z", "9999-12-31T23:59:59Z"] {
+        assert to_xml(parse(body("<date>$text</date>"))?)?.contains("<date>$text</date>")
+    }
+    assert (try to_xml(.Date { at: 1e12 })) is .Err(.NotInXml) && (try to_xml(.Uid { id: 1 })) is .Err(.NotInXml)
+}
+
+// refs の番号を中身とする list を並べた、1 バイト幅の bplist。
+priv fn lists(refs: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = MAGIC.to_vec()
+    let offsets: Vec<u8> = []
+    for r in refs {
+        offsets.push(out.len().to_u8())
+        out.push(0xa0 | r.len().to_u8())
+        out.append_copy(r)
+    }
+    let table = out.len()
+    out.append_copy(offsets)
+    push_be(mut out, 0x101, 8)
+    push_be(mut out, refs.len(), 8)
+    push_be(mut out, 0, 8)
+    push_be(mut out, table, 8)
+    out
+}
+
+test "files made to break a reader" {
+    assert (try parse(lists([[0]]))) is .Err(.TooDeep) && (try parse(lists([[9]]))) is .Err(.Reference { at: 9 })
+    let doubling: Vec<Vec<u8>> = [std.Vec.filled(14, (i + 1).to_u8()) for i in 0..14]
+    doubling.push([])
+    assert (try parse(lists(doubling))) is .Err(.TooLarge)
+    assert (try parse(body("<array>".repeat(200)))) is .Err(.TooDeep) && (try parse(body("<array>"))) is .Err(.Unexpected { .. })
+    assert (try parse(body("<integer>9999999999999999999999</integer>"))) is .Err(.Content { at: 42 }) && (try parse("<plist>")) is .Err(.End)
+}

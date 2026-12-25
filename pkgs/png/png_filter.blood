@@ -1,0 +1,193 @@
+namespace png
+
+// The Paeth predictor breaks ties in left, up, upper-left order.
+@inline(always)
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let da = b.to_i32() - c.to_i32()
+    let db = a.to_i32() - c.to_i32()
+    let dc = (da + db).abs()
+    if da.abs() <= db.abs() && da.abs() <= dc { return a }
+    if db.abs() <= dc { return b }
+    c
+}
+
+@inline(always)
+priv fn predict(kind: u8, a: u8, b: u8, c: u8) -> u8 {
+    match kind {
+        0 => 0
+        1 => a
+        2 => b
+        3 => ((a.to_u32() + b.to_u32()) >> 1).to_u8()
+        _ => paeth(a, b, c)
+    }
+}
+
+// When left equals upper-left, Paeth predicts up. A zero residual
+// preserves the equality at the next pixel. Blocks of 48 bytes contain
+// an integral number of both RGB and RGBA pixels.
+priv fn copy_up_run(mut data: [u8], src: u64, dst: u64, row: u64, start: u64) -> u64 {
+    let x = start
+    while x + 48 <= row {
+        let q = src+x
+        let bits = std.simd.u8x16.load(data,q) | std.simd.u8x16.load(data,q+16) | std.simd.u8x16.load(data,q+32)
+        if (bits != std.simd.u8x16.splat(0)).any() { break }
+        for j in 0..3 {
+            let chunk = std.simd.u8x16.load(data,dst-row+x+16*j)
+            chunk.store(mut data,dst+x+16*j)
+        }
+        x += 48
+    }
+    x
+}
+
+// Reuse the inflate buffer. Each write trails the read by y+1 filter bytes.
+@overflow(wrap)
+priv fn reconstruct(mut pixels: Vec<u8>, row: u64, height: u64, bpp: u64) fails { Error } {
+    let through = 0u64
+    for y in 0..height {
+        if y < through { continue }
+        let dst = y * row
+        let src = dst + y + 1
+        if bpp == 4 && y > 0 && y+4 <= height && row >= 32 &&
+            pixels[src-1] == 4 && pixels[src+row] == 4 && pixels[src+2*row+1] == 4 && pixels[src+3*row+2] == 4 {
+            // Compact only after all four rows have consumed their residuals.
+            paeth_rows4(mut pixels.view_of_mut(), src, dst, row)
+            for r in 0..4 { pixels.copy_within(dst+r*row, src+r*(row+1), row) }
+            through = y+4
+            continue
+        }
+        let data = pixels.view_of_mut()
+        let kind = data[src-1]
+        if kind > 4 { fail .Invalid }
+        let x = 0u64
+        if kind == 0 || kind == 2 {
+            while x + 16 <= row {
+                let v = std.simd.u8x16.load(data, src+x)
+                if kind == 2 && y > 0 { v = v + std.simd.u8x16.load(data, dst-row+x) }
+                v.store(mut data, dst+x)
+                x += 16
+            }
+        }
+        if bpp == 4 && (kind == 1 || (kind == 4 && y == 0)) {
+            // Prefix sum at distances 1 and 2 pixels, plus the preceding block's last pixel.
+            let zero = std.simd.u8x16.splat(0)
+            let carry = zero
+            let last = std.simd.u8x16.from_array([12,13,14,15, 12,13,14,15, 12,13,14,15, 12,13,14,15])
+            while x + 16 <= row {
+                let v = std.simd.u8x16.load(data, src+x)
+                v = v + zero.alignr(v,12)
+                v = v + zero.alignr(v,8) + carry
+                v.store(mut data, dst+x)
+                carry = v.swizzle(last)
+                x += 16
+            }
+        }
+        if bpp >= 3 && (kind == 4 || kind == 3) && y > 0 {
+            // Left-dependent filters. Only the current pixel is committed;
+            // the next pixel needs this result for its left neighbour.
+            let a = std.simd.u8x16.splat(0)
+            let c = a
+            let mask = if bpp == 4 { 15u32 } else { 7u32 }
+            while x + 16 <= row {
+                // Probe occasionally to keep the per-pixel loop cheap.
+                if (x & 63) == 0 && kind == 4 && ((a != c).bitmask() & mask) == 0 {
+                    let start = x
+                    x = copy_up_run(mut data, src, dst, row, start)
+                    if x != start {
+                        if x+16 > row { break }
+                        a = std.simd.u8x16.load(data,dst-row+x-bpp)
+                        c = a
+                    }
+                }
+                let b = std.simd.u8x16.load(data, dst-row+x)
+                let p = if kind == 4 { paeth16(a,b,c) } else { average16(a,b) }
+                a = std.simd.u8x16.load(data, src+x) + p
+                c = b
+                let v = a.to_array()
+                data[dst+x] = v[0]
+                data[dst+x+1] = v[1]
+                data[dst+x+2] = v[2]
+                if bpp == 4 { data[dst+x+3] = v[3] }
+                x += bpp
+            }
+        }
+        while x < row {
+            let p = dst + x
+            let a = if x < bpp { 0u8 } else { data[p-bpp] }
+            let b = if y == 0 { 0u8 } else { data[p-row] }
+            let c = if y == 0 || x < bpp { 0u8 } else { data[p-row-bpp] }
+            data[p] = data[src+x] + predict(kind, a, b, c)
+            x += 1
+        }
+    }
+}
+
+@inline(always)
+priv fn cost(d: u8) -> u32 {
+    let n = d.to_u32()
+    std.num.min(n, 256 - n)
+}
+
+// Scalar reference and SIMD tail. First pass scores all filters, second
+// pass emits only the winner. Equal scores keep the lower filter number.
+@overflow(wrap)
+priv fn scanline(src: [u8], base: u64, row: u64, vector: bool, mut dst: [u8]) {
+    let scores: [u32; 5] = [0,0,0,0,0]
+    let stop = if vector { row - row % 16 } else { 0u64 }
+    if stop > 0 { score_blocks(src, base, row, stop, mut scores) }
+    for x in stop..row {
+        let p = base+x
+        let a = if x < 4 { 0u8 } else { src[p-4] }
+        let b = if base == 0 { 0u8 } else { src[p-row] }
+        let c = if base == 0 || x < 4 { 0u8 } else { src[p-row-4] }
+        for k in 0..5 {
+            scores[k] += cost(src[p] - predict(k.to_u8(), a, b, c))
+        }
+    }
+    let best = 0u64
+    for k in 1..5 { if scores[k] < scores[best] { best = k } }
+    let kind = best.to_u8()
+    dst[0] = kind
+    if stop > 0 { write_blocks(src, base, row, stop, kind, mut dst) }
+    for x in stop..row {
+        let p = base+x
+        let a = if x < 4 { 0u8 } else { src[p-4] }
+        let b = if base == 0 { 0u8 } else { src[p-row] }
+        let c = if base == 0 || x < 4 { 0u8 } else { src[p-row-4] }
+        dst[x+1] = src[p] - predict(kind, a, b, c)
+    }
+}
+
+priv fn rows(src: [u8], base: u64, row: u64, vector: bool, mut dst: [u8]) {
+    for i in 0..dst.len()/(row+1) {
+        let at = i*(row+1)
+        let p = base + i*row
+        // The destination starts zeroed. Identical rows give Up a score of
+        // zero. A nonzero first pixel rules out ties with None and Sub.
+        if vector && p > 0 && std.bytes.load_u32_le(src,p) != 0 &&
+            std.bytes.cmp(src[p..p+row], src[p-row..p]) == .Equal {
+            dst[at] = 2
+            continue
+        }
+        scanline(src, p, row, vector, mut dst[at..at+row+1])
+    }
+}
+
+pub fn filter_rows(image: Image, kernel: Kernel) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let row = stride(image.width, image.height)?
+    if image.rgba.len() != row * image.height { fail .Dimensions }
+    let raw: Vec<u8> = []
+    raw.resize_u8((row+1) * image.height, 0)
+    let threads = std.tasks.Tasks.width()
+    if kernel != .Parallel || threads <= 1 || raw.len() < 65536 || image.height < 2 {
+        rows(image.rgba.view_of(), 0, row, kernel != .Scalar, mut raw.view_of_mut())
+    } else {
+        // Each task reads the original preceding row, including at task boundaries.
+        let target = std.num.max(32768u64, raw.len() / (threads * 4))
+        let count = (target + row) / (row+1)
+        std.tasks.par_for_chunks_mut(mut raw.view_of_mut(), count * (row+1), |i: u64, mut dst: [u8]| -> () {
+            rows(image.rgba.view_of(), i * count * row, row, true, mut dst)
+        })
+    }
+    raw
+}

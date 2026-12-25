@@ -1,0 +1,386 @@
+/// The Unicode bidirectional algorithm (UAX #9): the order in which a line that mixes
+/// left-to-right text with Hebrew or Arabic is displayed.
+namespace bidi
+
+priv const L: u32 = 1 << 0
+priv const R: u32 = 1 << 1
+priv const AL: u32 = 1 << 2
+priv const EN: u32 = 1 << 3
+priv const ES: u32 = 1 << 4
+priv const ET: u32 = 1 << 5
+priv const AN: u32 = 1 << 6
+priv const CS: u32 = 1 << 7
+priv const NSM: u32 = 1 << 8
+priv const BN: u32 = 1 << 9
+priv const B: u32 = 1 << 10
+priv const S: u32 = 1 << 11
+priv const WS: u32 = 1 << 12
+priv const ON: u32 = 1 << 13
+priv const LRE: u32 = 1 << 14
+priv const LRO: u32 = 1 << 15
+priv const RLE: u32 = 1 << 16
+priv const RLO: u32 = 1 << 17
+priv const PDF: u32 = 1 << 18
+priv const LRI: u32 = 1 << 19
+priv const RLI: u32 = 1 << 20
+priv const FSI: u32 = 1 << 21
+priv const PDI: u32 = 1 << 22
+
+priv const EMBEDDINGS: u32 = LRE | LRO | RLE | RLO
+priv const ISOLATES: u32 = LRI | RLI | FSI
+// 表示の順を決めた後は無いものとして扱う文字(規則 X9)。
+priv const REMOVED: u32 = EMBEDDINGS | PDF | BN
+priv const NEUTRAL: u32 = B | S | WS | ON | ISOLATES | PDI
+priv const MAX_DEPTH: u8 = 125
+
+/// Bytes `start..end`, the line break that ends the paragraph included. An odd level is a
+/// right-to-left paragraph.
+@derive(Copy, Eq)
+pub struct Paragraph { start: u64, end: u64, level: u8 }
+
+/// Bytes `start..end`, all of one level; an odd level reads right to left.
+@derive(Copy, Eq)
+pub struct Run { start: u64, end: u64, level: u8 }
+
+/// `levels` holds one embedding level per byte of the text.
+pub struct Bidi { paragraphs: Vec<Paragraph>, levels: Vec<u8> }
+
+/// Resolves the levels of a whole text. `base` forces the direction of its paragraphs (0 is left to
+/// right, 1 right to left); with `.None` each takes that of its first letter.
+pub fn analyze(text: str, base: Option<u8>) -> Bidi requires (base ?? 0) <= 1 {
+    let out = Bidi { paragraphs: [], levels: Vec.with_capacity<u8>(text.len()) }
+    let p = Text { chars: [], sizes: [], classes: [], levels: [] }
+    let start: u64 = 0
+    let at: u64 = 0
+    for c: u32 in text.chars() {
+        let class = class_of(c)
+        let size = std.text.from_scalar(c).len()
+        at += size
+        p.chars.push(c)
+        p.sizes.push(size.to_u8())
+        p.classes.push(class)
+        if class != B && at < text.len() { continue }
+        let level = base ?? first_strong(p.classes)
+        p.resolve(level)
+        for i in 0..p.levels.len() { for _ in 0..p.sizes[i] { out.levels.push(p.levels[i]) } }
+        out.paragraphs.push(Paragraph { start, end: at, level })
+        start = at
+        p.chars.clear()
+        p.sizes.clear()
+        p.classes.clear()
+    }
+    out
+}
+
+priv fn class_of(c: u32) -> u32 {
+    let block = (c >> 7).to_u64()
+    if block >= CLASSES_INDEX.len() { return L }
+    1u32 << CLASSES_BLOCKS[CLASSES_INDEX[block].to_u64() * 128 + (c & 127).to_u64()].to_u32()
+}
+
+// 規則 P2・P3。隔離の中は数えない。
+priv fn first_strong(classes: [u32]) -> u8 {
+    let depth: u64 = 0
+    for k in classes {
+        if k & ISOLATES != 0 { depth += 1 }
+        else if k == PDI { if depth > 0 { depth -= 1 } }
+        else if depth == 0 && k & (L | R | AL) != 0 { return if k == L { 0 } else { 1 } }
+    }
+    0
+}
+
+// 1 段落分。添字は文字の番号。
+priv struct Text { chars: Vec<u32>, sizes: Vec<u8>, classes: Vec<u32>, levels: Vec<u8> }
+
+@derive(Copy)
+priv struct Status { level: u8, forced: u32, isolate: bool }
+
+priv fn Text.resolve(mut t: Text, base: u8) {
+    let n = t.chars.len()
+    t.levels.clear()
+    let seen: u32 = 0
+    for k in t.classes { seen |= k }
+    if base == 0 && seen & (R | AL | AN | EMBEDDINGS | ISOLATES) == 0 {
+        for _ in 0..n { t.levels.push(0) }
+        return
+    }
+    t.settle_first_strong_isolates()
+    let forced: Vec<u32> = t.classes.clone()
+    t.explicit(base, mut forced)
+    for s in t.sequences(base) { t.sequence(s, forced) }
+    // 除いた文字は、直前の文字の仲間にする。
+    for i in 0..n {
+        if t.classes[i] & REMOVED != 0 { t.levels[i] = if i == 0 { base } else { t.levels[i-1] } }
+    }
+}
+
+// 規則 X5c。FSI を、対応する PDI までの最初の強い文字の向きに応じて RLI か LRI と見なす。
+priv fn Text.settle_first_strong_isolates(mut t: Text) {
+    let open: Vec<u64> = []
+    for i in 0..t.classes.len() {
+        let k = t.classes[i]
+        if k & ISOLATES != 0 { open.push(i) }
+        else if k == PDI { let _ = open.try_pop() }
+        else if k & (L | R | AL) != 0 && !open.is_empty() {
+            let at = open[open.len()-1]
+            if t.classes[at] == FSI { t.classes[at] = if k == L { LRI } else { RLI } }
+        }
+    }
+}
+
+// 規則 X1 から X8。levels を埋め、上書きの中の文字は forced を L か R にする。
+priv fn Text.explicit(mut t: Text, base: u8, mut forced: Vec<u32>) {
+    let stack: Vec<Status> = [Status { level: base, forced: 0, isolate: false }]
+    let lost_isolates: u64 = 0
+    let lost_embeddings: u64 = 0
+    let isolates: u64 = 0
+    for i in 0..t.classes.len() {
+        let k = t.classes[i]
+        let top = stack[stack.len()-1]
+        if k == PDI {
+            if lost_isolates > 0 { lost_isolates -= 1 }
+            else if isolates > 0 {
+                lost_embeddings = 0
+                while !stack[stack.len()-1].isolate { let _ = stack.try_pop() }
+                let _ = stack.try_pop()
+                isolates -= 1
+            }
+            top = stack[stack.len()-1]
+        }
+        if k == PDF {
+            if lost_isolates == 0 {
+                if lost_embeddings > 0 { lost_embeddings -= 1 }
+                else if !top.isolate && stack.len() >= 2 { let _ = stack.try_pop() }
+            }
+        }
+        t.levels.push(if k == B { base } else { top.level })
+        if top.forced != 0 && k & (REMOVED | B) == 0 { forced[i] = top.forced }
+        if k & (EMBEDDINGS | ISOLATES) == 0 { continue }
+
+        let isolate = k & ISOLATES != 0
+        let next = if k & (RLE | RLO | RLI) != 0 { top.level + 1 | 1 } else { top.level + 2 & 0xfe }
+        if next <= MAX_DEPTH && lost_isolates == 0 && lost_embeddings == 0 {
+            stack.push(Status { level: next, forced: if k == RLO { R } else if k == LRO { L } else { 0 }, isolate })
+            if isolate { isolates += 1 }
+        } else if isolate { lost_isolates += 1 }
+        else if lost_isolates == 0 { lost_embeddings += 1 }
+    }
+}
+
+// 同じ段の文字の並び(隔離を挟んで続くものはつなぐ)と、その両端の外側の向き(規則 X10)。
+priv struct Sequence { at: Vec<u64>, before: u32, after: u32 }
+
+priv fn direction(level: u8) -> u32 { if level & 1 == 1 { R } else { L } }
+
+priv fn Text.sequences(t: Text, base: u8) -> Vec<Sequence> {
+    let out: Vec<Sequence> = []
+    let kept: Vec<u64> = [i for i in 0..t.classes.len() if t.classes[i] & REMOVED == 0]
+    // 隔離を開いた所で途切れている並びの番号。
+    let open: Vec<u64> = []
+    let from: u64 = 0
+    while from < kept.len() {
+        let level = t.levels[kept[from]]
+        let to = from + 1
+        while to < kept.len() && t.levels[kept[to]] == level { to += 1 }
+        let joined: Option<u64> = if t.classes[kept[from]] == PDI { open.try_pop() } else { .None }
+        let into = joined ?? out.len()
+        if into == out.len() {
+            let before = if from == 0 { base } else { t.levels[kept[from-1]] }
+            out.push(Sequence { at: [], before: direction(std.num.max(level, before)), after: 0 })
+        }
+        for i in from..to { out[into].at.push(kept[i]) }
+        // 閉じられない隔離で終わる並びの外側は、段落の向きになる。続きがあれば書き直される。
+        let opens = t.classes[kept[to-1]] & ISOLATES != 0
+        let after = if opens || to == kept.len() { base } else { t.levels[kept[to]] }
+        out[into].after = direction(std.num.max(level, after))
+        if opens { open.push(into) }
+        from = to
+    }
+    out
+}
+
+priv fn Text.sequence(mut t: Text, s: Sequence, forced: [u32]) {
+    let level = t.levels[s.at[0]]
+    let k: Vec<u32> = [forced[i] for i in s.at]
+    weak(mut k, s)
+    t.brackets(mut k, s, direction(level))
+    neutral(mut k, s, direction(level))
+    // 規則 I1・I2。
+    for i in 0..k.len() {
+        let up: u8 = if level & 1 == 1 { if k[i] == R { 0 } else { 1 } } else if k[i] == L { 0 } else if k[i] == R { 1 } else { 2 }
+        t.levels[s.at[i]] = level + up
+    }
+}
+
+// 規則 W1 から W7。
+priv fn weak(mut k: Vec<u32>, s: Sequence) {
+    let n = k.len()
+    let previous = s.before
+    let strong = s.before
+    for i in 0..n {
+        if k[i] == NSM { k[i] = if previous & (ISOLATES | PDI) != 0 { ON } else { previous } }
+        previous = k[i]
+        if k[i] & (L | R | AL) != 0 { strong = k[i] }
+        if k[i] == EN && strong == AL { k[i] = AN }
+        if k[i] == AL { k[i] = R }
+    }
+    for i in 1..n {
+        if i + 1 < n && k[i-1] == k[i+1] && ((k[i] & (ES | CS) != 0 && k[i-1] == EN) || (k[i] == CS && k[i-1] == AN)) { k[i] = k[i-1] }
+    }
+    let i: u64 = 0
+    while i < n {
+        if k[i] != ET { i += 1; continue }
+        let end = i
+        while end < n && k[end] == ET { end += 1 }
+        let to = if (i > 0 && k[i-1] == EN) || (end < n && k[end] == EN) { EN } else { ON }
+        while i < end { k[i] = to; i += 1 }
+    }
+    strong = s.before
+    for i in 0..n {
+        if k[i] & (ES | CS) != 0 { k[i] = ON }
+        if k[i] & (L | R) != 0 { strong = k[i] }
+        if k[i] == EN && strong == L { k[i] = L }
+    }
+}
+
+// 規則 N0。括弧の対を、中身と前後の向きに合わせて同じ向きにする。
+priv fn Text.brackets(t: Text, mut k: Vec<u32>, s: Sequence, embedding: u32) {
+    let open: Vec<(u32, u64)> = []
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..k.len() {
+        if k[i] != ON { continue }
+        let found = bracket(t.chars[s.at[i]])
+        if found & 1 == 1 {
+            if open.len() >= 63 { break }
+            open.push((found >> 1, i))
+        } else if found != 0 {
+            let depth = open.len()
+            while depth > 0 && open[depth-1].0 != found >> 1 { depth -= 1 }
+            if depth > 0 {
+                pairs.push((open[depth-1].1, i))
+                open.truncate(depth - 1)
+            }
+        }
+    }
+    pairs.sort()
+    for (start, end) in pairs {
+        let inside: u32 = 0
+        for i in start+1..end {
+            inside |= sided(k[i])
+            if inside & embedding != 0 { break }
+        }
+        if inside == 0 { continue }
+        let to = embedding
+        if inside & embedding == 0 {
+            let i = start
+            while i > 0 && sided(k[i-1]) == 0 { i -= 1 }
+            to = if i == 0 { s.before } else { sided(k[i-1]) }
+        }
+        for at in [start, end] {
+            k[at] = to
+            let i = at + 1
+            while i < k.len() && t.classes[s.at[i]] == NSM { k[i] = to; i += 1 }
+        }
+    }
+}
+
+// 数字は右から左の文字として数える。
+priv fn sided(k: u32) -> u32 { if k == L { L } else if k & (R | EN | AN) != 0 { R } else { 0 } }
+
+// 括弧でなければ 0、括弧なら 正規化した開き括弧 << 1 | 開きか。
+priv fn bracket(c: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = BRACKETS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = (BRACKETS[mid] >> 32).to_u32()
+        if at == c { return (BRACKETS[mid] & 0xffffffff).to_u32() }
+        if at < c { lo = mid + 1 } else { hi = mid }
+    }
+    0
+}
+
+// 規則 N1・N2。
+priv fn neutral(mut k: Vec<u32>, s: Sequence, embedding: u32) {
+    let i: u64 = 0
+    while i < k.len() {
+        if k[i] & NEUTRAL == 0 { i += 1; continue }
+        let end = i
+        while end < k.len() && k[end] & NEUTRAL != 0 { end += 1 }
+        let before = if i == 0 { s.before } else { sided(k[i-1]) }
+        let after = if end == k.len() { s.after } else { sided(k[end]) }
+        let to = if before == after { before } else { embedding }
+        while i < end { k[i] = to; i += 1 }
+    }
+}
+
+/// The runs of the line at bytes `start..end`, from the left edge to the right. The line must lie
+/// within one paragraph; white space at its end takes the paragraph's direction.
+pub fn Bidi.visual_runs(b: Bidi, text: str, start: u64, end: u64) -> Vec<Run> requires start <= end && end <= text.len() && b.levels.len() == text.len() {
+    let runs: Vec<Run> = []
+    if start == end { return runs }
+    let base: u8 = 0
+    for p in b.paragraphs { if p.start <= start && start < p.end { base = p.level } }
+    let levels = line_levels(text[start..end], b.levels[start..end], base)
+    let from: u64 = 0
+    for i in 1..levels.len()+1 {
+        if i < levels.len() && levels[i] == levels[from] { continue }
+        runs.push(Run { start: start + from, end: start + i, level: levels[from] })
+        from = i
+    }
+    let order = visual_order([r.level for r in runs])
+    [runs[i] for i in order]
+}
+
+// 規則 L1。行末と、タブや改行の前の空白を段落の向きへ戻す。
+priv fn line_levels(line: str, resolved: [u8], base: u8) -> Vec<u8> {
+    let levels: Vec<u8> = resolved.to_vec()
+    let blank: Option<u64> = .Some(0)
+    let previous = base
+    for (at, c) in line.char_indices() {
+        let end = at + std.text.from_scalar(c).len()
+        let k = class_of(c)
+        if k & REMOVED != 0 { for i in at..end { levels[i] = previous } }
+        if k & (B | S | WS | ISOLATES | PDI | REMOVED) == 0 { blank = .None }
+        else if blank is .None { blank = .Some(at) }
+        if k & (B | S) != 0 {
+            for i in (blank ?? at)..end { levels[i] = base }
+            blank = .None
+        }
+        previous = levels[at]
+    }
+    if blank is .Some(from) { for i in from..levels.len() { levels[i] = base } }
+    levels
+}
+
+/// The logical index of each item from left to right, given the items' levels (rule L2).
+pub fn visual_order(levels: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = [i for i in 0..levels.len()]
+    let top: u8 = 0
+    for l in levels { top = std.num.max(top, l) }
+    while top > 0 {
+        let i: u64 = 0
+        while i < levels.len() {
+            let end = i
+            while end < levels.len() && levels[end] >= top { end += 1 }
+            for k in 0..(end - i) / 2 { out.swap(i + k, end - 1 - k) }
+            i = end + 1
+        }
+        top -= 1
+    }
+    out
+}
+
+/// The line at bytes `start..end` with its characters in display order, for output that knows only
+/// left to right. Combining marks and brackets are moved but not reshaped.
+pub fn Bidi.reorder_line(b: Bidi, text: str, start: u64, end: u64) -> str requires start <= end && end <= text.len() && b.levels.len() == text.len() {
+    let out = str.with_capacity(end - start)
+    for r in b.visual_runs(text, start, end) {
+        let part: view str = text[r.start..r.end]
+        if r.level & 1 == 0 { out.push(part); continue }
+        let chars: Vec<std.text.Char> = [c for c in part.chars()]
+        chars.reverse()
+        for c in chars { std.text.push_scalar(mut out, c) }
+    }
+    out
+}

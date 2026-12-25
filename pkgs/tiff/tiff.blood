@@ -1,0 +1,231 @@
+/// TIFF images: the pixels of strips and tiles, plain or packed with LZW, Deflate, PackBits or the Group 4 codes of fax machines.
+namespace tiff
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Directory(ifd.Error)
+    /// The page needs this tag, and it is missing or its value is wrong.
+    Tag(u16)
+    /// This tag has a value that is allowed but not known here.
+    Unsupported(u16)
+    /// The packed data of the strip or tile with this number is broken or too short.
+    Data(u64)
+    /// The image, or a single tile, has more samples than `max_samples`.
+    TooLarge
+    /// The file has fewer pages.
+    NoPage
+}
+
+@derive(Copy, Eq, Show)
+pub enum Color { Gray, Rgb, Cmyk }
+
+@derive(Copy, Eq, Show)
+pub enum Alpha {
+    None
+    /// The colors are as they are without transparency, as in PNG.
+    Straight
+    /// The colors are already multiplied by the alpha.
+    Premultiplied
+}
+
+pub struct Image {
+    width: u32
+    height: u32
+    color: Color
+    alpha: Alpha
+    /// Samples go from 0 to 2^bits - 1. Images with a palette have 16 bits here.
+    bits: u64
+    /// Row by row from the top, the samples of a pixel side by side with its alpha at the end.
+    samples: Vec<u16>
+}
+
+pub struct File {
+    priv data: Vec<u8>
+    priv reader: ifd.Reader
+    priv pages: Vec<Vec<ifd.Entry>>
+}
+
+/// Reads the directories of all pages, but no pixels.
+pub fn read(move data: Vec<u8>) -> File fails { Error } {
+    try {
+        let reader = ifd.open(data)?
+        let pages: Vec<Vec<ifd.Entry>> = []
+        let at = reader.first
+        while at != 0 {
+            let d = reader.directory(data, at)?
+            at = d.next
+            pages.push(d.entries)
+        }
+        File { data: move data, reader, pages }
+    } catch { e => fail .Directory(e) }
+}
+
+pub fn File.pages(f: File) -> u64 { f.pages.len() }
+
+/// Any tag of a page, such as 274 (orientation) or 282 (resolution).
+pub fn File.value(f: File, page: u64, tag: u16) -> Option<ifd.Value> fails { Error } {
+    if page >= f.pages.len() { fail .NoPage }
+    for e in f.pages[page] { if e.tag == tag { return .Some(try { f.reader.value(f.data, e)? } catch { x => fail .Directory(x) }) } }
+    .None
+}
+
+priv fn File.numbers(f: File, page: u64, tag: u16) -> Option<Vec<u64>> fails { Error } {
+    match f.value(page, tag)? {
+        .Some(.Numbers(v)) => .Some(v)
+        .Some(.Bytes(v)) => .Some([b.to_u64() for b in v])
+        .Some(_) => fail .Tag(tag)
+        .None => .None
+    }
+}
+
+priv fn File.one(f: File, page: u64, tag: u16) -> Option<u64> fails { Error } {
+    match f.numbers(page, tag)? { .Some(v) => if v.len() == 1 { .Some(v[0]) } else { fail .Tag(tag) }, .None => .None }
+}
+
+/// The pixels of a page, the first being 0. Fails with `TooLarge` when the image or one of its tiles has more than `max_samples` samples.
+pub fn File.image(f: File, page: u64, max_samples: u64) -> Image fails { Error } {
+    let width = f.one(page, 256)? ?? fail .Tag(256)
+    let height = f.one(page, 257)? ?? fail .Tag(257)
+    if width == 0 || width > 4294967295 { fail .Tag(256) }
+    if height == 0 || height > 4294967295 { fail .Tag(257) }
+
+    // 1 画素の標本数と、そのうち色を表すもの。
+    let count = f.one(page, 277)? ?? 1
+    let extra = f.numbers(page, 338)? ?? []
+    let photometric = f.one(page, 262)? ?? fail .Tag(262)
+    let color: Color = match photometric { 0 | 1 => .Gray, 2 | 3 => .Rgb, 5 => .Cmyk, _ => fail .Unsupported(262) }
+    let colors: u64 = match photometric { 2 => 3, 5 => 4, _ => 1 }
+    if count < colors || count > 65535 { fail .Tag(277) }
+    let alpha: Alpha = match if extra.len() > 0 { extra[0] } else { 0 } { 1 => .Premultiplied, 2 => .Straight, _ => .None }
+    // 余りの標本の説明を忘れた RGBA が多いので、libtiff と同じように扱う。
+    if extra.is_empty() && photometric == 2 && count == 4 { alpha = .Premultiplied }
+    let kept = colors + if alpha == .None { 0 } else { 1 }
+    if kept > count { fail .Tag(338) }
+
+    let depths = f.numbers(page, 258)? ?? [1]
+    if depths.is_empty() { fail .Tag(258) }
+    let bits = depths[0]
+    for b in depths { if b != bits { fail .Unsupported(258) } }
+    if bits == 0 || bits > 16 { fail .Unsupported(258) }
+    for x in f.numbers(page, 339)? ?? [] { if x != 1 { fail .Unsupported(339) } }
+    let compression = f.one(page, 259)? ?? 1
+    match compression { 1 | 4 | 5 | 8 | 32773 | 32946 => {}, _ => fail .Unsupported(259) }
+    let predictor = f.one(page, 317)? ?? 1
+    if predictor != 1 && (predictor != 2 || bits != 8 && bits != 16) { fail .Unsupported(317) }
+    if (f.one(page, 266)? ?? 1) != 1 { fail .Unsupported(266) }
+    let planar = match f.one(page, 284)? ?? 1 { 1 => false, 2 => true, _ => fail .Tag(284) }
+
+    // 帯は、幅が画像と同じタイルとみなす。
+    let tiled = f.one(page, 322)? is .Some(_)
+    let (across, down) = if tiled { (f.one(page, 322)? ?? 0, f.one(page, 323)? ?? 0) } else {
+        (width, std.num.min(f.one(page, 278)? ?? height, height))
+    }
+    let (places, sizes): (u16, u16) = if tiled { (324, 325) } else { (273, 279) }
+    if across == 0 || down == 0 { fail .Tag(if tiled { 322 } else { 278 }) }
+    let offsets = f.numbers(page, places)? ?? fail .Tag(places)
+    let lengths = f.numbers(page, sizes)? ?? fail .Tag(sizes)
+    let (per, planes) = if planar { (1u64, count) } else { (count, 1u64) }
+    if compression == 4 && bits * per != 1 { fail .Unsupported(259) }
+    let (columns, rows) = ((width - 1) / across + 1, (height - 1) / down + 1)
+    if offsets.len() != lengths.len() || columns > offsets.len() || rows > offsets.len() / columns { fail .Tag(places) }
+    if columns * rows * planes != offsets.len() { fail .Tag(places) }
+    if width > max_samples / height / kept || across > max_samples / down / per { fail .TooLarge }
+
+    let image = Image { width: width.to_u32(), height: height.to_u32(), color, alpha, bits, samples: Vec.filled(width * height * kept, 0u16) }
+    let stride = (across * per * bits + 7) / 8
+    for k in 0..offsets.len() {
+        let plane = k / (columns * rows)
+        if plane >= kept { break }
+        let (left, top) = (k % columns * across, k / columns % rows * down)
+        let (w, h) = (std.num.min(across, width - left), std.num.min(down, height - top))
+        if offsets[k] > f.data.len() || lengths[k] > f.data.len() - offsets[k] { fail .Data(k) }
+        let raw = unpack(f.data[offsets[k]..offsets[k] + lengths[k]], compression, across, stride * h, stride * down) ?? fail .Data(k)
+        for y in 0..h {
+            let line = raw[stride * y..stride * (y + 1)]
+            // 予測は、同じ行の左の画素との差。
+            let before: Vec<u16> = Vec.filled(per, 0u16)
+            for x in 0..w {
+                let at = ((top + y) * width + left + x) * kept + plane
+                for i in 0..per {
+                    let p = x * per + i
+                    let v = match bits {
+                        8 => line[p].to_u16()
+                        16 => if f.reader.little_endian { std.bytes.load_u16_le(line, 2 * p) } else { std.bytes.load_u16_be(line, 2 * p) }
+                        _ => bits_at(line, p * bits, bits)
+                    }
+                    if predictor == 2 {
+                        v = v.wrapping_add(before[i])
+                        if bits == 8 { v &= 255 }
+                        before[i] = v
+                    }
+                    if i >= kept { continue }
+                    image.samples[at + i] = if photometric == 0 && plane + i == 0 { ((1u32 << bits.to_u32()) - 1).to_u16() - v } else { v }
+                }
+            }
+        }
+    }
+    if photometric == 3 { f.paint(page, mut image, max_samples)? }
+    image
+}
+
+// 番号をパレットの色に替える。パレットは、赤、緑、青の順に 2^bits 個ずつ並ぶ。
+priv fn File.paint(f: File, page: u64, mut image: Image, max_samples: u64) fails { Error } {
+    let palette = f.numbers(page, 320)? ?? fail .Tag(320)
+    let size = 1u64 << image.bits
+    if palette.len() != 3 * size { fail .Tag(320) }
+    let kept: u64 = if image.alpha == .None { 1 } else { 2 }
+    let pixels = image.samples.len() / kept
+    if pixels > max_samples / (kept + 2) { fail .TooLarge }
+    let out: Vec<u16> = Vec.with_capacity(pixels * (kept + 2))
+    for i in 0..pixels {
+        let k = image.samples[i * kept].to_u64()
+        for c in 0..3 { out.push(palette[c * size + k].to_u16()) }
+        if kept == 2 { out.push((image.samples[i * kept + 1].to_u64() * 65535 / (size - 1)).to_u16()) }
+    }
+    image.samples = out
+    image.bits = 16
+}
+
+// 上の桁から詰めた、バイトの境目にそろわない数。
+priv fn bits_at(d: [u8], at: u64, bits: u64) -> u16 {
+    let n = 0u32
+    for i in at / 8..(at + bits + 7) / 8 { n = n << 8 | d[i].to_u32() }
+    let spare = ((at + bits + 7) / 8 * 8 - at - bits).to_u32()
+    ((n >> spare) & ((1u32 << bits.to_u32()) - 1)).to_u16()
+}
+
+// need バイト以上を返す。帯の終わりに余りがあってもよい。
+priv fn unpack(d: [u8], compression: u64, width: u64, need: u64, most: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = match compression {
+        1 => d.to_vec()
+        4 => (try fax.decode_g4(d, width, need / ((width + 7) / 8))).ok()?
+        5 => (try lzw.decode(d, lzw.TIFF, most)).ok()?
+        8 | 32946 => {
+            let out: Vec<u8> = []
+            let options = std.compress.deflate.Options { max_out: need }
+            let _ = (try std.compress.deflate.inflate_zlib_prefix_into(d, options, mut out)).ok()?
+            out
+        }
+        _ => pack_bits(d, need)
+    }
+    if out.len() < need { .None } else { .Some(out) }
+}
+
+// 0 から 127 はその数より 1 多いバイトをそのまま、129 から 255 は次の 1 バイトの繰り返し。
+priv fn pack_bits(d: [u8], need: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at = 0u64
+    while at < d.len && out.len() < need {
+        let n = d[at].to_u64()
+        at += 1
+        if n < 128 {
+            let end = std.num.min(at + n + 1, d.len)
+            out.push_bytes(d[at..end])
+            at = end
+        } else if n > 128 && at < d.len {
+            for _ in 0..257 - n { out.push(d[at]) }
+            at += 1
+        }
+    }
+    out
+}

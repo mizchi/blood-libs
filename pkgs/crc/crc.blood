@@ -1,0 +1,65 @@
+/// CRCs of any width up to 64 bits, described as in the RevEng catalogue. `std` has CRC-32 and
+/// CRC-32C with hardware support; this is for the others.
+namespace crc
+
+@derive(Copy, Eq)
+pub struct Algorithm {
+    width: u64
+    poly: u64
+    init: u64
+    /// Bits enter the register lowest first.
+    refin: bool
+    refout: bool
+    xorout: u64
+}
+
+/// An algorithm with its table. Make it a `const` and the table is built while compiling.
+pub struct Crc { priv algorithm: Algorithm, priv table: [u64; 256] }
+
+priv fn reversed(x: u64, width: u64) -> u64 { x.reverse_bits() >> (64 - width) }
+
+// refin なら右詰め、そうでなければ左詰めで持つ。どちらも幅によらず 1 バイトずつ進められる。
+priv fn step(a: Algorithm, from: u64) -> u64 {
+    let x = from
+    let poly = if a.refin { reversed(a.poly, a.width) } else { a.poly << (64 - a.width) }
+    for _ in 0..8 {
+        x = if a.refin { (x >> 1) ^ (if x & 1 != 0 { poly } else { 0 }) }
+            else { (x << 1) ^ (if x >> 63 != 0 { poly } else { 0 }) }
+    }
+    x
+}
+
+pub fn Crc.new(a: Algorithm) -> Crc requires a.width > 0 && a.width <= 64 {
+    let table: [u64; 256] = [0; 256]
+    for i in 0..256 { table[i] = step(a, if a.refin { i } else { i << 56 }) }
+    Crc { algorithm: a, table }
+}
+
+/// The table for a catalogue name such as `CRC-16/ARC`.
+pub fn Crc.named(name: str) -> Crc requires catalogue(name) is .Some(_) {
+    Crc.new(catalogue(name) ?? Algorithm { width: 0, poly: 0, init: 0, refin: false, refout: false, xorout: 0 })
+}
+
+/// The register before any data. Feed it through `update`, then `finish`.
+pub fn Crc.start(c: Crc) -> u64 {
+    let a = c.algorithm
+    if a.refin { reversed(a.init, a.width) } else { a.init << (64 - a.width) }
+}
+
+pub fn Crc.update(c: Crc, state: u64, data: [u8]) -> u64 {
+    let x = state
+    if c.algorithm.refin {
+        for b in data { x = (x >> 8) ^ c.table[(x ^ b.to_u64()) & 255] }
+    } else {
+        for b in data { x = (x << 8) ^ c.table[(x >> 56) ^ b.to_u64()] }
+    }
+    x
+}
+
+pub fn Crc.finish(c: Crc, state: u64) -> u64 {
+    let a = c.algorithm
+    let x = if a.refin { state } else { state >> (64 - a.width) }
+    (if a.refin == a.refout { x } else { reversed(x, a.width) }) ^ a.xorout
+}
+
+pub fn Crc.checksum(c: Crc, data: [u8]) -> u64 { c.finish(c.update(c.start(), data)) }

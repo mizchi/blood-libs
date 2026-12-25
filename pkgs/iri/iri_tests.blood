@@ -1,0 +1,23 @@
+namespace iri
+
+test "the parts of an address" {
+    let i = parse("http://me@[::1]:80/a%20b?q=/#あ")?
+    assert i.scheme == .Some("http") && i.path == "/a%20b" && i.query == .Some("q=/") && i.fragment == .Some("あ")
+    assert i.user() == .Some("me") && i.host() == .Some("[::1]") && i.port() == .Some("80")
+    assert !i.is_uri() && "${to_uri(i)}" == "http://me@[::1]:80/a%20b?q=/#%E3%81%82"
+    assert (try parse("http://a/%4")) is .Err(.Character { at: 9 })
+    assert (try parse("http://[1:2]/")) is .Err(.Address { at: 7 })
+}
+
+test "resolving, with the examples of RFC 3986" {
+    let base = parse("http://a/b/c/d;p?q")?
+    let cases = [("g:h", "g:h"), ("g", "http://a/b/c/g"), ("//g", "http://g"), ("?y", "http://a/b/c/d;p?y"), ("", "http://a/b/c/d;p?q"), ("../../../g", "http://a/g"), ("g/./h/..", "http://a/b/c/g/")]
+    for c in cases { assert "${resolve(base, parse(c.0)?)?}" == c.1 }
+    assert "${resolve(parse("x:/a/b")?, parse("..//c")?)?}" == "x:/.//c"
+    assert (try resolve(parse("/a")?, base)) is .Err(.RelativeBase)
+}
+
+test "normal forms" {
+    assert "${normalize(parse("HTTP://EXAMPLE.com:/%7ea/../%e3%81%82%2f")?)}" == "http://example.com/%E3%81%82%2F"
+    assert "${normalize(parse("x:%e3%81%82%ff")?, true)}" == "x:あ%FF"
+}

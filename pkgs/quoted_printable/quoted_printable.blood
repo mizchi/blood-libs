@@ -1,0 +1,89 @@
+/// Quoted-printable (RFC 2045), the mail encoding that leaves most of a Western text readable.
+namespace quoted_printable
+
+@derive(Copy)
+pub enum Error {
+    /// `=` without two hexadecimal digits or a line end after it.
+    Invalid { at: u64 }
+}
+
+priv const HEX: [u8; 16] = b"0123456789ABCDEF"
+
+/// Encodes with lines of at most 76 characters. In text, CR LF stays a line end;
+/// with `binary` it is escaped like any other byte, and a lone CR or LF always is.
+pub fn encode(data: [u8], binary: bool = false) -> str {
+    let out: str = ""
+    let column: u64 = 0
+    let i: u64 = 0
+    while i < data.len() {
+        let c = data[i]
+        if !binary && line_ends(data, i) {
+            out.push("\r\n")
+            column = 0
+            i += 2
+            continue
+        }
+        let ends = i + 1 == data.len() || line_ends(data, i + 1)
+        let last = ends && (!binary || i + 1 == data.len())
+        // 行末の空白は配送の途中で消されうる。
+        let plain = c > 32 && c < 127 && c != '=' || (c == ' ' || c == '\t') && !ends
+        let width: u64 = if plain { 1 } else { 3 }
+        if column + width > (if last { 76 } else { 75 }) {
+            out.push("=\r\n")
+            column = 0
+        }
+        if plain {
+            out.push_char(std.text.Char(c.to_u32()))
+        } else {
+            out.push("=")
+            out.push_char(std.text.Char(HEX[(c >> 4).to_u64()].to_u32()))
+            out.push_char(std.text.Char(HEX[(c & 15).to_u64()].to_u32()))
+        }
+        column += width
+        i += 1
+    }
+    out
+}
+
+priv fn line_ends(data: [u8], at: u64) -> bool { at + 1 < data.len() && data[at] == '\r' && data[at + 1] == '\n' }
+
+/// Decodes, dropping blanks at the ends of lines. Line ends come out as they went in.
+/// With `lenient`, a stray `=` stands for itself instead of failing.
+pub fn decode(text: [u8], lenient: bool = false) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let start: u64 = 0
+    while start < text.len() {
+        let end = std.bytes.find_byte(text, start, text.len(), '\n')
+        let next = std.num.min(end + 1, text.len())
+        let stop = if end > start && end < text.len() && text[end - 1] == '\r' { end - 1 } else { end }
+        let ending = stop
+        while stop > start && (text[stop - 1] == ' ' || text[stop - 1] == '\t') { stop -= 1 }
+        let soft = false
+        let i = start
+        while i < stop {
+            if text[i] != '=' { out.push(text[i]); i += 1; continue }
+            if i + 1 == stop { soft = true; break }
+            let high = if i + 2 < stop { hex(text[i + 1]) } else { 16 }
+            let low = if i + 2 < stop { hex(text[i + 2]) } else { 16 }
+            if high < 16 && low < 16 {
+                out.push(high << 4 | low)
+                i += 3
+            } else if lenient {
+                out.push('=')
+                i += 1
+            } else {
+                fail .Invalid { at: i }
+            }
+        }
+        if !soft { for b in text[ending..next] { out.push(b) } }
+        start = next
+    }
+    out
+}
+
+priv fn hex(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    16
+}

@@ -1,0 +1,380 @@
+/// Wrapping, filling and indenting text by display width, in any script.
+namespace textwrap
+
+/// How words are gathered into lines.
+@derive(Copy)
+pub enum Algorithm {
+    /// As many words on each line as fit.
+    FirstFit
+    /// The least ragged right edge over the whole paragraph.
+    OptimalFit { penalties: Penalties }
+}
+
+/// The costs that `OptimalFit` adds up; a line that falls short by `n` cells costs `n * n`.
+@derive(Copy)
+pub struct Penalties {
+    line: u64 = 1000
+    /// For each cell beyond the width.
+    overflow: u64 = 2500
+    /// A last line of one word is short below `1/short_last_line_fraction` of the width.
+    short_last_line_fraction: u64 = 4
+    short_last_line: u64 = 25
+}
+
+/// Where a line may break between words.
+@derive(Copy, Eq)
+pub enum Separator { AsciiSpace, Unicode }
+
+pub struct Options {
+    /// In terminal cells.
+    width: u64
+    /// Goes before the first line, and counts towards its width.
+    initial_indent: str = ""
+    subsequent_indent: str = ""
+    /// Cuts words that are wider than a line.
+    break_words: bool = true
+    algorithm: Algorithm = Algorithm.OptimalFit { penalties: Penalties {} }
+    separator: Separator = Separator.Unicode
+    /// Allows a break after a hyphen between two letters or digits.
+    split_hyphens: bool = true
+    /// Keeps the spaces at the ends of lines.
+    trailing_space: bool = false
+    line_ending: str = "\n"
+}
+
+pub fn Options.new(width: u64) -> Options { Options { width } }
+
+/// Terminal cells, not counting ANSI escape sequences. A flag or an emoji sequence counts as one.
+pub fn display_width(s: str) -> u64 {
+    let width: u64 = 0
+    each_visible(s) { _from, _to, cells => width += cells }
+    width
+}
+
+// エスケープ列(CSI と OSC)を除き、書記素ごとの範囲と幅を渡す。
+priv fn each_visible(s: str, f: |u64, u64, u64| -> ()) {
+    let bytes: [u8] = s
+    let state: Escape = .None
+    let previous: u8 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let next = s.cluster_at(at)
+        let b = bytes[at]
+        match state {
+            .None => if b == 0x1b { state = .Start } else { f(at, next.end, next.width) }
+            .Start => state = if b == '[' { .Csi } else if b == ']' { .Osc } else { .None }
+            .Csi => if b >= 0x40 && b <= 0x7e { state = .None }
+            .Osc => if b == 0x07 || (b == '\\' && previous == 0x1b) { state = .None }
+        }
+        previous = b
+        at = next.end
+    }
+}
+@derive(Copy, Eq)
+priv enum Escape { None, Start, Csi, Osc }
+
+// 行の中の、分けられない一片。bytes は語、その後ろに spaces 個の空白が続く。
+@derive(Copy)
+priv struct Word { start: u64, bytes: u64, spaces: u64, width: u64 }
+
+priv fn Word.new(line: str, start: u64, end: u64) -> Word {
+    let stop = end
+    let bytes: [u8] = line
+    while stop > start && bytes[stop-1] == ' ' { stop -= 1 }
+    Word { start, bytes: stop - start, spaces: end - stop, width: display_width(line[start..stop]) }
+}
+
+/// The wrapped lines, without line endings. Line breaks in the text are kept.
+pub fn wrap(text: str, options: Options) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split(options.line_ending) { wrap_line(line, options, mut out) }
+    out
+}
+
+/// `wrap`, joined with line endings.
+pub fn fill(text: str, options: Options) -> str {
+    let out = str.with_capacity(text.len() + text.len() / 16)
+    let first = true
+    for line in wrap(text, options) {
+        if !first { out.push(options.line_ending) }
+        out.push(line)
+        first = false
+    }
+    out
+}
+
+priv fn wrap_line(line: str, options: Options, mut out: Vec<str>) {
+    let indent = if out.is_empty() { options.initial_indent } else { options.subsequent_indent }
+    // バイト数は幅より小さくならないので、短い行は測らなくてよい。
+    if line.len() < options.width && indent.is_empty() {
+        let kept = Word.new(line, 0, line.len())
+        out.push(if options.trailing_space { line.clone() } else { line[..kept.bytes].clone() })
+        return
+    }
+    let first = options.width.saturating_sub(display_width(indent))
+    let rest = options.width.saturating_sub(display_width(options.subsequent_indent))
+
+    let words: Vec<Word> = []
+    // 先頭の空の語は、長い最初の語を字下げの次の行へ送れるようにする。
+    if options.break_words && !options.initial_indent.is_empty() { words.push(Word { start: 0, bytes: 0, spaces: 0, width: 0 }) }
+    let from: u64 = 0
+    for end in word_ends(line, options.separator) {
+        if options.split_hyphens {
+            let base = from
+            for stop in hyphens(line[from..end]) {
+                push_word(line, Word.new(line, from, base + stop), options.break_words, rest, mut words)
+                from = base + stop
+            }
+        }
+        push_word(line, Word.new(line, from, end), options.break_words, rest, mut words)
+        from = end
+    }
+
+    let from: u64 = 0
+    let at: u64 = 0
+    for end in line_ends(words, first, rest, options.algorithm) {
+        let result = if out.is_empty() { options.initial_indent.clone() } else { options.subsequent_indent.clone() }
+        let size: u64 = 0
+        for w in words[from..end] { size += w.bytes + w.spaces }
+        let dropped = if options.trailing_space || end == from { 0 } else { words[end-1].spaces }
+        result.push(line[at..at+size-dropped])
+        out.push(if end == from { "" } else { result })
+        at += size
+        from = end
+    }
+}
+
+priv fn push_word(line: str, word: Word, cut: bool, width: u64, mut words: Vec<Word>) {
+    if !cut || word.width <= width { words.push(word); return }
+    // 幅に収まる所で刻む。どんなに狭くても 1 書記素は入れる。
+    let start = word.start
+    let filled: u64 = 0
+    each_visible(line[word.start..word.start+word.bytes]) { at, _to, cells =>
+        if filled > 0 && filled + cells > width {
+            words.push(Word { start, bytes: word.start + at - start, spaces: 0, width: filled })
+            start = word.start + at
+            filled = 0
+        }
+        filled += cells
+    }
+    words.push(Word { start, bytes: word.start + word.bytes - start, spaces: word.spaces, width: filled })
+}
+
+priv fn word_ends(line: str, separator: Separator) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if separator == .AsciiSpace {
+        let bytes: [u8] = line
+        for i in 1..line.len() { if bytes[i-1] == ' ' && bytes[i] != ' ' { out.push(i) } }
+        if line.len() > 0 { out.push(line.len()) }
+        return out
+    }
+    // エスケープ列を抜いた文で切れ目を探し、元の位置へ戻す。
+    // places[抜いた文での位置] = 元の位置。切れ目に接するエスケープ列は、次の語に付ける。
+    let plain = ""
+    let places: Vec<u64> = [0]
+    each_visible(line) { from, to, _cells =>
+        plain.push(line[from..to])
+        for at in from+1..to+1 { places.push(at) }
+    }
+    for b in linebreak.linebreaks(plain) {
+        if b.at == plain.len() { break }
+        // ハイフンの後ろは split_hyphens が決める。
+        if plain[..b.at].ends_with("-") || plain[..b.at].ends_with("\u{ad}") { continue }
+        out.push(places[b.at])
+    }
+    if line.len() > 0 { out.push(line.len()) }
+    out
+}
+
+// 英数字に挟まれたハイフンの直後の位置。
+priv fn hyphens(word: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let before = false
+    let after_hyphen: Option<u64> = .None
+    for (at, c) in word.char_indices() {
+        let letter = std.text.is_alphanumeric(c)
+        if after_hyphen is .Some(stop) && letter { out.push(stop) }
+        after_hyphen = if c == '-' && before { .Some(at + 1) } else { .None }
+        before = letter
+    }
+    out
+}
+
+// 各行の、最後の語の次の番号。
+priv fn line_ends(words: [Word], first: u64, rest: u64, algorithm: Algorithm) -> Vec<u64> {
+    match algorithm {
+        .FirstFit => {
+            let out: Vec<u64> = []
+            let start: u64 = 0
+            let width: u64 = 0
+            for i in 0..words.len() {
+                if i > start && width + words[i].width > (if out.is_empty() { first } else { rest }) {
+                    out.push(i)
+                    start = i
+                    width = 0
+                }
+                width += words[i].width + words[i].spaces
+            }
+            out.push(words.len())
+            out
+        }
+        .OptimalFit { penalties } => optimal(words, first, rest, penalties)
+    }
+}
+
+// 語 i から j の前までを 1 行にする費用の行列で、j ごとに最も安い i を求める。
+priv fn optimal(words: [Word], first: u64, rest: u64, p: Penalties) -> Vec<u64> {
+    let ends: Vec<f64> = [0.0]
+    for w in words { ends.push(ends[ends.len()-1] + (w.width + w.spaces).to_f64()) }
+    // 語 i から始まる行が最初の行かは、i が 0 かどうかで決まる。
+    let minima = smawk.online_column_minima<f64>(0.0, words.len() + 1) { minima, i, j =>
+        let target = std.num.max(if i == 0 { first } else { rest }, 1).to_f64()
+        let width = ends[j] - ends[i] - words[j-1].spaces.to_f64()
+        let cost = minima[i].1 + p.line.to_f64()
+        if width > target { cost + (width - target) * p.overflow.to_f64() }
+        else if j < words.len() { cost + (target - width) * (target - width) }
+        else if i + 1 == j && width < target / p.short_last_line_fraction.to_f64() { cost + p.short_last_line.to_f64() }
+        else { cost }
+    }
+    let out: Vec<u64> = []
+    let at = words.len()
+    loop {
+        out.push(at)
+        at = minima[at].0
+        if at == 0 { break }
+    }
+    out.reverse()
+    out
+}
+
+/// Undoes `fill` for one paragraph: gives its text on one line, and options with the width, the
+/// indents (spaces and the marks of lists, quotes and comments) and the line ending it had.
+pub fn unfill(text: str) -> (str, Options) {
+    let options = Options.new(0)
+    let lines = std.text.lines(text)
+    for i in 0..lines.len() {
+        let line: view str = lines[i]
+        options.width = std.num.max(options.width, display_width(line))
+        let bytes: [u8] = line
+        let size: u64 = 0
+        while size < line.len() && is_mark(bytes[size]) { size += 1 }
+        if i == 0 { options.initial_indent = line[..size].clone(); continue }
+        // 2 行目から後は、共通する分だけを字下げと見なす。
+        let known: [u8] = options.subsequent_indent
+        let same: u64 = 0
+        while same < size && (i == 1 || (same < known.len() && bytes[same] == known[same])) { same += 1 }
+        options.subsequent_indent = line[..same].clone()
+    }
+    let out = str.with_capacity(text.len())
+    let first = true
+    let lf = false
+    let crlf = false
+    for part in pieces(text) {
+        let end = part.len()
+        let ended = part.ends_with("\n")
+        if ended { end -= 1 }
+        let carriage = ended && part[..end].ends_with("\r")
+        if carriage { end -= 1 }
+        if end == 0 { continue }
+        if carriage { crlf = true } else if ended { lf = true }
+        if !first { out.push(" ") }
+        out.push(part[(if first { options.initial_indent } else { options.subsequent_indent }).len()..end])
+        first = false
+    }
+    if crlf && !lf { options.line_ending = "\r\n" }
+    if (lf || crlf) && text.ends_with(options.line_ending) { out.push(options.line_ending) }
+    (out, options)
+}
+
+// 改行を付けたままの各行。
+priv fn pieces(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let bytes: [u8] = text
+    for i in 0..text.len() { if bytes[i] == '\n' { out.push(text[from..i+1].clone()); from = i + 1 } }
+    if from < text.len() { out.push(text[from..].clone()) }
+    out
+}
+
+priv fn is_mark(b: u8) -> bool { b == ' ' || b == '-' || b == '+' || b == '*' || b == '>' || b == '#' || b == '/' }
+
+/// Fills a paragraph again to another width, with the indents it has; those of `options` are not used.
+pub fn refill(text: str, move options: Options) -> str {
+    let (plain, found) = unfill(text)
+    let ended = plain.ends_with(found.line_ending)
+    let size = if ended { plain.len() - found.line_ending.len() } else { plain.len() }
+    options.initial_indent = found.initial_indent.clone()
+    options.subsequent_indent = found.subsequent_indent.clone()
+    let out = fill(plain[..size], options)
+    if ended { out.push(options.line_ending) }
+    out
+}
+
+/// Puts `prefix` before each line; before a blank line, without its trailing white space.
+pub fn indent(text: str, prefix: str) -> str {
+    let out = str.with_capacity(text.len() * 2)
+    let bare = std.text.trim_end(prefix)
+    for line in pieces(text) {
+        out.push(if std.text.trim(line).is_empty() { bare } else { prefix })
+        out.push(line)
+    }
+    out
+}
+
+/// Removes the indent that all lines with text share. Blank lines become empty.
+pub fn dedent(text: str) -> str {
+    let shared: Option<str> = .None
+    let lines = std.text.lines(text)
+    for line in lines {
+        let size = blank_prefix(line)
+        if size == line.len() { continue }
+        let space: [u8] = line[..size]
+        shared = .Some(match shared {
+            .None => line[..size].clone()
+            .Some(s) => {
+                let known: [u8] = s
+                let same: u64 = 0
+                while same < size && same < known.len() && known[same] == space[same] { same += 1 }
+                while !line.is_char_boundary(same) { same -= 1 }
+                line[..same].clone()
+            }
+        })
+    }
+    let cut = (shared ?? "").len()
+    let out = str.with_capacity(text.len())
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\n") }
+        if blank_prefix(lines[i]) < lines[i].len() { out.push(lines[i][cut..]) }
+    }
+    if text.ends_with("\n") { out.push("\n") }
+    out
+}
+
+priv fn blank_prefix(line: str) -> u64 {
+    for (at, c) in line.char_indices() { if !std.text.is_whitespace(c) { return at } }
+    line.len()
+}
+
+/// Wraps text into `columns` columns side by side, read down and then across. `options.width` is the
+/// width of the whole, gaps included.
+pub fn wrap_columns(text: str, columns: u64, move options: Options, left: str, middle: str, right: str) -> Vec<str> requires columns > 0 {
+    let gaps = display_width(left) + display_width(right) + display_width(middle) * (columns - 1)
+    let inner = options.width.saturating_sub(gaps)
+    let width = std.num.max(inner / columns, 1)
+    options.width = width
+    let lines = wrap(text, options)
+    let height = (lines.len() + columns - 1) / columns
+    let out: Vec<str> = []
+    for row in 0..height {
+        let line = left.clone()
+        for column in 0..columns {
+            let at = row + column * height
+            let used = if at < lines.len() { line.push(lines[at]); display_width(lines[at]) } else { 0 }
+            for _ in used..std.num.max(width, used) { line.push(" ") }
+            if column + 1 < columns { line.push(middle) } else { for _ in 0..inner % width { line.push(" ") } }
+        }
+        line.push(right)
+        out.push(line)
+    }
+    out
+}

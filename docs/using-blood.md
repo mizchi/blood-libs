@@ -29,7 +29,7 @@ test "a note can be read back" {
 }
 ```
 
-This was the most valuable feature here. With `SimDisk` in place of the disk, [the SQLite tests](../sqlite/disk_tests.blood) cut the power at every point of a commit and check that either all changes remain or none do. [The KV store](../kv_tests.blood) is tested in the same way. In most languages, that needs a layer of your own under all file access.
+This was the most valuable feature here. With `SimDisk` in place of the disk, [the SQLite tests](../pkgs/sqlite/disk_tests.blood) cut the power at every point of a commit and check that either all changes remain or none do. [The KV store](../pkgs/kv_store/kv_tests.blood) is tested in the same way. In most languages, that needs a layer of your own under all file access.
 
 **Failures are in the signature.** `fails { Error }` names what can go wrong, `?` passes it on, and forgetting to handle one is a compile error. For parsers this is a natural fit: a small enum with the position in each variant is enough.
 
@@ -37,9 +37,9 @@ This was the most valuable feature here. With `SimDisk` in place of the disk, [t
 
 **Everything is one command.** Checking, tests, seeds, fuzzing, sanitizers, benchmarks, a profiler, lint and the manual (`blood guide`) all come with `blood`. After the first check of this repository (13.5 s), checking again after adding a function took 1.1 s.
 
-**The standard library is wide.** JSON, deflate, Zstandard, cryptography, Unicode, SIMD and thread pools are included. [The package](../package.blood) depends only on three official packages. The 156 crates ported here are what was left over.
+**The standard library is wide.** JSON, deflate, Zstandard, cryptography, Unicode, SIMD and thread pools are included. The code here needs only three official packages (`regex`, `verify` and `xml`). The 156 crates ported here are what was left over.
 
-**It can be as fast as good C.** Aggregating 100,000 rows is 18 times as fast as in SQLite, and one step of the rigid bodies takes between a third and a fifth of the time of Box2D and Box3D, on one thread each. Much of that comes from a different design, not from the language. The parts that kept the ordinary design are slower than the original: window functions in SQLite run at 0.26 times its speed. See [SQLITE.md](../SQLITE.md#speed) and [bench/PHYSICS.md](../bench/PHYSICS.md).
+**It can be as fast as good C.** Aggregating 100,000 rows is 18 times as fast as in SQLite, and one step of the rigid bodies takes between a third and a fifth of the time of Box2D and Box3D, on one thread each. Much of that comes from a different design, not from the language. The parts that kept the ordinary design are slower than the original: window functions in SQLite run at 0.26 times its speed. See [SQLITE.md](../pkgs/sqlite/README.md#speed) and [bench/PHYSICS.md](../bench/PHYSICS.md).
 
 ## What gets in the way
 
@@ -83,7 +83,7 @@ pub fn spaced_part(t: str) -> str {
 
 | Missing | What was done here |
 |---|---|
-| Const generics | A trait with one `impl` per array length, as in [smallvec](../crates/smallvec.blood) |
+| Const generics | A trait with one `impl` per array length, as in [smallvec](../pkgs/smallvec/smallvec.blood) |
 | `u128` | `mul_hi`, `std.u64.Wide` or `std.bigint` |
 | Operators on your own types, such as `a + b` for vectors | Named methods |
 | Slice and range patterns in `match` | `if` with `len()`, and guards |
@@ -106,7 +106,7 @@ pub fn spaced_part(t: str) -> str {
 
 **Keep effects at the edge.** Of about 108,000 lines, only 164 mention `needs`. Parsing, planning and computing are plain functions from input to output. A thin layer reads files and starts threads.
 
-**Return owned data or positions, not views.** A view is right for looking something up and using it at once. As soon as a result is stored, or lives next to something that changes, borrowing gets hard. [The HTML tree](../crates/html.blood) is a `Vec` of nodes that refer to each other by index, and functions return indexes. This also avoids an allocation per node.
+**Return owned data or positions, not views.** A view is right for looking something up and using it at once. As soon as a result is stored, or lives next to something that changes, borrowing gets hard. [The HTML tree](../pkgs/html/html.blood) is a `Vec` of nodes that refer to each other by index, and functions return indexes. This also avoids an allocation per node.
 
 **Put a limit in every parser.** Count the depth and fail before the stack runs out. Limit the output of decompressors, and the number of steps where the input can ask for a lot of work.
 
@@ -123,15 +123,15 @@ priv fn depth_of(b: [u8], mut at: u64, depth: u64) -> u64 fails { Error } {
 }
 ```
 
-**Let a type remember what was checked.** [`SnapshotView.sorted()`](../flat_snapshot.blood) checks the order and the text of all keys once and returns a `SortedSnapshotView`. Only that type offers binary search, so later lookups can skip the checks safely.
+**Let a type remember what was checked.** [`SnapshotView.sorted()`](../pkgs/snapshot/flat_snapshot.blood) checks the order and the text of all keys once and returns a `SortedSnapshotView`. Only that type offers binary search, so later lookups can skip the checks safely.
 
-**Write the plain version first, and keep it.** Next to the SIMD and parallel versions of the image code there is a simple one with the same result, and they are compared. The bulk execution of [SQLite](../SQLITE.md#bulk-execution) goes further: when it meets a case it does not handle, it throws its work away and the row-by-row version starts again. The fast path may then stay small, and only one version decides what the errors are.
+**Write the plain version first, and keep it.** Next to the SIMD and parallel versions of the image code there is a simple one with the same result, and they are compared. The bulk execution of [SQLite](../pkgs/sqlite/README.md#bulk-execution) goes further: when it meets a case it does not handle, it throws its work away and the row-by-row version starts again. The fast path may then stay small, and only one version decides what the errors are.
 
 **Divide parallel work by the data, not by the number of threads.** If the bands or chunks are the same for any number of threads, so is the result, bit for bit. A test can then compare 1 thread with 4, and a bug can be reproduced.
 
 **Compare with something that is known to be right.** The type checker catches misuse of memory, not a wrong rule. The ports were compared with the original crates on about 1.37 million inputs, SQLite with the recorded results of about 5.9 million cases of sqllogictest, and the two translators of the Wasm runtime with each other on random modules. This found bugs that neither the compiler nor the hand-written tests had shown.
 
-**Use linear types for the few things that must be closed.** [`Store`](../kv.blood) in the KV store is the only `linear struct` here. Forgetting to close it, or closing it twice, does not compile. For ordinary data, plain ownership is enough.
+**Use linear types for the few things that must be closed.** [`Store`](../pkgs/kv_store/kv.blood) in the KV store is the only `linear struct` here. Forgetting to close it, or closing it twice, does not compile. For ordinary data, plain ownership is enough.
 
 ## Making it fast
 
@@ -178,9 +178,11 @@ priv fn fill(mut v: Vec<u64>, n: u64) {
 
 ### Look at the machine code
 
-`blood profile ENTRY --fn NAME --asm` shows what a function became. It settled questions that guessing got wrong in both directions. Building an `f32x8` with `from_array` from the lanes of two others was compiled into a single `vunpcklps` in a small test. In [the physics engines](../physics/lanes.blood), which rearrange more vectors at once, the same style was broken up lane by lane and took about 3 times as many instructions, until it was written as `u8x32.swizzle`.
+`blood profile ENTRY --fn NAME --asm` shows what a function became. It settled questions that guessing got wrong in both directions. Building an `f32x8` with `from_array` from the lanes of two others was compiled into a single `vunpcklps` in a small test. In [the physics engines](../pkgs/rigid/lanes.blood), which rearrange more vectors at once, the same style was broken up lane by lane and took about 3 times as many instructions, until it was written as `u8x32.swizzle`.
 
 `@inline(always)` helps when a small function is called for every element. In [PERFORMANCE.md](../PERFORMANCE.md#5-try-inlining-where-calls-remain) it saved 25–30%. Measure each use, because it also makes the code larger.
+
+It is not a guarantee. Blood can compile one package as several object files, and a function that lands in another object stays a call even with `@inline(always)`. The split changes with things like the package name: when `rigid` became its own package, two small helpers of the innermost loop became calls and 2D physics took 1.2–2 times as long. `--lto thin` removed the calls. So did writing the two helpers out where they are used, which is what the package does now, because the people who build it may not turn LTO on. After moving code between packages, compare the speed again.
 
 ### Threads
 

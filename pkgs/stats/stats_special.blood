@@ -1,0 +1,234 @@
+/// The gamma, beta and error functions of statistics, with their inverses.
+///
+/// Good to about 13 digits. Arguments outside a function's domain give NaN, as do shapes above 1e12.
+namespace stats
+
+priv const PI: f64 = 3.141592653589793
+priv const LN_PI: f64 = 1.1447298858494002
+priv const HALF_LN_TAU: f64 = 0.9189385332046727
+priv const MOST: f64 = 1000000000000.0
+// 級数や連分数の項の数は、形の平方根に比例して増える。
+priv const TERMS: u64 = 20000000
+
+priv fn shape(a: f64) -> bool { a > 0.0 && a <= MOST }
+
+// Pugh (2004) の Lanczos 近似の係数。
+priv const LANCZOS: [f64; 11] = [
+    0.0000248574089138753565546, 1.05142378581721974210, -3.45687097222016235469, 4.51227709466894823700, -2.98285225323576655721, 1.05639711577126713077,
+    -0.195428773191645869583, 0.0170970543404441224307, -0.000571926117404305781283, 0.00000463399473359905636708, -0.00000000271994908488607703910,
+]
+
+// ln Γ(x + 1) と、その主要項 (x + 1/2) ln x - x + ln √(2π) との差。
+priv fn stirling(x: f64) -> f64 {
+    if x < 15.0 { return ln_gamma(x + 1.0) - (x + 0.5) * x.ln() + x - HALF_LN_TAU }
+    let s = 1.0 / (x * x)
+    (1.0 / 12.0 - s * (1.0 / 360.0 - s * (1.0 / 1260.0 - s * (1.0 / 1680.0 - s / 1188.0)))) / x
+}
+
+// πx の x が大きいと周期を失うので、先に 2 で割った余りを取る。
+priv fn sin_pi(x: f64) -> f64 { (PI * (x - 2.0 * (x / 2.0).floor())).sin() }
+
+/// The logarithm of the size of the gamma function.
+pub fn ln_gamma(x: f64) -> f64 {
+    if x < 0.5 { return LN_PI - sin_pi(x).abs().ln() - ln_gamma(1.0 - x) }
+    if x >= 15.0 { return if x.is_finite() { (x - 0.5) * x.ln() - x + HALF_LN_TAU + stirling(x) } else { x } }
+    let sum = LANCZOS[0]
+    for k in 1u64..11 { sum += LANCZOS[k] / (x + k.to_f64() - 1.0) }
+    // 0.620782237635245 = ln(2 √(e / π)), 10.900511 は近似に付いた定数。
+    sum.ln() + 0.6207822376352452223455184 + (x - 0.5) * (((x - 0.5 + 10.900511) / 2.718281828459045).ln())
+}
+
+pub fn gamma(x: f64) -> f64 {
+    if x == x.floor() && x <= 0.0 { return std.f64.NAN }
+    if x < 0.5 { return PI / (sin_pi(x) * gamma(1.0 - x)) }
+    if x == x.floor() && x < 24.0 {
+        let out = 1.0
+        for k in 2..x.to_u64() { out *= k.to_f64() }
+        return out
+    }
+    ln_gamma(x).exp()
+}
+
+/// The derivative of `ln_gamma`.
+pub fn digamma(x: f64) -> f64 {
+    if x <= 0.0 {
+        if x == x.floor() { return std.f64.NAN }
+        return digamma(1.0 - x) - PI * sin_pi(x + 0.5) / sin_pi(x)
+    }
+    let (at, sum) = (x, 0.0f64)
+    while at < 10.0 { sum -= 1.0 / at; at += 1.0 }
+    let s = 1.0 / (at * at)
+    sum + at.ln() - 0.5 / at - s * (1.0 / 12.0 - s * (1.0 / 120.0 - s * (1.0 / 252.0 - s * (1.0 / 240.0 - s * (1.0 / 132.0 - s * 691.0 / 32760.0)))))
+}
+
+pub fn ln_beta(a: f64, b: f64) -> f64 {
+    if !shape(a) || !shape(b) { return std.f64.NAN }
+    // 大きな値どうしの引き算を避け、主要項を打ち消してから足す。
+    let n = a + b
+    stirling(a) + stirling(b) - stirling(n) + HALF_LN_TAU + 0.5 * (n / a / b).ln() - a * (b / a).log1p() - b * (a / b).log1p()
+}
+pub fn beta(a: f64, b: f64) -> f64 { ln_beta(a, b).exp() }
+
+// x ln(x / m) + m - x。x と m が近くても桁を落とさない(Loader のポアソン・二項分布の計算法)。
+priv fn deviance(x: f64, m: f64) -> f64 {
+    if (x - m).abs() >= 0.1 * (x + m) { return x * (x / m).ln() + m - x }
+    let v = (x - m) / (x + m)
+    let (sum, term) = ((x - m) * v, 2.0 * x * v)
+    for k in 1u64..1000 {
+        term *= v * v
+        let next = sum + term / (2 * k + 1).to_f64()
+        if next == sum { break }
+        sum = next
+    }
+    sum
+}
+
+// ln(m^x e^-m / Γ(x + 1))
+priv fn ln_poisson(x: f64, m: f64) -> f64 {
+    if x == 0.0 { return -m }
+    -stirling(x) - deviance(x, m) - HALF_LN_TAU - 0.5 * x.ln()
+}
+
+// ln(p^a q^b Γ(a + b + 1) / (Γ(a + 1) Γ(b + 1)))。q は 1 - p で、呼ぶ側が正確な値を持つ。
+priv fn ln_binomial(a: f64, b: f64, p: f64, q: f64) -> f64 {
+    if a == 0.0 { return if b == 0.0 { 0.0 } else { b * if p < 0.5 { (-p).log1p() } else { q.ln() } } }
+    if b == 0.0 { return a * if q < 0.5 { (-q).log1p() } else { p.ln() } }
+    let n = a + b
+    stirling(n) - stirling(a) - stirling(b) - deviance(a, n * p) - deviance(b, n * q) - HALF_LN_TAU + 0.5 * (n / a / b).ln()
+}
+
+// 0 から x までと、x から先の割合。小さい方を直に求め、桁を保つ。
+priv fn gamma_tails(a: f64, x: f64) -> (f64, f64) {
+    if !shape(a) || !(x >= 0.0) { return (std.f64.NAN, std.f64.NAN) }
+    if x == 0.0 { return (0.0, 1.0) }
+    if x == std.f64.INFINITY { return (1.0, 0.0) }
+    let front = ln_poisson(a, x).exp()
+    if x < a + 1.0 {
+        let (sum, term) = (1.0f64, 1.0f64)
+        for k in 1..TERMS {
+            term *= x / (a + k.to_f64())
+            sum += term
+            if term < sum * 0.00000000000000001 { break }
+        }
+        let p = (front * sum).min(1.0)
+        return (p, 1.0 - p)
+    }
+    let q = (front * a * fraction(x + 1.0 - a) { k => (-k * (k - a), x + 2.0 * k + 1.0 - a) }).min(1.0)
+    (1.0 - q, q)
+}
+
+// 1 / (first + n1 / (d1 + n2 / (d2 + …)))。part(k) は (nk, dk)。Lentz の方法で前から計算する。
+priv fn fraction(first: f64, part: |f64| -> (f64, f64)) -> f64 {
+    let (value, above, below) = (nonzero(first), nonzero(first), 0.0f64)
+    for k in 1..TERMS {
+        let (over, under) = part(k.to_f64())
+        below = 1.0 / nonzero(under + over * below)
+        above = nonzero(under + over / above)
+        value *= above * below
+        if (above * below - 1.0).abs() < 0.0000000000000005 { break }
+    }
+    1.0 / value
+}
+priv fn nonzero(x: f64) -> f64 { if x == 0.0 { std.f64.MIN_POSITIVE } else { x } }
+
+/// The share of the gamma distribution of this shape that lies below `x`: the regularized lower incomplete gamma function.
+pub fn gamma_p(a: f64, x: f64) -> f64 { gamma_tails(a, x).0 }
+/// The share above `x`.
+pub fn gamma_q(a: f64, x: f64) -> f64 { gamma_tails(a, x).1 }
+
+// y は 1 - x。x が 1 に近いときも桁を保つため、別に受け取る。
+priv fn beta_tails(a: f64, b: f64, x: f64, y: f64) -> (f64, f64) {
+    if !shape(a) || !shape(b) || !(x >= 0.0 && y >= 0.0) { return (std.f64.NAN, std.f64.NAN) }
+    if x == 0.0 { return (0.0, 1.0) }
+    if y == 0.0 { return (1.0, 0.0) }
+    if x > (a + 1.0) / (a + b + 2.0) { let (q, p) = beta_tails_below(b, a, y, x); return (p, q) }
+    beta_tails_below(a, b, x, y)
+}
+
+priv fn beta_tails_below(a: f64, b: f64, x: f64, y: f64) -> (f64, f64) {
+    let front = ln_binomial(a, b, x, y).exp() * b / (a + b)
+    let p = (front * fraction(1.0) { k =>
+        let m = (k / 2.0).floor()
+        if k == 2.0 * m { (m * (b - m) * x / ((a + k - 1.0) * (a + k)), 1.0) } else { (-(a + m) * (a + b + m) * x / ((a + k - 1.0) * (a + k)), 1.0) }
+    }).min(1.0)
+    (p, 1.0 - p)
+}
+
+/// The share of the beta distribution that lies below `x`: the regularized incomplete beta function.
+pub fn beta_reg(a: f64, b: f64, x: f64) -> f64 { beta_tails(a, b, x, 1.0 - x).0 }
+
+// 0 から high までで単調に増える割合が p になる所。at は (割合, 密度) を返す。
+// 割合の対数にニュートン法を使うと、端の方でも速く収束する。囲いから出そうなら二分する。
+priv fn crossing(p: f64, start: f64, high: f64, rising: bool, at: |f64| -> (f64, f64)) -> f64 {
+    let (below, above, x) = (0.0f64, high, start)
+    for _ in 0u64..400 {
+        if !(x > 0.0) { return 0.0 }
+        let (share, density) = at(x)
+        let gap = if rising { (share / p).ln() } else { (p / share).ln() }
+        if gap == 0.0 { return x }
+        if gap < 0.0 { below = x } else { above = x }
+        let next = x - gap * share / density
+        if !(next > below && next < above) {
+            next = if below == 0.0 { above / 1024.0 } else if above == std.f64.INFINITY { below * 1024.0 } else { below / 2.0 + above / 2.0 }
+        }
+        if (next - x).abs() <= x * 0.0000000000000003 { return next }
+        x = next
+    }
+    x
+}
+
+priv fn gamma_inverse(a: f64, p: f64, lower: bool) -> f64 {
+    if !shape(a) || !(p >= 0.0 && p <= 1.0) { return std.f64.NAN }
+    if p == 0.0 || p == 1.0 { return if (p == 0.0) == lower { 0.0 } else { std.f64.INFINITY } }
+    // 小さな x での近似 P = x^a / Γ(a + 1) を解いた所から始める。
+    let start = (((if lower { p.ln() } else { (-p).log1p() }) + ln_gamma(a + 1.0)) / a).exp()
+    crossing(p, start, std.f64.INFINITY, lower) { x =>
+        let (below, above) = gamma_tails(a, x)
+        (if lower { below } else { above }, ln_poisson(a, x).exp() * a / x)
+    }
+}
+
+/// Where `gamma_p` reaches `p`.
+pub fn gamma_p_inv(a: f64, p: f64) -> f64 { gamma_inverse(a, p, true) }
+/// Where `gamma_q` falls to `q`.
+pub fn gamma_q_inv(a: f64, q: f64) -> f64 { gamma_inverse(a, q, false) }
+
+priv fn beta_inverse(a: f64, b: f64, p: f64, lower: bool) -> f64 {
+    if !shape(a) || !shape(b) || !(p >= 0.0 && p <= 1.0) { return std.f64.NAN }
+    if p == 0.0 || p == 1.0 { return if (p == 0.0) == lower { 0.0 } else { 1.0 } }
+    let start = (((if lower { p.ln() } else { (-p).log1p() }) + a.ln() + ln_beta(a, b)) / a).exp().min(a / (a + b))
+    crossing(p, start, 1.0, lower) { x =>
+        let (below, above) = beta_tails(a, b, x, 1.0 - x)
+        (if lower { below } else { above }, ln_binomial(a, b, x, 1.0 - x).exp() * a / (a + b) * b / x / (1.0 - x))
+    }
+}
+
+/// Where `beta_reg` reaches `p`.
+pub fn beta_reg_inv(a: f64, b: f64, p: f64) -> f64 { beta_inverse(a, b, p, true) }
+
+/// The inverse of `f64.erfc`.
+pub fn erfc_inv(y: f64) -> f64 {
+    if !(y >= 0.0 && y <= 2.0) { return std.f64.NAN }
+    if y == 0.0 || y == 2.0 { return if y == 0.0 { std.f64.INFINITY } else { -std.f64.INFINITY } }
+    if y > 1.0 { return -erfc_inv(2.0 - y) }
+    if y > 0.5 { return erf_inv(1.0 - y) }
+    // 粗い有理式から始め、3 次に収束するハレー法で仕上げる。
+    let t = (-2.0 * (y / 2.0).ln()).sqrt()
+    let x = 0.7071067811865476 * (t - (2.30753 + t * 0.27061) / (1.0 + t * (0.99229 + t * 0.04481)))
+    for _ in 0u64..3 {
+        let step = (y - x.erfc()) / (-1.1283791670955126 * (-x * x).exp())
+        x += step / (1.0 - x * step)
+    }
+    x
+}
+
+/// The inverse of `f64.erf`.
+pub fn erf_inv(y: f64) -> f64 {
+    if y.abs() > 0.5 { return if y > 0.0 { erfc_inv(1.0 - y) } else { -erfc_inv(1.0 + y) } }
+    let x = y * 0.8862269254527579
+    for _ in 0u64..4 {
+        let step = (x.erf() - y) / (1.1283791670955126 * (-x * x).exp())
+        x -= step / (1.0 + x * step)
+    }
+    x
+}

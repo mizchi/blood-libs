@@ -1,0 +1,1033 @@
+namespace sqlite
+
+// 式の一括計算。式を命令の列に直し、CHUNK 行ずつまとめて計算する。
+// 途中結果は型のそろった列 (Strip) に置く。整数のあふれのように
+// 結果の型が行ごとに変わる場合は Bail で抜け、行ごとの実行に任せる。
+
+/// 一度に計算する行数
+priv const CHUNK: u64 = 2048
+
+@derive(Copy, Eq)
+pub enum Do {
+    /// 段 a の列 b を読む。rowid なら b は ROWID_COL。
+    Load
+    IntToReal
+    /// 比較のための変換。誤差が出る大きさならあきらめる。
+    IntToRealExact
+    RealToInt
+    ToText
+    TextToInt
+    TextToReal
+    BoolToInt
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    BitAnd
+    BitOr
+    Shl
+    Shr
+    BitNot
+    Concat
+    /// 真偽へ
+    Truth
+    And
+    Or
+    Not
+    /// b のビット 0: 期待する真偽、ビット 1: 否定
+    IsTruth
+    IsNull
+    NotNull
+    /// c は比較演算の番号
+    Compare
+    /// 型の順序だけで決まる比較。c のビット 0 が結果
+    Settled
+    /// c が真の行は a、そうでなければ b
+    Pick
+    /// 集合 b に含まれるか。c は否定
+    Among
+    Abs
+    Length
+    Lower
+    Upper
+    Like
+    /// 行ごとに関数 slow[a] を呼ぶ。
+    Slow
+}
+
+/// 一括の実装がない関数の呼び出し
+pub struct SlowCall { f: Fn, args: Vec<u32> }
+
+
+@derive(Copy)
+pub struct Code { f: Do, to: u32, a: u32, b: u32, c: u32 }
+
+/// 命令の範囲と、結果を置く番号
+pub struct Stage { from: u64, to: u64, outs: Vec<u32> }
+
+/// IN の右辺。整数の範囲が狭ければビット列、それ以外は番号付けの表を使う。
+pub struct Bag { kind: u8, lo: i64, span: u64, words: Vec<u64>, group: Grouper, has_null: bool, empty: bool }
+
+/// LIKE / GLOB の型
+pub struct Shape { text: Vec<u8>, how: Pattern, prefix: bool }
+
+/// ある段までに束縛した行
+pub struct Slot {
+    /// lo から続く行。そうでなければ rows が行番号
+    seq: bool
+    lo: u32
+    rows: Vec<u32>
+    /// rows に NONE (外部結合で相手のない行) が混じる
+    holes: bool
+}
+
+pub struct Frame { n: u64, slots: Vec<Slot> }
+
+/// 段が読むもの。file が NONE なら grids の番号
+@derive(Copy)
+pub struct Seat { file: u32, at: u32 }
+
+pub struct Machine {
+    lanes: Vec<Strip>
+    /// 定数の番号なら、その値
+    fixed: Map<u32, Value>
+    codes: Vec<Code>
+    /// 同じ段落で読み込み済みの列
+    memo: Vec<(u32, u32, u32)>
+    bags: Vec<Bag>
+    shapes: Vec<Shape>
+    slow: Vec<SlowCall>
+    /// カーソルから段の番号へ
+    place: Vec<u32>
+    seats: Vec<Seat>
+    /// 集約の結果を置いた段。なければ NONE
+    tally: u32
+    grids: Vec<Grid>
+    frames: Vec<Frame>
+    /// 計算に使う frames の番号
+    now: u64
+}
+
+pub fn Machine.new() -> Machine {
+    Machine { lanes: [], fixed: Map.new(), codes: [], memo: [], bags: [], shapes: [], slow: [], place: [], seats: [], tally: NONE, grids: [], frames: [], now: 0 }
+}
+
+pub fn Machine.lane(mut m: Machine, kind: u8) -> u32 {
+    m.lanes.push(Strip.new(kind))
+    (m.lanes.len() - 1).to_u32()
+}
+
+pub fn Machine.emit(mut m: Machine, f: Do, kind: u8, a: u32, b: u32, c: u32) -> u32 {
+    let to = m.lane(kind)
+    m.codes.push(Code { f, to, a, b, c })
+    to
+}
+
+/// 段 seat の列 col。rowid は列として持たないので呼ばない。
+priv fn seat_column(d: Db, m: Machine, seat: u32, col: u32) -> view Strip from { d, m } {
+    let file = m.seats[seat.to_u64()].file.to_u64()
+    let at = m.seats[seat.to_u64()].at.to_u64()
+    let i = col.to_u64()
+    if file == NONE.to_u64() {
+        return m.grids[at].cols[i]
+    }
+    d.files[file].pager.sheets[at].cols[i]
+}
+
+/// 文字列の本文の置き場
+@inline
+priv fn heap_of(d: Db, m: Machine, s: Strip) -> [u8] from { d, m, s } {
+    if s.home == NONE {
+        return s.heap
+    }
+    seat_column(d, m, s.home >> 16, s.home & 0xffff).heap
+}
+
+/// 結果を書く場所を n 個分用意する。
+pub fn Strip.ready(mut s: Strip, n: u64) {
+    s.n = n
+    s.nulls.clear()
+    match s.kind {
+        'i' => if s.ints.len() < n { s.ints = std.Vec.filled(n, 0i64) }
+        'r' => if s.reals.len() < n { s.reals = std.Vec.filled(n, 0.0f64) }
+        'b' => if s.bits.len() < n { s.bits = std.Vec.filled(n, 0u8) }
+        't' => if s.at.len() < n {
+            s.at = std.Vec.filled(n, 0u64)
+            s.pre = std.Vec.filled(n, 0u64)
+        }
+        _ => {}
+    }
+}
+
+/// どちらかが NULL なら NULL
+priv fn join_nulls(mut to: Strip, a: Strip, b: Strip, n: u64) {
+    if a.nulls.len() > 0 {
+        to.nulls.append_copy(a.nulls)
+        to.nulls.truncate(n)
+        if b.nulls.len() > 0 {
+            for i in 0..n {
+                to.nulls[i] = to.nulls[i] | b.nulls[i]
+            }
+        }
+    } else if b.nulls.len() > 0 {
+        to.nulls.append_copy(b.nulls)
+        to.nulls.truncate(n)
+    }
+}
+
+// ---- 計算の核 ----
+
+@overflow(wrap)
+priv fn add_ints(a: [i64], b: [i64], mut o: [i64]) -> bool requires a.len() == o.len() && b.len() == o.len() {
+    let bad: i64 = 0
+    for i in 0..o.len() {
+        let r = a[i] + b[i]
+        bad = bad | ((a[i] ^ r) & (b[i] ^ r))
+        o[i] = r
+    }
+    bad >= 0
+}
+
+@overflow(wrap)
+priv fn sub_ints(a: [i64], b: [i64], mut o: [i64]) -> bool requires a.len() == o.len() && b.len() == o.len() {
+    let bad: i64 = 0
+    for i in 0..o.len() {
+        let r = a[i] - b[i]
+        bad = bad | ((a[i] ^ b[i]) & (a[i] ^ r))
+        o[i] = r
+    }
+    bad >= 0
+}
+
+@overflow(wrap)
+priv fn mul_ints(a: [i64], b: [i64], mut o: [i64]) -> bool requires a.len() == o.len() && b.len() == o.len() {
+    // 両辺とも 32 ビットに収まれば、積はあふれない。
+    let wide: u64 = 0
+    for i in 0..o.len() {
+        o[i] = a[i] * b[i]
+        wide = wide | ((a[i] + 0x80000000).to_u64() | (b[i] + 0x80000000).to_u64())
+    }
+    if (wide >> 32) == 0 {
+        return true
+    }
+    for i in 0..o.len() {
+        if (try a[i].checked_mul(b[i])).is_err() {
+            return false
+        }
+    }
+    true
+}
+
+/// 0 で割った行は 0 を置き、真を返す。
+@overflow(wrap)
+priv fn divide_ints(a: [i64], b: [i64], mut o: [i64], rest: bool) -> (bool, bool) requires a.len() == o.len() && b.len() == o.len() {
+    let zero = false
+    let n = o.len()
+    if n > 0 && b[0] > 0 && b[0] < 0x40000000 && all_equal(b) && small_ints(a) {
+        // 一定の除数。絶対値の商を実数の積で見積もり、足りなければ 1 を足す。
+        let k = b[0]
+        let inv = 1.0 / k.to_f64()
+        for i in 0..n {
+            let sign = a[i] >> 63
+            let u = (a[i] ^ sign) - sign
+            let q = (u.to_i32().to_f64() * inv).to_i32().to_i64()
+            let r = u - q * k
+            let short = if r >= k { 1i64 } else { 0i64 }
+            let v = if rest { r - short * k } else { q + short }
+            o[i] = (v ^ sign) - sign
+        }
+        return (false, true)
+    }
+    for i in 0..n {
+        if b[i] == 0 {
+            zero = true
+            o[i] = 0
+        } else if b[i] == -1 {
+            if rest {
+                o[i] = 0
+            } else {
+                if a[i] == std.i64.MIN {
+                    return (zero, false)
+                }
+                o[i] = -a[i]
+            }
+        } else {
+            o[i] = if rest { a[i] % b[i] } else { a[i] / b[i] }
+        }
+    }
+    (zero, true)
+}
+
+priv fn all_equal(b: [i64]) -> bool {
+    let k = b[0]
+    let odd: u64 = 0
+    for x in b {
+        odd = odd | (x ^ k).to_u64()
+    }
+    odd == 0
+}
+
+@overflow(wrap)
+priv fn small_ints(a: [i64]) -> bool {
+    let wide: u64 = 0
+    for x in a {
+        wide = wide | (x + 0x40000000).to_u64()
+    }
+    (wide >> 31) == 0
+}
+
+priv fn arith_reals(f: Do, a: [f64], b: [f64], mut o: [f64]) requires a.len() == o.len() && b.len() == o.len() {
+    match f {
+        .Add => for i in 0..o.len() { o[i] = a[i] + b[i] }
+        .Sub => for i in 0..o.len() { o[i] = a[i] - b[i] }
+        .Mul => for i in 0..o.len() { o[i] = a[i] * b[i] }
+        _ => for i in 0..o.len() { o[i] = a[i] / b[i] }
+    }
+}
+
+priv fn any_nan(a: [f64]) -> bool {
+    let bad: u64 = 0
+    for x in a {
+        bad += if x != x { 1 } else { 0 }
+    }
+    bad > 0
+}
+
+priv fn compare_int_lanes(op: u32, a: [i64], b: [i64], mut o: [u8]) requires a.len() == o.len() && b.len() == o.len() {
+    match op {
+        0 => for i in 0..o.len() { o[i] = if a[i] == b[i] { 1 } else { 0 } }
+        1 => for i in 0..o.len() { o[i] = if a[i] != b[i] { 1 } else { 0 } }
+        2 => for i in 0..o.len() { o[i] = if a[i] < b[i] { 1 } else { 0 } }
+        3 => for i in 0..o.len() { o[i] = if a[i] <= b[i] { 1 } else { 0 } }
+        4 => for i in 0..o.len() { o[i] = if a[i] > b[i] { 1 } else { 0 } }
+        _ => for i in 0..o.len() { o[i] = if a[i] >= b[i] { 1 } else { 0 } }
+    }
+}
+
+priv fn compare_real_lanes(op: u32, a: [f64], b: [f64], mut o: [u8]) requires a.len() == o.len() && b.len() == o.len() {
+    match op {
+        0 => for i in 0..o.len() { o[i] = if a[i] == b[i] { 1 } else { 0 } }
+        1 => for i in 0..o.len() { o[i] = if a[i] != b[i] { 1 } else { 0 } }
+        2 => for i in 0..o.len() { o[i] = if a[i] < b[i] { 1 } else { 0 } }
+        3 => for i in 0..o.len() { o[i] = if a[i] <= b[i] { 1 } else { 0 } }
+        4 => for i in 0..o.len() { o[i] = if a[i] > b[i] { 1 } else { 0 } }
+        _ => for i in 0..o.len() { o[i] = if a[i] >= b[i] { 1 } else { 0 } }
+    }
+}
+
+priv fn order_bit(op: u32, o: Ordering) -> u8 {
+    let hit = match op {
+        0 => o is .Equal
+        1 => !(o is .Equal)
+        2 => o is .Less
+        3 => !(o is .Greater)
+        4 => o is .Greater
+        _ => !(o is .Less)
+    }
+    if hit { 1 } else { 0 }
+}
+
+/// 行番号に従って集める。
+priv fn gather_ints(from: [i64], rows: [u32], mut o: [i64]) requires rows.len() == o.len() {
+    for i in 0..o.len() {
+        o[i] = from[rows[i].to_u64()]
+    }
+}
+
+priv fn gather_reals(from: [f64], rows: [u32], mut o: [f64]) requires rows.len() == o.len() {
+    for i in 0..o.len() {
+        o[i] = from[rows[i].to_u64()]
+    }
+}
+
+priv fn gather_words(from: [u64], rows: [u32], mut o: [u64]) requires rows.len() == o.len() {
+    for i in 0..o.len() {
+        o[i] = from[rows[i].to_u64()]
+    }
+}
+
+/// 連番の行をまとめて写す。
+priv fn copy_words(from: [u64], mut o: [u64]) requires from.len() == o.len() {
+    for i in 0..o.len() { o[i] = from[i] }
+}
+
+priv fn copy_ints(from: [i64], mut o: [i64]) requires from.len() == o.len() {
+    for i in 0..o.len() { o[i] = from[i] }
+}
+
+priv fn copy_reals(from: [f64], mut o: [f64]) requires from.len() == o.len() {
+    for i in 0..o.len() { o[i] = from[i] }
+}
+
+// ---- 命令の実行 ----
+
+/// 列を読み込む。
+/// 連番の rowid
+@overflow(wrap)
+priv fn dense_ids(base: i64, s: Slot, mut o: [i64]) {
+    if s.seq {
+        let from = base + s.lo.to_i64()
+        for i in 0..o.len() { o[i] = from + i.to_i64() }
+        return
+    }
+    dense_picks(base, s.rows[0..o.len()], mut o)
+}
+
+@overflow(wrap)
+priv fn dense_picks(base: i64, rows: [u32], mut o: [i64]) requires rows.len() == o.len() {
+    for i in 0..o.len() { o[i] = base + rows[i].to_i64() }
+}
+
+priv fn load_lane(d: Db, m: Machine, c: Code, mut to: Strip, n: u64) {
+    let slot = m.frames[m.now].slots[c.a.to_u64()]
+    if c.b == ROWID_COL {
+        let s = m.seats[c.a.to_u64()]
+        let sheet = d.files[s.file.to_u64()].pager.sheets[s.at.to_u64()]
+        if sheet.dense && !slot.holes {
+            dense_ids(sheet.base, slot, mut to.ints[0..n])
+            return
+        }
+        for i in 0..n {
+            let r = if slot.seq { slot.lo.to_u64() + i } else { slot.rows[i].to_u64() }
+            if r == NONE.to_u64() {
+                to.mark_null(i)
+                to.ints[i] = 0
+            } else {
+                to.ints[i] = sheet.rowid(r)
+            }
+        }
+        return
+    }
+    let from = seat_column(d, m, c.a, c.b)
+    if from.kind == 'n' {
+        return
+    }
+    if from.kind == 't' && from.home == NONE {
+        to.home = (c.a << 16) | c.b
+    }
+    if slot.seq {
+        let lo = slot.lo.to_u64()
+        match from.kind {
+            'i' => copy_ints(from.ints[lo..lo + n], mut to.ints[0..n])
+            'r' => copy_reals(from.reals[lo..lo + n], mut to.reals[0..n])
+            'b' => for i in 0..n { to.bits[i] = from.bits[lo + i] }
+            _ => {
+                copy_words(from.at[lo..lo + n], mut to.at[0..n])
+                copy_words(from.pre[lo..lo + n], mut to.pre[0..n])
+            }
+        }
+        if from.nulls.len() > 0 {
+            to.nulls.push_bytes(from.nulls[lo..lo + n])
+        }
+        return
+    }
+    if slot.holes {
+        for i in 0..n {
+            let r = slot.rows[i].to_u64()
+            let hole = r == NONE.to_u64() || from.is_hole(r)
+            if hole {
+                to.mark_null(i)
+            }
+            match from.kind {
+                'i' => { to.ints[i] = if hole { 0 } else { from.ints[r] } }
+                'r' => { to.reals[i] = if hole { 0.0 } else { from.reals[r] } }
+                'b' => { to.bits[i] = if hole { 0 } else { from.bits[r] } }
+                _ => {
+                    to.at[i] = if hole { 0 } else { from.at[r] }
+                    to.pre[i] = if hole { 0 } else { from.pre[r] }
+                }
+            }
+        }
+        return
+    }
+    let rows = slot.rows[0..n]
+    match from.kind {
+        'i' => gather_ints(from.ints, rows, mut to.ints[0..n])
+        'r' => gather_reals(from.reals, rows, mut to.reals[0..n])
+        'b' => for i in 0..n { to.bits[i] = from.bits[rows[i].to_u64()] }
+        _ => {
+            gather_words(from.at, rows, mut to.at[0..n])
+            gather_words(from.pre, rows, mut to.pre[0..n])
+        }
+    }
+    if from.nulls.len() > 0 {
+        for r in rows {
+            to.nulls.push(from.nulls[r.to_u64()])
+        }
+    }
+}
+
+/// 数値を文字列の末尾へ書く。
+priv fn push_number(mut out: Vec<u8>, s: Strip, heap: [u8], i: u64) {
+    match s.kind {
+        'i' => push_digits(mut out, s.ints[i])
+        'r' => push_real(mut out, s.reals[i])
+        'b' => out.push('0' + s.bits[i])
+        't' => out.push_bytes(text_of(s, heap, i))
+        _ => {}
+    }
+}
+
+/// 整数を 10 進で書く。
+@overflow(wrap)
+priv fn push_digits(mut out: Vec<u8>, v: i64) {
+    if v < 0 || v >= 100000000 {
+        out.push_i64(v)
+        return
+    }
+    // 8 桁を一度に求め、先頭の 0 を落とす。
+    let u = v.to_u64()
+    let hi = u / 10000
+    let lo = u - hi * 10000
+    let a = hi / 100
+    let b = hi - a * 100
+    let c = lo / 100
+    let e = lo - c * 100
+    let pack = pair_digits(a) | (pair_digits(b) << 16) | (pair_digits(c) << 32) | (pair_digits(e) << 48)
+    let skip = if pack == 0 { 7 } else { pack.trailing_zeros() / 8 }
+    let len = 8 - skip
+    let word = (pack | 0x3030303030303030) >> (8 * skip)
+    out.push_u64_le(word)
+    out.truncate(out.len() - 8 + len)
+}
+
+priv fn small_digits(s: Strip, n: u64) -> bool {
+    let (lo, hi) = int_range(s, n)
+    lo >= 0 && hi < 100000000 && hi >= lo
+}
+
+/// 8 バイト以下の文字列 t に、8 桁以下の整数をつなぐ。
+@overflow(wrap)
+priv fn label_ints(mut to: Strip, t: [u8], a: [i64]) {
+    let len = t.len()
+    let head: u64 = 0
+    for k in 0..len {
+        head = head | (t[k].to_u64() << (8 * k))
+    }
+    let n = a.len()
+    to.heap.resize_u8(n * (len + 8) + 8, 0)
+    let at: u64 = 0
+    for i in 0..n {
+        let u = a[i].to_u64()
+        let hi = u / 10000
+        let lo = u - hi * 10000
+        let p = hi / 100
+        let q = lo / 100
+        let pack = pair_digits(p) | (pair_digits(hi - p * 100) << 16) | (pair_digits(q) << 32) | (pair_digits(lo - q * 100) << 48)
+        let skip = (pack | (1 << 56)).trailing_zeros() & 56
+        let word = (pack | 0x3030303030303030) >> skip
+        to.heap.put_u64_le(at, head)
+        to.heap.put_u64_le(at + len, word)
+        let size = len + 8 - (skip >> 3)
+        to.at[i] = (at << 32) | size
+        to.pre[i] = (if len == 8 { head } else { head | (word << (8 * len)) }).swap_bytes()
+        at += size
+    }
+    to.heap.truncate(at)
+}
+
+@inline
+@overflow(wrap)
+priv fn pair_digits(v: u64) -> u64 {
+    let t = (v * 103) >> 10
+    t | ((v - t * 10) << 8)
+}
+
+/// 命令を順に実行する。
+pub fn Machine.run(mut m: Machine, d: Db, from: u64, to: u64, n: u64) fails { Bail } {
+    for k in from..to {
+        let c = m.codes[k]
+        let out = std.mem.replace(mut m.lanes[c.to.to_u64()], Strip.new('n'))
+        out.ready(n)
+        perform(d, m, c, mut out, n)?
+        m.lanes[c.to.to_u64()] = move out
+    }
+}
+
+priv fn perform(d: Db, m: Machine, c: Code, mut to: Strip, n: u64) fails { Bail } {
+    if c.f == .Load {
+        load_lane(d, m, c, mut to, n)
+        return
+    }
+    if c.f == .Slow {
+        slow_lane(d, m, m.slow[c.a.to_u64()], mut to, n)?
+        return
+    }
+    let a = m.lanes[c.a.to_u64()]
+    // これらの命令の b は列の番号ではなく、即値や表の番号
+    let b = m.lanes[(if c.f == .IsTruth || c.f == .Among || c.f == .Like { c.a } else { c.b }).to_u64()]
+    match c.f {
+        .IntToReal => {
+            join_nulls(mut to, a, a, n)
+            for i in 0..n { to.reals[i] = a.ints[i].to_f64() }
+        }
+        .IntToRealExact => {
+            join_nulls(mut to, a, a, n)
+            for i in 0..n {
+                let v = a.ints[i]
+                if v > 9007199254740992 || v < -9007199254740992 {
+                    fail bail("大きい整数と実数の比較")
+                }
+                to.reals[i] = v.to_f64()
+            }
+        }
+        .RealToInt => {
+            join_nulls(mut to, a, a, n)
+            for i in 0..n { to.ints[i] = real_to_int(a.reals[i]) }
+        }
+        .BoolToInt => {
+            join_nulls(mut to, a, a, n)
+            for i in 0..n { to.ints[i] = a.bits[i].to_i64() }
+        }
+        .TextToInt | .TextToReal => {
+            join_nulls(mut to, a, a, n)
+            let h = heap_of(d, m, a)
+            for i in 0..n {
+                if a.is_hole(i) {
+                    continue
+                }
+                if c.f == .TextToInt {
+                    to.ints[i] = scan_int(text_of(a, h, i)).value
+                } else {
+                    to.reals[i] = scan_real(text_of(a, h, i)).value
+                }
+            }
+        }
+        .Add | .Sub | .Mul => {
+            join_nulls(mut to, a, b, n)
+            if to.kind == 'r' {
+                arith_reals(c.f, a.reals[0..n], b.reals[0..n], mut to.reals[0..n])
+                if any_nan(to.reals[0..n]) {
+                    for i in 0..n { if to.reals[i].is_nan() { to.mark_null(i) } }
+                }
+                return
+            }
+            let x = a.ints[0..n]
+            let y = b.ints[0..n]
+            let ok = match c.f {
+                .Add => add_ints(x, y, mut to.ints[0..n])
+                .Sub => sub_ints(x, y, mut to.ints[0..n])
+                _ => mul_ints(x, y, mut to.ints[0..n])
+            }
+            if !ok {
+                fail bail("整数のあふれ")
+            }
+        }
+        .Div | .Mod => {
+            join_nulls(mut to, a, b, n)
+            if to.kind == 'r' {
+                arith_reals(.Div, a.reals[0..n], b.reals[0..n], mut to.reals[0..n])
+                for i in 0..n { if b.reals[i] == 0.0 || to.reals[i].is_nan() { to.mark_null(i) } }
+                return
+            }
+            let (zero, ok) = divide_ints(a.ints[0..n], b.ints[0..n], mut to.ints[0..n], c.f == .Mod)
+            if !ok {
+                fail bail("整数のあふれ")
+            }
+            if zero {
+                for i in 0..n { if b.ints[i] == 0 { to.mark_null(i) } }
+            }
+        }
+        .BitAnd | .BitOr | .Shl | .Shr => {
+            join_nulls(mut to, a, b, n)
+            for i in 0..n {
+                let x = a.ints[i]
+                let y = b.ints[i]
+                to.ints[i] = match c.f {
+                    .BitAnd => x & y
+                    .BitOr => x | y
+                    .Shl => shift(x, y)
+                    _ => shift(x, if y == std.i64.MIN { std.i64.MAX } else { -y })
+                }
+            }
+        }
+        .BitNot => {
+            join_nulls(mut to, a, a, n)
+            for i in 0..n { to.ints[i] = ~a.ints[i] }
+        }
+        .ToText | .Concat => {
+            let ah = heap_of(d, m, a)
+            let bh = heap_of(d, m, b)
+            if c.f == .Concat { join_nulls(mut to, a, b, n) } else { join_nulls(mut to, a, a, n) }
+            to.heap.clear()
+            if c.f == .Concat && to.nulls.is_empty() && b.kind == 'i' && m.fixed.lookup(c.a) is .Some(.Text(t)) && t.len() <= 8 && small_digits(b, n) {
+                label_ints(mut to, t, b.ints[0..n])
+                return
+            }
+            for i in 0..n {
+                let start = to.heap.len()
+                if !to.is_hole(i) {
+                    push_number(mut to.heap, a, ah, i)
+                    if c.f == .Concat {
+                        push_number(mut to.heap, b, bh, i)
+                    }
+                }
+                to.at[i] = (start << 32) | (to.heap.len() - start)
+            }
+            fill_prefixes(mut to, n)?
+        }
+        .Lower | .Upper => {
+            let ah = heap_of(d, m, a)
+            join_nulls(mut to, a, a, n)
+            to.heap.clear()
+            for i in 0..n {
+                let start = to.heap.len()
+                for z in text_of(a, ah, i) {
+                    to.heap.push(if c.f == .Lower { lower_byte(z) } else { upper_byte(z) })
+                }
+                to.at[i] = (start << 32) | (to.heap.len() - start)
+            }
+            fill_prefixes(mut to, n)?
+        }
+        .Truth => {
+            join_nulls(mut to, a, a, n)
+            match a.kind {
+                'i' => for i in 0..n { to.bits[i] = if a.ints[i] != 0 { 1 } else { 0 } }
+                'r' => for i in 0..n { to.bits[i] = if a.reals[i] != 0.0 { 1 } else { 0 } }
+                _ => {
+                    let h = heap_of(d, m, a)
+                    for i in 0..n { to.bits[i] = if !a.is_hole(i) && scan_real(text_of(a, h, i)).value != 0.0 { 1 } else { 0 } }
+                }
+            }
+        }
+        .And => {
+            if a.nulls.is_empty() && b.nulls.is_empty() {
+                for i in 0..n { to.bits[i] = a.bits[i] & b.bits[i] }
+                return
+            }
+            for i in 0..n {
+                let x = a.is_hole(i)
+                let y = b.is_hole(i)
+                to.bits[i] = 0
+                if (!x && a.bits[i] == 0) || (!y && b.bits[i] == 0) {
+                    continue
+                }
+                if x || y { to.mark_null(i) } else { to.bits[i] = 1 }
+            }
+        }
+        .Or => {
+            if a.nulls.is_empty() && b.nulls.is_empty() {
+                for i in 0..n { to.bits[i] = a.bits[i] | b.bits[i] }
+                return
+            }
+            for i in 0..n {
+                let x = a.is_hole(i)
+                let y = b.is_hole(i)
+                to.bits[i] = 0
+                if (!x && a.bits[i] != 0) || (!y && b.bits[i] != 0) {
+                    to.bits[i] = 1
+                } else if x || y {
+                    to.mark_null(i)
+                }
+            }
+        }
+        .Not => {
+            join_nulls(mut to, a, a, n)
+            for i in 0..n { to.bits[i] = 1 - a.bits[i] }
+        }
+        .IsTruth => {
+            let want: u8 = if (c.b & 1) != 0 { 1 } else { 0 }
+            let flip: u8 = if (c.b & 2) != 0 { 1 } else { 0 }
+            for i in 0..n { to.bits[i] = (if !a.is_hole(i) && a.bits[i] == want { 1u8 } else { 0u8 }) ^ flip }
+        }
+        .IsNull | .NotNull => {
+            let yes: u8 = if c.f == .IsNull { 1 } else { 0 }
+            for i in 0..n { to.bits[i] = if a.is_hole(i) { yes } else { 1 - yes } }
+        }
+        .Settled => {
+            join_nulls(mut to, a, b, n)
+            let v = (c.c & 1).to_u8()
+            for i in 0..n { to.bits[i] = v }
+        }
+        .Compare => {
+            compare_lanes_into(d, m, a, b, c.c & 7, mut to, n)
+            if (c.c & 8) == 0 {
+                join_nulls(mut to, a, b, n)
+            } else if a.kind == 'n' || b.kind == 'n' || a.nulls.len() > 0 || b.nulls.len() > 0 {
+                // IS / IS NOT: NULL どうしは等しい。
+                for i in 0..n {
+                    let x = a.is_hole(i)
+                    let y = b.is_hole(i)
+                    if x || y {
+                        to.bits[i] = if (x && y) == ((c.c & 7) == 0) { 1 } else { 0 }
+                    }
+                }
+            }
+        }
+        .Pick => {
+            let k = m.lanes[c.c.to_u64()]
+            let ah = heap_of(d, m, a)
+            let bh = heap_of(d, m, b)
+            to.heap.clear()
+            for i in 0..n {
+                let first = !k.is_hole(i) && k.bits[i] != 0
+                let s = if first { a } else { b }
+                if s.is_hole(i) {
+                    to.mark_null(i)
+                    if to.kind == 't' {
+                        to.at[i] = 0
+                        to.pre[i] = 0
+                    }
+                    continue
+                }
+                match to.kind {
+                    'i' => { to.ints[i] = s.ints[i] }
+                    'r' => { to.reals[i] = s.reals[i] }
+                    'b' => { to.bits[i] = s.bits[i] }
+                    't' => {
+                        let start = to.heap.len()
+                        let t = text_of(s, if first { ah } else { bh }, i)
+                        to.heap.push_bytes(t)
+                        to.at[i] = (start << 32) | t.len()
+                        to.pre[i] = s.pre[i]
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .Among => among(d, m, a, m.bags[c.b.to_u64()], c.c != 0, mut to, n)
+        .Abs => {
+            join_nulls(mut to, a, a, n)
+            for i in 0..n {
+                if to.kind == 'r' {
+                    to.reals[i] = a.reals[i].abs()
+                } else {
+                    if a.ints[i] == std.i64.MIN {
+                        fail bail("整数のあふれ")
+                    }
+                    to.ints[i] = if a.ints[i] < 0 { -a.ints[i] } else { a.ints[i] }
+                }
+            }
+        }
+        .Length => {
+            join_nulls(mut to, a, a, n)
+            let h = heap_of(d, m, a)
+            for i in 0..n { to.ints[i] = if a.is_hole(i) { 0 } else { char_count(c_text(text_of(a, h, i))).to_i64() } }
+        }
+        .Like => {
+            join_nulls(mut to, a, a, n)
+            let h = heap_of(d, m, a)
+            let s = m.shapes[c.b.to_u64()]
+            for i in 0..n {
+                to.bits[i] = 0
+                if !a.is_hole(i) && shape_hits(s, text_of(a, h, i)) {
+                    to.bits[i] = 1
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 値に直して、行ごとの実装を呼ぶ。
+priv fn slow_lane(d: Db, m: Machine, s: SlowCall, mut to: Strip, n: u64) fails { Bail } {
+    let out = Strip.new(to.kind)
+    let args: Vec<Value> = []
+    for i in 0..n {
+        args.clear()
+        for a in s.args {
+            let l = m.lanes[a.to_u64()]
+            args.push(l.value(heap_of(d, m, l), i))
+        }
+        let v = plain_function(s.f, args) ?? { fail bail("関数の失敗") }
+        if !out.push_value(v) {
+            fail bail("関数の結果の型")
+        }
+    }
+    to = move out
+}
+
+priv fn fill_prefixes(mut to: Strip, n: u64) fails { Bail } {
+    if to.heap.len() > 0xffffffff {
+        fail bail("長すぎる文字列")
+    }
+    for i in 0..n {
+        to.pre[i] = text_prefix(to.heap, to.at[i] >> 32, to.at[i] & 0xffffffff)
+    }
+}
+
+priv fn compare_lanes_into(d: Db, m: Machine, a: Strip, b: Strip, op: u32, mut to: Strip, n: u64) {
+    match a.kind {
+        'i' => compare_int_lanes(op, a.ints[0..n], b.ints[0..n], mut to.bits[0..n])
+        'r' => compare_real_lanes(op, a.reals[0..n], b.reals[0..n], mut to.bits[0..n])
+        't' => {
+            let ah = heap_of(d, m, a)
+            let bh = heap_of(d, m, b)
+            for i in 0..n {
+                to.bits[i] = order_bit(op, text_order(a, ah, i, b, bh, i))
+            }
+        }
+        'b' => for i in 0..n { to.bits[i] = order_bit(op, a.bits[i].cmp(b.bits[i])) }
+        _ => {}
+    }
+}
+
+/// LIKE の判定。前方一致だけの型は先頭を比べて済ませる。
+priv fn shape_hits(s: Shape, z: [u8]) -> bool {
+    if s.prefix {
+        let n = s.text.len() - 1
+        if z.len() < n {
+            return false
+        }
+        for i in 0..n {
+            if z[i] != s.text[i] && !(s.how.nocase && lower_byte(z[i]) == lower_byte(s.text[i])) {
+                return false
+            }
+        }
+        return true
+    }
+    pattern_match(s.text, 0, c_text(z), 0, s.how) == 0
+}
+
+// ---- 集合 ----
+
+/// 列の値の集合を作る。
+priv fn make_bag(s: Strip, empty: bool) -> Bag fails { Bail } {
+    let bag = Bag { kind: s.kind, lo: 0, span: 0, words: [], group: Grouper.new(1), has_null: s.kind == 'n' && s.n > 0, empty }
+    if s.kind == 'n' {
+        return bag
+    }
+    for x in s.nulls {
+        bag.has_null = bag.has_null || x != 0
+    }
+    if s.kind == 'i' {
+        let (lo, hi) = int_range(s, s.n)
+        if hi >= lo && fits_span(lo, hi, 64 * s.n + 65536) {
+            bag.lo = lo
+            bag.span = span_of(lo, hi)
+            bag.words = std.Vec.filled(bag.span / 64 + 1, 0u64)
+            for i in 0..s.n {
+                if !s.is_hole(i) {
+                    let k = span_of(lo, s.ints[i]) - 1
+                    bag.words[k / 64] = bag.words[k / 64] | (1u64 << (k % 64))
+                }
+            }
+            return bag
+        }
+    }
+    let ids: Vec<u32> = std.Vec.filled(s.n, 0u32)
+    let hash: Vec<u64> = std.Vec.filled(s.n, 0u64)
+    group_rows(mut bag.group, [s.clone()], s.n, mut hash, mut ids)?
+    bag
+}
+
+/// NULL を除いた最小と最大。値がなければ (1, 0)
+priv fn int_range(s: Strip, n: u64) -> (i64, i64) {
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    if s.nulls.is_empty() {
+        for x in s.ints[0..n] {
+            if x < lo { lo = x }
+            if x > hi { hi = x }
+        }
+    } else {
+        for i in 0..n {
+            if s.nulls[i] == 0 {
+                lo = std.num.min(lo, s.ints[i])
+                hi = std.num.max(hi, s.ints[i])
+            }
+        }
+    }
+    if hi < lo { (1, 0) } else { (lo, hi) }
+}
+
+@overflow(wrap)
+priv fn span_of(lo: i64, hi: i64) -> u64 {
+    hi.to_u64() - lo.to_u64() + 1
+}
+
+priv fn fits_span(lo: i64, hi: i64, most: u64) -> bool {
+    let s = span_of(lo, hi)
+    s != 0 && s <= most
+}
+
+@overflow(wrap)
+priv fn among(d: Db, m: Machine, a: Strip, bag: Bag, neg: bool, mut to: Strip, n: u64) {
+    let miss: u8 = if neg { 1 } else { 0 }
+    if bag.empty {
+        for i in 0..n { to.bits[i] = miss }
+        return
+    }
+    if a.kind == 'i' && bag.words.len() > 0 {
+        for i in 0..n {
+            let k = a.ints[i].to_u64() - bag.lo.to_u64()
+            to.bits[i] = miss ^ (if k < bag.span { ((bag.words[k / 64] >> (k % 64)) & 1).to_u8() } else { 0u8 })
+        }
+    } else if a.kind == bag.kind {
+        let hash: Vec<u64> = std.Vec.filled(n, 0x9ae16a3b2f90404fu64)
+        let h = heap_of(d, m, a)
+        hash_strip(a, h, n, mut hash)
+        let size = bag.group.slots.len()
+        for i in 0..n {
+            let at = hash[i] & (size - 1)
+            let hit: u8 = 0
+            while bag.group.slots[at] != 0 {
+                if same_cell(bag.group.keys[0], bag.group.slots[at].to_u64() - 1, a, h, i) {
+                    hit = 1
+                    break
+                }
+                at = (at + 1) & (size - 1)
+            }
+            to.bits[i] = miss ^ hit
+        }
+    } else {
+        for i in 0..n { to.bits[i] = miss }
+    }
+    join_nulls(mut to, a, a, n)
+    if bag.has_null {
+        for i in 0..n {
+            if to.bits[i] == miss {
+                to.mark_null(i)
+            }
+        }
+    }
+}
+
+/// 行ごとに、キーの組の番号を求める。新しい組には次の番号を付ける。
+/// キーの文字列は自分の heap に本文を持つこと。
+@overflow(wrap)
+priv fn group_rows(mut g: Grouper, keys: [Strip], n: u64, mut hash: Vec<u64>, mut ids: Vec<u32>) fails { Bail } {
+    hash.clear()
+    for i in 0..n {
+        hash.push(0x9ae16a3b2f90404f)
+    }
+    for k in keys {
+        hash_strip(k, k.heap, n, mut hash)
+    }
+    for i in 0..n {
+        ids[i] = group_one(mut g, keys, hash[i], i)?
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn group_one(mut g: Grouper, keys: [Strip], hash: u64, i: u64) -> u32 fails { Bail } {
+    if (g.n + 1) * 2 > g.slots.len() {
+        g.widen()
+    }
+    let size = g.slots.len()
+    let at = hash & (size - 1)
+    while g.slots[at] != 0 {
+        let r = g.slots[at].to_u64() - 1
+        let same = true
+        for k in 0..keys.len() {
+            if !same_cell(g.keys[k], r, keys[k], keys[k].heap, i) {
+                same = false
+                break
+            }
+        }
+        if same {
+            return r.to_u32()
+        }
+        at = (at + 1) & (size - 1)
+    }
+    for k in 0..keys.len() {
+        if !g.keys[k].push_from(keys[k], keys[k].heap, i) {
+            fail bail("型の混じるキー")
+        }
+    }
+    g.n += 1
+    g.slots[at] = g.n.to_u32()
+    g.n.to_u32() - 1
+}

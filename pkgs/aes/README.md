@@ -1,0 +1,21 @@
+# aes
+
+The AES-128, 192 and 256 block ciphers. The modes are in `playground.cipher`.
+
+A port of the Rust crate [`aes`](https://crates.io/crates/aes) 0.9.4. Written for [Blood](https://blood-lang.org/) 0.0.22.
+
+```sh
+blood pkg add github:mizchi/blood-playground@aes-v0.1.0 --path pkgs/aes
+```
+
+```blood
+let key = aes.Aes.new(b"0123456789abcdef")?
+let block = b"sixteen byte msg".to_vec()
+key.encrypt(mut block)
+key.decrypt(mut block)
+block // => b"sixteen byte msg"
+```
+
+## Licence
+
+MIT. The copyright notices of the original are in [LICENSE](LICENSE).

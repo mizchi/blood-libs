@@ -1,0 +1,350 @@
+/// The legacy character encodings of the web (WHATWG Encoding): Shift_JIS, EUC-JP, ISO-2022-JP,
+/// EUC-KR, GBK, gb18030, Big5 and the single-byte families, both ways.
+namespace encoding
+
+@derive(Copy, Eq)
+pub enum Encoding {
+    Utf8, Utf16Le, Utf16Be, ShiftJis, EucJp, Iso2022Jp, EucKr, Gbk, Gb18030, Big5
+    /// Encodings too unsafe to read; any input decodes to one U+FFFD.
+    Replacement
+    /// Get these from `for_label`.
+    Single { table: u64 }
+}
+
+/// The encoding for a label from a `charset` or `<meta>`, such as `sjis` or ` Latin1 `.
+pub fn for_label(label: str) -> Option<Encoding> {
+    labelled(std.text.ascii_lower_str(std.text.trim(label)))
+}
+
+pub fn Encoding.name(e: Encoding) -> str {
+    match e {
+        .Utf8 => "UTF-8"
+        .Utf16Le => "UTF-16LE"
+        .Utf16Be => "UTF-16BE"
+        .ShiftJis => "Shift_JIS"
+        .EucJp => "EUC-JP"
+        .Iso2022Jp => "ISO-2022-JP"
+        .EucKr => "EUC-KR"
+        .Gbk => "GBK"
+        .Gb18030 => "gb18030"
+        .Big5 => "Big5"
+        .Replacement => "replacement"
+        .Single { table } => SINGLE_NAMES[table].clone()
+    }
+}
+
+/// `lossy` is set when some bytes were not valid and became U+FFFD.
+pub struct Decoded { text: str, lossy: bool }
+
+/// Decodes a whole input. A byte order mark, when there is one, wins over `encoding` and is dropped.
+pub fn decode(data: [u8], encoding: Encoding) -> Decoded {
+    let n = data.len()
+    if n >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { return decode_all(data[3..], .Utf8) }
+    if n >= 2 && data[0] == 0xff && data[1] == 0xfe { return decode_all(data[2..], .Utf16Le) }
+    if n >= 2 && data[0] == 0xfe && data[1] == 0xff { return decode_all(data[2..], .Utf16Be) }
+    decode_all(data, encoding)
+}
+
+/// Decodes a whole input in just this encoding; a byte order mark is text like any other.
+pub fn decode_all(data: [u8], encoding: Encoding) -> Decoded {
+    let out = Decoded { text: str.with_capacity(data.len() + data.len() / 2), lossy: false }
+    match encoding {
+        .Utf8 => {
+            out.text = std.text.from_utf8_lossy(data)
+            out.lossy = (try std.bytes.validate_utf8(data)) is .Err(_)
+        }
+        .Utf16Le => decode_utf16(data, 1, mut out)
+        .Utf16Be => decode_utf16(data, 0, mut out)
+        .Iso2022Jp => decode_iso2022(data, mut out)
+        .Gbk | .Gb18030 => decode_gb18030(data, mut out)
+        .Replacement => if data.len() > 0 { out.bad() }
+        .Single { table } => {
+            for b in data {
+                let c = if b < 0x80 { b.to_u16() } else { SINGLE[table * 128 + (b - 0x80).to_u64()] }
+                if c == 0 && b != 0 { out.bad() } else { out.put(c.to_u32()) }
+            }
+        }
+        .ShiftJis | .EucJp | .EucKr | .Big5 => decode_pairs(data, encoding, mut out)
+    }
+    out
+}
+
+priv fn Decoded.put(mut out: Decoded, c: u32) { std.text.push_scalar(mut out.text, c) }
+priv fn Decoded.bad(mut out: Decoded) { out.lossy = true; out.put(0xfffd) }
+
+priv fn within(b: u8, low: u8, high: u8) -> bool { b >= low && b <= high }
+
+// 読めない組の 2 バイト目が ASCII なら、それ自体を次の文字として読み直す。
+// 壊れた 1 バイトが、後ろの引用符やタグの括弧を飲み込まないための決まり。
+priv fn decode_pairs(data: [u8], encoding: Encoding, mut out: Decoded) {
+    let i: u64 = 0
+    while i < data.len() {
+        let lead = data[i]
+        i += 1
+        if lead < 0x80 { out.put(lead.to_u32()); continue }
+        if encoding is .ShiftJis {
+            if lead == 0x80 { out.put(0x80); continue }
+            if within(lead, 0xa1, 0xdf) { out.put(lead.to_u32() + 0xfec0); continue }
+        }
+        if !is_lead(lead, encoding) || i == data.len() { out.bad(); continue }
+        let trail = data[i]
+        let c = if encoding is .EucJp && lead == 0x8f && within(trail, 0xa1, 0xfe) {
+            i += 1
+            if i == data.len() { out.bad(); continue }
+            jis0212(trail, data[i])
+        } else { pair(lead, trail, encoding) }
+        if data[i] >= 0x80 || c != 0 { i += 1 }
+        if c == 0 { out.bad(); continue }
+        out.put(c & 0xffffff)
+        if c >> 24 != 0 { out.put(0x300 + (c >> 24)) }
+    }
+}
+
+priv fn is_lead(b: u8, encoding: Encoding) -> bool {
+    match encoding {
+        .ShiftJis => within(b, 0x81, 0x9f) || within(b, 0xe0, 0xfc)
+        .EucJp => b == 0x8e || b == 0x8f || within(b, 0xa1, 0xfe)
+        _ => within(b, 0x81, 0xfe)
+    }
+}
+
+// 2 バイト文字。0 は未定義。上位 8 ビットは、続けて出す結合文字(U+0300 からの差)。
+priv fn pair(lead: u8, trail: u8, encoding: Encoding) -> u32 {
+    let a = lead.to_u64()
+    let b = trail.to_u64()
+    match encoding {
+        .ShiftJis => {
+            if trail < 0x40 || trail == 0x7f || trail > 0xfc { return 0 }
+            let at = (a - (if lead < 0xa0 { 0x81 } else { 0xc1 })) * 188 + b - (if trail < 0x7f { 0x40 } else { 0x41 })
+            if at >= 8836 && at <= 10715 { return (0xe000 - 8836 + at).to_u32() }  // 外字
+            JIS0208[at].to_u32()
+        }
+        .EucJp => {
+            if lead == 0x8e { return if within(trail, 0xa1, 0xdf) { trail.to_u32() + 0xfec0 } else { 0 } }
+            if lead < 0xa1 || !within(trail, 0xa1, 0xfe) { return 0 }
+            JIS0208[(a-0xa1) * 94 + b - 0xa1].to_u32()
+        }
+        .EucKr => if within(trail, 0x41, 0xfe) { KOREAN[(a-0x81) * 190 + b - 0x41].to_u32() } else { 0 }
+        _ => {
+            if !within(trail, 0x40, 0x7e) && !within(trail, 0xa1, 0xfe) { return 0 }
+            let at = (a - 0x81) * 157 + b - (if trail < 0x7f { 0x40 } else { 0x62 })
+            match at {
+                1133 => 0xca | 0x04 << 24
+                1135 => 0xca | 0x0c << 24
+                1164 => 0xea | 0x04 << 24
+                1166 => 0xea | 0x0c << 24
+                _ => BIG5[at]
+            }
+        }
+    }
+}
+
+priv fn jis0212(lead: u8, trail: u8) -> u32 {
+    if !within(trail, 0xa1, 0xfe) { return 0 }
+    JIS0212[(lead.to_u64()-0xa1) * 94 + trail.to_u64() - 0xa1].to_u32()
+}
+
+priv fn decode_gb18030(data: [u8], mut out: Decoded) {
+    let i: u64 = 0
+    while i < data.len() {
+        let lead = data[i]
+        i += 1
+        if lead < 0x80 { out.put(lead.to_u32()); continue }
+        if lead == 0x80 { out.put(0x20ac); continue }
+        if lead == 0xff || i == data.len() { out.bad(); continue }
+        let trail = data[i]
+        if within(trail, 0x30, 0x39) {
+            // 4 バイト文字。途中で崩れたら先頭の 1 バイトだけを捨て、残りを読み直す。
+            if i + 1 < data.len() && !within(data[i+1], 0x81, 0xfe) { out.bad(); continue }
+            if i + 2 < data.len() && !within(data[i+2], 0x30, 0x39) { out.bad(); continue }
+            if i + 2 >= data.len() { out.bad(); return }
+            let at = ((lead.to_u64() - 0x81) * 10 + (trail.to_u64() - 0x30)) * 1260
+                + (data[i+1].to_u64() - 0x81) * 10 + data[i+2].to_u64() - 0x30
+            i += 3
+            let c = four_bytes(at)
+            if c == 0 { out.bad() } else { out.put(c) }
+            continue
+        }
+        let c = if !within(trail, 0x40, 0x7e) && !within(trail, 0x80, 0xfe) { 0u16 }
+            else { CHINESE[(lead.to_u64()-0x81) * 190 + trail.to_u64() - (if trail < 0x7f { 0x40 } else { 0x41 })] }
+        if trail >= 0x80 || c != 0 { i += 1 }
+        if c == 0 { out.bad() } else { out.put(c.to_u32()) }
+    }
+}
+
+priv fn four_bytes(at: u64) -> u32 {
+    if at >= 189000 { return if at <= 1237575 { (at - 189000 + 0x10000).to_u32() } else { 0 } }
+    if at >= 39420 { return 0 }
+    let lo: u64 = 0
+    let hi = FOUR_BYTES.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if FOUR_BYTES[mid] >> 32 <= at { lo = mid } else { hi = mid }
+    }
+    ((FOUR_BYTES[lo] & 0xffffffff) + at - (FOUR_BYTES[lo] >> 32)).to_u32()
+}
+
+// high は 2 バイトのうち上位が来る位置。
+priv fn decode_utf16(data: [u8], high: u64, mut out: Decoded) {
+    let i: u64 = 0
+    while i + 1 < data.len() {
+        let unit = data[i+1-high].to_u32() | data[i+high].to_u32() << 8
+        i += 2
+        if unit & 0xf800 != 0xd800 { out.put(unit); continue }
+        if unit >= 0xdc00 { out.bad(); continue }
+        if i + 1 >= data.len() { out.bad(); return }
+        let next = data[i+1-high].to_u32() | data[i+high].to_u32() << 8
+        if next & 0xfc00 != 0xdc00 { out.bad(); continue }
+        out.put(0x10000 + ((unit & 0x3ff) << 10 | next & 0x3ff))
+        i += 2
+    }
+    if i < data.len() { out.bad() }
+}
+
+@derive(Copy, Eq)
+priv enum Jis { Ascii, Roman, Katakana, Kanji }
+
+priv fn escaped(a: u8, b: u8) -> Option<Jis> {
+    if a == '(' && b == 'B' { return .Some(.Ascii) }
+    if a == '(' && b == 'J' { return .Some(.Roman) }
+    if a == '(' && b == 'I' { return .Some(.Katakana) }
+    if a == '$' && (b == '@' || b == 'B') { return .Some(.Kanji) }
+    .None
+}
+
+priv fn decode_iso2022(data: [u8], mut out: Decoded) {
+    let set: Jis = .Ascii
+    // 直前が切り替えだったか。文字を挟まない切り替えの連続は、検査のすり抜けに使えるので誤りとする。
+    let switched = false
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i]
+        i += 1
+        if b == 0x1b {
+            let next: Option<Jis> = if i + 1 < data.len() { escaped(data[i], data[i+1]) } else { .None }
+            if next is .Some(to) {
+                i += 2
+                set = to
+                if switched { out.bad() }
+                switched = true
+            } else { switched = false; out.bad() }
+            continue
+        }
+        switched = false
+        match set {
+            .Ascii | .Roman => {
+                if b >= 0x80 || b == 0x0e || b == 0x0f { out.bad() }
+                else if set == .Roman && b == 0x5c { out.put(0xa5) }
+                else if set == .Roman && b == 0x7e { out.put(0x203e) }
+                else { out.put(b.to_u32()) }
+            }
+            .Katakana => if within(b, 0x21, 0x5f) { out.put(b.to_u32() + 0xff40) } else { out.bad() }
+            .Kanji => {
+                if !within(b, 0x21, 0x7e) || i == data.len() { out.bad(); continue }
+                // 2 バイト目の位置に切り替えが来たら、そこから読み直す。
+                if data[i] == 0x1b { out.bad(); continue }
+                let c = if within(data[i], 0x21, 0x7e) { pair(b + 0x80, data[i] + 0x80, .EucJp) } else { 0 }
+                i += 1
+                if c == 0 { out.bad() } else { out.put(c) }
+            }
+        }
+    }
+}
+
+/// `lossy` is set when some characters have no form in the encoding.
+pub struct Encoded { bytes: Vec<u8>, lossy: bool }
+
+/// Encodes text as a web form does: a character the encoding lacks becomes `&#12345;`, and UTF-16
+/// and `Replacement` are written as UTF-8. `std.utf16` writes real UTF-16.
+pub fn encode(s: str, encoding: Encoding) -> Encoded {
+    let out = Encoded { bytes: Vec.with_capacity<u8>(s.len()), lossy: false }
+    match encoding {
+        .Utf8 | .Utf16Le | .Utf16Be | .Replacement => out.raw(s)
+        .Iso2022Jp => encode_iso2022(s, mut out)
+        _ => {
+            for c: u32 in s.chars() {
+                if c < 0x80 { out.bytes.push(c.to_u8()); continue }
+                let code = code_of(c, encoding)
+                if code == 0 { out.missing(c) } else { out.put(code) }
+            }
+        }
+    }
+    out
+}
+
+priv fn Encoded.raw(mut out: Encoded, s: str) {
+    let bytes: [u8] = s
+    for b in bytes { out.bytes.push(b) }
+}
+
+priv fn Encoded.missing(mut out: Encoded, c: u32) {
+    out.lossy = true
+    out.raw("&#$c;")
+}
+
+// 上の桁の 0 を除いた 1 から 4 バイト。
+priv fn Encoded.put(mut out: Encoded, code: u32) {
+    for shift in [24u32, 16, 8, 0] {
+        if code >> shift != 0 { out.bytes.push((code >> shift & 255).to_u8()) }
+    }
+}
+
+priv fn code_of(c: u32, encoding: Encoding) -> u32 {
+    let block = (c >> 7).to_u64()
+    let low = (c & 127).to_u64()
+    match encoding {
+        .Single { table } => {
+            for i in 0..128 { if SINGLE[table*128+i].to_u32() == c { return 0x80 + i.to_u32() } }
+            0
+        }
+        .ShiftJis => if block < SHIFT_JIS_OUT_INDEX.len() { SHIFT_JIS_OUT_BLOCKS[SHIFT_JIS_OUT_INDEX[block].to_u64() * 128 + low].to_u32() } else { 0 }
+        .EucJp => if block < EUC_JP_OUT_INDEX.len() { EUC_JP_OUT_BLOCKS[EUC_JP_OUT_INDEX[block].to_u64() * 128 + low].to_u32() } else { 0 }
+        .EucKr => if block < KOREAN_OUT_INDEX.len() { KOREAN_OUT_BLOCKS[KOREAN_OUT_INDEX[block].to_u64() * 128 + low].to_u32() } else { 0 }
+        .Big5 => if block < BIG5_OUT_INDEX.len() { BIG5_OUT_BLOCKS[BIG5_OUT_INDEX[block].to_u64() * 128 + low].to_u32() } else { 0 }
+        _ => {
+            if encoding is .Gbk && c == 0x20ac { return 0x80 }
+            let code = if block < CHINESE_OUT_INDEX.len() { CHINESE_OUT_BLOCKS[CHINESE_OUT_INDEX[block].to_u64() * 128 + low].to_u32() } else { 0 }
+            if code != 0 || encoding is .Gbk { code } else { four_byte_code(c) }
+        }
+    }
+}
+
+priv fn four_byte_code(c: u32) -> u32 {
+    let at: Option<u64> = .None
+    if c >= 0x10000 { at = .Some(c.to_u64() - 0x10000 + 189000) }
+    else if c != 0xe5e5 {
+        for i in 0..FOUR_BYTES.len() {
+            let start = FOUR_BYTES[i] >> 32
+            let end = if i + 1 < FOUR_BYTES.len() { FOUR_BYTES[i+1] >> 32 } else { 39420 }
+            let first = FOUR_BYTES[i] & 0xffffffff
+            if c.to_u64() >= first && c.to_u64() < first + end - start { at = .Some(start + c.to_u64() - first) }
+        }
+    }
+    let .Some(p) = at else { return 0 }
+    ((0x81 + p / 12600) << 24 | (0x30 + p / 1260 % 10) << 16 | (0x81 + p / 10 % 126) << 8 | 0x30 + p % 10).to_u32()
+}
+
+priv fn encode_iso2022(s: str, mut out: Encoded) {
+    let set: Jis = .Ascii
+    for c: u32 in s.chars() {
+        let kana = c >= 0xff61 && c <= 0xff9f
+        // EUC-JP の 2 バイトは、JIS の 2 バイトの上位ビットを立てたもの。
+        let code = if c < 0x80 || c == 0xa5 || c == 0x203e { 0 }
+            else if kana { KATAKANA_OUT[(c-0xff61).to_u64()].to_u32() }
+            else { code_of(c, .EucJp) & 0x7f7f }
+        let roman = c == 0xa5 || c == 0x203e
+        let to: Jis = if code != 0 { .Kanji }
+            else if roman || (set == .Roman && c != 0x5c && c != 0x7e) { .Roman }
+            else { .Ascii }
+        if to != set {
+            set = to
+            out.raw(if to == .Kanji { "\u{1b}$$B" } else if to == .Roman { "\u{1b}(J" } else { "\u{1b}(B" })
+        }
+        if code != 0 { out.put(code) }
+        else if c == 0x0e || c == 0x0f || c == 0x1b { out.missing(0xfffd) }  // 切り替えと紛れる制御文字
+        else if roman { out.bytes.push(if c == 0xa5 { 0x5c } else { 0x7e }) }
+        else if c < 0x80 { out.bytes.push(c.to_u8()) }
+        else { out.missing(c) }
+    }
+    if set != .Ascii { out.raw("\u{1b}(B") }
+}

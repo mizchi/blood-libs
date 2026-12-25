@@ -1,0 +1,922 @@
+namespace wasm
+
+// SIMD 命令ごとの x86-64 コード。ほとんどは VEX の命令 1 つか 2 つになる。まれなものは C の関数を呼ぶ。
+
+/// C の関数で済ませる命令。
+priv fn simd_helper(op: u64) -> bool {
+    match op {
+        // popcnt、符号なしの飽和変換、relaxed の 8 ビット内積と加算。
+        98 | 249 | 253 | 258 | 260 | 275 => true
+        _ => false
+    }
+}
+
+/// d = op(a, b)。命令 1 つで済むもの。
+priv fn vector_binary(mut f: Fast, op: u64, flip: bool, how: u64) {
+    let b = taken_entry(mut f)
+    let a = taken_entry(mut f)
+    if flip {
+        let x = a
+        a = b
+        b = x
+    }
+    a = loaded(mut f, a)
+    let d = target(mut f, true, a, NONE)
+    let rm = rm_of(mut f, b)
+    vrm(mut f.code, op, d, reg_of(f, a), rm)
+    if how != NOREG { imm8(mut f.code, how) }
+    result(mut f, V128, d, a, b)
+}
+
+/// 続けて、すべてのビットを反転する。
+priv fn invert(mut f: Fast) {
+    let a = loaded(mut f, taken_entry(mut f))
+    let ones = vector_at(mut f, 0xffffffffffffffff, 0xffffffffffffffff)
+    let d = target(mut f, true, a, NONE)
+    vmem(mut f.code, 0x6601ef, d, reg_of(f, a), absolute(ones))
+    result(mut f, V128, d, a, NONE)
+}
+
+priv fn vector_unary(mut f: Fast, op: u64, how: u64) {
+    let a = taken_entry(mut f)
+    let d = target(mut f, true, a, NONE)
+    let rm = rm_of(mut f, a)
+    vrm(mut f.code, op, d, 0, rm)
+    if how != NOREG { imm8(mut f.code, how) }
+    result(mut f, V128, d, a, NONE)
+}
+
+priv fn splat64(x: u64, bits: u64) -> u64 {
+    match bits {
+        8 => x | x << 8 | x << 16 | x << 24 | x << 32 | x << 40 | x << 48 | x << 56
+        16 => x | x << 16 | x << 32 | x << 48
+        32 => x | x << 32
+        _ => x
+    }
+}
+
+priv fn pool_splat(mut f: Fast, x: u64, bits: u64) -> Mem {
+    let v = splat64(x, bits)
+    absolute(vector_at(mut f, v, v))
+}
+
+/// レーンの幅ごとのシフト。digit は即値の形の番号、by は量をレジスタで渡す形の命令コード。
+priv fn vector_shift(mut f: Fast, op: u64) {
+    let bits = 8u64 << ((op - 107) / 32)
+    let kind = (op - 107) % 32
+    let n = taken_entry(mut f)
+    let a = loaded(mut f, taken_entry(mut f))
+    let ra = reg_of(f, a)
+    if n.kind == K_CONST {
+        let k = n.bits & (bits - 1)
+        let d = target(mut f, true, a, NONE)
+        if bits == 8 {
+            if kind == 0 {
+                lane_shift(mut f, 16, 6, d, ra, k)
+                let m = pool_splat(mut f, 0xff << k & 0xff, 8)
+                vmem(mut f.code, 0x6601db, d, d, m)
+            } else {
+                lane_shift(mut f, 16, 2, d, ra, k)
+                let m = pool_splat(mut f, 0xff >> k, 8)
+                vmem(mut f.code, 0x6601db, d, d, m)
+                if kind == 1 { extend_sign(mut f, d, 0x80 >> k, 8, 0x6601f8) }
+            }
+        } else if bits == 64 && kind == 1 {
+            lane_shift(mut f, 64, 2, d, ra, k)
+            extend_sign(mut f, d, 0x8000000000000000u64 >> k, 64, 0x6601fb)
+        } else { lane_shift(mut f, bits, if kind == 0 { 6 } else if kind == 1 { 4 } else { 2 }, d, ra, k) }
+        result(mut f, V128, d, a, NONE)
+        return
+    }
+    put_in(mut f, R11, n)
+    free_entry(mut f, n)
+    alu_imm(mut f.code, 0, 4, Rm { reg: R11 }, bits - 1)
+    vrr(mut f.code, 0x66016e, X15, 0, R11)
+    let left: u64 = match bits {
+        64 => 0x6601f3
+        32 => 0x6601f2
+        _ => 0x6601f1
+    }
+    let right: u64 = match bits {
+        64 => 0x6601d3
+        32 => 0x6601d2
+        _ => 0x6601d1
+    }
+    let d = target(mut f, true, a, NONE)
+    if bits == 8 {
+        // 16 ビットのままずらし、隣のレーンから入った桁を消す。
+        vrr(mut f.code, 0x660175, X14, X14, X14)
+        vrr(mut f.code, if kind == 0 { left } else { right }, X14, X14, X15)
+        if kind != 0 { lane_shift(mut f, 16, 2, X14, X14, 8) }
+        vrr(mut f.code, 0x660278, X14, 0, X14)
+        vrr(mut f.code, if kind == 0 { left } else { right }, d, ra, X15)
+        vrr(mut f.code, 0x6601db, d, d, X14)
+        if kind == 1 {
+            // 符号の位置も同じだけずらす。(x ^ m) - m で上の桁へ符号が広がる。
+            let m = pool_splat(mut f, 0x0080, 16)
+            fload(mut f.code, V128, X14, m)
+            vrr(mut f.code, right, X14, X14, X15)
+            let copy = evens(mut f)
+            vmem(mut f.code, 0x660200, X14, X14, copy)
+            vrr(mut f.code, 0x6601ef, d, d, X14)
+            vrr(mut f.code, 0x6601f8, d, d, X14)
+        }
+    } else if bits == 64 && kind == 1 {
+        let m = pool_splat(mut f, 0x8000000000000000, 64)
+        fload(mut f.code, V128, X14, m)
+        vrr(mut f.code, right, X14, X14, X15)
+        vrr(mut f.code, right, d, ra, X15)
+        vrr(mut f.code, 0x6601ef, d, d, X14)
+        vrr(mut f.code, 0x6601fb, d, d, X14)
+    } else {
+        vrr(mut f.code, if kind == 0 { left } else if kind == 2 { right } else if bits == 16 { 0x6601e1 } else { 0x6601e2 }, d, ra, X15)
+    }
+    result(mut f, V128, d, a, NONE)
+}
+
+/// 偶数番目のバイトを、右隣へ写す並べ替え。
+priv fn evens(mut f: Fast) -> Mem { absolute(vector_at(mut f, 0x0606040402020000, 0x0e0e0c0c0a0a0808)) }
+
+priv fn extend_sign(mut f: Fast, d: u64, bit: u64, bits: u64, sub: u64) {
+    let m = pool_splat(mut f, bit, bits)
+    vmem(mut f.code, 0x6601ef, d, d, m)
+    vmem(mut f.code, sub, d, d, m)
+}
+
+priv fn lane_shift(mut f: Fast, bits: u64, digit: u64, d: u64, a: u64, n: u64) {
+    let op: u64 = match bits {
+        16 => 0x660171
+        32 => 0x660172
+        _ => 0x660173
+    }
+    vrr(mut f.code, op, digit, d, a)
+    imm8(mut f.code, n)
+}
+
+/// すべてのレーンが 0 でないか。
+priv fn all_true(mut f: Fast, eq: u64) {
+    let a = loaded(mut f, taken_entry(mut f))
+    fzero(mut f.code, X15)
+    vrr(mut f.code, eq, X15, X15, reg_of(f, a))
+    vrr(mut f.code, 0x660217, X15, 0, X15)
+    free_entry(mut f, a)
+    push_condition(mut f, CC_E)
+}
+
+priv fn bitmask(mut f: Fast, op: u64) {
+    let a = loaded(mut f, taken_entry(mut f))
+    let ra = reg_of(f, a)
+    let d = target(mut f, false, NONE, NONE)
+    match op {
+        100 => vrr(mut f.code, 0x6601d7, d, 0, ra)
+        132 => {
+            vrr(mut f.code, 0x660163, X15, ra, ra)
+            vrr(mut f.code, 0x6601d7, d, 0, X15)
+            rr(mut f.code, 0, 0x1b6 | BYTE, d, d)
+        }
+        164 => vrr(mut f.code, 0x150, d, 0, ra)
+        _ => vrr(mut f.code, 0x660150, d, 0, ra)
+    }
+    result(mut f, I32, d, a, NONE)
+}
+
+/// 半分を倍の幅へ広げて掛ける。
+priv fn widening_multiply(mut f: Fast, op: u64) {
+    let high = op & 1 == 1
+    let unsigned = op & 2 != 0
+    let b = loaded(mut f, taken_entry(mut f))
+    let a = loaded(mut f, taken_entry(mut f))
+    let (ra, rb) = (reg_of(f, a), reg_of(f, b))
+    let d = target(mut f, true, a, NONE)
+    if op >= 220 {
+        let lanes: u64 = if high { 0xfa } else { 0x50 }
+        vrr(mut f.code, 0x660170, X15, 0, ra)
+        imm8(mut f.code, lanes)
+        vrr(mut f.code, 0x660170, X14, 0, rb)
+        imm8(mut f.code, lanes)
+        vrr(mut f.code, if unsigned { 0x6601f4 } else { 0x660228 }, d, X15, X14)
+    } else {
+        let widen = (if op < 188 { 0x660220u64 } else { 0x660223 }) + if unsigned { 0x10 } else { 0 }
+        let (x, y) = (ra, rb)
+        if high {
+            vrr(mut f.code, 0x660170, X15, 0, ra)
+            imm8(mut f.code, 0xee)
+            vrr(mut f.code, 0x660170, X14, 0, rb)
+            imm8(mut f.code, 0xee)
+            x = X15
+            y = X14
+        }
+        vrr(mut f.code, widen, X15, 0, x)
+        vrr(mut f.code, widen, X14, 0, y)
+        vrr(mut f.code, if op < 188 { 0x6601d5 } else { 0x660240 }, d, X15, X14)
+    }
+    result(mut f, V128, d, a, b)
+}
+
+/// min と max。両順の結果を合わせて 0 の符号を決め、NaN のレーンは加算の結果に置き換える。
+priv fn vector_extreme(mut f: Fast, op: u64, join: u64) {
+    let wide = op & 0x660000
+    let b = loaded(mut f, taken_entry(mut f))
+    let a = loaded(mut f, taken_entry(mut f))
+    let (ra, rb) = (reg_of(f, a), reg_of(f, b))
+    vrr(mut f.code, op, X15, ra, rb)
+    vrr(mut f.code, op, X14, rb, ra)
+    vrr(mut f.code, join, X15, X15, X14)
+    vrr(mut f.code, wide | 0x1c2, X14, ra, rb)
+    imm8(mut f.code, 3)
+    let d = target(mut f, true, a, NONE)
+    vrr(mut f.code, wide | 0x158, d, ra, rb)
+    vrr(mut f.code, if wide == 0 { 0x66034a } else { 0x66034b }, d, X15, d)
+    imm8(mut f.code, (X14 & 15) << 4)
+    result(mut f, V128, d, a, b)
+}
+
+/// 積和。d = ±(a * b) + c。
+priv fn multiply_add(mut f: Fast, op: u64) {
+    let c = taken_entry(mut f)
+    let b = loaded(mut f, taken_entry(mut f))
+    let a = loaded(mut f, taken_entry(mut f))
+    fmov(mut f.code, X15, reg_of(f, a))
+    let rm = rm_of(mut f, c)
+    vrm(mut f.code, op, X15, reg_of(f, b), rm)
+    free_entry(mut f, a)
+    free_entry(mut f, b)
+    free_entry(mut f, c)
+    let d = target(mut f, true, NONE, NONE)
+    fmov(mut f.code, d, X15)
+    result(mut f, V128, d, NONE, NONE)
+}
+
+priv fn bitselect(mut f: Fast) {
+    let m = loaded(mut f, taken_entry(mut f))
+    let b = taken_entry(mut f)
+    let a = taken_entry(mut f)
+    let ra = rm_of(mut f, a)
+    vrm(mut f.code, 0x6601db, X15, reg_of(f, m), ra)
+    let rb = rm_of(mut f, b)
+    vrm(mut f.code, 0x6601df, X14, reg_of(f, m), rb)
+    free_entry(mut f, b)
+    free_entry(mut f, m)
+    let d = target(mut f, true, a, NONE)
+    vrr(mut f.code, 0x6601eb, d, X15, X14)
+    result(mut f, V128, d, a, NONE)
+}
+
+/// 任意の並べ替え。32 ビット単位で動くだけなら専用の命令を使う。
+priv fn shuffle(mut f: Fast, lanes: [u8]) {
+    let b = taken_entry(mut f)
+    let a = taken_entry(mut f)
+    let same = a.kind == K_LOCAL && b.kind == K_LOCAL && a.bits == b.bits
+    let from_a = false
+    let from_b = false
+    let words = true
+    let straight = true
+    for i in 0..16 {
+        let x = lanes[i].to_u64()
+        if x < 16 || same { from_a = true } else { from_b = true }
+        if x & 3 != i & 3 || x & 28 != lanes[i & 28].to_u64() & 28 { words = false }
+        if (x + 32 - i) & 31 != lanes[0].to_u64() { straight = false }
+    }
+    let first = lanes[0].to_u64()
+    if !(from_a && from_b) {
+        let x = if from_a { a } else { b }
+        let other = if from_a { b } else { a }
+        free_entry(mut f, other)
+        let d = target(mut f, true, x, NONE)
+        if words {
+            let how: u64 = 0
+            for k in 0..4 { how |= (lanes[k * 4].to_u64() >> 2 & 3) << (k * 2) }
+            let rm = rm_of(mut f, x)
+            vrm(mut f.code, 0x660170, d, 0, rm)
+            imm8(mut f.code, how)
+        } else {
+            let y = loaded(mut f, x)
+            let (lo, hi) = shuffle_mask(lanes, if from_a { 0 } else { 16 }, same)
+            let m = vector_at(mut f, lo, hi)
+            vmem(mut f.code, 0x660200, d, reg_of(f, y), absolute(m))
+            if x.kind != K_REG && y.reg != d { free_entry(mut f, y) }
+        }
+        result(mut f, V128, d, x, NONE)
+        return
+    }
+    a = loaded(mut f, a)
+    b = loaded(mut f, b)
+    let (ra, rb) = (reg_of(f, a), reg_of(f, b))
+    let d = target(mut f, true, a, NONE)
+    if straight {
+        // 2 つをつないだ 32 バイトから、続いた 16 バイトを取り出す。
+        let (hi, lo) = if first < 16 { (rb, ra) } else { (ra, rb) }
+        vrr(mut f.code, 0x66030f, d, hi, lo)
+        imm8(mut f.code, first & 15)
+        result(mut f, V128, d, a, b)
+        return
+    }
+    for (op, bytes, base) in [(0x660160u64, 1u64, 0u64), (0x660168, 1, 8), (0x660161, 2, 0), (0x660169, 2, 8), (0x660162, 4, 0), (0x66016a, 4, 8),
+        (0x66016c, 8, 0), (0x66016d, 8, 8)] {
+        // 2 つを交互にかみ合わせる命令。
+        let good = true
+        for i in 0..16 {
+            let pair = i / bytes
+            let want_lane = base + pair / 2 * bytes + i % bytes + if pair % 2 == 1 { 16 } else { 0 }
+            if lanes[i].to_u64() != want_lane { good = false }
+        }
+        if good {
+            vrr(mut f.code, op, d, ra, rb)
+            result(mut f, V128, d, a, b)
+            return
+        }
+    }
+    let half = words
+    for k in 0..4 { if (lanes[k * 4] < 16) != (k < 2) { half = false } }
+    if half {
+        let how: u64 = 0
+        for k in 0..4 { how |= (lanes[k * 4].to_u64() >> 2 & 3) << (k * 2) }
+        vrr(mut f.code, 0x1c6, d, ra, rb)
+        imm8(mut f.code, how)
+        result(mut f, V128, d, a, b)
+        return
+    }
+    let (lo, hi) = shuffle_mask(lanes, 0, false)
+    let m = vector_at(mut f, lo, hi)
+    vmem(mut f.code, 0x660200, X15, ra, absolute(m))
+    let (lo2, hi2) = shuffle_mask(lanes, 16, false)
+    let m2 = vector_at(mut f, lo2, hi2)
+    vmem(mut f.code, 0x660200, X14, rb, absolute(m2))
+    vrr(mut f.code, 0x6601eb, d, X15, X14)
+    result(mut f, V128, d, a, b)
+}
+
+/// base から始まる 16 バイトの側だけを取り出す pshufb の並び。反対側のレーンは 0 にする。
+priv fn shuffle_mask(lanes: [u8], base: u64, same: bool) -> (u64, u64) {
+    let half: Vec<u64> = [0, 0]
+    for i in 0..16 {
+        let x = lanes[i].to_u64()
+        let y = if same { x & 15 } else if x & 16 == base { x & 15 } else { 128 }
+        half[i / 8] |= y << (i % 8 * 8)
+    }
+    (half[0], half[1])
+}
+
+priv fn extract_lane(mut f: Fast, op: u64, i: u64) {
+    let a = loaded(mut f, taken_entry(mut f))
+    let ra = reg_of(f, a)
+    let (_, _, t) = lane_type(op)
+    if is_fp(t) {
+        let d = target(mut f, true, a, NONE)
+        if i == 0 { fmov(mut f.code, d, ra) } else if t == F32 {
+            vrr(mut f.code, 0x660170, d, 0, ra)
+            imm8(mut f.code, i)
+        } else { vrr(mut f.code, 0x660115, d, ra, ra) }
+        result(mut f, t, d, a, NONE)
+        return
+    }
+    let d = target(mut f, false, NONE, NONE)
+    match op {
+        21 | 22 => {
+            vrr(mut f.code, 0x660314, ra, 0, d)
+            imm8(mut f.code, i)
+            if op == 21 { rr(mut f.code, 0, 0x1be | BYTE, d, d) }
+        }
+        24 | 25 => {
+            vrr(mut f.code, 0x6601c5, d, 0, ra)
+            imm8(mut f.code, i)
+            if op == 24 { rr(mut f.code, 0, 0x1bf, d, d) }
+        }
+        _ => {
+            let wide = if op == 29 { WIDE } else { 0 }
+            if i == 0 { vrr(mut f.code, 0x66017e | wide, ra, 0, d) } else {
+                vrr(mut f.code, 0x660316 | wide, ra, 0, d)
+                imm8(mut f.code, i)
+            }
+        }
+    }
+    result(mut f, t, d, a, NONE)
+}
+
+priv fn replace_lane(mut f: Fast, op: u64, i: u64) {
+    let y = taken_entry(mut f)
+    let v = loaded(mut f, taken_entry(mut f))
+    let rv = reg_of(f, v)
+    let (_, _, t) = lane_type(op)
+    if y.kind == K_CONST || y.kind != K_REG && op != 28 && op != 30 { y = loaded(mut f, y) }
+    let d = target(mut f, true, v, NONE)
+    let rm = rm_of(mut f, y)
+    match op {
+        23 => {
+            vrm(mut f.code, 0x660320, d, rv, rm)
+            imm8(mut f.code, i)
+        }
+        26 => {
+            vrm(mut f.code, 0x6601c4, d, rv, rm)
+            imm8(mut f.code, i)
+        }
+        28 | 30 => {
+            vrm(mut f.code, 0x660322 | if op == 30 { WIDE } else { 0 }, d, rv, rm)
+            imm8(mut f.code, i)
+        }
+        32 => {
+            vrm(mut f.code, 0x660321, d, rv, rm)
+            imm8(mut f.code, i << 4)
+        }
+        _ => if i == 0 { vrm(mut f.code, 0xf20110, d, rv, rm) } else { vrm(mut f.code, 0x660114, d, rv, rm) }
+    }
+    result(mut f, V128, d, v, y)
+}
+
+priv fn splat(mut f: Fast, op: u64) {
+    let a = taken_entry(mut f)
+    let fp = op == 19 || op == 20
+    if !fp || a.kind == K_CONST { a = loaded(mut f, a) }
+    let d = target(mut f, true, a, NONE)
+    let code: u64 = match op {
+        15 => 0x660278
+        16 => 0x660279
+        17 => 0x660258
+        18 => 0x660259
+        19 => 0x660218
+        _ => 0xf20112
+    }
+    if fp {
+        let rm = rm_of(mut f, a)
+        vrm(mut f.code, code, d, 0, rm)
+    } else {
+        vrr(mut f.code, 0x66016e | if op == 18 { WIDE } else { 0 }, X15, 0, reg_of(f, a))
+        vrr(mut f.code, code, d, 0, X15)
+    }
+    result(mut f, V128, d, a, NONE)
+}
+
+priv fn vector_memory(mut f: Fast, m: Module, inst: Instance, mut r: Reader, op: u64) fails { Error } {
+    let a = memarg(m, inst, mut r, 4)?
+    if op >= 84 && op <= 91 {
+        let i = u8_of(mut r)?.to_u64()
+        look(mut f, r)
+        let v = loaded(mut f, taken_entry(mut f))
+        let (at, base) = address_of(mut f, a, taken_entry(mut f))
+        let rv = reg_of(f, v)
+        if op < 88 {
+            let d = target(mut f, true, v, NONE)
+            vmem(mut f.code, match op {
+                84 => 0x660320
+                85 => 0x6601c4
+                86 => 0x660322
+                _ => 0x660322 | WIDE
+            }, d, rv, at)
+            imm8(mut f.code, i)
+            result(mut f, V128, d, v, base)
+        } else {
+            vmem(mut f.code, match op {
+                88 => 0x660314
+                89 => 0x660315
+                90 => 0x660316
+                _ => 0x660316 | WIDE
+            }, rv, 0, at)
+            imm8(mut f.code, i)
+            free_entry(mut f, v)
+            free_entry(mut f, base)
+        }
+        return
+    }
+    look(mut f, r)
+    if op == 11 {
+        let v = loaded(mut f, taken_entry(mut f))
+        let (at, base) = address_of(mut f, a, taken_entry(mut f))
+        fstore(mut f.code, V128, at, reg_of(f, v))
+        free_entry(mut f, v)
+        free_entry(mut f, base)
+        return
+    }
+    let (at, base) = address_of(mut f, a, taken_entry(mut f))
+    let d = target(mut f, true, NONE, NONE)
+    vmem(mut f.code, match op {
+        0 => 0x110
+        1 => 0x660220
+        2 => 0x660230
+        3 => 0x660223
+        4 => 0x660233
+        5 => 0x660225
+        6 => 0x660235
+        7 => 0x660278
+        8 => 0x660279
+        9 => 0x660218
+        10 => 0xf20112
+        92 => 0xf30110
+        _ => 0xf20110
+    }, d, 0, at)
+    result(mut f, V128, d, base, NONE)
+}
+
+priv fn x64_simd(mut f: Fast, m: Module, inst: Instance, mut r: Reader) fails { Error } {
+    let op = leb32(mut r)?.to_u64()
+    match op {
+        n if n <= 11 || n >= 84 && n <= 93 => {
+            vector_memory(mut f, m, inst, mut r, op)?
+            return
+        }
+        12 => {
+            let lo = fixed(mut r, 8)?
+            let hi = fixed(mut r, 8)?
+            let at = vector_at(mut f, lo, hi)
+            push_const(mut f, V128, at)
+            return
+        }
+        13 => {
+            let at = take(mut r, 16)?
+            look(mut f, r)
+            shuffle(mut f, r.data[at..at + 16])
+            return
+        }
+        n if n >= 21 && n <= 34 => {
+            let i = u8_of(mut r)?.to_u64()
+            look(mut f, r)
+            match op {
+                21 | 22 | 24 | 25 | 27 | 29 | 31 | 33 => extract_lane(mut f, op, i)
+                _ => replace_lane(mut f, op, i)
+            }
+            return
+        }
+        _ => ()
+    }
+    look(mut f, r)
+    if simd_helper(op) {
+        let (how, _, _) = simd_type(op)
+        let params: Vec<u8> = []
+        for _ in 0..how { params.push(V128) }
+        call_helper(mut f, H_SIMD + op, [], params, [V128])
+        return
+    }
+    match op {
+        14 => {
+            let b = loaded(mut f, taken_entry(mut f))
+            let a = loaded(mut f, taken_entry(mut f))
+            let ones = pool_splat(mut f, 0x70, 8)
+            vmem(mut f.code, 0x6601dc, X15, reg_of(f, b), ones)
+            let d = target(mut f, true, a, NONE)
+            vrr(mut f.code, 0x660200, d, reg_of(f, a), X15)
+            result(mut f, V128, d, a, b)
+        }
+        n if n >= 15 && n <= 20 => splat(mut f, op)
+        n if n >= 35 && n <= 64 || n >= 214 && n <= 219 => lane_compare(mut f, op)
+        n if n >= 65 && n <= 76 => {
+            let how: u64 = match (op - 65) % 6 {
+                0 => 0
+                1 => 4
+                2 => 1
+                3 => 14
+                4 => 2
+                _ => 13
+            }
+            vector_binary(mut f, if op < 71 { 0x1c2 } else { 0x6601c2 }, false, how)
+        }
+        77 => invert(mut f)
+        79 => vector_binary(mut f, 0x6601df, true, NOREG)
+        82 | 265 | 266 | 267 | 268 => bitselect(mut f)
+        83 => {
+            let a = loaded(mut f, taken_entry(mut f))
+            let ra = reg_of(f, a)
+            vrr(mut f.code, 0x660217, ra, 0, ra)
+            free_entry(mut f, a)
+            push_condition(mut f, CC_NE)
+        }
+        99 => all_true(mut f, 0x660174)
+        131 => all_true(mut f, 0x660175)
+        163 => all_true(mut f, 0x660176)
+        195 => all_true(mut f, 0x660229)
+        100 | 132 | 164 | 196 => bitmask(mut f, op)
+        97 | 129 | 161 | 193 => {
+            // 0 から引く。
+            let a = taken_entry(mut f)
+            fzero(mut f.code, X15)
+            let d = target(mut f, true, a, NONE)
+            let rm = rm_of(mut f, a)
+            vrm(mut f.code, 0x6601f8 + (op - 97) / 32, d, X15, rm)
+            result(mut f, V128, d, a, NONE)
+        }
+        192 => {
+            let a = loaded(mut f, taken_entry(mut f))
+            fzero(mut f.code, X15)
+            vrr(mut f.code, 0x660237, X15, X15, reg_of(f, a))
+            let d = target(mut f, true, a, NONE)
+            vrr(mut f.code, 0x6601ef, d, reg_of(f, a), X15)
+            vrr(mut f.code, 0x6601fb, d, d, X15)
+            result(mut f, V128, d, a, NONE)
+        }
+        n if n >= 107 && n <= 109 || n >= 139 && n <= 141 || n >= 171 && n <= 173 || n >= 203 && n <= 205 => vector_shift(mut f, op)
+        n if n >= 156 && n <= 159 || n >= 188 && n <= 191 || n >= 220 && n <= 223 => widening_multiply(mut f, op)
+        124 | 125 => {
+            // 片側を 1 として、隣どうしの積を足す。符号なしの側が先に来る命令なので、順序が変わる。
+            let a = loaded(mut f, taken_entry(mut f))
+            let ones = pool_splat(mut f, 1, 8)
+            let d = target(mut f, true, a, NONE)
+            if op == 125 { vmem(mut f.code, 0x660204, d, reg_of(f, a), ones) } else {
+                fload(mut f.code, V128, X15, ones)
+                vrr(mut f.code, 0x660204, d, X15, reg_of(f, a))
+            }
+            result(mut f, V128, d, a, NONE)
+        }
+        126 => {
+            let a = loaded(mut f, taken_entry(mut f))
+            let ones = pool_splat(mut f, 1, 16)
+            let d = target(mut f, true, a, NONE)
+            vmem(mut f.code, 0x6601f5, d, reg_of(f, a), ones)
+            result(mut f, V128, d, a, NONE)
+        }
+        127 => {
+            let a = loaded(mut f, taken_entry(mut f))
+            lane_shift(mut f, 32, 2, X15, reg_of(f, a), 16)
+            let low = pool_splat(mut f, 0xffff, 32)
+            let d = target(mut f, true, a, NONE)
+            vmem(mut f.code, 0x6601db, d, reg_of(f, a), low)
+            vrr(mut f.code, 0x6601fe, d, d, X15)
+            result(mut f, V128, d, a, NONE)
+        }
+        130 => {
+            // -1 * -1 だけが桁あふれして最小値になる。そこを反転して最大値にする。
+            vector_binary_raw(mut f, 0x66020b)
+            let a = loaded(mut f, taken_entry(mut f))
+            let least = pool_splat(mut f, 0x8000, 16)
+            vmem(mut f.code, 0x660175, X15, reg_of(f, a), least)
+            let d = target(mut f, true, a, NONE)
+            vrr(mut f.code, 0x6601ef, d, reg_of(f, a), X15)
+            result(mut f, V128, d, a, NONE)
+        }
+        213 => multiply64(mut f)
+        n if n >= 135 && n <= 138 || n >= 167 && n <= 170 || n >= 199 && n <= 202 => {
+            let k = op & 3
+            // 135、167、199 から順に low_s、high_s、low_u、high_u。
+            let which = (k + 1) & 3
+            let a = taken_entry(mut f)
+            let rm = rm_of(mut f, a)
+            if which & 1 == 1 {
+                vrm(mut f.code, 0x660170, X15, 0, rm)
+                imm8(mut f.code, 0xee)
+                rm = Rm { reg: X15 }
+            }
+            let d = target(mut f, true, a, NONE)
+            let base: u64 = if op < 160 { 0x660220 } else if op < 192 { 0x660223 } else { 0x660225 }
+            vrm(mut f.code, base + if which >= 2 { 0x10 } else { 0 }, d, 0, rm)
+            result(mut f, V128, d, a, NONE)
+        }
+        224 | 236 => {
+            let mask = sign_mask(mut f, if op == 224 { F32 } else { F64 }, true)
+            mask_float(mut f, V128, 0x660154, mask)
+        }
+        225 | 237 => {
+            let mask = sign_mask(mut f, if op == 225 { F32 } else { F64 }, false)
+            mask_float(mut f, V128, 0x660157, mask)
+        }
+        232 => vector_extreme(mut f, 0x15d, 0x156)
+        233 => vector_extreme(mut f, 0x15f, 0x154)
+        244 => vector_extreme(mut f, 0x66015d, 0x156)
+        245 => vector_extreme(mut f, 0x66015f, 0x154)
+        // minps(a, b) は a < b ? a : b。引数を入れ替えると pmin / pmax の定義と一致する。
+        234 => vector_binary(mut f, 0x15d, true, NOREG)
+        235 => vector_binary(mut f, 0x15f, true, NOREG)
+        246 => vector_binary(mut f, 0x66015d, true, NOREG)
+        247 => vector_binary(mut f, 0x66015f, true, NOREG)
+        248 => {
+            // NaN は 0 にする。2^31 以上は変換できずに最小値になるので、反転して最大値にする。
+            let a = loaded(mut f, taken_entry(mut f))
+            let ra = reg_of(f, a)
+            vrr(mut f.code, 0x1c2, X15, ra, ra)
+            imm8(mut f.code, 7)
+            vrr(mut f.code, 0x154, X15, X15, ra)
+            let top = pool_splat(mut f, 0x4f000000, 32)
+            vmem(mut f.code, 0x1c2, X14, X15, top)
+            imm8(mut f.code, 13)
+            vrr(mut f.code, 0xf3015b, X15, 0, X15)
+            let d = target(mut f, true, a, NONE)
+            vrr(mut f.code, 0x6601ef, d, X15, X14)
+            result(mut f, V128, d, a, NONE)
+        }
+        252 => {
+            let a = loaded(mut f, taken_entry(mut f))
+            let ra = reg_of(f, a)
+            vrr(mut f.code, 0x6601c2, X15, ra, ra)
+            imm8(mut f.code, 7)
+            let top = pool_splat(mut f, 0x41dfffffffc00000, 64)
+            vmem(mut f.code, 0x660154, X15, X15, top)
+            vrr(mut f.code, 0x66015d, X15, ra, X15)
+            let d = target(mut f, true, a, NONE)
+            vrr(mut f.code, 0x6601e6, d, 0, X15)
+            result(mut f, V128, d, a, NONE)
+        }
+        251 => {
+            // 上位と下位の 16 ビットを別々に f32 へ直し、足し合わせるときに 1 回だけ丸める。
+            let a = loaded(mut f, taken_entry(mut f))
+            let ra = reg_of(f, a)
+            let low = pool_splat(mut f, 0x4b000000, 32)
+            vmem(mut f.code, 0x66030e, X15, ra, low)
+            imm8(mut f.code, 0xaa)
+            lane_shift(mut f, 32, 2, X14, ra, 16)
+            let high = pool_splat(mut f, 0x53000000, 32)
+            vmem(mut f.code, 0x66030e, X14, X14, high)
+            imm8(mut f.code, 0xaa)
+            let bias = pool_splat(mut f, 0x53000080, 32)
+            vmem(mut f.code, 0x15c, X14, X14, bias)
+            let d = target(mut f, true, a, NONE)
+            vrr(mut f.code, 0x158, d, X14, X15)
+            result(mut f, V128, d, a, NONE)
+        }
+        255 => {
+            // 2^52 の指数部を上位に付けてから 2^52 を引く。
+            let a = loaded(mut f, taken_entry(mut f))
+            let exponent = pool_splat(mut f, 0x43300000, 32)
+            let bias = pool_splat(mut f, 0x4330000000000000, 64)
+            let d = target(mut f, true, a, NONE)
+            vmem(mut f.code, 0x114, d, reg_of(f, a), exponent)
+            vmem(mut f.code, 0x66015c, d, d, bias)
+            result(mut f, V128, d, a, NONE)
+        }
+        261 => multiply_add(mut f, 0x6602a8)
+        262 => multiply_add(mut f, 0x6602ac)
+        263 => multiply_add(mut f, 0x6602a8 | WIDE)
+        264 => multiply_add(mut f, 0x6602ac | WIDE)
+        _ => {
+            let (code, how) = plain_vector(op)
+            let (args, _, _) = simd_type(op)
+            if args == 1 { vector_unary(mut f, code, how) } else { vector_binary(mut f, code, op == 274, how) }
+        }
+    }
+}
+
+priv fn vector_binary_raw(mut f: Fast, op: u64) {
+    // 続きがあるので、結果をローカルへ直接は置かない。
+    let hint = f.hint
+    f.hint = NOREG
+    vector_binary(mut f, op, false, NOREG)
+    f.hint = hint
+}
+
+/// 整数のレーンの比較。命令は eq と符号付きの gt しかないので、残りは入れ替えと反転で作る。
+priv fn lane_compare(mut f: Fast, op: u64) {
+    if op >= 214 {
+        match op {
+            214 => vector_binary(mut f, 0x660229, false, NOREG)
+            215 => {
+                vector_binary_raw(mut f, 0x660229)
+                invert(mut f)
+            }
+            216 => vector_binary(mut f, 0x660237, true, NOREG)
+            217 => vector_binary(mut f, 0x660237, false, NOREG)
+            218 => {
+                vector_binary_raw(mut f, 0x660237)
+                invert(mut f)
+            }
+            _ => {
+                let hint = f.hint
+                f.hint = NOREG
+                vector_binary(mut f, 0x660237, true, NOREG)
+                f.hint = hint
+                invert(mut f)
+            }
+        }
+        return
+    }
+    let size = (op - 35) / 10
+    let kind = (op - 35) % 10
+    let equal: u64 = 0x660174 + size
+    let greater: u64 = 0x660164 + size
+    match kind {
+        0 => vector_binary(mut f, equal, false, NOREG)
+        1 => {
+            vector_binary_raw(mut f, equal)
+            invert(mut f)
+        }
+        2 => vector_binary(mut f, greater, true, NOREG)
+        4 => vector_binary(mut f, greater, false, NOREG)
+        6 => {
+            vector_binary_raw(mut f, greater)
+            invert(mut f)
+        }
+        8 => {
+            let hint = f.hint
+            f.hint = NOREG
+            vector_binary(mut f, greater, true, NOREG)
+            f.hint = hint
+            invert(mut f)
+        }
+        _ => {
+            // a >= b は max(a, b) == a、a <= b は min(a, b) == a。
+            let at_least = kind == 9 || kind == 3
+            let code: u64 = match size {
+                0 => if at_least { 0x6601de } else { 0x6601da }
+                1 => if at_least { 0x66023e } else { 0x66023a }
+                _ => if at_least { 0x66023f } else { 0x66023b }
+            }
+            let b = taken_entry(mut f)
+            let a = loaded(mut f, taken_entry(mut f))
+            let rm = rm_of(mut f, b)
+            vrm(mut f.code, code, X15, reg_of(f, a), rm)
+            free_entry(mut f, b)
+            let strict = kind == 3 || kind == 5
+            let hint = f.hint
+            if strict { f.hint = NOREG }
+            let d = target(mut f, true, a, NONE)
+            vrr(mut f.code, equal, d, X15, reg_of(f, a))
+            result(mut f, V128, d, a, NONE)
+            f.hint = hint
+            // a < b は a >= b の否定。
+            if strict { invert(mut f) }
+        }
+    }
+}
+
+/// 64 ビットの積。32 ビットずつの積を組み合わせる。
+priv fn multiply64(mut f: Fast) {
+    let b = loaded(mut f, taken_entry(mut f))
+    let a = loaded(mut f, taken_entry(mut f))
+    let (ra, rb) = (reg_of(f, a), reg_of(f, b))
+    lane_shift(mut f, 64, 2, X15, ra, 32)
+    vrr(mut f.code, 0x6601f4, X15, X15, rb)
+    lane_shift(mut f, 64, 2, X14, rb, 32)
+    vrr(mut f.code, 0x6601f4, X14, X14, ra)
+    vrr(mut f.code, 0x6601d4, X15, X15, X14)
+    lane_shift(mut f, 64, 6, X15, X15, 32)
+    let d = target(mut f, true, a, NONE)
+    vrr(mut f.code, 0x6601f4, d, ra, rb)
+    vrr(mut f.code, 0x6601d4, d, d, X15)
+    result(mut f, V128, d, a, b)
+}
+
+/// 命令 1 つに対応するもの。(命令コード, 即値)。
+priv fn plain_vector(op: u64) -> (u64, u64) {
+    match op {
+        78 => (0x6601db, NOREG)
+        80 => (0x6601eb, NOREG)
+        81 => (0x6601ef, NOREG)
+        94 => (0x66015a, NOREG)
+        95 => (0x15a, NOREG)
+        96 => (0x66021c, NOREG)
+        101 => (0x660163, NOREG)
+        102 => (0x660167, NOREG)
+        103 => (0x660308, 10)
+        104 => (0x660308, 9)
+        105 => (0x660308, 11)
+        106 => (0x660308, 8)
+        110 => (0x6601fc, NOREG)
+        111 => (0x6601ec, NOREG)
+        112 => (0x6601dc, NOREG)
+        113 => (0x6601f8, NOREG)
+        114 => (0x6601e8, NOREG)
+        115 => (0x6601d8, NOREG)
+        116 => (0x660309, 10)
+        117 => (0x660309, 9)
+        118 => (0x660238, NOREG)
+        119 => (0x6601da, NOREG)
+        120 => (0x66023c, NOREG)
+        121 => (0x6601de, NOREG)
+        122 => (0x660309, 11)
+        123 => (0x6601e0, NOREG)
+        128 => (0x66021d, NOREG)
+        133 => (0x66016b, NOREG)
+        134 => (0x66022b, NOREG)
+        142 => (0x6601fd, NOREG)
+        143 => (0x6601ed, NOREG)
+        144 => (0x6601dd, NOREG)
+        145 => (0x6601f9, NOREG)
+        146 => (0x6601e9, NOREG)
+        147 => (0x6601d9, NOREG)
+        148 => (0x660309, 8)
+        149 => (0x6601d5, NOREG)
+        150 => (0x6601ea, NOREG)
+        151 => (0x66023a, NOREG)
+        152 => (0x6601ee, NOREG)
+        153 => (0x66023e, NOREG)
+        155 => (0x6601e3, NOREG)
+        160 => (0x66021e, NOREG)
+        174 => (0x6601fe, NOREG)
+        177 => (0x6601fa, NOREG)
+        181 => (0x660240, NOREG)
+        182 => (0x660239, NOREG)
+        183 => (0x66023b, NOREG)
+        184 => (0x66023d, NOREG)
+        185 => (0x66023f, NOREG)
+        186 => (0x6601f5, NOREG)
+        206 => (0x6601d4, NOREG)
+        209 => (0x6601fb, NOREG)
+        227 => (0x151, NOREG)
+        228 => (0x158, NOREG)
+        229 => (0x15c, NOREG)
+        230 => (0x159, NOREG)
+        231 => (0x15e, NOREG)
+        239 => (0x660151, NOREG)
+        240 => (0x660158, NOREG)
+        241 => (0x66015c, NOREG)
+        242 => (0x660159, NOREG)
+        243 => (0x66015e, NOREG)
+        250 => (0x15b, NOREG)
+        254 => (0xf301e6, NOREG)
+        256 => (0x660200, NOREG)
+        257 => (0xf3015b, NOREG)
+        259 => (0x6601e6, NOREG)
+        269 => (0x15d, NOREG)
+        270 => (0x15f, NOREG)
+        271 => (0x66015d, NOREG)
+        272 => (0x66015f, NOREG)
+        273 => (0x66020b, NOREG)
+        // 符号なしの側が先に来る命令なので、呼ぶ側で入れ替える。
+        274 => (0x660204, NOREG)
+        _ => (0, NOREG)
+    }
+}

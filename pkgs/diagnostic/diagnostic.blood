@@ -1,0 +1,263 @@
+/// Error reports that point into source text, drawn the way `rustc` draws them.
+namespace diagnostic
+
+pub enum Level { Error, Warning, Info, Note, Help }
+
+pub enum Kind {
+    /// What is wrong, underlined with `^`.
+    Primary
+    /// What it has to do with, underlined with `-`.
+    Context
+    /// Not underlined: its lines are only kept in the excerpt.
+    Shown
+}
+
+/// A range of the source in bytes, with an optional text.
+/// Offsets past the end or inside a character are moved back to the nearest valid one.
+pub struct Label { start: u64, end: u64, text: str = "", kind: Kind = .Primary }
+
+/// Source text and what to say about it. Only the lines with labels are shown, unless `whole` is set.
+pub struct Excerpt {
+    source: str
+    labels: Vec<Label>
+    path: str = ""
+    /// The number of the first line.
+    line: u64 = 1
+    whole: bool = false
+}
+
+pub enum Part {
+    Code(Excerpt)
+    /// `= note: text`.
+    Note(Level, str)
+    /// `--> path:line:column`, for a place whose source is not shown.
+    At(str, u64, u64)
+}
+
+/// A title and the parts below it.
+pub struct Group { level: Level, title: str, code: str = "", parts: Vec<Part> = [] }
+
+pub struct Style {
+    /// Box drawing characters instead of ASCII.
+    unicode: bool = false
+    /// ANSI colours.
+    color: bool = false
+    /// Longer source lines are cut around their labels.
+    width: u64 = 140
+}
+
+/// Draws a report. The first group is the problem itself, the others are notes and help that belong to it.
+pub fn render(report: [Group], style: Style = Style {}) -> str {
+    let layouts: Vec<Vec<Layout>> = [[layout(part) for part in group.parts] for group in report]
+    let gutter = 0
+    for group in layouts { for l in group { gutter = std.num.max(gutter, l.digits) } }
+    let out = ""
+    for i in 0..report.len() {
+        if i > 0 { out.push("\n") }
+        let depth = 0
+        for l in layouts[i] { depth = std.num.max(depth, l.depth) }
+        let s = Sheet { rows: [], unicode: style.unicode, width: style.width, gutter: gutter, depth: depth, tone: tone(report[i].level) }
+        draw_group(mut s, report[i], layouts[i], i == 0, i + 1 == report.len())
+        write_to(s, mut out, style.color)
+    }
+    out
+}
+
+priv fn draw_group(mut s: Sheet, group: Group, layouts: Vec<Layout>, first: bool, last: bool) {
+    let label = if group.code == "" { name(group.level) } else { "${name(group.level)}[${clean(group.code)}]" }
+    let ink = if first { BOLD } else { PLAIN }
+    append(mut s, 0, label, s.tone)
+    append(mut s, 0, ": ", ink)
+    append_lines(mut s, 0, group.title, cells(label) + 2, ink, false)
+    let count = group.parts.len()
+    if is_note(group, 0) { bar(mut s, s.rows.len()) }
+    if count == 0 && first && !last { close(mut s, s.rows.len()) }
+    let seen = false
+    for i in 0..count {
+        let end = i + 1 == count
+        // 続きの組がある間は、縦線を閉じずに次の組へつなぐ。
+        let joined = end && first && !last
+        let y = s.rows.len()
+        match group.parts[i] {
+            .Note(level, text) => {
+                put(mut s, y, s.gutter + 1, if !s.unicode { "= " } else if end { "╰ " } else { "├ " }, FRAME)
+                append(mut s, y, name(level), BOLD)
+                append(mut s, y, ": ", PLAIN)
+                append_lines(mut s, y, text, s.gutter + 5 + name(level).len(), PLAIN, !end && s.unicode)
+            }
+            .Code(excerpt) => {
+                draw_excerpt(mut s, excerpt, layouts[i], !seen, i == 0, end && !joined)
+                seen = true
+                if first && is_note(group, i + 1) { bar(mut s, s.rows.len()) }
+                if joined { close(mut s, s.rows.len()) }
+            }
+            .At(path, line, column) => {
+                origin(mut s, y, "${clean(path)}:${line}:${column}", !seen, i == 0, end)
+                seen = true
+                if joined { close(mut s, s.rows.len()) }
+            }
+        }
+    }
+}
+
+priv fn is_note(group: Group, i: u64) -> bool { i < group.parts.len() && group.parts[i] is .Note(_, _) }
+
+priv fn draw_excerpt(mut s: Sheet, e: Excerpt, l: Layout, main: bool, first: bool, last: bool) {
+    if !main { bar(mut s, s.rows.len()) }
+    let y = s.rows.len()
+    if e.path != "" {
+        origin(mut s, y, "${clean(e.path)}${first_place(l, e.line, main)}", main, first, false)
+        bar(mut s, y + 1)
+    } else if !main || s.unicode {
+        origin(mut s, y, "", main, first, false)
+    } else {
+        bar(mut s, y)
+    }
+    let base = s.gutter + 3
+    let code = if s.depth == 0 { base } else { base + s.depth + 1 }
+    let v = View { base: base, code: code, cut: cut(l, s.width.saturating_sub(code)) }
+    // 今の行の左を通っている、複数行の印。
+    let open: Vec<Rail> = []
+    for i in 0..l.shown.len() {
+        let (at, y) = (l.shown[i], s.rows.len())
+        let end = i + 1 == l.shown.len()
+        let turns = draw_line(mut s, v, l.lines[at].text, e.line + at, l.marks[at], last && end)
+        open = [o for o in open if !turns.any({ t => t.depth == o.depth })]
+        for o in open { for row in y..s.rows.len() { rail(mut s, row, v, o, false) } }
+        for t in turns { if t.opens { open.push(t) } }
+        if end { break }
+        let y = s.rows.len()
+        let gap = l.shown[i + 1] - at
+        if gap == 2 { let _ = draw_code(mut s, v, l.lines[at + 1].text, e.line + at + 1, y) }
+        if gap > 2 { put(mut s, y, if s.unicode { base - 2 } else { 0 }, if s.unicode { "┆" } else { "..." }, FRAME) }
+        if gap > 1 { for o in open { rail(mut s, y, v, o, gap > 2) } }
+    }
+}
+
+/// One source line with its number, cut to the visible columns. Answers how many columns were cut on the left.
+priv fn draw_code(mut s: Sheet, v: View, text: str, number: u64, y: u64) -> u64 {
+    let (left, right) = ends(v.cut, cells(text))
+    let (skipped, taken): (u64, u64) = (0, 0)
+    let code: Vec<std.text.Char> = []
+    for c in text.chars() {
+        let width = std.text.char_width(c)
+        if skipped < left { skipped += width; continue }
+        taken += width
+        if taken > right - left { break }
+        code.push(c)
+    }
+    let dots = dots(s)
+    let room = cells(dots)
+    let (from, width): (u64, u64) = (0, 0)
+    if v.cut.left > 0 {
+        while from < code.len() && width < room { width += std.text.char_width(code[from]); from += 1 }
+        put(mut s, y, v.code, dots, FRAME)
+    }
+    let x = v.code + width
+    for i in from..code.len() { put_char(mut s, y, x + i - from, code[i], PLAIN) }
+    if cells(text) > right {
+        let (to, width): (u64, u64) = (code.len(), 0)
+        while to > 0 && width < room { to -= 1; width += std.text.char_width(code[to]) }
+        put(mut s, y, x + to - from, dots, FRAME)
+    }
+    let digits = "$number"
+    put(mut s, y, 0, "${std.text.repeat(" ", s.gutter - digits.len())}$digits", FRAME)
+    bar(mut s, y)
+    std.num.max(left, skipped)
+}
+
+/// A source line and what hangs below it. Answers the ranges over many lines that begin or end here.
+priv fn draw_line(mut s: Sheet, v: View, text: str, number: u64, marks: Vec<Mark>, last: bool) -> Vec<Rail> {
+    let y = s.rows.len()
+    let left = draw_code(mut s, v, text, number, y)
+    if marks.len() == 0 {
+        if last { close(mut s, y + 1) }
+        return []
+    }
+    // 行頭から始まる範囲は、下に線を引かずに行の左で始める。
+    let blank = indent(text)
+    if marks.all({ m => m.shape is .Passes(_) || m.shape is .Opens(_) && m.from.cell <= blank }) {
+        let turns: Vec<Rail> = []
+        for m in marks {
+            if m.shape is .Opens(depth) {
+                let pen = pen(s, m)
+                put_char(mut s, y, v.base + depth - 1, pen.whole, pen.ink)
+                turns.push(Rail { depth: depth, main: m.main, opens: true })
+            }
+        }
+        return turns
+    }
+    let marks = marks.clone()
+    marks.sort_by({ a, b => b.from.cell.cmp(a.from.cell).then(b.from.column.cmp(a.from.column)) })
+    let (rows, deepest) = rows_below(marks)
+    for row in 0..deepest + 1 { bar(mut s, y + row + 1) }
+    if last { close(mut s, y + deepest + 1) }
+    draw_marks(mut s, v, y, left, marks, rows, deepest)
+}
+
+// 印が重なるときは、本物と同じ順に描いて、後のものを上に残す。
+priv fn draw_marks(mut s: Sheet, v: View, y: u64, left: u64, marks: Vec<Mark>, rows: Vec<u64>, deepest: u64) -> Vec<Rail> {
+    let turns: Vec<Rail> = []
+    for i in 0..marks.len() {
+        let m: view Mark = marks[i]
+        let below = y + rows[i] + 1
+        let depth = match m.shape { .Opens(d) => d, .Closes(d) => d, _ => continue }
+        let pen = pen(s, m)
+        for x in v.base + depth..column(v, m.from.cell, left) { put_char(mut s, below, x, pen.run, pen.ink) }
+    }
+    for i in 0..marks.len() {
+        let m: view Mark = marks[i]
+        let (below, x) = (y + rows[i] + 1, column(v, m.from.cell, left))
+        let pen = pen(s, m)
+        if rows[i] > 0 && (m.text != "" || bends(m)) {
+            for row in y + 1..below + 1 { put_char(mut s, row, x, pen.stem, pen.ink) }
+            if m.shape is .Opens(_) { put_char(mut s, below, x, pen.corner_right, pen.ink) }
+            if m.shape is .Closes(_) && m.text != "" { put_char(mut s, below, x, pen.tee, pen.ink) }
+        }
+        match m.shape {
+            .Opens(depth) => {
+                put_char(mut s, below, v.base + depth - 1, pen.corner_top, pen.ink)
+                for row in below + 1..y + deepest + 2 { put_char(mut s, row, v.base + depth - 1, pen.bar, pen.ink) }
+                turns.push(Rail { depth: depth, main: m.main, opens: true })
+            }
+            .Closes(depth) => {
+                for row in y..below { put_char(mut s, row, v.base + depth - 1, pen.bar, pen.ink) }
+                put_char(mut s, below, v.base + depth - 1, pen.corner_left, pen.ink)
+                turns.push(Rail { depth: depth, main: m.main, opens: false })
+            }
+            _ => {}
+        }
+    }
+    for i in 0..marks.len() {
+        let m: view Mark = marks[i]
+        let after = std.num.max(m.to.cell, 1) + 1
+        let (row, cell) = if rows[i] == 0 { (y + 1, after) } else { (y + rows[i] + 2, m.from.cell) }
+        put(mut s, row, v.code + cell.saturating_sub(left), m.text, pen(s, m).ink)
+    }
+    draw_underlines(mut s, v, y + 1, left, marks, rows)
+    turns
+}
+
+priv fn draw_underlines(mut s: Sheet, v: View, y: u64, left: u64, marks: Vec<Mark>, rows: Vec<u64>) {
+    // 長いものから、主な印を後に描き、短いものと主な印を上に残す。
+    let order: Vec<u64> = [i for i in 0..marks.len()]
+    order.sort_by({ a, b => length(marks[b]).cmp(length(marks[a])).then(marks[a].main.cmp(marks[b].main)) })
+    for i in order {
+        let m: view Mark = marks[i]
+        let pen = pen(s, m)
+        for cell in m.from.cell..m.to.cell { put_char(mut s, y, column(v, cell, left), pen.line, pen.ink) }
+        let x = column(v, m.from.cell, left)
+        if bends(m) { put_char(mut s, y, x, if rows[i] == 0 { pen.flat } else { pen.turn }, pen.ink) }
+        else if rows[i] > 0 && m.text != "" { put_char(mut s, y, x, pen.head, pen.ink) }
+    }
+    // 幅の 2 倍より長い下線は、真ん中を省く。ほかの印があると、その位置がずれるので省かない。
+    let own: Vec<u64> = [i for i in 0..marks.len() if !(marks[i].shape is .Passes(_))]
+    let m: view Mark = marks[own[0]]
+    if own.len() == 1 && m.shape is .Flat && length(m) > v.cut.width * 2 && length(m) > 10 + cells(dots(s)) {
+        let pad = std.num.max(v.cut.width / 3, 5)
+        let from = v.code + (m.from.cell + pad).saturating_sub(left)
+        let to = v.code + (m.to.cell - pad).saturating_sub(left)
+        shorten(mut s, y - 1, from, to)
+        shorten(mut s, y, from, to)
+    }
+}

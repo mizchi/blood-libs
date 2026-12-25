@@ -1,0 +1,24 @@
+# fax
+
+Reads and writes the black and white images of fax machines (CCITT Group 3 and Group 4).
+
+A port of the Rust crate [`fax`](https://crates.io/crates/fax) 0.2.7. Written for [Blood](https://blood-lang.org/) 0.0.22.
+
+```sh
+blood pkg add github:mizchi/blood-playground@fax-v0.1.0 --path pkgs/fax
+```
+
+```blood
+let pixels: [u8] = [0b00011000, 0b00111100, 0b00111100, 0b00011000]
+let packed = fax.encode_g4(pixels, 8)
+std.text.to_hex(packed) // => "31d3f6a0020020"
+fax.decode_g4(packed, 8, 100)? == pixels // => true
+```
+
+## Differences from the crate
+
+Takes and returns images packed at one bit per pixel, instead of the positions in each row where the colour changes. A row that does not fit the width, and an end mark in the middle of a row, are errors. It does not make a TIFF around Group 4 data (`tiff` reads those). Group 3 is one-dimensional rows only, as in the crate, and read only.
+
+## Licence
+
+MIT. The copyright notice of the original is in [LICENSE](LICENSE).

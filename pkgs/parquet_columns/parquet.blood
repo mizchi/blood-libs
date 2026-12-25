@@ -1,0 +1,174 @@
+namespace parquet_columns
+
+// ファイルを借り、フッターだけを先に読む。ページの復元は指定列に限る。
+pub struct File {
+    pub rows: u64
+    pub columns: Vec<Column>
+    priv groups: Vec<Group>
+    priv data: [u8]
+}
+
+@derive(std.Json)
+pub struct Column {
+    pub name: str
+    pub physical: u64
+    pub optional: bool
+}
+
+priv struct Group {
+    rows: u64
+    chunks: Vec<Chunk>
+}
+
+priv struct Chunk {
+    name: str = ""
+    physical: u64 = 99
+    codec: u64 = 99
+    count: u64 = 0
+    offset: u64 = 0
+    dictionary: Option<u64> = .None
+    size: u64 = 0
+}
+
+priv fn schema(mut r: Compact, kind: u8) -> Vec<Column> fails { Error } {
+    let count = structs(mut r, kind)?
+    if count < 2 { fail .Unsupported("empty schema") }
+    let columns: Vec<Column> = []
+    for i in 0..count {
+        let id: u64 = 0
+        let physical: u64 = 99
+        let repetition: u64 = 0
+        let name = ""
+        let children: u64 = 0
+        loop {
+            let t = field(mut r, mut id)?
+            if t == 0 { break }
+            match id {
+                1 => physical = uint(mut r, t)?
+                3 => repetition = uint(mut r, t)?
+                4 => name = text(mut r, t)?
+                5 => children = uint(mut r, t)?
+                _ => skip(mut r, t, 0, false)?
+            }
+        }
+        if i == 0 {
+            if children != count - 1 { fail .Unsupported("nested schema") }
+        } else {
+            if children != 0 || repetition > 1 { fail .Unsupported("nested or repeated column") }
+            if physical > 7 || name.is_empty() { fail .Invalid("column schema") }
+            columns.push(Column { name: move name, physical, optional: repetition == 1 })
+        }
+    }
+    columns
+}
+
+priv fn metadata(mut r: Compact) -> Chunk fails { Error } {
+    let chunk = Chunk {}
+    let id: u64 = 0
+    loop {
+        let t = field(mut r, mut id)?
+        if t == 0 { break }
+        match id {
+            1 => chunk.physical = uint(mut r, t)?
+            3 => {
+                if t != 9 { fail .Invalid("column path") }
+                let (item, count) = list(mut r)?
+                if count != 1 { fail .Unsupported("nested column") }
+                chunk.name = text(mut r, item)?
+            }
+            4 => chunk.codec = uint(mut r, t)?
+            5 => chunk.count = uint(mut r, t)?
+            7 => chunk.size = uint(mut r, t)?
+            9 => chunk.offset = uint(mut r, t)?
+            11 => chunk.dictionary = .Some(uint(mut r, t)?)
+            _ => skip(mut r, t, 0, false)?
+        }
+    }
+    chunk
+}
+
+priv fn read_chunk(mut r: Compact) -> Chunk fails { Error } {
+    let id: u64 = 0
+    let result = Chunk {}
+    loop {
+        let t = field(mut r, mut id)?
+        if t == 0 { break }
+        if id == 1 { fail .Unsupported("external column file") }
+        if id == 3 && t == 12 { result = metadata(mut r)? }
+        else { skip(mut r, t, 0, false)? }
+    }
+    result
+}
+
+priv fn group(mut r: Compact) -> Group fails { Error } {
+    let id: u64 = 0
+    let chunks: Vec<Chunk> = []
+    let rows: u64 = 0
+    loop {
+        let t = field(mut r, mut id)?
+        if t == 0 { break }
+        match id {
+            1 => {
+                let count = structs(mut r, t)?
+                for j in 0..count { chunks.push(read_chunk(mut r)?) }
+            }
+            3 => rows = uint(mut r, t)?
+            _ => skip(mut r, t, 0, false)?
+        }
+    }
+    Group { rows, chunks: move chunks }
+}
+
+pub fn open(data: [u8]) -> File from { data } fails { Error } {
+    let n = data.len()
+    if n < 12 || std.bytes.cmp(data[0..4], "PAR1") != .Equal ||
+        std.bytes.cmp(data[n-4..n], "PAR1") != .Equal { fail .Invalid("PAR1") }
+    let size = std.bytes.load_u32_le(data, n-8).to_u64()
+    if size > n - 12 { fail .Invalid("footer length") }
+    let end = n - 8 - size
+    let r = Compact { data: data[end..n-8] }
+    let id: u64 = 0
+    let columns: Vec<Column> = []
+    let rows: Option<u64> = .None
+    let groups: Vec<Group> = []
+    loop {
+        let t = field(mut r, mut id)?
+        if t == 0 { break }
+        match id {
+            2 => columns = schema(mut r, t)?
+            3 => rows = .Some(uint(mut r, t)?)
+            4 => {
+                let count = structs(mut r, t)?
+                for j in 0..count { groups.push(group(mut r)?) }
+            }
+            _ => skip(mut r, t, 0, false)?
+        }
+    }
+    let total = rows ?? fail .Invalid("missing num_rows")
+    if columns.is_empty() || r.pos != size { fail .Invalid("footer") }
+    let seen: u64 = 0
+    for g in groups {
+        if g.chunks.len() != columns.len() || g.rows > total - seen { fail .Invalid("row group") }
+        seen += g.rows
+        for i in 0..columns.len() {
+            let chunk = g.chunks[i]
+            let start = chunk.dictionary ?? chunk.offset
+            if chunk.name != columns[i].name || chunk.physical != columns[i].physical ||
+               chunk.count != g.rows || start < 4 || start > end || chunk.size > end - start ||
+               chunk.offset < start || chunk.offset > start + chunk.size {
+                fail .Invalid("column metadata")
+            }
+        }
+    }
+    if total != seen { fail .Invalid("row count") }
+    // mizchi/parquet の normalize_schema_name と同じ公開名にする。
+    let names = Map.new<str, u64>()
+    for i in 0..columns.len() {
+        let trimmed = columns[i].name.trim()
+        let name = if trimmed.ends_with(":") { trimmed[0..trimmed.len()-1].clone() } else { trimmed.clone() }
+        if name.is_empty() || names.contains(name) { fail .Invalid("ambiguous column name") }
+        names.insert(name.clone(), i)
+        columns[i].name = move name
+    }
+    File { rows: total, columns: move columns, groups: move groups, data }
+}

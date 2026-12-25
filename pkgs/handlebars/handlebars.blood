@@ -1,0 +1,424 @@
+/// Templates in the language of handlebars.js 4, filled from a JSON value.
+namespace handlebars
+
+pub enum Reason {
+    Syntax
+    UnknownTemplate
+    UnknownHelper
+    /// A helper got the wrong number of arguments.
+    BadArguments
+    /// With `strict`, a path that leads nowhere.
+    Missing
+    /// Partials call each other without end.
+    TooDeep
+}
+
+/// `at` is where the tag starts in the text of `template`.
+pub struct Error { template: str, at: u64, reason: Reason }
+
+/// `escape` makes `{{x}}` safe inside HTML. With `strict`, a path that leads nowhere is an error, except where a template asks
+/// whether something is there: in `if`, `unless`, `and`, `or`, and in blocks with an `else`.
+@derive(Copy)
+pub struct Options { escape: bool = true, strict: bool = false }
+
+/// A set of templates, which find each other by name.
+pub struct Handlebars { priv options: Options, priv all: Vec<Template> }
+
+pub fn Handlebars.new(options: Options = Options {}) -> Handlebars { Handlebars { options, all: [] } }
+
+/// Parses a template. One added earlier under the same name is replaced.
+pub fn Handlebars.add(mut h: Handlebars, name: str, text: str) fails { Error } {
+    let parsed = match try parse(name, text) {
+        .Ok(parsed) => parsed
+        .Err(bad) => fail Error { template: name.clone(), at: bad.at, reason: .Syntax }
+    }
+    h.all = [old.clone() for old in h.all if old.name != name]
+    h.all.push(parsed)
+}
+
+/// The text of a template, with `data` for its paths.
+///
+/// Known are `if`, `unless`, `each`, `with`, `lookup`, `raw`, and as values or blocks `eq`, `ne`, `lt`, `lte`, `gt`, `gte`,
+/// `and`, `or`, `not` and `len`.
+pub fn Handlebars.render(h: Handlebars, name: str, data: std.json.Value) -> str fails { Error } { h.render_with(name, data, { _, _, _ => .None })? }
+
+/// `helper` answers for every other helper. It gets the name, the arguments, and an object of the `key=value` arguments;
+/// `.None` says there is no such helper. As a block, a helper chooses between its body and the `else` part.
+pub fn Handlebars.render_with(h: Handlebars, name: str, data: std.json.Value, helper: |str, Vec<std.json.Value>, std.json.Value| -> Option<std.json.Value>) -> str fails { Error } {
+    let run = Run { made: [], closures: [], inlines: [], out: "", depth: 0 }
+    let file = h.find(name)
+    if file == h.all.len() { fail Error { template: name.clone(), at: 0, reason: .UnknownTemplate } }
+    let scope = Scope { frames: [Place { root: 0, steps: [] }], names: [], loops: [], block: .None }
+    draw(h, file, h.all[file].root, data, helper, mut run, mut scope)?
+    run.out
+}
+
+priv fn Handlebars.find(h: Handlebars, name: str) -> u64 {
+    let i: u64 = 0
+    while i < h.all.len() && h.all[i].name != name { i += 1 }
+    i
+}
+
+/// A value inside the data (root 0) or inside a value made while drawing.
+@derive(Eq)
+priv struct Place { root: u64, steps: Vec<u64> }
+
+priv enum Found { Place(Place), Own(std.json.Value) }
+
+priv struct Loop { index: u64, count: u64, key: Option<str> }
+
+/// What the paths of a template mean at some point: the values gone into, the `as |x|` names, and the `@` names.
+priv struct Scope { frames: Vec<Place>, names: Vec<(str, Found)>, loops: Vec<Loop>, block: Option<u64> }
+
+/// The block given to a partial, with the scope it was written in.
+priv struct Closure { file: u64, program: u64, scope: Scope }
+
+priv struct Run { made: Vec<std.json.Value>, closures: Vec<Closure>, inlines: Vec<(str, u64, u64)>, out: str, depth: u64 }
+
+priv fn look(data: std.json.Value, made: Vec<std.json.Value>, found: Found) -> view std.json.Value from { data, made, found } {
+    match found { .Place(place) => look_at(data, made, place), .Own(v) => v }
+}
+
+priv fn look_at(data: std.json.Value, made: Vec<std.json.Value>, place: Place) -> view std.json.Value from { data, made } {
+    if place.root == 0 { json_place.at(data, place.steps) } else { json_place.at(made[place.root - 1], place.steps) }
+}
+
+/// A copy of the `key=value` arguments.
+priv fn named_values(h: Handlebars, call: Call, spot: Spot, data: std.json.Value, helper: |str, Vec<std.json.Value>, std.json.Value| -> Option<std.json.Value>, made: Vec<std.json.Value>, scope: Scope) -> Vec<(str, std.json.Value)> fails { Error } {
+    let out: Vec<(str, std.json.Value)> = []
+    for (key, expr) in call.named {
+        let found = eval(h, expr, spot, data, helper, made, scope)? ?? null()
+        out.push((key.clone(), look(data, made, found).to_owned()))
+    }
+    out
+}
+
+/// Where an error is reported.
+@derive(Copy)
+priv struct Spot { file: u64, at: u64 }
+
+priv fn Handlebars.error(h: Handlebars, spot: Spot, move reason: Reason) -> Error { Error { template: h.all[spot.file].name.clone(), at: spot.at, reason } }
+
+priv fn null() -> Found { .Own(.Null) }
+
+priv fn number(n: u64) -> Found { .Own(std.json.Value.from_u64(n)) }
+
+priv fn find(path: Path, data: std.json.Value, made: Vec<std.json.Value>, scope: Scope) -> Option<Found> {
+    let from: u64 = 0
+    let place = Place { root: 0, steps: [] }
+    if path.data {
+        if path.steps.is_empty() { return .None }
+        from = 1
+        if path.steps[0] != "root" {
+            if path.up >= scope.loops.len() || path.steps.len() > 1 { return .None }
+            let turn: view Loop = scope.loops[scope.loops.len() - 1 - path.up]
+            return match path.steps[0] {
+                "index" => .Some(number(turn.index))
+                "key" => .Some(match turn.key { .Some(key) => .Own(.Str { value: key.clone() }), .None => number(turn.index) })
+                "first" => .Some(.Own(.Bool { value: turn.index == 0 }))
+                "last" => .Some(.Own(.Bool { value: turn.index + 1 == turn.count }))
+                _ => .None
+            }
+        }
+    } else {
+        if path.up >= scope.frames.len() { return .None }
+        place = scope.frames[scope.frames.len() - 1 - path.up].clone()
+        let i = if path.up == 0 && !path.scoped && path.steps.len() > 0 { scope.names.len() } else { 0 }
+        while i > 0 {
+            i -= 1
+            if scope.names[i].0 == path.steps[0] {
+                match scope.names[i].1.clone() {
+                    .Place(p) => { place = p; from = 1; break }
+                    .Own(v) => return if path.steps.len() == 1 { .Some(.Own(v)) } else { .None }
+                }
+            }
+        }
+    }
+    for k in from..path.steps.len() {
+        let here: view std.json.Value = look_at(data, made, place)
+        match json_place.child(here, path.steps[k]) {
+            .Some(i) => place.steps.push(i)
+            .None => return if here is .List { items } && path.steps[k] == "length" && k + 1 == path.steps.len() { .Some(number(items.len())) } else { .None }
+        }
+    }
+    .Some(.Place(place))
+}
+
+priv fn eval(h: Handlebars, expr: Expr, spot: Spot, data: std.json.Value, helper: |str, Vec<std.json.Value>, std.json.Value| -> Option<std.json.Value>, made: Vec<std.json.Value>, scope: Scope) -> Option<Found> fails { Error } {
+    match expr {
+        .Path(path) => find(path, data, made, scope)
+        .Value(v) => .Some(.Own(v.clone()))
+        .Call(call) => match ask(h, call, spot, data, helper, made, scope)? {
+            .Some(v) => .Some(.Own(v))
+            .None => fail h.error(spot, .UnknownHelper)
+        }
+    }
+}
+
+/// What a helper answers, or `.None` when there is none of that name.
+priv fn ask(h: Handlebars, call: Call, spot: Spot, data: std.json.Value, helper: |str, Vec<std.json.Value>, std.json.Value| -> Option<std.json.Value>, made: Vec<std.json.Value>, scope: Scope) -> Option<std.json.Value> fails { Error } {
+    let params: Vec<Found> = []
+    for param in call.params {
+        let found = eval(h, param, spot, data, helper, made, scope)?
+        if found is .None && h.options.strict && !(call.name is ("and" | "or")) { fail h.error(spot, .Missing) }
+        params.push(found ?? null())
+    }
+    let wanted: u64 = match call.name { "lookup" | "eq" | "ne" | "lt" | "lte" | "gt" | "gte" => 2, "not" | "len" => 1, "and" | "or" => params.len(), _ => 0 }
+    if params.len() == 0 || wanted == 0 {
+        let named = named_values(h, call, spot, data, helper, made, scope)?
+        return helper(call.name, [look(data, made, param).to_owned() for param in params], merged(.Null, named))
+    }
+    if params.len() != wanted { fail h.error(spot, .BadArguments) }
+    let a: view std.json.Value = look(data, made, params[0])
+    let b: view std.json.Value = look(data, made, params[wanted - 1])
+    let order = compare(a, b)
+    let yes = match call.name {
+        "lookup" => {
+            let step = match b { .Str { value } => value.clone(), .Number { value } => value.text.clone(), _ => "" }
+            return match json_place.child(a, step) {
+                .Some(i) => .Some(json_place.at(a, [i]).to_owned())
+                .None => if h.options.strict { fail h.error(spot, .Missing) } else { .Some(.Null) }
+            }
+        }
+        "len" => return .Some(std.json.Value.from_u64(match a { .Str { value } => std.text.char_count(value), _ => std.json.Value.len(a) }))
+        "eq" => is_same(a, b)
+        "ne" => !is_same(a, b)
+        "lt" => order is .Some(.Less)
+        "lte" => order is .Some(.Less | .Equal)
+        "gt" => order is .Some(.Greater)
+        "gte" => order is .Some(.Greater | .Equal)
+        "and" => params.all({ x => json_place.is_truthy(look(data, made, x)) })
+        "or" => params.any({ x => json_place.is_truthy(look(data, made, x)) })
+        _ => !json_place.is_truthy(a)
+    }
+    .Some(.Bool { value: yes })
+}
+
+priv fn is_same(a: std.json.Value, b: std.json.Value) -> bool { if a is .Number { .. } && b is .Number { .. } { compare(a, b) is .Some(.Equal) } else { a == b } }
+
+/// Numbers in texts count as numbers when the other side is one.
+priv fn compare(a: std.json.Value, b: std.json.Value) -> Option<Ordering> {
+    match (a, b) {
+        (.Str { value: a }, .Str { value: b }) => .Some(a.cmp(b))
+        (.Bool { value: a }, .Bool { value: b }) => .Some((if a { 1u8 } else { 0 }).cmp(if b { 1 } else { 0 }))
+        (.Number { .. } | .Str { .. }, .Number { .. } | .Str { .. }) => {
+            let a = numeric(a)
+            let b = numeric(b)
+            if std.json.Value.as_i64(a) is .Some(a) && std.json.Value.as_i64(b) is .Some(b) { return .Some(a.cmp(b)) }
+            if std.json.Value.as_f64(a) is .Some(a) && std.json.Value.as_f64(b) is .Some(b) { .Some(if a < b { .Less } else if a > b { .Greater } else { .Equal }) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn numeric(v: std.json.Value) -> std.json.Value { match v { .Str { value } => .Number { value: std.json.Number { text: value.clone() } }, _ => v.clone() } }
+
+priv fn print(mut out: str, v: std.json.Value, escape: bool) {
+    match v {
+        .Null => {}
+        .Bool { value } => out.push("$value")
+        .Number { value } => out.push(value.text)
+        .Str { value } => if escape { push_escaped(mut out, value) } else { out.push(value) }
+        .List { items } => for i in 0..items.len() {
+            if i > 0 { out.push(",") }
+            print(mut out, items.get(i), escape)
+        }
+        .Object { .. } => out.push("[object Object]")
+    }
+}
+
+priv fn push_escaped(mut out: str, s: str) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push("&amp;"), '<' => out.push("&lt;"), '>' => out.push("&gt;"), '"' => out.push("&quot;")
+            '\'' => out.push("&#x27;"), '`' => out.push("&#x60;"), '=' => out.push("&#x3D;")
+            _ => out.push_char(c)
+        }
+    }
+}
+
+priv fn draw(h: Handlebars, file: u64, program: u64, data: std.json.Value, helper: |str, Vec<std.json.Value>, std.json.Value| -> Option<std.json.Value>, mut run: Run, mut scope: Scope) fails { Error } {
+    let inlines = run.inlines.len()
+    let template: view Template = h.all[file]
+    for (name, inline) in template.programs[program].inlines { run.inlines.push((name.clone(), file, inline)) }
+    run.depth += 1
+    for node in template.programs[program].nodes {
+        let made = run.made.len()
+        match node {
+            .Text(s) => run.out.push(s)
+            .Show { call, escape, at } => {
+                let spot = Spot { file, at }
+                let plain = call.params.is_empty() && call.named.is_empty()
+                let answer: Option<std.json.Value> = if plain && !is_simple(call.path) { .None } else { ask(h, call, spot, data, helper, run.made, scope)? }
+                if answer is .Some(v) {
+                    print(mut run.out, v, h.options.escape && escape)
+                } else if !plain {
+                    fail h.error(spot, .UnknownHelper)
+                } else if find(call.path, data, run.made, scope) is .Some(found) {
+                    print(mut run.out, look(data, run.made, found), h.options.escape && escape)
+                } else if h.options.strict {
+                    fail h.error(spot, .Missing)
+                }
+            }
+            .Block { call, names, body, other, at } => {
+                let spot = Spot { file, at }
+                if run.depth == 200 { fail h.error(spot, .TooDeep) }
+                block(h, call, names, body, other, spot, data, helper, mut run, mut scope)?
+            }
+            .Partial { name, call, indent, body, at } => {
+                let spot = Spot { file, at }
+                if run.depth == 200 { fail h.error(spot, .TooDeep) }
+                let outer = std.mem.replace(mut run.out, "")
+                partial(h, name, call, body, spot, data, helper, mut run, scope)?
+                let inner = std.mem.replace(mut run.out, outer)
+                push_indented(mut run.out, inner, indent)
+            }
+        }
+        run.made.truncate(made)
+    }
+    run.depth -= 1
+    run.inlines.truncate(inlines)
+}
+
+/// Whether a path is a single name, and so might be a helper.
+priv fn is_simple(path: Path) -> bool { path.steps.len() == 1 && path.up == 0 && !path.data && !path.scoped }
+
+priv fn push_indented(mut out: str, s: str, indent: str) {
+    let at: u64 = 0
+    while at < s.len() {
+        let end = std.num.min(std.bytes.find_byte(s, at, s.len(), '\n') + 1, s.len())
+        out.push(indent)
+        out.push(s[at..end])
+        at = end
+    }
+}
+
+priv fn block(h: Handlebars, call: Call, names: Vec<str>, body: Option<u64>, other: Option<u64>, spot: Spot, data: std.json.Value, helper: |str, Vec<std.json.Value>, std.json.Value| -> Option<std.json.Value>, mut run: Run, mut scope: Scope) fails { Error } {
+    let subject = null()
+    let how = match call.name { "if" | "unless" | "with" | "each" => call.name.clone(), _ => "" }
+    if how != "" {
+        if call.params.len() != 1 { fail h.error(spot, .BadArguments) }
+        match eval(h, call.params[0], spot, data, helper, run.made, scope)? {
+            .Some(found) => subject = found
+            .None => if h.options.strict && other is .None && (how is ("with" | "each")) { fail h.error(spot, .Missing) }
+        }
+    } else if call.name == "raw" && call.params.is_empty() {
+        subject = .Own(.Bool { value: true })
+    } else {
+        let plain = call.params.is_empty() && call.named.is_empty()
+        let answer: Option<std.json.Value> = if plain && !is_simple(call.path) { .None } else { ask(h, call, spot, data, helper, run.made, scope)? }
+        if answer is .Some(v) {
+            subject = .Own(v)
+        } else if !plain {
+            fail h.error(spot, .UnknownHelper)
+        } else if find(call.path, data, run.made, scope) is .Some(found) {
+            // 名前がヘルパーでなければ、その値へ入る。
+            subject = found
+            how = match look(data, run.made, subject) { .Bool { .. } | .Null => "", .List { .. } => "each", _ => "with" }
+        }
+    }
+    let v: view std.json.Value = look(data, run.made, subject)
+    let yes = json_place.is_truthy(v)
+    let zero = v is .Number { .. }
+    let count = if v is (.List { .. } | .Object { .. }) { std.json.Value.len(v) } else { 0 }
+    let is_object = v is .Object { .. }
+    match how {
+        "unless" => yes = !yes && !(zero && takes_zero(call))
+        "if" => yes = yes || (zero && takes_zero(call))
+        "with" => yes = yes || zero
+        "each" => yes = count > 0
+        _ => {}
+    }
+    let half = match if yes { body } else { other } { .Some(half) => half, .None => return }
+    if !yes || !(how is ("with" | "each")) { return draw(h, spot.file, half, data, helper, mut run, mut scope)? }
+    let place = match subject { .Place(place) => place, .Own(v) => { run.made.push(v); Place { root: run.made.len(), steps: [] } } }
+    let known = scope.names.len()
+    if how == "with" {
+        if names.len() > 0 { scope.names.push((names[0].clone(), .Place(place.clone()))) }
+        scope.frames.push(place)
+        draw(h, spot.file, half, data, helper, mut run, mut scope)?
+        scope.names.truncate(known)
+        scope.frames.truncate(scope.frames.len() - 1)
+        return
+    }
+    for index in 0..count {
+        let key: Option<str> = if is_object { key_at(look_at(data, run.made, place), index) } else { .None }
+        let item = place.clone()
+        item.steps.push(index)
+        if names.len() > 0 { scope.names.push((names[0].clone(), .Place(item.clone()))) }
+        if names.len() > 1 { scope.names.push((names[1].clone(), match key.clone() { .Some(key) => .Own(.Str { value: key }), .None => number(index) })) }
+        scope.frames.push(item)
+        scope.loops.push(Loop { index, count, key })
+        draw(h, spot.file, half, data, helper, mut run, mut scope)?
+        scope.names.truncate(known)
+        scope.frames.truncate(scope.frames.len() - 1)
+        scope.loops.truncate(scope.loops.len() - 1)
+    }
+}
+
+/// Whether an `if` was told to count 0 as something, with `includeZero=true`.
+priv fn takes_zero(call: Call) -> bool { call.named.any({ x => x.0 == "includeZero" && (x.1 is .Value(.Bool { value: true })) }) }
+
+priv fn key_at(v: std.json.Value, i: u64) -> Option<str> { match v { .Object { keys, .. } => .Some(keys.get(i).clone()), _ => .None } }
+
+priv fn partial(h: Handlebars, name: Expr, call: Call, body: Option<u64>, spot: Spot, data: std.json.Value, helper: |str, Vec<std.json.Value>, std.json.Value| -> Option<std.json.Value>, mut run: Run, scope: Scope) fails { Error } {
+    if call.params.len() > 1 { fail h.error(spot, .BadArguments) }
+    let title = ""
+    print(mut title, look(data, run.made, eval(h, name, spot, data, helper, run.made, scope)? ?? null()), false)
+    let here = scope.frames[scope.frames.len() - 1].clone()
+    let subject: Found = .Place(here)
+    if call.params.len() == 1 { subject = eval(h, call.params[0], spot, data, helper, run.made, scope)? ?? null() }
+    if call.named.len() > 0 {
+        let named = named_values(h, call, spot, data, helper, run.made, scope)?
+        subject = .Own(merged(look(data, run.made, subject), named))
+    }
+    let place = match subject { .Place(place) => place, .Own(v) => { run.made.push(v); Place { root: run.made.len(), steps: [] } } }
+
+    let inlines = run.inlines.len()
+    let closures = run.closures.len()
+    let next = Scope { frames: scope.frames.clone(), names: [], loops: scope.loops.clone(), block: scope.block }
+    let target: Option<(u64, u64)> = .None
+    if title == "@partial-block" {
+        if scope.block is .Some(k) {
+            next = run.closures[k].scope.clone()
+            next.loops = scope.loops.clone()
+            target = .Some((run.closures[k].file, run.closures[k].program))
+        }
+    } else {
+        let i = inlines
+        while i > 0 && target is .None {
+            i -= 1
+            if run.inlines[i].0 == title { target = .Some((run.inlines[i].1, run.inlines[i].2)) }
+        }
+        let file = h.find(title)
+        if target is .None && file < h.all.len() { target = .Some((file, h.all[file].root)) }
+        if body is .Some(program) && target is .Some(_) {
+            next.block = .Some(closures)
+            run.closures.push(Closure { file: spot.file, program, scope: scope.clone() })
+            for (name, inline) in h.all[spot.file].programs[program].inlines { run.inlines.push((name.clone(), spot.file, inline)) }
+        }
+    }
+    if target is .None && body is .Some(program) {
+        // 見つからない部品の代わりに、渡された中身を描く。
+        next = scope.clone()
+        target = .Some((spot.file, program))
+    }
+    let (file, program) = match target { .Some(target) => target, .None => fail h.error(spot, .UnknownTemplate) }
+    if next.frames[next.frames.len() - 1] != place { next.frames.push(place) }
+    draw(h, file, program, data, helper, mut run, mut next)?
+    run.inlines.truncate(inlines)
+    run.closures.truncate(closures)
+}
+
+/// `v` with more members. What is not an object counts as an empty one.
+priv fn merged(v: std.json.Value, named: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out_keys: buf<str> = std.buf.new<str>()
+    let out_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !named.any({ x => x.0 == keys.get(i) }) { out_keys.push(keys.get(i).clone()); out_values.push(values.get(i).clone()) }
+        }
+    }
+    for (key, value) in named { out_keys.push(key.clone()); out_values.push(value.clone()) }
+    .Object { keys: out_keys, values: out_values }
+}

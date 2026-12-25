@@ -1,4 +1,4 @@
-//! crates/oracle_text.blood と対になる。
+//! tests/crates/oracle_text.blood と対になる。
 use crate::{text, Case};
 use std::fmt::Write;
 

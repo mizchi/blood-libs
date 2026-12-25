@@ -1,0 +1,58 @@
+/// Manual pages in roff, the format of `man`, with everything special in the text escaped.
+namespace roff
+
+pub enum Inline { Roman(str), Italic(str), Bold(str), LineBreak }
+
+/// A document under construction.
+pub struct Roff { priv out: str }
+
+// ' は引用符に化けるので、アポストロフィを出す文字列 Aq を、組版するものに合わせて先に決めておく。
+priv const PREAMBLE: str = ".ie \\n(.g .ds Aq \\(aq\n.el .ds Aq '\n"
+
+pub fn Roff.new() -> Roff { Roff { out: "" } }
+
+/// A request such as `.TH` or `.SH`. Arguments may hold roff escapes; spaces and quotes in them are kept.
+pub fn Roff.control(mut r: Roff, name: str, args: [str] = []) {
+    r.out.push(".$name")
+    for a in args {
+        let plain = a.replace("\n", " ").replace("\"", "\\(dq")
+        r.out.push(if plain.is_empty() || plain.contains(" ") { " \"$plain\"" } else { " $plain" })
+    }
+    r.out.push("\n")
+}
+
+/// One line of running text; `man` joins and fills lines.
+pub fn Roff.text(mut r: Roff, parts: [Inline]) {
+    for p in parts {
+        // 行頭の . は命令になる。
+        let fresh = r.out.is_empty() || r.out.ends_with("\n")
+        match p {
+            .LineBreak => r.out.push(if fresh { ".br\n" } else { "\n.br\n" })
+            .Roman(t) => { if fresh && t.starts_with(".") { r.out.push("\\&") }; push_escaped(mut r.out, t) }
+            .Italic(t) => { r.out.push("\\fI"); push_escaped(mut r.out, t); r.out.push("\\fR") }
+            .Bold(t) => { r.out.push("\\fB"); push_escaped(mut r.out, t); r.out.push("\\fR") }
+        }
+    }
+    r.out.push("\n")
+}
+
+priv fn push_escaped(mut out: str, t: str) {
+    let bytes: [u8] = t
+    let from: u64 = 0
+    for i in 0..t.len() {
+        let instead = match bytes[i] {
+            '\\' => "\\\\"
+            '-' => "\\-"
+            '\'' => "\\*(Aq"
+            '.' => if i > 0 && bytes[i - 1] == '\n' { "\\&." } else { continue }
+            _ => continue
+        }
+        out.push(t[from..i])
+        out.push(instead)
+        from = i + 1
+    }
+    out.push(t[from..t.len()])
+}
+
+/// The whole page, with the definitions it needs.
+pub fn Roff.render(r: Roff) -> str { "$PREAMBLE${r.out}" }

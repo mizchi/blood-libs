@@ -1,0 +1,133 @@
+namespace itertools
+
+priv fn row(xs: [u64]) -> str { std.text.join([std.text.show(x) for x in xs], "") }
+
+test "itertools windows, chunks and runs borrow neighbouring items" {
+    let xs: Vec<u64> = [1, 1, 2, 3, 3, 3]
+    let out: Vec<str> = []
+    each_window(xs, 4) { w => out.push(row(w)) }
+    assert out == ["1123", "1233", "2333"]
+    out.clear()
+    each_window(xs, 0) { w => out.push(row(w)) }
+    each_window(xs, 7) { w => out.push(row(w)) }
+    assert out.is_empty()
+    each_chunk(xs, 4) { c => out.push(row(c)) }
+    assert out == ["1123", "33"]
+    out.clear()
+    each_run(xs, { (a: u64, b: u64) -> bool => a == b }) { r => out.push(row(r)) }
+    assert out == ["11", "2", "333"]
+    assert run_lengths(xs) == [(2, 1), (1, 2), (3, 3)]
+    let none: Vec<u64> = []
+    assert run_lengths(none).is_empty()
+}
+
+test "itertools selections come out in index order" {
+    let xs: Vec<u64> = [1, 2, 3]
+    let out: Vec<str> = []
+    each_combination(xs, 2) { c => out.push(row(c)) }
+    assert out == ["12", "13", "23"]
+    out.clear()
+    each_multiset(xs, 2) { c => out.push(row(c)) }
+    assert out == ["11", "12", "13", "22", "23", "33"]
+    out.clear()
+    each_permutation(xs, 2) { c => out.push(row(c)) }
+    assert out == ["12", "13", "21", "23", "31", "32"]
+    out.clear()
+    each_permutation(xs, 3) { c => out.push(row(c)) }
+    assert out == ["123", "132", "213", "231", "312", "321"]
+    out.clear()
+    each_subset(xs) { c => out.push(row(c)) }
+    assert out == ["", "1", "2", "3", "12", "13", "23", "123"]
+    out.clear()
+    each_product<u64>([[1, 2], [3], [4, 5]]) { c => out.push(row(c)) }
+    assert out == ["134", "135", "234", "235"]
+}
+
+test "itertools selections of nothing and from nothing" {
+    let none: Vec<u64> = []
+    let some: Vec<u64> = [7]
+    let out: Vec<str> = []
+    each_combination(none, 0) { c => out.push(row(c)) }
+    each_multiset(none, 0) { c => out.push(row(c)) }
+    each_permutation(none, 0) { c => out.push(row(c)) }
+    each_product<u64>([]) { c => out.push(row(c)) }
+    assert out == ["", "", "", ""]
+    out.clear()
+    each_combination(some, 2) { c => out.push(row(c)) }
+    each_multiset(none, 1) { c => out.push(row(c)) }
+    each_permutation(some, 2) { c => out.push(row(c)) }
+    each_product([some.clone(), none.clone()]) { c => out.push(row(c)) }
+    assert out.is_empty()
+}
+
+@derive(Copy, Eq)
+priv struct Stop { at: u64 }
+
+test "itertools callbacks stop early by failing" {
+    let xs: Vec<u64> = [i for i in 0..60]
+    let seen: u64 = 0
+    // 60 個から 30 個を選ぶ組み合わせは列挙しきれない。途中で抜けられることを確かめる。
+    let end = try each_combination(xs, 30) { c =>
+        seen += 1
+        if seen == 5 { fail Stop { at: c[29] } }
+    }
+    assert end is .Err(Stop { at: 33 })
+}
+
+test "itertools joins, merges and groups lists" {
+    let a: Vec<u64> = [1, 4, 9]
+    let b: Vec<u64> = [2, 4]
+    assert zip_longest(a, b) == [.Both(1, 2), .Both(4, 4), .Left(9)]
+    assert zip_longest(b, a) == [.Both(2, 1), .Both(4, 4), .Right(9)]
+    assert interleave(a, b) == [1, 2, 4, 4, 9]
+    assert intersperse(a, 0) == [1, 0, 4, 0, 9]
+    assert kmerge([a.clone(), [], b.clone(), [0, 10]]) == [0, 1, 2, 4, 4, 9, 10]
+    assert kmerge<u64>([]).is_empty()
+
+    let words: Vec<str> = ["pear", "fig", "plum", "fig", "kiwi", "fig"]
+    assert unique(words) == ["pear", "fig", "plum", "kiwi"]
+    assert unique_by(words) { w => w.len() } == ["pear", "fig"]
+    assert duplicates(words) == ["fig"]
+    let n = counts(words)
+    assert n.keys_view() == ["pear", "fig", "plum", "kiwi"]
+    assert n.lookup("fig") == .Some(3)
+    let (short, long) = partition(words) { w => w.len() < 4 }
+    assert short.len() == 3 && long == ["pear", "plum", "kiwi"]
+}
+
+@derive(Copy, Eq)
+priv struct Pair { key: u64, from: u64 }
+impl Ord for Pair {
+    fn cmp(a: Pair, b: Pair) -> Ordering { a.key.cmp(b.key) }
+    fn unordered(_: Pair) -> bool { false }
+}
+
+test "itertools minmax and kmerge break ties like Rust" {
+    let xs: Vec<Pair> = [Pair { key: 2, from: 0 }, Pair { key: 1, from: 1 }, Pair { key: 1, from: 2 }, Pair { key: 2, from: 3 }]
+    assert minmax(xs) == .Some((1, 3))
+    let none: Vec<u64> = []
+    assert minmax(none) is .None
+    let merged = kmerge<Pair>([[Pair { key: 1, from: 0 }, Pair { key: 1, from: 0 }], [Pair { key: 1, from: 1 }], [Pair { key: 0, from: 2 }, Pair { key: 1, from: 2 }]])
+    assert [p.from for p in merged] == [2, 0, 0, 1, 2]
+    assert all_equal(none) && all_equal<u64>([3, 3]) && !all_equal<u64>([3, 4])
+}
+
+// 列挙した組の数を、階乗で求めた個数と照合する。
+test "itertools selection counts match the closed forms" (seed: u64) {
+    let n = seed % 7
+    let xs: Vec<u64> = [i for i in 0..n]
+    for k in 0..=n {
+        let (perms, combos, sets): (u64, u64, u64) = (0, 0, 0)
+        let seen = Set.new<Vec<u64>>()
+        each_permutation(xs, k) { p => perms += 1; let _ = seen.insert(p.to_vec()) }
+        each_combination(xs, k) { _ => combos += 1 }
+        each_multiset(xs, k) { _ => sets += 1 }
+        let falling: u64 = 1
+        let fact: u64 = 1
+        let rising: u64 = 1
+        for i in 0..k { falling *= n - i; fact *= i + 1; rising *= n + i }
+        assert perms == falling && seen.len() == perms
+        assert combos == falling / fact
+        assert sets == rising / fact
+    }
+}

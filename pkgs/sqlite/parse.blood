@@ -1,0 +1,1255 @@
+namespace sqlite
+
+// 再帰下降の構文解析。文法と演算子の優先順位は SQLite の parse.y に合わせる。
+
+pub struct Parser {
+    src: Vec<u8>
+    toks: Vec<Token>
+    at: u64
+    q: Ast
+    depth: u32
+    /// 数値リテラルの式と、元の表記の位置
+    numbers: Map<u32, Span>
+    /// 1: EXPLAIN, 2: EXPLAIN QUERY PLAN
+    explain: u8 = 0
+}
+
+pub fn Parser.new(src: [u8]) -> Parser {
+    Parser { src: src.to_vec(), toks: tokenize(src), at: 0, q: Ast.new(), depth: 0, numbers: Map.new() }
+}
+
+pub fn Parser.cur(p: Parser) -> Token {
+    p.toks[p.at]
+}
+
+pub fn Parser.peek(p: Parser, n: u64) -> Token {
+    p.toks[std.num.min(p.at + n, p.toks.len() - 1)]
+}
+
+pub fn Parser.is_tok(p: Parser, kind: Tok) -> bool {
+    p.toks[p.at].kind == kind
+}
+
+pub fn Parser.advance(mut p: Parser) {
+    if p.at + 1 < p.toks.len() {
+        p.at += 1
+    }
+}
+
+pub fn Parser.take(mut p: Parser, kind: Tok) -> bool {
+    if p.is_tok(kind) {
+        p.advance()
+        return true
+    }
+    false
+}
+
+pub fn Parser.need(mut p: Parser, kind: Tok) fails { Error } {
+    if !p.take(kind) {
+        fail p.syntax()
+    }
+}
+
+pub fn Parser.token_is(p: Parser, t: Token, word: str) -> bool {
+    t.kind is .Word && (t.end - t.start).to_u64() == word.len() && std.bytes.eq_ignore_ascii_case(p.src, t.start.to_u64(), t.end.to_u64(), word)
+}
+
+pub fn Parser.word(p: Parser, word: str) -> bool {
+    p.token_is(p.toks[p.at], word)
+}
+
+pub fn Parser.next_word(p: Parser, n: u64, word: str) -> bool {
+    p.token_is(p.peek(n), word)
+}
+
+pub fn Parser.accept(mut p: Parser, word: str) -> bool {
+    if p.word(word) {
+        p.advance()
+        return true
+    }
+    false
+}
+
+pub fn Parser.expect(mut p: Parser, word: str) fails { Error } {
+    if !p.accept(word) {
+        fail p.syntax()
+    }
+}
+
+pub fn Parser.slice(p: Parser, start: u32, end: u32) -> [u8] {
+    p.src[start.to_u64()..end.to_u64()]
+}
+
+pub fn Parser.text(p: Parser, t: Token) -> str {
+    lossy(p.slice(t.start, t.end))
+}
+
+/// [start, end) の前後の空白を除いた文字列。
+pub fn Parser.span_text(p: Parser, start: u32, end: u32) -> str {
+    let a = start
+    let b = end
+    while a < b && is_space(p.src[a.to_u64()]) {
+        a += 1
+    }
+    while b > a && is_space(p.src[b.to_u64() - 1]) {
+        b -= 1
+    }
+    lossy(p.slice(a, b))
+}
+
+/// 今のトークンが受け入れられないときのエラー。
+pub fn Parser.syntax(p: Parser) -> Error {
+    let t = p.cur()
+    if t.kind is .End {
+        return sql_error("incomplete input")
+    }
+    let text = p.text(t)
+    if t.kind is .Illegal {
+        return sql_error("unrecognized token: \"$text\"")
+    }
+    sql_error("near \"$text\": syntax error")
+}
+
+/// 名前 (nm): 識別子、引用識別子、文字列。
+pub fn Parser.is_name(p: Parser) -> bool {
+    let t = p.cur()
+    match t.kind {
+        .Word => !t.reserved
+        .Quoted | .Str => true
+        _ => false
+    }
+}
+
+pub fn Parser.name(mut p: Parser) -> str fails { Error } {
+    if !p.is_name() {
+        fail p.syntax()
+    }
+    let t = p.cur()
+    p.advance()
+    lossy(dequote(p.slice(t.start, t.end)))
+}
+
+/// AS なしの別名に使える語。結合のキーワードと INDEXED は除く。
+pub fn Parser.is_alias(p: Parser) -> bool {
+    let t = p.cur()
+    if t.kind is .Quoted | .Str {
+        return true
+    }
+    if !(t.kind is .Word) || t.reserved {
+        return false
+    }
+    if p.word("window") {
+        // WINDOW 句の始まりなら別名ではない。
+        return !(p.peek(1).kind is .Word | .Quoted | .Str && p.next_word(2, "as"))
+    }
+    !(p.word("cross") || p.word("full") || p.word("inner") || p.word("left") || p.word("natural") || p.word("outer") || p.word("right") || p.word("indexed"))
+}
+
+/// [db.]name
+pub fn Parser.full_name(mut p: Parser) -> (str, str) fails { Error } {
+    let a = p.name()?
+    if p.take(.Dot) {
+        let b = p.name()?
+        return (move a, move b)
+    }
+    ("", move a)
+}
+
+/// 直前に読んだ字句の位置
+pub fn Parser.last_span(p: Parser) -> Span {
+    let t = p.toks[p.at - 1]
+    Span { start: t.start, end: t.end }
+}
+
+pub fn Parser.name_list(mut p: Parser) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    loop {
+        out.push(p.name()?)
+        if !p.take(.Comma) {
+            break
+        }
+        continue()
+    }
+    out
+}
+
+// ---- 式 ----
+
+/// 二項演算子の優先順位。該当しなければ 0。
+pub fn Parser.precedence(p: Parser) -> u8 {
+    let t = p.cur()
+    match t.kind {
+        .Eq | .Ne => 4
+        .Lt | .Le | .Gt | .Ge => 5
+        .BitAnd | .BitOr | .Shl | .Shr => 7
+        .Plus | .Minus => 8
+        .Star | .Slash | .Percent => 9
+        .Concat | .Arrow | .Arrow2 => 10
+        .Word => {
+            if p.word("or") {
+                return 1
+            }
+            if p.word("and") {
+                return 2
+            }
+            if p.word("is") || p.word("in") || p.word("like") || p.word("glob") || p.word("regexp") || p.word("match") || p.word("between") || p.word("isnull") || p.word("notnull") {
+                return 4
+            }
+            if p.word("not") {
+                let n = p.peek(1)
+                if p.token_is(n, "null") || p.token_is(n, "in") || p.token_is(n, "like") || p.token_is(n, "glob") || p.token_is(n, "regexp") || p.token_is(n, "match") || p.token_is(n, "between") {
+                    return 4
+                }
+                return 0
+            }
+            if p.word("collate") {
+                return 11
+            }
+            0
+        }
+        _ => 0
+    }
+}
+
+pub fn Parser.expression(mut p: Parser) -> u32 fails { Error } {
+    p.climb(1)?
+}
+
+pub fn Parser.climb(mut p: Parser, min: u8) -> u32 fails { Error } {
+    p.depth += 1
+    if p.depth > 1000 {
+        fail sql_error("Expression tree is too large (maximum depth 1000)")
+    }
+    let left = p.prefix()?
+    let height = p.depth
+    loop {
+        let prec = p.precedence()
+        if prec == 0 || prec < min {
+            break
+        }
+        height += 1
+        if height > 1000 {
+            fail sql_error("Expression tree is too large (maximum depth 1000)")
+        }
+        left = p.infix(left, prec)?
+        continue()
+    }
+    p.depth -= 1
+    left
+}
+
+pub fn Parser.infix(mut p: Parser, a: u32, prec: u8) -> u32 fails { Error } {
+    let t = p.cur()
+    if t.kind is .Word {
+        return p.infix_word(a, prec)?
+    }
+    p.advance()
+    let op: Op = match t.kind {
+        .Eq => .Eq
+        .Ne => .Ne
+        .Lt => .Lt
+        .Le => .Le
+        .Gt => .Gt
+        .Ge => .Ge
+        .BitAnd => .BitAnd
+        .BitOr => .BitOr
+        .Shl => .Shl
+        .Shr => .Shr
+        .Plus => .Add
+        .Minus => .Sub
+        .Star => .Mul
+        .Slash => .Div
+        .Percent => .Rem
+        .Concat => .Concat
+        .Arrow => .Arrow
+        _ => .Arrow2
+    }
+    let b = p.climb(prec + 1)?
+    if prec == 4 || prec == 5 {
+        return p.q.add(.Cmp { op, a, b, aff: AFF_NONE, coll: 0 })
+    }
+    if op is .Arrow | .Arrow2 {
+        return p.call(if op is .Arrow { "->" } else { "->>" }, [a, b])
+    }
+    p.q.add(.Bin { op, a, b })
+}
+
+pub fn Parser.call(mut p: Parser, name: str, move args: Vec<u32>) -> u32 {
+    p.q.calls.push(Call {
+        name: name.clone(), args: move args, star: false, distinct: false, filter: NONE, order: [], over_name: "", window: NONE,
+        f: .None, coll: 0, agg: .None, slot: 0,
+    })
+    let at = (p.q.calls.len() - 1).to_u32()
+    p.q.add(.Func(at))
+}
+
+pub fn Parser.infix_word(mut p: Parser, a: u32, prec: u8) -> u32 fails { Error } {
+    if p.accept("or") {
+        let b = p.climb(prec + 1)?
+        return p.q.add(.Bin { op: .Or, a, b })
+    }
+    if p.accept("and") {
+        let b = p.climb(prec + 1)?
+        return p.q.add(.Bin { op: .And, a, b })
+    }
+    if p.accept("collate") {
+        if !(p.cur().kind is .Str) && !p.is_name() {
+            fail p.syntax()
+        }
+        let name = p.name()?
+        return p.q.add(.Collate { a, coll: collation_code(name)? })
+    }
+    if p.accept("isnull") {
+        return p.q.add(.IsNull { a, neg: false })
+    }
+    if p.accept("notnull") {
+        return p.q.add(.IsNull { a, neg: true })
+    }
+    if p.accept("is") {
+        let neg = p.accept("not")
+        if p.word("distinct") && p.next_word(1, "from") {
+            p.advance()
+            p.advance()
+            neg = !neg
+        }
+        let b = p.climb(prec + 1)?
+        if p.q.expr(b) is .Lit(i) {
+            if p.q.lits[i.to_u64()] is .Null {
+                return p.q.add(.IsNull { a, neg })
+            }
+        }
+        return p.q.add(.Cmp { op: if neg { .IsNot } else { .Is }, a, b, aff: AFF_NONE, coll: 0 })
+    }
+    let neg = p.accept("not")
+    if neg && p.accept("null") {
+        return p.q.add(.IsNull { a, neg: true })
+    }
+    if p.accept("between") {
+        let lo = p.climb(3)?
+        p.expect("and")?
+        let hi = p.climb(5)?
+        let list = p.q.list([lo, hi])
+        return p.q.add(.Between { a, list, neg })
+    }
+    if p.accept("in") {
+        return p.in_operand(a, neg)?
+    }
+    for op in ["like", "glob", "regexp", "match"] {
+        if p.accept(op) {
+            let b = p.climb(5)?
+            let args: Vec<u32> = [b, a]
+            if p.accept("escape") {
+                args.push(p.climb(5)?)
+            }
+            let e = p.call(op, move args)
+            return if neg { p.q.add(.Un { op: .Not, a: e }) } else { e }
+        }
+    }
+    fail p.syntax()
+}
+
+/// 解析の時点で定数と分かる式
+pub fn Ast.is_constant(q: Ast, e: u32) -> bool {
+    match q.expr(e) {
+        .Lit(_) | .Param(_) => true
+        .Un { a, .. } | .Cast { a, .. } | .Collate { a, .. } | .IsNull { a, .. } => q.is_constant(a)
+        .Bin { a, b, .. } | .Cmp { a, b, .. } => q.is_constant(a) && q.is_constant(b)
+        _ => false
+    }
+}
+
+pub fn Parser.in_operand(mut p: Parser, a: u32, neg: bool) -> u32 fails { Error } {
+    if p.take(.Lp) {
+        if p.at_select() {
+            let sel = p.select()?
+            p.need(.Rp)?
+            return p.q.add(.InSel { a, sel, neg })
+        }
+        let items: Vec<u32> = []
+        if !p.is_tok(.Rp) {
+            items = p.expr_list()?
+        }
+        p.need(.Rp)?
+        if p.q.expr(a) is .Row(left) && items.len() > 0 {
+            // 行値の IN は VALUES の問い合わせとして扱う。
+            let want = p.q.lists[left.to_u64()].len()
+            let c = empty_core()
+            for e in items {
+                let row: Vec<u32> = if p.q.expr(e) is .Row(l) { p.q.lists[l.to_u64()].clone() } else { [e] }
+                if row.len() != want {
+                    fail sql_error("IN(...) element has ${row.len()} term${if row.len() == 1 { "" } else { "s" }} - expected $want")
+                }
+                c.values.push(move row)
+            }
+            p.q.cores.push(move c)
+            p.q.selects.push(simple_select((p.q.cores.len() - 1).to_u32()))
+            return p.q.add(.InSel { a, sel: (p.q.selects.len() - 1).to_u32(), neg })
+        }
+        if items.len() == 1 && p.q.is_constant(items[0]) {
+            let b = p.q.add(.Un { op: .Plus, a: items[0] })
+            let same = p.q.add(.Cmp { op: .Eq, a, b, aff: 0, coll: 0 })
+            return if neg { p.q.add(.Un { op: .Not, a: same }) } else { same }
+        }
+        let list = p.q.list(move items)
+        return p.q.add(.InList { a, list, neg })
+    }
+    // 表名またはテーブル値関数
+    let (db, name) = p.full_name()?
+    let src = empty_source()
+    src.db = move db
+    src.name = move name
+    if p.take(.Lp) {
+        src.is_call = true
+        if !p.is_tok(.Rp) {
+            src.args = p.expr_list()?
+        }
+        p.need(.Rp)?
+    }
+    let sel = p.star_select([move src], false)
+    p.q.add(.InSel { a, sel, neg })
+}
+
+/// SELECT * FROM sources を組み立てる。
+pub fn Parser.star_select(mut p: Parser, move from: Vec<Source>, nested: bool) -> u32 {
+    let core = empty_core()
+    core.cols.push(ResCol { e: NONE, star: true, table: "", alias: "", has_alias: false, text: "*" })
+    core.from = move from
+    p.q.cores.push(move core)
+    let id = (p.q.cores.len() - 1).to_u32()
+    p.q.selects.push(Select { nested, ..simple_select(id) })
+    (p.q.selects.len() - 1).to_u32()
+}
+
+priv fn simple_select(core: u32) -> Select {
+    Select { ctes: [], cores: [core], ops: [], order: [], limit: NONE, offset: NONE, nested: false, resolved: false, correlated: false, order_cols: [], recursive_from: 0 }
+}
+
+priv fn empty_core() -> Core {
+    Core {
+        distinct: false, cols: [], from: [], where_: NONE, group: [], having: NONE, windows: [], values: [], names: [], affs: [],
+        colls: [], decls: [], aggs: [], wins: [], aggregate: false, plan: Plan.empty(),
+    }
+}
+
+priv fn empty_source() -> Source {
+    Source {
+        db: "", name: "", alias: "", sel: NONE, args: [], is_call: false, join: .Comma, natural: false, on: NONE, using: [], index: "",
+        not_indexed: false, cur: NONE, table: NONE, virtual: .None, cols: [], fixed: false, recursive: false,
+    }
+}
+
+pub fn Parser.expr_list(mut p: Parser) -> Vec<u32> fails { Error } {
+    let out: Vec<u32> = []
+    loop {
+        out.push(p.expression()?)
+        if !p.take(.Comma) {
+            break
+        }
+        continue()
+    }
+    out
+}
+
+pub fn Parser.at_select(p: Parser) -> bool {
+    p.word("select") || p.word("values") || (p.word("with") && !(p.peek(1).kind is .Lp | .Dot | .Rp))
+}
+
+pub fn Parser.prefix(mut p: Parser) -> u32 fails { Error } {
+    let t = p.cur()
+    match t.kind {
+        .Int | .Float => {
+            p.advance()
+            let v = number_literal(p.slice(t.start, t.end), false)?
+            let e = p.q.lit(move v)
+            p.numbers.insert(e, Span { start: t.start, end: t.end })
+            e
+        }
+        .Str => {
+            p.advance()
+            let v = dequote(p.slice(t.start, t.end))
+            p.q.lit(.Text(move v))
+        }
+        .Blob => {
+            p.advance()
+            let v: Vec<u8> = []
+            let hex = p.slice(t.start + 2, t.end - 1)
+            let i: u64 = 0
+            while i + 1 < hex.len() {
+                v.push(hex_value(hex[i]) * 16 + hex_value(hex[i + 1]))
+                i += 2
+            }
+            p.q.lit(.Blob(move v))
+        }
+        .Var => {
+            p.advance()
+            p.parameter(t)?
+        }
+        .Minus => {
+            p.advance()
+            let a = p.climb(12)?
+            if p.q.expr(a) is .Un { op: .Plus, a: inner } {
+                a = inner
+            }
+            // 符号の付いた数は 1 つの定数になる (-9223372036854775808 や -0.0)。
+            if p.numbers.lookup(a) is .Some(n) {
+                let v = number_literal(p.slice(n.start, n.end), true)?
+                return p.q.lit(move v)
+            }
+            p.q.add(.Un { op: .Neg, a })
+        }
+        .Plus => {
+            p.advance()
+            let a = p.climb(12)?
+            if p.q.expr(a) is .Un { op: .Plus, .. } {
+                return a
+            }
+            p.q.add(.Un { op: .Plus, a })
+        }
+        .BitNot => {
+            p.advance()
+            let a = p.climb(12)?
+            p.q.add(.Un { op: .BitNot, a })
+        }
+        .Lp => {
+            p.advance()
+            p.parenthesized()?
+        }
+        .Quoted => p.identifier()?
+        .Word => p.word_expr()?
+        _ => fail p.syntax()
+    }
+}
+
+pub fn Parser.parenthesized(mut p: Parser) -> u32 fails { Error } {
+    if p.at_select() {
+        let sel = p.select()?
+        p.need(.Rp)?
+        return p.q.add(.Sub(sel))
+    }
+    let first = p.expression()?
+    if p.take(.Rp) {
+        return first
+    }
+    let items: Vec<u32> = [first]
+    while p.take(.Comma) {
+        items.push(p.expression()?)
+    }
+    p.need(.Rp)?
+    let list = p.q.list(move items)
+    p.q.add(.Row(list))
+}
+
+pub fn Parser.parameter(mut p: Parser, t: Token) -> u32 fails { Error } {
+    let text = p.text(t)
+    if text == "?" {
+        p.q.params.push("")
+        return p.q.add(.Param(p.q.params.len().to_u32() - 1))
+    }
+    if text.starts_with("?") {
+        let n = scan_int(p.slice(t.start + 1, t.end)).value
+        if n < 1 || n > 32766 {
+            fail sql_error("variable number must be between ?1 and ?32766")
+        }
+        while p.q.params.len() < n.to_u64() {
+            p.q.params.push("")
+        }
+        p.q.params[n.to_u64() - 1] = text
+        return p.q.add(.Param(n.to_u32() - 1))
+    }
+    for i in 0..p.q.params.len() {
+        if p.q.params[i] == text {
+            return p.q.add(.Param(i.to_u32()))
+        }
+    }
+    p.q.params.push(text)
+    p.q.add(.Param(p.q.params.len().to_u32() - 1))
+}
+
+pub fn Parser.word_expr(mut p: Parser) -> u32 fails { Error } {
+    if p.accept("null") {
+        return p.q.lit(.Null)
+    }
+    if p.accept("not") {
+        if p.word("exists") && p.peek(1).kind is .Lp {
+            let e = p.word_expr()?
+            return p.q.add(.Un { op: .Not, a: e })
+        }
+        let a = p.climb(3)?
+        return p.q.add(.Un { op: .Not, a })
+    }
+    if p.accept("exists") {
+        p.need(.Lp)?
+        let sel = p.select()?
+        p.need(.Rp)?
+        return p.q.add(.Exists(sel))
+    }
+    if p.accept("case") {
+        return p.case_expr()?
+    }
+    if p.word("cast") && p.peek(1).kind is .Lp {
+        p.advance()
+        p.advance()
+        let a = p.expression()?
+        p.expect("as")?
+        let decl = p.type_name()?
+        p.need(.Rp)?
+        return p.q.add(.Cast { a, aff: affinity_of_type(decl) })
+    }
+    if p.word("raise") && p.peek(1).kind is .Lp {
+        p.advance()
+        p.advance()
+        if p.accept("ignore") {
+            p.need(.Rp)?
+            return p.q.add(.Raise { kind: 'i', msg: NONE })
+        }
+        let kind: u8 = if p.accept("rollback") { 'r' } else if p.accept("abort") { 'a' } else if p.accept("fail") { 'f' } else { fail p.syntax() }
+        p.need(.Comma)?
+        let msg = p.expression()?
+        p.need(.Rp)?
+        return p.q.add(.Raise { kind, msg })
+    }
+    for name in ["current_time", "current_date", "current_timestamp"] {
+        if p.word(name) && !(p.peek(1).kind is .Lp | .Dot) {
+            p.advance()
+            return p.call(name, [])
+        }
+    }
+    p.identifier()?
+}
+
+pub fn Parser.case_expr(mut p: Parser) -> u32 fails { Error } {
+    let base = if p.word("when") { NONE } else { p.expression()? }
+    let items: Vec<u32> = []
+    if !p.word("when") {
+        fail p.syntax()
+    }
+    while p.accept("when") {
+        items.push(p.expression()?)
+        p.expect("then")?
+        items.push(p.expression()?)
+    }
+    let last = if p.accept("else") { p.expression()? } else { NONE }
+    p.expect("end")?
+    let list = p.q.list(move items)
+    p.q.add(.Case { base, list, last })
+}
+
+pub fn Parser.identifier(mut p: Parser) -> u32 fails { Error } {
+    let t = p.cur()
+    if t.kind is .Word && t.reserved {
+        fail p.syntax()
+    }
+    if p.peek(1).kind is .Lp && t.kind is .Word | .Quoted {
+        return p.function()?
+    }
+    let quoted = t.kind is .Quoted && p.src[t.start.to_u64()] == '"'
+    let a = p.name()?
+    let last = t
+    let tab_at = Span { start: 0, end: 0 }
+    let db = ""
+    let tab = ""
+    let col = move a
+    for _ in 0..2 {
+        if p.is_tok(.Dot) && !(p.peek(1).kind is .Star) {
+            p.advance()
+            db = move tab
+            tab = move col
+            tab_at = Span { start: last.start, end: last.end }
+            last = p.cur()
+            col = p.name()?
+            quoted = false
+        }
+    }
+    p.q.names.push(NameRef { db: move db, tab: move tab, col: move col, quoted, start: last.start, end: last.end, tab_start: tab_at.start, tab_end: tab_at.end })
+    let at = (p.q.names.len() - 1).to_u32()
+    p.q.add(.Name(at))
+}
+
+pub fn Parser.function(mut p: Parser) -> u32 fails { Error } {
+    let name = p.name()?
+    p.need(.Lp)?
+    let star = false
+    let distinct = false
+    let args: Vec<u32> = []
+    let order: Vec<Order> = []
+    if p.is_tok(.Star) && p.peek(1).kind is .Rp {
+        p.advance()
+        star = true
+    } else {
+        if p.accept("distinct") {
+            distinct = true
+        } else {
+            let _ = p.accept("all")
+        }
+        if !p.is_tok(.Rp) && !p.word("order") {
+            args = p.expr_list()?
+        }
+        if p.accept("order") {
+            p.expect("by")?
+            order = p.order_list()?
+        }
+    }
+    p.need(.Rp)?
+    if p.word("within") && p.next_word(1, "group") {
+        fail p.syntax()
+    }
+    let filter = NONE
+    if p.word("filter") && p.peek(1).kind is .Lp {
+        p.advance()
+        p.advance()
+        p.expect("where")?
+        filter = p.expression()?
+        p.need(.Rp)?
+    }
+    let over_name = ""
+    let window = NONE
+    if p.word("over") && p.peek(1).kind is .Lp | .Word | .Quoted | .Str {
+        p.advance()
+        if p.take(.Lp) {
+            window = p.window()?
+            p.need(.Rp)?
+        } else {
+            over_name = p.name()?
+        }
+    }
+    let e = p.call(name, move args)
+    let at = p.q.calls.len() - 1
+    p.q.calls[at].star = star
+    p.q.calls[at].distinct = distinct
+    p.q.calls[at].filter = filter
+    p.q.calls[at].order = move order
+    p.q.calls[at].over_name = move over_name
+    p.q.calls[at].window = window
+    e
+}
+
+pub fn Parser.window(mut p: Parser) -> u32 fails { Error } {
+    let w = Window {
+        base: "", partition: [], order: [], unit: .Range, start: .Unbounded, start_following: false, end: .Current, end_following: false,
+        exclude: .NoOthers, framed: false,
+    }
+    if p.is_name() && !p.word("partition") && !p.word("range") && !p.word("rows") && !p.word("groups") {
+        w.base = p.name()?
+    }
+    if p.accept("partition") {
+        p.expect("by")?
+        w.partition = p.expr_list()?
+    }
+    if p.accept("order") {
+        p.expect("by")?
+        w.order = p.order_list()?
+    }
+    let unit: Option<Unit> = if p.accept("range") { .Some(.Range) } else if p.accept("rows") { .Some(.Rows) } else if p.accept("groups") { .Some(.Groups) } else { .None }
+    if unit is .Some(u) {
+        w.unit = u
+        w.framed = true
+        if p.accept("between") {
+            let (b, f) = p.bound()?
+            if b is .Unbounded && f {
+                fail sql_error("unsupported frame specification")
+            }
+            w.start = b
+            w.start_following = f
+            p.expect("and")?
+            let (b2, f2) = p.bound()?
+            w.end = b2
+            w.end_following = f2
+            if b2 is .Unbounded && !f2 {
+                fail sql_error("unsupported frame specification")
+            }
+        } else {
+            let (b, f) = p.bound()?
+            w.start = b
+            w.start_following = f
+        }
+        if (w.start is .Current && w.end is .Offset(_) && !w.end_following) || (w.start is .Offset(_) && w.start_following && (w.end is .Current || (w.end is .Offset(_) && !w.end_following))) {
+            fail sql_error("unsupported frame specification")
+        }
+        if p.accept("exclude") {
+            if p.accept("no") {
+                p.expect("others")?
+            } else if p.accept("current") {
+                p.expect("row")?
+                w.exclude = .CurrentRow
+            } else if p.accept("group") {
+                w.exclude = .Group
+            } else {
+                p.expect("ties")?
+                w.exclude = .Ties
+            }
+        }
+    }
+    p.q.windows.push(move w)
+    (p.q.windows.len() - 1).to_u32()
+}
+
+/// 枠の端。二つ目の値は FOLLOWING なら真。
+pub fn Parser.bound(mut p: Parser) -> (Bound, bool) fails { Error } {
+    if p.word("unbounded") && (p.next_word(1, "preceding") || p.next_word(1, "following")) {
+        p.advance()
+        let following = p.word("following")
+        p.advance()
+        return (.Unbounded, following)
+    }
+    if p.word("current") && p.next_word(1, "row") {
+        p.advance()
+        p.advance()
+        return (.Current, false)
+    }
+    let e = p.expression()?
+    if p.accept("preceding") {
+        return (.Offset(e), false)
+    }
+    p.expect("following")?
+    (.Offset(e), true)
+}
+
+pub fn Parser.order_list(mut p: Parser) -> Vec<Order> fails { Error } {
+    let out: Vec<Order> = []
+    loop {
+        let e = p.expression()?
+        let desc = false
+        if p.accept("desc") {
+            desc = true
+        } else {
+            let _ = p.accept("asc")
+        }
+        let nulls: u8 = 0
+        if p.accept("nulls") {
+            if p.accept("first") {
+                nulls = 1
+            } else {
+                p.expect("last")?
+                nulls = 2
+            }
+        }
+        out.push(Order { e, desc, nulls })
+        if !p.take(.Comma) {
+            break
+        }
+        continue()
+    }
+    out
+}
+
+/// 型名。複数語と (n) / (n, m) を含む元の文字列。
+pub fn Parser.type_name(mut p: Parser) -> str fails { Error } {
+    let t = p.cur()
+    if !(t.kind is .Quoted | .Str || (t.kind is .Word && !t.reserved && !p.is_join_word())) {
+        return ""
+    }
+    let start = t.start
+    let end = t.end
+    while (p.cur().kind is .Quoted | .Str) || (p.cur().kind is .Word && !p.cur().reserved && !p.is_join_word() && !p.word("generated")) {
+        end = p.cur().end
+        p.advance()
+    }
+    if p.is_tok(.Lp) {
+        p.advance()
+        p.signed_number()?
+        if p.take(.Comma) {
+            p.signed_number()?
+        }
+        end = p.cur().end
+        p.need(.Rp)?
+    }
+    let raw = p.slice(start, end)
+    let text = lossy(if p.toks[p.at - 1].start == start { dequote(raw).view_of() } else { raw })
+    for std_type in ["ANY", "BLOB", "INT", "INTEGER", "REAL", "TEXT"] {
+        if same_name(text, std_type) {
+            return std_type.clone()
+        }
+    }
+    text
+}
+
+pub fn Parser.is_join_word(p: Parser) -> bool {
+    p.word("cross") || p.word("full") || p.word("inner") || p.word("left") || p.word("natural") || p.word("outer") || p.word("right") || p.word("indexed")
+}
+
+pub fn Parser.signed_number(mut p: Parser) fails { Error } {
+    if !p.take(.Plus) {
+        let _ = p.take(.Minus)
+    }
+    if !(p.cur().kind is .Int | .Float) {
+        fail p.syntax()
+    }
+    p.advance()
+}
+
+/// 数値リテラル。整数に収まらなければ REAL になる。
+priv fn number_literal(z: [u8], neg: bool) -> Value fails { Error } {
+    let text: Vec<u8> = []
+    let hex = z.len() > 2 && z[0] == '0' && (z[1] == 'x' || z[1] == 'X')
+    for i in 0..z.len() {
+        let c = z[i]
+        if c == '_' {
+            let ok = i > 0 && i + 1 < z.len() && if hex { is_hex(z[i - 1]) && is_hex(z[i + 1]) } else { is_digit(z[i - 1]) && is_digit(z[i + 1]) }
+            if !ok {
+                fail sql_error("unrecognized token: \"${lossy(z)}\"")
+            }
+            continue
+        }
+        text.push(c)
+    }
+    if hex {
+        let u: u64 = 0
+        let digits: u64 = 0
+        for c in text[2..] {
+            if digits > 0 || c != '0' {
+                digits += 1
+            }
+            u = (u << 4) | hex_value(c).to_u64()
+            if digits > 16 {
+                break
+            }
+        }
+        let sign = if neg { "-" } else { "" }
+        if digits > 16 || (neg && u == 0x8000000000000000) {
+            fail sql_error("hex literal too big: $sign${lossy(z)}")
+        }
+        return .Int(if neg { u.wrapping_neg().to_i64() } else { u.to_i64() })
+    }
+    let s = scan_real(text)
+    if s.integer {
+        let n = scan_int(text)
+        if n.code == 0 {
+            return .Int(if neg { -n.value } else { n.value })
+        }
+        if n.code == 3 && neg {
+            return .Int(std.i64.MIN)
+        }
+    }
+    .Real(if neg { -s.value } else { s.value })
+}
+
+priv fn collation_code(name: str) -> u8 fails { Error } {
+    if same_name(name, "binary") {
+        return COLL_BINARY
+    }
+    if same_name(name, "nocase") {
+        return COLL_NOCASE
+    }
+    if same_name(name, "rtrim") {
+        return COLL_RTRIM
+    }
+    fail sql_error("no such collation sequence: $name")
+}
+
+priv fn collation_name(code: u8) -> str {
+    if code == COLL_NOCASE { "NOCASE" } else if code == COLL_RTRIM { "RTRIM" } else { "BINARY" }
+}
+
+// ---- SELECT ----
+
+pub fn Parser.with_clause(mut p: Parser) -> Vec<u32> fails { Error } {
+    let out: Vec<u32> = []
+    if !p.accept("with") {
+        return out
+    }
+    let recursive = p.word("recursive") && !p.next_word(1, "as") && !(p.peek(1).kind is .Lp)
+    if recursive {
+        p.advance()
+    }
+    loop {
+        let name = p.name()?
+        let cols: Vec<str> = []
+        if p.take(.Lp) {
+            cols = p.name_list()?
+            p.need(.Rp)?
+        }
+        p.expect("as")?
+        let apart = p.accept("not")
+        if apart {
+            p.expect("materialized")?
+        }
+        let kept = !apart && p.accept("materialized")
+        p.need(.Lp)?
+        let start = p.cur().start
+        let known = p.q.exprs.len()
+        let sel = p.select()?
+        p.q.selects[sel.to_u64()].kept = kept
+        let text = if p.q.exprs[known..].any(|x| x is .Param(_)) { "" } else { lossy(p.slice(start, p.cur().start)) }
+        p.need(.Rp)?
+        for c in out {
+            if same_name(p.q.ctes[c.to_u64()].name, name) {
+                fail sql_error("duplicate WITH table name: $name")
+            }
+        }
+        p.q.ctes.push(Cte { name: move name, cols: move cols, sel, recursive, state: 0, slot: 0, apart, text: move text })
+        out.push((p.q.ctes.len() - 1).to_u32())
+        if !p.take(.Comma) {
+            break
+        }
+        continue()
+    }
+    out
+}
+
+pub fn Parser.select(mut p: Parser) -> u32 fails { Error } {
+    p.depth += 1
+    if p.depth > 1000 {
+        fail sql_error("Expression tree is too large (maximum depth 1000)")
+    }
+    let ctes = p.with_clause()?
+    let sel = p.select_body(move ctes)?
+    p.depth -= 1
+    sel
+}
+
+/// WITH 句より後ろ
+pub fn Parser.select_body(mut p: Parser, move ctes: Vec<u32>) -> u32 fails { Error } {
+    let cores: Vec<u32> = [p.core()?]
+    let ops: Vec<u8> = []
+    loop {
+        let op: u8 = if p.accept("union") {
+            if p.accept("all") { 'a' } else { 'u' }
+        } else if p.accept("intersect") { 'i' } else if p.accept("except") { 'e' } else { break }
+        ops.push(op)
+        cores.push(p.core()?)
+        continue()
+    }
+    let sel = simple_select(cores[0])
+    sel.ctes = move ctes
+    sel.cores = move cores
+    sel.ops = move ops
+    if p.accept("order") {
+        p.expect("by")?
+        sel.order = p.order_list()?
+    }
+    if p.accept("limit") {
+        let a = p.expression()?
+        if p.accept("offset") {
+            sel.limit = a
+            sel.offset = p.expression()?
+        } else if p.take(.Comma) {
+            sel.offset = a
+            sel.limit = p.expression()?
+        } else {
+            sel.limit = a
+        }
+    }
+    p.q.selects.push(move sel)
+    (p.q.selects.len() - 1).to_u32()
+}
+
+pub fn Parser.core(mut p: Parser) -> u32 fails { Error } {
+    let c = empty_core()
+    if p.accept("values") {
+        loop {
+            p.need(.Lp)?
+            let row = p.expr_list()?
+            p.need(.Rp)?
+            if c.values.len() > 0 && c.values[0].len() != row.len() {
+                fail sql_error("all VALUES must have the same number of terms")
+            }
+            c.values.push(move row)
+            if !p.take(.Comma) {
+                break
+            }
+            continue()
+        }
+    } else {
+        p.expect("select")?
+        if p.accept("distinct") {
+            c.distinct = true
+        } else {
+            let _ = p.accept("all")
+        }
+        c.cols = p.result_columns()?
+        if p.accept("from") {
+            c.from = p.table_list()?
+        }
+        if p.accept("where") {
+            c.where_ = p.expression()?
+        }
+        if p.accept("group") {
+            p.expect("by")?
+            c.group = p.expr_list()?
+        }
+        if p.accept("having") {
+            c.having = p.expression()?
+        }
+        if p.word("window") && p.next_word(2, "as") {
+            p.advance()
+            loop {
+                let name = p.name()?
+                p.expect("as")?
+                p.need(.Lp)?
+                let w = p.window()?
+                p.need(.Rp)?
+                c.windows.push((move name, w))
+                if !p.take(.Comma) {
+                    break
+                }
+                continue()
+            }
+        }
+    }
+    p.q.cores.push(move c)
+    (p.q.cores.len() - 1).to_u32()
+}
+
+pub fn Parser.result_columns(mut p: Parser) -> Vec<ResCol> fails { Error } {
+    let out: Vec<ResCol> = []
+    loop {
+        if p.take(.Star) {
+            out.push(ResCol { e: NONE, star: true, table: "", alias: "", has_alias: false, text: "*" })
+        } else if p.is_name() && p.peek(1).kind is .Dot && p.peek(2).kind is .Star {
+            let table = p.name()?
+            p.advance()
+            p.advance()
+            out.push(ResCol { e: NONE, star: true, table: move table, alias: "", has_alias: false, text: "*" })
+        } else {
+            let start = p.cur().start
+            let e = p.expression()?
+            let text = p.span_text(start, p.cur().start)
+            let alias = ""
+            let has_alias = false
+            if p.accept("as") {
+                alias = p.name()?
+                has_alias = true
+            } else if p.is_alias() {
+                alias = p.name()?
+                has_alias = true
+            }
+            out.push(ResCol { e, star: false, table: "", alias: move alias, has_alias, text: move text })
+        }
+        if !p.take(.Comma) {
+            break
+        }
+        continue()
+    }
+    out
+}
+
+pub fn Parser.table_list(mut p: Parser) -> Vec<Source> fails { Error } {
+    let out: Vec<Source> = []
+    let join: Join = .Comma
+    let natural = false
+    loop {
+        let items = p.table_item(out.is_empty())?
+        let first = true
+        for s in move items {
+            let src = move s
+            if first {
+                src.join = join
+                src.natural = natural
+                first = false
+            }
+            out.push(move src)
+        }
+        if p.accept("on") {
+            let e = p.expression()?
+            let at = out.len() - 1
+            out[at].on = e
+        } else if p.accept("using") {
+            p.need(.Lp)?
+            let (names, spans) = p.spanned_names()?
+            p.need(.Rp)?
+            let at = out.len() - 1
+            out[at].using = move names
+            out[at].using_at = move spans
+        }
+        natural = false
+        if p.take(.Comma) {
+            join = .Comma
+        } else if p.accept("join") {
+            join = .Inner
+        } else if p.is_join_word() && !p.word("indexed") {
+            let (j, n) = p.join_kind()?
+            join = j
+            natural = n
+        } else {
+            break
+        }
+        continue()
+    }
+    if out[0].on != NONE || out[0].using.len() > 0 {
+        fail sql_error("a JOIN clause is required before ${if out[0].on != NONE { "ON" } else { "USING" }}")
+    }
+    out
+}
+
+pub fn Parser.join_kind(mut p: Parser) -> (Join, bool) fails { Error } {
+    let words: Vec<str> = []
+    while p.is_join_word() && !p.word("indexed") && words.len() < 3 {
+        words.push(lower_name(p.text(p.cur())))
+        p.advance()
+    }
+    p.expect("join")?
+    let left = false
+    let right = false
+    let outer = false
+    let inner = false
+    let cross = false
+    let natural = false
+    for w in words {
+        match w {
+            "left" => { left = true }
+            "right" => { right = true }
+            "full" => {
+                left = true
+                right = true
+            }
+            "outer" => { outer = true }
+            "inner" => { inner = true }
+            "cross" => { cross = true }
+            _ => { natural = true }
+        }
+    }
+    if ((inner || cross) && (outer || left || right)) || (outer && !left && !right) {
+        let text = words[0].clone()
+        for w in words[1..] {
+            text.push(" ")
+            text.push(w)
+        }
+        fail sql_error("unknown join type: ${std.text.ascii_upper_str(text)}")
+    }
+    let kind: Join = if left && right { .Full } else if left { .Left } else if right { .Right } else if cross { .Cross } else { .Inner }
+    (kind, natural)
+}
+
+pub fn Parser.table_item(mut p: Parser, first: bool) -> Vec<Source> fails { Error } {
+    let src = empty_source()
+    if p.take(.Lp) {
+        if p.at_select() {
+            src.sel = p.select()?
+            p.need(.Rp)?
+        } else {
+            let inner = p.table_list()?
+            p.need(.Rp)?
+            let named = p.word("as") || p.is_alias()
+            if !named && (inner.len() == 1 || (first && !p.word("on") && !p.word("using"))) {
+                return inner
+            }
+            src.sel = p.star_select(move inner, true)
+        }
+    } else {
+        let (db, name) = p.full_name()?
+        src.db = move db
+        src.name = move name
+        src.name_at = p.last_span()
+        if p.take(.Lp) {
+            src.is_call = true
+            if !p.is_tok(.Rp) {
+                src.args = p.expr_list()?
+            }
+            p.need(.Rp)?
+        }
+    }
+    if p.accept("as") {
+        src.alias = p.name()?
+    } else if p.is_alias() {
+        src.alias = p.name()?
+    }
+    if p.accept("indexed") {
+        p.expect("by")?
+        src.index = p.name()?
+    } else if p.word("not") && p.next_word(1, "indexed") {
+        p.advance()
+        p.advance()
+        src.not_indexed = true
+    }
+    [move src]
+}

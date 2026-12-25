@@ -1,0 +1,25 @@
+namespace mail
+
+priv const MESSAGE: str = "From: a@b.c\nSubject: =?iso-2022-jp?B?GyRCRnxLXBsoQg==?=\n =?iso-2022-jp?B?GyRCRnxLXBsoQg==?=\nContent-Type: multipart/mixed; boundary=b\n\npreamble\n--b\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: base64\n\n44GT\n44KT\n--b\nContent-Disposition: attachment;\n filename*0*=utf-8''%E8%A1; filename*1*=%A8.txt\n\nx\n--b--\n"
+
+test "a message with an attached file" {
+    let m = parse(MESSAGE)?
+    assert m.header("subject") == .Some("日本日本") && m.kind.value == "multipart/mixed" && m.raw == b"preamble"
+    assert m.parts.len() == 2 && m.parts[0].text()? == "こん"
+    let shown = m.parts[1].disposition()
+    assert shown.value == "attachment" && shown.param("filename") == .Some("表.txt") && m.parts[1].bytes()? == b"x"
+    assert (try parse(" folded without a start\n\n")) is .Err(.Header { at: 0 })
+}
+
+test "dates, also from before 1970" {
+    assert parse_date("Fri, 21 Nov 1997 09:55:06 -0600")? == 880127706
+    assert parse_date("31 Dec 69 23:59:59 GMT (the last second)")? == -1
+    assert (try parse_date("30 Feb 2024 00:00 GMT")) is .Err(.Date)
+}
+
+test "names, groups and comments in lists of addresses" {
+    let all = parse_addresses("\"B, A\" <a@b.c>, Team: x@y, =?utf-8?Q?J,_K?= <z@y> (note (nested));")?
+    assert all.len() == 2 && all[0] is .One { mailbox } && mailbox.name == .Some("B, A") && mailbox.address == "a@b.c"
+    assert all[1] is .Group { name, members } && name == "Team" && members.len() == 2 && members[1].name == .Some("J, K")
+    assert (try parse_addresses("A <a@b.c")) is .Err(.Address { at: 2 })
+}

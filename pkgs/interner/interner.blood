@@ -1,0 +1,53 @@
+/// Turns equal strings into equal small numbers. All text sits in one buffer, so a million short names cost no allocation each.
+namespace interner
+
+pub struct Interner {
+    priv text: str,
+    // 番号ごとの、text の中の終わりの位置。
+    priv ends: Vec<u64>,
+    // 開番地法の表。0 は空き、それ以外は番号に 1 を足した値。
+    priv table: Vec<u32>,
+}
+
+pub fn Interner.new() -> Interner { Interner { text: "", ends: [], table: Vec.filled(16, 0u32) } }
+
+pub fn Interner.len(i: Interner) -> u64 { i.ends.len() }
+pub fn Interner.is_empty(i: Interner) -> bool { i.ends.is_empty() }
+
+/// The number of the string: the same as before when it is known, otherwise the next one, counting from zero.
+pub fn Interner.intern(mut i: Interner, s: str) -> u32 {
+    let slot = i.seek(s)
+    if i.table[slot] > 0 { return i.table[slot] - 1 }
+    let id = i.ends.len()
+    i.text.push(s)
+    i.ends.push(i.text.len())
+    i.table[slot] = id.to_u32() + 1
+    if i.ends.len() * 4 > i.table.len() * 3 { i.grow() }
+    id.to_u32()
+}
+
+/// The number of a string that was interned before.
+pub fn Interner.get(i: Interner, s: str) -> Option<u32> {
+    let held = i.table[i.seek(s)]
+    if held > 0 { .Some(held - 1) } else { .None }
+}
+
+pub fn Interner.resolve(i: Interner, id: u32) -> Option<view str> from { i } {
+    let at = id.to_u64()
+    if at < i.ends.len() { .Some(i.text[if at == 0 { 0 } else { i.ends[at - 1] }..i.ends[at]]) } else { .None }
+}
+
+// s の入っている枠か、入れるべき空きの枠。
+priv fn Interner.seek(i: Interner, s: str) -> u64 {
+    let mask = i.table.len() - 1
+    let at = std.hash.wyhash(s, 0) & mask
+    while i.table[at] > 0 && !(i.resolve(i.table[at] - 1) is .Some(t) && t == s) { at = at + 1 & mask }
+    at
+}
+
+priv fn Interner.grow(mut i: Interner) {
+    i.table = Vec.filled(i.table.len() * 2, 0u32)
+    for id in 0..i.ends.len() {
+        if i.resolve(id.to_u32()) is .Some(s) { let slot = i.seek(s); i.table[slot] = id.to_u32() + 1 }
+    }
+}

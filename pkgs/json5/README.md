@@ -1,0 +1,23 @@
+# json5
+
+JSON for writing by hand. Reads comments, unquoted keys, single quotes and trailing commas, and returns a `std.json.Value`.
+
+A port of the Rust crate [`json5`](https://crates.io/crates/json5) 1.3.8. Written for [Blood](https://blood-lang.org/) 0.0.22.
+
+```sh
+blood pkg add github:mizchi/blood-playground@json5-v0.1.0 --path pkgs/json5
+```
+
+```blood
+let v = json5.parse("{ port: 0x1F90, 'hosts': ['a', 'b',], ratio: .5, }")?
+std.json.encode(v) // => "{\"port\":8080,\"hosts\":[\"a\",\"b\"],\"ratio\":0.5}"
+json5.to_str(json5.parse("{'a-b': [1]}")?) // => "{\n  \"a-b\": [\n    1,\n  ],\n}"
+```
+
+## Differences from the crate
+
+Nesting goes up to 128 levels (the crate has no limit, and deep input overflows the stack). Numbers are not turned into `f64`: their spelling is kept, in the form JSON uses. `NaN` and `Infinity` stay as names and become `null` when written as JSON.
+
+## Licence
+
+MIT. The copyright notice of the original is in [LICENSE](LICENSE).

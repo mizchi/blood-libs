@@ -1,0 +1,97 @@
+namespace pixelmatch
+
+// 4 画素から 1 成分を取り出す。しきい値の境界とグレーの丸めを保つため f64 で演算する。
+@inline(always)
+priv fn channel(pixels: simd<u32, 4>, shift: u32) -> simd<f64, 4> {
+    let v = ((pixels >> std.simd.u32x4.splat(shift)) & std.simd.u32x4.splat(255)).to_array()
+    std.simd.f64x4.from_array([v[0].to_f64(), v[1].to_f64(), v[2].to_f64(), v[3].to_f64()])
+}
+
+@inline(always)
+priv fn scale(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+@inline(always)
+priv fn luma4(r: simd<f64, 4>, g: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> {
+    scale(0.29889531)*r + scale(0.58662247)*g + scale(0.11448223)*b
+}
+
+@inline(always)
+priv fn checker(pos: u64, period: f64) -> f64 {
+    48.0 + 159.0 * ((pos.to_f64() / period).to_u64() % 2).to_f64()
+}
+
+@inline(always)
+priv fn backdrop(pos: u64, period: f64) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([checker(pos, period), checker(pos+4, period),
+        checker(pos+8, period), checker(pos+12, period)])
+}
+
+// 返り値は差分と暗転のビットマスク。半透明の画素もスカラー版と同じ順で合成する。
+@inline(always)
+priv fn delta4(a: simd<u32, 4>, b: simd<u32, 4>, pos: u64, limit: f64) -> (u32, u32) {
+    if (a == b).all() { return (0, 0) }
+    let r = channel(a, 0) - channel(b, 0)
+    let g = channel(a, 8) - channel(b, 8)
+    let blue = channel(a, 16) - channel(b, 16)
+    if !((a & b) >= std.simd.u32x4.splat(0xff000000)).all() {
+        let left = channel(a, 24)
+        let right = channel(b, 24)
+        let da = left - right
+        r = channel(a, 0)*left - channel(b, 0)*right
+        g = channel(a, 8)*left - channel(b, 8)*right
+        blue = channel(a, 16)*left - channel(b, 16)*right
+        if (left != right).any() {
+            r = r - scale(48.0)*da
+            g = g - backdrop(pos, 1.618033988749895)*da
+            blue = blue - backdrop(pos, 2.618033988749895)*da
+        }
+        r = r / scale(255.0)
+        g = g / scale(255.0)
+        blue = blue / scale(255.0)
+    }
+    let y = luma4(r, g, blue)
+    let i = scale(0.59597799)*r - scale(0.27417610)*g - scale(0.32180189)*blue
+    let q = scale(0.21147017)*r - scale(0.52261711)*g + scale(0.31114694)*blue
+    let dist = scale(0.5053)*y*y + scale(0.299)*i*i + scale(0.1957)*q*q
+    ((dist > scale(limit)).bitmask(), (y > scale(0.0)).bitmask())
+}
+
+@inline(always)
+priv fn gray4(a: simd<u32, 4>, alpha: f64) -> simd<u32, 4> {
+    let y = luma4(channel(a, 0), channel(a, 8), channel(a, 16))
+    let white = scale(255.0)
+    let v = (white + (y - white) * scale(alpha) * channel(a, 24) / white).to_array()
+    let gray = std.simd.u32x4.from_array([v[0].to_u32(), v[1].to_u32(), v[2].to_u32(), v[3].to_u32()])
+    return gray * std.simd.u32x4.splat(0x010101) | std.simd.u32x4.splat(0xff000000)
+}
+
+// AA 成立には、隣接する極値の画素とその近傍に同じ RGBA が必要。
+// 判定区間を上下左右 2 画素広げ、縦横と両対角を検査する。候補がなければ両方向の AA を省ける。
+priv fn has_pair(img: Image, row: u64, start: u64, end: u64) -> bool {
+    let stride = img.width * 4
+    let lo = start - std.num.min(8u64, start - row)
+    let hi = std.num.min(end + 8, row + stride)
+    if hi - lo < 20 { return true }
+    let above = std.num.min(2u64, row / stride)
+    let below = std.num.min(2u64, (img.data.len() - row) / stride - 1)
+    let first = lo - above * stride
+    let last = hi - above * stride - 20
+    for y in 0..above+below+1 {
+        let p = first
+        loop {
+            let a = std.simd.u32x4.load(img.data, p)
+            let b = std.simd.u32x4.load(img.data, p + 4)
+            if (a == b).any() { return true }
+            if y < above + below {
+                let c = std.simd.u32x4.load(img.data, p + stride)
+                let d = std.simd.u32x4.load(img.data, p + stride + 4)
+                if ((a == c) | (b == d) | (a == d) | (b == c)).any() { return true }
+            }
+            if p == last { break }
+            p = std.num.min(last, p + 16)
+        }
+        first += stride
+        last += stride
+    }
+    false
+}

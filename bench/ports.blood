@@ -7,8 +7,8 @@ priv fn report(b: std.perf.Bencher) needs { std.sys.Stdio } fails { std.sys.IoEr
 @derive(Copy, Hash, Eq)
 priv enum Key { Input, Half, Double }
 
-impl playground.ripple.Query<u64> for Key {
-    fn compute(key: Key, mut db: playground.ripple.Database<Key, u64>) -> u64 fails { playground.ripple.Error } {
+impl ripple.Query<u64> for Key {
+    fn compute(key: Key, mut db: ripple.Database<Key, u64>) -> u64 fails { ripple.Error } {
         match key {
             .Double => db.fetch(.Half)? * 2
             .Half => (db.get(.Input) ?? 0) / 2
@@ -17,14 +17,14 @@ impl playground.ripple.Query<u64> for Key {
     }
 }
 
-priv fn fixture() -> Vec<u8> fails { playground.parquet.Error } {
+priv fn fixture() -> Vec<u8> fails { parquet_columns.Error } {
     let values: Vec<Option<i64>> = []
     for i in 0..100000 { values.push(if i % 16 == 0 { .None } else { .Some(i.to_i64()) }) }
-    playground.parquet.encode([playground.parquet.IntColumn { name: "x", values: move values }])?
+    parquet_columns.encode([parquet_columns.IntColumn { name: "x", values: move values }])?
 }
 
-priv fn others(full: bool) needs { std.sys.Stdio } fails { std.sys.IoError, playground.ripple.Error, playground.parquet.Error } {
-    let db = playground.ripple.Database.new<Key, u64>()
+priv fn others(full: bool) needs { std.sys.Stdio } fails { std.sys.IoError, ripple.Error, parquet_columns.Error } {
+    let db = ripple.Database.new<Key, u64>()
     let n: u64 = 0
     let updates = std.perf.Bencher.new("ripple.1024")
     while updates.step() {
@@ -37,10 +37,10 @@ priv fn others(full: bool) needs { std.sys.Stdio } fails { std.sys.IoError, play
     assert db.fetch(.Double)? == (n / 2) * 2
     report(updates)?
     let bytes = fixture()?
-    let file = playground.parquet.open(bytes.view_of())?
+    let file = parquet_columns.open(bytes.view_of())?
     let reading = std.perf.Bencher.new(if full { "parquet.open100000" } else { "parquet.100000" })
     while reading.step() {
-        let decoded = if full { playground.parquet.open(bytes.view_of())?.integers("x")? }
+        let decoded = if full { parquet_columns.open(bytes.view_of())?.integers("x")? }
             else { file.integers("x")? }
         let _ = std.u64.black_box(decoded.len())
         assert decoded[99999] == .Some(99999)
@@ -49,7 +49,7 @@ priv fn others(full: bool) needs { std.sys.Stdio } fails { std.sys.IoError, play
 }
 
 priv fn pixels(mode: str, kind: str, w: u64, h: u64) needs { std.sys.Stdio, std.tasks.Tasks }
-    fails { std.sys.IoError, playground.pixelmatch.Error } {
+    fails { std.sys.IoError, pixelmatch.Error } {
     let left = std.Vec.with_capacity<u8>(w*h*4)
     let right = std.Vec.with_capacity<u8>(w*h*4)
     for i in 0..w*h {
@@ -67,11 +67,11 @@ priv fn pixels(mode: str, kind: str, w: u64, h: u64) needs { std.sys.Stdio, std.
             right.push_u32_le(if same { color } else { color ^ 0xffffff })
         }
     }
-    let a = playground.pixelmatch.Image.new(w, h, left.view_of())?
-    let b = playground.pixelmatch.Image.new(w, h, right.view_of())?
-    let opts = playground.pixelmatch.Options { include_aa: kind == "dense" }
+    let a = pixelmatch.Image.new(w, h, left.view_of())?
+    let b = pixelmatch.Image.new(w, h, right.view_of())?
+    let opts = pixelmatch.Options { include_aa: kind == "dense" }
     if mode == "rgba" || mode == "verify" {
-        let out = playground.pixelmatch.diff(a, b, opts)?
+        let out = pixelmatch.diff(a, b, opts)?
         if mode == "rgba" {
             std.sys.Stdio.write_out(out.rgba.view_of())?
             return
@@ -81,30 +81,30 @@ priv fn pixels(mode: str, kind: str, w: u64, h: u64) needs { std.sys.Stdio, std.
         std.sys.Stdio.write_out("verify $kind ${out.changed} $checksum\n")?
         return
     }
-    let reference = playground.pixelmatch.scalar_reference(a, b, opts, true)?
+    let reference = pixelmatch.scalar_reference(a, b, opts, true)?
     let n = if mode == "parallel" { std.tasks.Tasks.width() } else { 1u64 }
     let label = "$kind.$mode.$n"
     let bench = std.perf.Bencher.new("$label.count")
     let sum: u64 = 0
     while bench.step() {
-        let count = if mode == "scalar" { playground.pixelmatch.scalar_reference(a, b, opts, false)?.changed }
-            else if mode == "simd" { playground.pixelmatch.count(a, b, opts)? }
-            else { playground.pixelmatch.count_parallel(a, b, opts)? }
+        let count = if mode == "scalar" { pixelmatch.scalar_reference(a, b, opts, false)?.changed }
+            else if mode == "simd" { pixelmatch.count(a, b, opts)? }
+            else { pixelmatch.count_parallel(a, b, opts)? }
         sum = std.u64.black_box(count)
     }
     assert sum == reference.changed
     report(bench)?
     if kind != "equal" {
-        let checked = if mode == "parallel" { playground.pixelmatch.diff_parallel(a, b, opts)? }
-            else { playground.pixelmatch.diff(a, b, opts)? }
+        let checked = if mode == "parallel" { pixelmatch.diff_parallel(a, b, opts)? }
+            else { pixelmatch.diff(a, b, opts)? }
         assert checked.rgba == reference.rgba
         assert checked.antialiased == reference.antialiased
         assert checked.changed == reference.changed
         let draw = std.perf.Bencher.new("$label.diff")
         while draw.step() {
-            let out = if mode == "scalar" { playground.pixelmatch.scalar_reference(a, b, opts, true)? }
-                else if mode == "simd" { playground.pixelmatch.diff(a, b, opts)? }
-                else { playground.pixelmatch.diff_parallel(a, b, opts)? }
+            let out = if mode == "scalar" { pixelmatch.scalar_reference(a, b, opts, true)? }
+                else if mode == "simd" { pixelmatch.diff(a, b, opts)? }
+                else { pixelmatch.diff_parallel(a, b, opts)? }
             sum = std.u64.black_box(out.changed + out.rgba[w*h].to_u64())
         }
         assert sum == reference.changed + reference.rgba[w*h].to_u64()
@@ -113,7 +113,7 @@ priv fn pixels(mode: str, kind: str, w: u64, h: u64) needs { std.sys.Stdio, std.
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio }
-    fails { std.sys.IoError, playground.ripple.Error, playground.pixelmatch.Error, playground.parquet.Error } {
+    fails { std.sys.IoError, ripple.Error, pixelmatch.Error, parquet_columns.Error } {
     let args = std.os.args()
     if args.len() == 1 && args[0] == "fixture" {
         let bytes = fixture()?

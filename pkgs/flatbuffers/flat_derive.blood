@@ -1,0 +1,148 @@
+namespace flatbuffers
+
+@deriver(flatbuffers.derive_tables, attrs: flatbuffers.FileAttrs, uses: [
+    flatbuffers.start_table, flatbuffers.start_body,
+    std.bytes.Bytes.push_u32_le, std.bytes.Bytes.push_u64_le, flatbuffers.put_uint64,
+    flatbuffers.put_string, flatbuffers.put_tables,
+    flatbuffers.Table.uint64, flatbuffers.read_string,
+    flatbuffers.read_tables
+])
+pub trait FlatBuffers {
+    fn write_table(value: Self, mut buf: std.bytes.Bytes, mut frame: Frame) fails { TooLarge }
+    fn read_table(table: Table) -> Self from {} fails { std.Malformed }
+    fn schema() -> str
+    fn file_identifier() -> str
+}
+
+// 読み書きと .fbs で同じ型判定・既定値を使用する。
+@derive(Copy)
+priv enum FieldKind {
+    Number(u64)
+    Text
+    Tables { elem: std.meta.Ty, def: std.meta.Def }
+}
+
+priv fn field_kind(s: std.meta.Schema, field: std.meta.Field) -> FieldKind fails { std.meta.Refused } {
+    if !field.attrs.is_empty() {
+        fail std.meta.Refused { field: field.name.clone(), reason: "FlatBuffers file attributes belong on the struct" }
+    }
+    if std.meta.is_u64(s, field.ty) { return .Number(scalar_default(field)?) }
+    if std.meta.is_str(s, field.ty) { return .Text }
+    if std.meta.instance_item(s, field.ty, "std.Vec") is .Some(elem) {
+        if std.meta.has_impl(s, elem) && std.meta.ty_node(s, elem) is .Named { def, .. } {
+            return .Tables { elem, def }
+        }
+        fail std.meta.Refused { field: field.name.clone(), reason: "vector elements must implement FlatBuffers" }
+    }
+    fail std.meta.Refused { field: field.name.clone(), reason: "FlatBuffers supports u64, str and Vec<T: FlatBuffers>" }
+}
+
+priv fn scalar_default(field: std.meta.Field) -> u64 fails { std.meta.Refused } {
+    match field.default {
+        .Required => 0
+        .Literal { value: .Int { high: 0, low } } => low
+        .Literal { value: .U64 { value } } => value
+        _ => fail std.meta.Refused { field: field.name.clone(), reason: "expected a literal u64 default" }
+    }
+}
+
+// vtable をコンパイル時に 16 ビット単位で組み立て、4 バイト境界までゼロで埋める。
+// スカラーは省略される場合があるため、初期値を 0 として実行時に必要な箇所だけ補う。
+priv fn emit_header(mut b: std.meta.Builder, s: std.meta.Schema, mut layout: Vec<u64>, refs: u64)
+    -> std.meta.Expr fails { std.meta.Refused } {
+    let start = std.meta.declared_use(s, "flatbuffers.start_table")?
+    let body = std.meta.declared_use(s, "flatbuffers.start_body")?
+    let push64 = std.meta.declared_use(s, "std.bytes.Bytes.push_u64_le")?
+    let push32 = std.meta.declared_use(s, "std.bytes.Bytes.push_u32_le")?
+    let buf = std.meta.param(mut b, 1)
+    let frame = std.meta.param(mut b, 2)
+    let shared = std.meta.bool_lit(mut b, layout.len() == 2 + refs)
+    layout[0] = layout.len() * 2
+    layout[1] = 4 + refs * 4
+    if layout.len() % 2 != 0 { layout.push(0) }
+    let vsize = std.meta.u64_lit(mut b, layout.len() * 2)
+    let size = std.meta.u64_lit(mut b, layout[1])
+    let words: Vec<std.meta.Expr> = []
+    let i: u64 = 0
+    while i < layout.len() {
+        let low = layout[i] | (layout[i + 1] << 16)
+        if i + 4 <= layout.len() {
+            let word = std.meta.u64_lit(mut b, low | (layout[i + 2] << 32) | (layout[i + 3] << 48))
+            words.push(quote { $push64(mut $buf, $word) })
+        } else {
+            let word = std.meta.uint_lit(mut b, low)
+            words.push(quote { $push32(mut $buf, $word) })
+        }
+        i += 4
+    }
+    let header = std.meta.block_stmts(mut b, words)
+    quote {
+        if $start($buf, mut $frame, $vsize, $size, $shared)? { $header }
+        $body(mut $buf, mut $frame, $size)
+    }
+}
+
+// 宣言順が .fbs のフィールド番号。参照を本体の前方、スカラーを後方に配置する。
+@budget(max_steps: 1000000)
+pub fn derive_tables(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let .Struct { linear: false, fields } = std.meta.def_info(s, s.target).shape else {
+        fail std.meta.Refused { field: "", reason: "FlatBuffers requires a non-linear struct" }
+    }
+    // vtable と本体のサイズは u16。最悪でも 8 + 8 * fields バイト。
+    if fields.len() > 8190 { fail std.meta.Refused { field: "", reason: "table too wide" } }
+    let put_number = std.meta.declared_use(s, "flatbuffers.put_uint64")?
+    let put_text = std.meta.declared_use(s, "flatbuffers.put_string")?
+    let put_items = std.meta.declared_use(s, "flatbuffers.put_tables")?
+    let number = std.meta.declared_use(s, "flatbuffers.Table.uint64")?
+    let text = std.meta.declared_use(s, "flatbuffers.read_string")?
+    let items = std.meta.declared_use(s, "flatbuffers.read_tables")?
+    let b = std.meta.builder(s)
+    let source = std.meta.param(mut b, 0)
+    let buf = std.meta.param(mut b, 1)
+    let frame = std.meta.param(mut b, 2)
+    let table = std.meta.param(mut b, 0)
+    let scalars: Vec<std.meta.Expr> = []
+    let refs: Vec<std.meta.Expr> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    let layout: Vec<u64> = [0, 0]
+    for i in 0..fields.len() {
+        let field = fields[i].clone()
+        let id = std.meta.uint_lit(mut b, i)
+        let slot = 4 + refs.len() * 4
+        let offset = std.meta.u64_lit(mut b, slot)
+        let value = std.meta.field_expr(mut b, source, field.name)
+        let read = match field_kind(s, field)? {
+            .Number(n) => {
+                layout.push(0)
+                let fallback = std.meta.u64_lit(mut b, n)
+                scalars.push(quote { $put_number(mut $buf, $frame, $id, $value, $fallback)? })
+                quote { $number($table, $id, $fallback)? }
+            }
+            .Text => {
+                layout.push(slot)
+                refs.push(quote { $put_text(mut $buf, $frame, $offset, $value)? })
+                quote { $text($table, $id)? }
+            }
+            .Tables { elem, .. } => {
+                layout.push(slot)
+                refs.push(quote { $put_items::<$(elem)>(mut $buf, $frame, $offset, $value)? })
+                quote { $items::<$(elem)>($table, $id)? }
+            }
+        }
+        inits.push(std.meta.FieldInit { name: field.name, value: read })
+    }
+    let body: Vec<std.meta.Expr> = [emit_header(mut b, s, mut layout, refs.len())?]
+    for expr in scalars { body.push(expr) }
+    for expr in refs { body.push(expr) }
+    let write = std.meta.block_stmts(mut b, body)
+    let read = std.meta.quote_record(mut b, s.target, inits)
+    let (schema, identifier) = file_schema(s)?
+    let schema_expr = std.meta.str_lit(mut b, schema)
+    let id_expr = std.meta.str_lit(mut b, identifier)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "write_table", overflow: .Default, body: write },
+        std.meta.ImplFn { name: "read_table", overflow: .Default, body: read },
+        std.meta.ImplFn { name: "schema", overflow: .Default, body: schema_expr },
+        std.meta.ImplFn { name: "file_identifier", overflow: .Default, body: id_expr }
+    ])
+}

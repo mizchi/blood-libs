@@ -1,0 +1,55 @@
+namespace shlex
+
+test "shlex splits words, quotes, escapes and comments" {
+    assert split("a  b\tc\nd")? == ["a", "b", "c", "d"]
+    assert split("'a b'c \"d e\"' f'")? == ["a bc", "d e f"]
+    assert split("a\\ b \\'")? == ["a b", "'"]
+    assert split(r#""\$x \"y\" \n \\""#)? == [r#"$x "y" \n \"#]
+    assert split("x # comment 'open\ny#z")? == ["x", "y#z"]
+    assert split("''")? == [""]
+    assert split("'' \"\" a''b")? == ["", "", "ab"]
+    assert split("")?.is_empty()
+    assert split(" \n # only a comment")?.is_empty()
+    assert split("日本 '語 🩸' \\東")? == ["日本", "語 🩸", "東"]
+}
+
+test "shlex joins continued lines without starting a word" {
+    assert split("ab\\\ncd")? == ["abcd"]
+    assert split("a \\\n b")? == ["a", "b"]
+    assert split("\"a\\\nb\"")? == ["ab"]
+    assert split("'a\\\nb'")? == ["a\\\nb"]
+}
+
+test "shlex reports the line where input breaks off" {
+    assert (try split("a\n'b\nc")) is .Err(.UnclosedQuote { line: 2 })
+    assert (try split("\"a\n\nb")) is .Err(.UnclosedQuote { line: 1 })
+    assert (try split("'\n' \"")) is .Err(.UnclosedQuote { line: 2 })
+    assert (try split("\"a\\")) is .Err(.UnclosedQuote { line: 1 })
+    assert (try split("a\\\n\\")) is .Err(.TrailingBackslash { line: 2 })
+}
+
+test "shlex quotes only what needs it" {
+    assert quote("plain-file_1.txt")? == "plain-file_1.txt"
+    assert quote("")? == "''"
+    assert quote("a b")? == "'a b'"
+    assert quote("it's")? == "\"it's\""
+    assert quote("$$HOME")? == "'$$HOME'"
+    assert quote("'$$x'")? == "\"'\"'$$x'\"'\""
+    assert quote("a^b")? == "a'^b'"
+    assert quote("日本")? == "'日本'"
+    assert quote("日'本\\")? == "\"日'本\\\\\""
+    assert join(["echo", "a b", ""])? == "echo 'a b' ''"
+    assert (try quote("a\0b")) is .Err(.Nul)
+}
+
+test "shlex join is undone by split" (seed: u64, mut t: std.Tape) {
+    let alphabet = " \t\n'\"\\$$`!^#ab-é漢"
+    let chars: Vec<str> = [std.text.from_scalar(c) for c in alphabet.chars()]
+    let words: Vec<str> = []
+    for _ in 0..t.pick(5) {
+        let w = ""
+        for _ in 0..t.pick(8) { w.push(chars[t.pick(chars.len())]) }
+        words.push(w)
+    }
+    assert split(join(words)?)? == words
+}

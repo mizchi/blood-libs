@@ -1,0 +1,528 @@
+namespace wasm
+
+// 機械語を直接書き出す段（wasm_fast.blood）のための、1 回目の走査。
+//
+// 関数本体の検証をここで済ませるので、2 回目の走査は正しい入力だけを相手にできる。同時に、
+// ローカルの使われ方など、レジスタを割り当てる前に知っておきたいことを集める。
+
+/// 1 つの関数について、変換の前にわかっていること。
+priv struct Facts {
+    // 引数を含む、ローカルの型。
+    locals: Vec<u8> = []
+    // ローカルごとの使用回数。ループの中は深さに応じて重くする。
+    weight: Vec<u64> = []
+    // どの読み出しより先に、必ず書き込まれるローカル。0 で始める必要がない。
+    defined: Vec<bool> = []
+    // 呼び出しの回数。重みは同じ。
+    calls: u64 = 0
+    // オペランドスタックの最大の深さ。
+    height: u64 = 0
+    vectors: bool = false
+    // 最初の命令の位置。
+    code: u64 = 0
+    // 定数と飛び先の表に要る、おおよそのバイト数。
+    pool: u64 = 0
+}
+
+/// プログラム全体で数えるもの。
+priv struct Census {
+    // メモリごとの、読み書きする命令の数。
+    accesses: Vec<u64> = []
+    // 表ごとの、読み書きする命令の数。
+    lookups: Vec<u64> = []
+}
+
+/// ブロックの型。result は 0 なら結果なし、index があればモジュールの型を指す。
+@derive(Copy)
+priv struct BlockShape { result: u8 = 0, index: Option<u32> = .None }
+
+priv fn shape(m: Module, mut r: Reader) -> BlockShape fails { Error } {
+    let b = peek(r)?
+    if b == 0x40 {
+        r.pos += 1
+        return BlockShape {}
+    }
+    if b & 0xc0 == 0x40 { return BlockShape { result: value_type(mut r)? } }
+    let i = leb_s(mut r, 33)?
+    if i < 0 || i.to_u64() >= m.types.len() { fail .Invalid("unknown type") }
+    BlockShape { index: .Some(i.to_u64().to_u32()) }
+}
+
+priv fn param_count(m: Module, s: BlockShape) -> u64 { if s.index is .Some(i) { m.types[i.to_u64()].params.len() } else { 0 } }
+priv fn param_at(m: Module, s: BlockShape, k: u64) -> u8 { if s.index is .Some(i) { m.types[i.to_u64()].params[k] } else { ANY } }
+priv fn result_count(m: Module, s: BlockShape) -> u64 {
+    if s.index is .Some(i) { m.types[i.to_u64()].results.len() } else if s.result == 0 { 0 } else { 1 }
+}
+priv fn result_at(m: Module, s: BlockShape, k: u64) -> u8 { if s.index is .Some(i) { m.types[i.to_u64()].results[k] } else { s.result } }
+
+@derive(Copy)
+priv struct CheckScope { op: u8, shape: BlockShape, height: u64, weight: u64, unreachable: bool = false }
+
+// 分岐が運ぶ値。ループは先頭へ戻るので引数、ほかは結果。
+priv fn label_count(m: Module, s: CheckScope) -> u64 { if s.op == 3 { param_count(m, s.shape) } else { result_count(m, s.shape) } }
+priv fn label_at(m: Module, s: CheckScope, k: u64) -> u8 { if s.op == 3 { param_at(m, s.shape, k) } else { result_at(m, s.shape, k) } }
+
+priv struct Check {
+    types: Vec<u8> = []
+    scopes: Vec<CheckScope> = []
+    facts: Facts = Facts {}
+    // いまの場所の重み。
+    weight: u64 = 1
+}
+
+@inline(always)
+priv fn give(mut c: Check, t: u8) {
+    c.types.push(t)
+    if c.types.len() > c.facts.height { c.facts.height = c.types.len() }
+}
+
+@inline(always)
+priv fn want(mut c: Check, t: u8) -> u8 fails { Error } {
+    let top = c.scopes[c.scopes.len() - 1]
+    if c.types.len() == top.height {
+        if top.unreachable { return t }
+        fail .Invalid("type mismatch: operand stack is empty")
+    }
+    let got = c.types.pop() ?? ANY
+    if got != t && got != ANY && t != ANY { fail mismatch(t, got) }
+    if got == ANY { t } else { got }
+}
+
+priv fn dead_end(mut c: Check) {
+    let top = c.scopes.len() - 1
+    c.types.truncate(c.scopes[top].height)
+    c.scopes[top].unreachable = true
+}
+
+priv fn scope_at(c: Check, d: u32) -> CheckScope fails { Error } {
+    if d.to_u64() >= c.scopes.len() { fail .Invalid("unknown label") }
+    c.scopes[c.scopes.len() - 1 - d.to_u64()]
+}
+
+/// 分岐先が受け取る値が積まれていることを確かめる。値は残す。
+priv fn check_label(mut c: Check, m: Module, s: CheckScope) fails { Error } {
+    let n = label_count(m, s)
+    for i in 0..n { let _ = want(mut c, label_at(m, s, n - 1 - i))? }
+    for i in 0..n { give(mut c, label_at(m, s, i)) }
+}
+
+priv fn want_all(mut c: Check, types: Vec<u8>) fails { Error } {
+    for i in 0..types.len() { let _ = want(mut c, types[types.len() - 1 - i])? }
+}
+
+priv fn open_scope(mut c: Check, m: Module, op: u8, s: BlockShape) fails { Error } {
+    let n = param_count(m, s)
+    for i in 0..n { let _ = want(mut c, param_at(m, s, n - 1 - i))? }
+    c.scopes.push(CheckScope { op, shape: s, height: c.types.len(), weight: c.weight })
+    for i in 0..n { give(mut c, param_at(m, s, i)) }
+    if op == 3 && c.weight < 100000 { c.weight *= 8 }
+}
+
+/// 区間の終わりで、結果だけが残っていることを確かめて取り除く。
+priv fn close_scope(mut c: Check, m: Module) fails { Error } {
+    let top = c.scopes[c.scopes.len() - 1]
+    let n = result_count(m, top.shape)
+    for i in 0..n { let _ = want(mut c, result_at(m, top.shape, n - 1 - i))? }
+    if c.types.len() != top.height { fail .Invalid("type mismatch: values remain at end of block") }
+}
+
+/// 0x45 から 0xc4 までの命令の、引数の数、引数の型、結果の型。
+@inline(always)
+priv fn simple(op: u8) -> (u8, u8, u8) {
+    match op {
+        0x45 => (1, I32, I32)
+        n if n <= 0x4f => (2, I32, I32)
+        0x50 => (1, I64, I32)
+        n if n <= 0x5a => (2, I64, I32)
+        n if n <= 0x60 => (2, F32, I32)
+        n if n <= 0x66 => (2, F64, I32)
+        n if n <= 0x69 => (1, I32, I32)
+        n if n <= 0x78 => (2, I32, I32)
+        n if n <= 0x7b => (1, I64, I64)
+        n if n <= 0x8a => (2, I64, I64)
+        n if n <= 0x91 => (1, F32, F32)
+        n if n <= 0x98 => (2, F32, F32)
+        n if n <= 0x9f => (1, F64, F64)
+        n if n <= 0xa6 => (2, F64, F64)
+        0xa7 => (1, I64, I32)
+        0xa8 | 0xa9 | 0xbc => (1, F32, I32)
+        0xaa | 0xab => (1, F64, I32)
+        0xac | 0xad => (1, I32, I64)
+        0xae | 0xaf => (1, F32, I64)
+        0xb0 | 0xb1 | 0xbd => (1, F64, I64)
+        0xb2 | 0xb3 | 0xbe => (1, I32, F32)
+        0xb4 | 0xb5 => (1, I64, F32)
+        0xb6 => (1, F64, F32)
+        0xb7 | 0xb8 => (1, I32, F64)
+        0xb9 | 0xba | 0xbf => (1, I64, F64)
+        0xbb => (1, F32, F64)
+        0xc0 | 0xc1 => (1, I32, I32)
+        _ => (1, I64, I64)
+    }
+}
+
+/// 0x28 から 0x3e までの命令の、自然な整列（2 の何乗か）と値の型。
+@inline(always)
+priv fn memory_type(op: u8) -> (u64, u8) {
+    match op {
+        0x28 | 0x36 => (2, I32)
+        0x29 | 0x37 => (3, I64)
+        0x2a | 0x38 => (2, F32)
+        0x2b | 0x39 => (3, F64)
+        0x2c | 0x2d | 0x3a => (0, I32)
+        0x2e | 0x2f | 0x3b => (1, I32)
+        0x30 | 0x31 | 0x3c => (0, I64)
+        0x32 | 0x33 | 0x3d => (1, I64)
+        _ => (2, I64)
+    }
+}
+
+priv fn check_misc(mut c: Check, mut n: Census, m: Module, inst: Instance, mut r: Reader) fails { Error } {
+    let op = leb32(mut r)?
+    match op {
+        k if k <= 7 => {
+            let _ = want(mut c, if k & 2 == 0 { F32 } else { F64 })?
+            give(mut c, if k < 4 { I32 } else { I64 })
+        }
+        8 | 9 => {
+            let d = leb32(mut r)?
+            if op == 8 { let _ = memory_index(m, inst, mut r)? }
+            if m.data_count is .None { fail .Malformed("data count section required") }
+            check_index(d, (m.data_count ?? 0).to_u64(), "data segment")?
+            if op == 8 { for _ in 0..3 { let _ = want(mut c, I32)? } }
+        }
+        10 | 11 => {
+            let _ = memory_index(m, inst, mut r)?
+            if op == 10 { let _ = memory_index(m, inst, mut r)? }
+            for _ in 0..3 { let _ = want(mut c, I32)? }
+        }
+        12 => {
+            let e = leb32(mut r)?
+            let (_, element) = table_index(m, inst, mut r)?
+            check_index(e, m.elems.len(), "elem segment")?
+            if m.elems[e.to_u64()].element != element { fail .Invalid("type mismatch") }
+            for _ in 0..3 { let _ = want(mut c, I32)? }
+        }
+        13 => check_index(leb32(mut r)?, m.elems.len(), "elem segment")?
+        14 => {
+            let (_, a) = table_index(m, inst, mut r)?
+            let (_, b) = table_index(m, inst, mut r)?
+            if a != b { fail .Invalid("type mismatch") }
+            for _ in 0..3 { let _ = want(mut c, I32)? }
+        }
+        15 => {
+            let (_, element) = table_index(m, inst, mut r)?
+            let _ = want(mut c, I32)?
+            let _ = want(mut c, element)?
+            give(mut c, I32)
+        }
+        16 => {
+            let _ = table_index(m, inst, mut r)?
+            give(mut c, I32)
+        }
+        17 => {
+            let (_, element) = table_index(m, inst, mut r)?
+            let _ = want(mut c, I32)?
+            let _ = want(mut c, element)?
+            let _ = want(mut c, I32)?
+        }
+        19 | 20 | 21 | 22 => {
+            for _ in 0..if op <= 20 { 4u64 } else { 2u64 } { let _ = want(mut c, I64)? }
+            give(mut c, I64)
+            give(mut c, I64)
+        }
+        _ => fail .Malformed("illegal opcode")
+    }
+    if op >= 8 && op <= 17 && op != 16 { c.facts.calls += c.weight }
+}
+
+priv fn check_simd(mut c: Check, mut n: Census, m: Module, inst: Instance, mut r: Reader) fails { Error } {
+    let op = leb32(mut r)?.to_u64()
+    c.facts.vectors = true
+    match op {
+        k if k <= 11 || k == 92 || k == 93 => {
+            let a = memarg(m, inst, mut r, simd_alignment(op))?
+            n.accesses[a.memory] += 1
+            if op == 11 { let _ = want(mut c, V128)? }
+            let _ = want(mut c, I32)?
+            if op != 11 { give(mut c, V128) }
+        }
+        k if k >= 84 && k <= 91 => {
+            let a = memarg(m, inst, mut r, (op - 84) & 3)?
+            let _ = lane(mut r, 16 >> ((op - 84) & 3))?
+            n.accesses[a.memory] += 1
+            let _ = want(mut c, V128)?
+            let _ = want(mut c, I32)?
+            if op < 88 { give(mut c, V128) }
+        }
+        12 => {
+            let _ = take(mut r, 16)?
+            c.facts.pool += 16
+            give(mut c, V128)
+        }
+        13 => {
+            for _ in 0..16 { let _ = lane(mut r, 32)? }
+            c.facts.pool += 32
+            let _ = want(mut c, V128)?
+            let _ = want(mut c, V128)?
+            give(mut c, V128)
+        }
+        k if k >= 21 && k <= 34 => {
+            let (_, lanes, t) = lane_type(op)
+            let _ = lane(mut r, lanes)?
+            let extract = op == 21 || op == 22 || op == 24 || op == 25 || op == 27 || op == 29 || op == 31 || op == 33
+            if !extract { let _ = want(mut c, t)? }
+            let _ = want(mut c, V128)?
+            give(mut c, if extract { t } else { V128 })
+        }
+        _ => {
+            if op >= SIMD_NAMES.len() || SIMD_NAMES[op].is_empty() { fail .Malformed("illegal opcode fd $op") }
+            let (how, from, to) = simd_type(op)
+            if how == 4 { let _ = want(mut c, I32)? }
+            for _ in 0..if how == 4 { 1u64 } else { how.to_u64() } { let _ = want(mut c, from)? }
+            give(mut c, to)
+            if simd_helper(op) { c.facts.calls += c.weight }
+        }
+    }
+}
+
+/// 1 命令を検証する。関数の最後の end まで来たら false を返す。
+priv fn check_step(mut c: Check, mut n: Census, l: Layout, m: Module, inst: Instance, mut r: Reader) -> bool fails { Error } {
+    let op = u8_of(mut r)?
+    if op >= 0x45 && op <= 0xc4 {
+        let (args, from, to) = simple(op)
+        let _ = want(mut c, from)?
+        if args == 2 { let _ = want(mut c, from)? }
+        give(mut c, to)
+        return true
+    }
+    if op >= 0x28 && op <= 0x3e {
+        let (natural, t) = memory_type(op)
+        let a = memarg(m, inst, mut r, natural)?
+        n.accesses[a.memory] += 1
+        if op >= 0x36 { let _ = want(mut c, t)? }
+        let _ = want(mut c, I32)?
+        if op < 0x36 { give(mut c, t) }
+        return true
+    }
+    match op {
+        0x20 => {
+            let i = leb32(mut r)?.to_u64()
+            if i >= c.facts.locals.len() { fail .Invalid("unknown local") }
+            c.facts.weight[i] += c.weight
+            give(mut c, c.facts.locals[i])
+        }
+        0x21 | 0x22 => {
+            let i = leb32(mut r)?.to_u64()
+            if i >= c.facts.locals.len() { fail .Invalid("unknown local") }
+            // 関数の一番外側で最初に現れるのが書き込みなら、後ろのどこから読んでも書き込んだ後になる。
+            if c.facts.weight[i] == 0 && c.scopes.len() == 1 { c.facts.defined[i] = true }
+            c.facts.weight[i] += c.weight
+            let _ = want(mut c, c.facts.locals[i])?
+            if op == 0x22 { give(mut c, c.facts.locals[i]) }
+        }
+        0x41 => {
+            let _ = leb_s(mut r, 32)?
+            give(mut c, I32)
+        }
+        0x42 => {
+            if leb_s(mut r, 64)?.to_u64() >= 0x80000000 { c.facts.pool += 8 }
+            give(mut c, I64)
+        }
+        0x43 => {
+            let _ = take(mut r, 4)?
+            c.facts.pool += 8
+            give(mut c, F32)
+        }
+        0x44 => {
+            let _ = take(mut r, 8)?
+            c.facts.pool += 8
+            give(mut c, F64)
+        }
+        0x00 => dead_end(mut c)
+        0x01 => ()
+        0x02 | 0x03 => open_scope(mut c, m, op, shape(m, mut r)?)?
+        0x04 => {
+            let s = shape(m, mut r)?
+            let _ = want(mut c, I32)?
+            open_scope(mut c, m, 4, s)?
+        }
+        0x05 => {
+            let top = c.scopes[c.scopes.len() - 1]
+            if top.op != 4 { fail .Malformed("else without if") }
+            close_scope(mut c, m)?
+            c.scopes[c.scopes.len() - 1].op = 5
+            c.scopes[c.scopes.len() - 1].unreachable = false
+            for i in 0..param_count(m, top.shape) { give(mut c, param_at(m, top.shape, i)) }
+        }
+        0x0b => {
+            close_scope(mut c, m)?
+            let top = c.scopes.pop() ?? fail .Malformed("unexpected end")
+            if c.scopes.is_empty() { return false }
+            let results = result_count(m, top.shape)
+            if top.op == 4 {
+                let same = param_count(m, top.shape) == results
+                for i in 0..results { same = same && param_at(m, top.shape, i) == result_at(m, top.shape, i) }
+                if !same { fail .Invalid("type mismatch: if without else") }
+            }
+            c.weight = top.weight
+            for i in 0..results { give(mut c, result_at(m, top.shape, i)) }
+        }
+        0x0c => {
+            check_label(mut c, m, scope_at(c, leb32(mut r)?)?)?
+            dead_end(mut c)
+        }
+        0x0d => {
+            let s = scope_at(c, leb32(mut r)?)?
+            let _ = want(mut c, I32)?
+            check_label(mut c, m, s)?
+        }
+        0x0e => {
+            let k = count(mut r)?
+            c.facts.pool += k * 8 + 8
+            let targets: Vec<CheckScope> = []
+            for _ in 0..k + 1 { targets.push(scope_at(c, leb32(mut r)?)?) }
+            let _ = want(mut c, I32)?
+            let arity = label_count(m, targets[k])
+            let top = c.scopes[c.scopes.len() - 1]
+            let have = c.types.len() - top.height
+            for t in targets {
+                if label_count(m, t) != arity { fail .Invalid("type mismatch: br_table arity") }
+                // 到達しない場所の足りない値は、行き先ごとに違う型とみなせる。
+                if have < arity && !top.unreachable { fail .Invalid("type mismatch: operand stack is too short") }
+                for i in 0..std.num.min(have, arity) {
+                    let x = c.types[c.types.len() - 1 - i]
+                    let y = label_at(m, t, arity - 1 - i)
+                    if x != y && x != ANY { fail mismatch(y, x) }
+                }
+            }
+            dead_end(mut c)
+        }
+        0x0f => {
+            check_label(mut c, m, c.scopes[0])?
+            dead_end(mut c)
+        }
+        0x10 | 0x12 => {
+            let f = function_index(m, mut r)?
+            let t = m.types[m.funcs[f].to_u64()]
+            c.facts.calls += c.weight
+            want_all(mut c, t.params)?
+            if op == 0x12 { check_tail(mut c, m, t)? } else { for x in t.results { give(mut c, x) } }
+        }
+        0x11 | 0x13 => {
+            let i = leb32(mut r)?
+            check_index(i, m.types.len(), "type")?
+            let (table, element) = table_index(m, inst, mut r)?
+            n.lookups[table] += 1
+            if element != FUNCREF { fail .Invalid("type mismatch: call_indirect needs funcref") }
+            let t = m.types[i.to_u64()]
+            c.facts.calls += c.weight
+            let _ = want(mut c, I32)?
+            want_all(mut c, t.params)?
+            if op == 0x13 { check_tail(mut c, m, t)? } else { for x in t.results { give(mut c, x) } }
+        }
+        0x1a => { let _ = want(mut c, ANY)? }
+        0x1b => {
+            let _ = want(mut c, I32)?
+            let b = want(mut c, ANY)?
+            let a = want(mut c, ANY)?
+            if is_ref(a) || is_ref(b) { fail .Invalid("type mismatch: select needs a type") }
+            if a != b && a != ANY && b != ANY { fail mismatch(a, b) }
+            give(mut c, if a == ANY { b } else { a })
+        }
+        0x1c => {
+            if count(mut r)? != 1 { fail .Invalid("invalid result arity") }
+            let t = value_type(mut r)?
+            let _ = want(mut c, I32)?
+            let _ = want(mut c, t)?
+            let _ = want(mut c, t)?
+            give(mut c, t)
+        }
+        0x23 => {
+            let i = leb32(mut r)?
+            check_index(i, m.globals.len(), "global")?
+            give(mut c, m.globals[i.to_u64()].type_of.value)
+        }
+        0x24 => {
+            let i = leb32(mut r)?
+            check_index(i, m.globals.len(), "global")?
+            let t = m.globals[i.to_u64()].type_of
+            if !t.mutable { fail .Invalid("immutable global") }
+            let _ = want(mut c, t.value)?
+        }
+        0x25 => {
+            let (table, element) = table_index(m, inst, mut r)?
+            n.lookups[table] += 1
+            let _ = want(mut c, I32)?
+            give(mut c, element)
+        }
+        0x26 => {
+            let (_, element) = table_index(m, inst, mut r)?
+            let _ = want(mut c, element)?
+            let _ = want(mut c, I32)?
+        }
+        0x3f | 0x40 => {
+            let _ = memory_index(m, inst, mut r)?
+            if op == 0x40 {
+                let _ = want(mut c, I32)?
+                c.facts.calls += c.weight
+            }
+            give(mut c, I32)
+        }
+        0xd0 => give(mut c, reference_type(mut r)?)
+        0xd1 => {
+            let t = want(mut c, ANY)?
+            if t != ANY && !is_ref(t) { fail .Invalid("type mismatch: expected a reference") }
+            give(mut c, I32)
+        }
+        0xd2 => {
+            let f = function_index(m, mut r)?
+            if !m.declared.contains(f.to_u32()) { fail .Invalid("undeclared function reference") }
+            give(mut c, FUNCREF)
+        }
+        0xfc => check_misc(mut c, mut n, m, inst, mut r)?
+        0xfd => check_simd(mut c, mut n, m, inst, mut r)?
+        0x14 | 0x15 | 0xd3 | 0xd4 | 0xd5 | 0xd6 => fail .Unsupported("typed function references")
+        0x06 | 0x07 | 0x08 | 0x09 | 0x0a | 0x18 | 0x19 | 0x1f => fail .Unsupported("exception handling")
+        0xfb => fail .Unsupported("GC instructions")
+        0xfe => fail .Unsupported("threads")
+        _ => fail .Malformed("illegal opcode")
+    }
+    true
+}
+
+priv fn check_tail(mut c: Check, m: Module, t: FuncType) fails { Error } {
+    let s = c.scopes[0]
+    let same = t.results.len() == result_count(m, s.shape)
+    for i in 0..t.results.len() { same = same && t.results[i] == result_at(m, s.shape, i) }
+    if !same { fail .Invalid("type mismatch: tail call result") }
+    dead_end(mut c)
+}
+
+/// index 番目の関数を検証し、変換に使う事実を返す。
+priv fn check_function(mut n: Census, l: Layout, m: Module, inst: Instance, data: [u8], index: u64) -> Facts fails { Error } {
+    let type_index = m.funcs[index]
+    let code = m.codes[index - m.imported_funcs]
+    let r = reader(data, code.start, code.end)
+    let c = Check {}
+    for t in m.types[type_index.to_u64()].params { c.facts.locals.push(t) }
+    let total: u64 = 0
+    for i in 0..count(mut r)? {
+        let k = leb32(mut r)?.to_u64()
+        let ty = value_type(mut r)?
+        total += k
+        if total > 0xffffffff { fail .Malformed("too many locals") }
+        if total > 50000 { fail .Unsupported("more than 50000 locals") }
+        for j in 0..k { c.facts.locals.push(ty) }
+    }
+    c.facts.weight = Vec.filled<u64>(c.facts.locals.len(), 0)
+    c.facts.defined = Vec.filled<bool>(c.facts.locals.len(), false)
+    c.facts.code = r.pos
+    c.scopes.push(CheckScope { op: 0, shape: BlockShape { index: .Some(type_index) }, height: 0, weight: 1 })
+    while check_step(mut c, mut n, l, m, inst, mut r)? { }
+    if !at_end(r) { fail .Malformed("END opcode expected") }
+    for t in c.facts.locals { if t == V128 { c.facts.vectors = true } }
+    let facts = Facts {}
+    std.mem.swap(mut facts, mut c.facts)
+    facts
+}

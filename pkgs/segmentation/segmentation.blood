@@ -1,0 +1,176 @@
+/// Word and sentence boundaries (UAX #29), Unicode 18.0. Grapheme clusters are in `std.text`.
+namespace segmentation
+
+// 種別は 1 ビットずつの集合で持ち、「A か B」を & で調べる。番号は tables.rs と対。
+priv const CR: u32 = 1 << 1
+priv const LF: u32 = 1 << 2
+priv const NEWLINE: u32 = 1 << 3
+priv const EXTEND: u32 = 1 << 4
+priv const FORMAT: u32 = 1 << 5
+priv const ZWJ: u32 = 1 << 6
+priv const HEBREW: u32 = 1 << 8
+priv const LETTER: u32 = 1 << 7 | HEBREW
+priv const NUMERIC: u32 = 1 << 9
+priv const KATAKANA: u32 = 1 << 10
+priv const EXTEND_NUM_LET: u32 = 1 << 11
+priv const MID_LETTER: u32 = 1 << 12
+priv const MID_NUM: u32 = 1 << 13
+priv const SINGLE_QUOTE: u32 = 1 << 15
+priv const MID_NUM_LET_Q: u32 = 1 << 14 | SINGLE_QUOTE
+priv const DOUBLE_QUOTE: u32 = 1 << 16
+priv const REGIONAL: u32 = 1 << 17
+priv const SPACE: u32 = 1 << 18
+priv const PICTOGRAPH: u32 = 1 << 31
+
+priv const SEP: u32 = 1 << 3
+priv const SP: u32 = 1 << 6
+priv const LOWER: u32 = 1 << 7
+priv const UPPER: u32 = 1 << 8
+priv const OTHER_LETTER: u32 = 1 << 9
+priv const NUMBER: u32 = 1 << 10
+priv const ATERM: u32 = 1 << 11
+priv const TERM: u32 = ATERM | 1 << 12
+priv const CONTINUE: u32 = 1 << 13
+priv const CLOSE: u32 = 1 << 14
+
+priv fn kinds(c: u32) -> u32 {
+    let block = (c >> 7).to_u64()
+    if block >= KINDS_INDEX.len() { return 0 }
+    KINDS_BLOCKS[KINDS_INDEX[block].to_u64() * 128 + (c & 127).to_u64()].to_u32()
+}
+priv fn word_kind(c: u32) -> u32 {
+    let k = kinds(c)
+    1u32 << (k & 31) | (if k & 32 != 0 { PICTOGRAPH } else { 0 })
+}
+priv fn sentence_kind(c: u32) -> u32 { 1u32 << (kinds(c) >> 8) }
+
+priv const WORD_SKIP: u32 = EXTEND | FORMAT | ZWJ
+
+// `at` の文字より後で最初の、読み飛ばさない文字の種別。
+priv fn word_kind_after(s: str, at: u64) -> u32 {
+    let first = true
+    for c in s[at..].chars() {
+        let k = word_kind(c)
+        if !first && k & WORD_SKIP == 0 { return k }
+        first = false
+    }
+    0
+}
+
+// k の直前で切らないか。raw は直前の文字、a b は Extend などを除いた直前の 2 文字(WB4)。
+priv fn word_joins(raw: u32, a: u32, b: u32, k: u32, s: str, at: u64) -> bool {
+    if (raw | k) & (CR | LF | NEWLINE) != 0 { return raw & CR != 0 && k & LF != 0 }  // WB3, 3a, 3b
+    if raw & ZWJ != 0 && k & PICTOGRAPH != 0 { return true }  // WB3c
+    if raw & SPACE != 0 && k & SPACE != 0 { return true }  // WB3d
+    if k & WORD_SKIP != 0 { return true }  // WB4
+    if b & (LETTER | NUMERIC) != 0 && k & (LETTER | NUMERIC) != 0 { return true }  // WB5, 8, 9, 10
+    if b & HEBREW != 0 && k & SINGLE_QUOTE != 0 { return true }  // WB7a
+    if b & LETTER != 0 && k & (MID_LETTER | MID_NUM_LET_Q) != 0 && word_kind_after(s, at) & LETTER != 0 { return true }  // WB6
+    if a & LETTER != 0 && b & (MID_LETTER | MID_NUM_LET_Q) != 0 && k & LETTER != 0 { return true }  // WB7
+    if b & HEBREW != 0 && k & DOUBLE_QUOTE != 0 && word_kind_after(s, at) & HEBREW != 0 { return true }  // WB7b
+    if a & HEBREW != 0 && b & DOUBLE_QUOTE != 0 && k & HEBREW != 0 { return true }  // WB7c
+    if a & NUMERIC != 0 && b & (MID_NUM | MID_NUM_LET_Q) != 0 && k & NUMERIC != 0 { return true }  // WB11
+    if b & NUMERIC != 0 && k & (MID_NUM | MID_NUM_LET_Q) != 0 && word_kind_after(s, at) & NUMERIC != 0 { return true }  // WB12
+    if b & KATAKANA != 0 && k & KATAKANA != 0 { return true }  // WB13
+    if b & (LETTER | NUMERIC | KATAKANA | EXTEND_NUM_LET) != 0 && k & EXTEND_NUM_LET != 0 { return true }  // WB13a
+    b & EXTEND_NUM_LET != 0 && k & (LETTER | NUMERIC | KATAKANA) != 0  // WB13b
+}
+
+/// Cuts the text at every word boundary. The pieces include the spaces and punctuation, so they
+/// join back into the text.
+pub fn split_words(s: str) -> Vec<view str> {
+    let out: Vec<view str> = []
+    let start: u64 = 0
+    let raw: u32 = 0
+    let a: u32 = 0
+    let b: u32 = 0
+    let flags: u64 = 0  // 直前まで続く国旗用文字の数(WB15, 16)
+    for (at, c) in s.char_indices() {
+        let k = word_kind(c)
+        let paired = b & k & REGIONAL != 0 && flags % 2 == 1
+        if at > 0 && !paired && !word_joins(raw, a, b, k, s, at) {
+            let piece: view str = s[start..at]
+            out.push(piece)
+            start = at
+        }
+        if k & WORD_SKIP == 0 || raw == 0 || raw & (CR | LF | NEWLINE) != 0 {
+            flags = if k & REGIONAL != 0 { flags + 1 } else { 0 }
+            a = b
+            b = k
+        }
+        raw = k
+    }
+    if start < s.len() { let piece: view str = s[start..]; out.push(piece) }
+    out
+}
+
+priv fn has_text(s: str) -> bool {
+    for c in s.chars() { if std.text.is_alphanumeric(c) { return true } }
+    false
+}
+
+/// The pieces of `split_words` that hold a letter or a digit.
+pub fn words(s: str) -> Vec<view str> {
+    let out = split_words(s)
+    out.retain() { piece => has_text(piece) }
+    out
+}
+
+// 文末記号のあとをどこまで読んだか。
+@derive(Copy)
+priv enum Ending { No, Term, Close, Space }
+
+// SB8: 略語などの . のあと、大文字や別の文末より先に小文字が来るなら文は続いている。
+priv fn lower_follows(s: str, from: u64) -> bool {
+    for c in s[from..].chars() {
+        let k = sentence_kind(c)
+        if k & LOWER != 0 { return true }
+        if k & (OTHER_LETTER | UPPER | SEP | CR | LF | TERM) != 0 { return false }
+    }
+    false
+}
+
+/// Cuts the text at every sentence boundary; spaces stay with the sentence before them.
+pub fn split_sentences(s: str) -> Vec<view str> {
+    let out: Vec<view str> = []
+    let start: u64 = 0
+    let raw: u32 = 0
+    let b: u32 = 0  // Extend と Format を除いた直前の文字(SB5)
+    let before_term: u32 = 0
+    let ending: Ending = .No
+    let aterm = false
+    for (at, c) in s.char_indices() {
+        let k = sentence_kind(c)
+        let new_line = raw & (SEP | CR | LF) != 0
+        if !new_line && at > 0 && k & (EXTEND | FORMAT) != 0 { raw = k; continue }
+        let split = if new_line { !(raw & CR != 0 && k & LF != 0) }  // SB3, 4
+            else if ending is .No { false }  // SB998
+            else if b & ATERM != 0 && (k & NUMBER != 0 || (before_term & (UPPER | LOWER) != 0 && k & UPPER != 0)) { false }  // SB6, 7
+            else if k & (CONTINUE | TERM | SP | SEP | CR | LF) != 0 { false }  // SB8a, 9, 10
+            else if k & CLOSE != 0 && !(ending is .Space) { false }  // SB9
+            else { !(aterm && lower_follows(s, at)) }  // SB8, 11
+        if split {
+            let piece: view str = s[start..at]
+            out.push(piece)
+            start = at
+        }
+        if k & TERM != 0 {
+            ending = .Term
+            aterm = k & ATERM != 0
+            before_term = b
+        } else if k & CLOSE != 0 && (ending is .Term | .Close) { ending = .Close }
+        else if k & SP != 0 && !(ending is .No) { ending = .Space }
+        else { ending = .No }
+        raw = k
+        b = k
+    }
+    if start < s.len() { let piece: view str = s[start..]; out.push(piece) }
+    out
+}
+
+/// The pieces of `split_sentences` that hold a letter or a digit.
+pub fn sentences(s: str) -> Vec<view str> {
+    let out = split_sentences(s)
+    out.retain() { piece => has_text(piece) }
+    out
+}

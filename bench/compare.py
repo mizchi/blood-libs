@@ -36,7 +36,7 @@ def build(root):
     run(flatc, "--cpp", "--gen-object-api", "--gen-compare", "-o", root, schema, index)
     run(compiler, "-std=c++17", "-O3", "-DNDEBUG", "-I", include, "-I", root,
         "bench/flat.cpp", "-o", root / "cpp")
-    run("blood", "build", "playground.snapshot.bench.main", "--release", "--opt", "3", "-o", root / "blood")
+    run("blood", "build", "playground.flatbench.main", "--release", "--opt", "3", "-o", root / "blood")
     return {
         "cpu": run("sysctl", "-n", "machdep.cpu.brand_string") if platform.system() == "Darwin" else platform.machine(),
         "os": platform.platform(),

@@ -1,0 +1,430 @@
+namespace wasm
+
+// コンポーネントのテスト。引数と期待値は、ホスト側のメモリへ正準 ABI の形で組み立てて照合する。
+
+// ---- 値を読み書きする C ----
+
+/// レジスタ渡しの値 1 つ。type_of は core 型。
+priv struct NamedValue { text: str, type_of: u8 }
+
+/// 値の置き場所。Memory の pointer は u32 の変数名。
+priv enum Spot {
+    Flat(Vec<NamedValue>)
+    Memory { pointer: str, offset: u64 }
+}
+
+/// 書きかけの C。値は、ホスト側のメモリに置く。
+priv struct Step { out: str = "", next: u64 = 0 }
+
+priv fn fresh(mut f: Step, prefix: str) -> str {
+    f.next += 1
+    "${prefix}_${f.next}"
+}
+
+
+/// バリアントの積み荷を共用のレジスタへ合わせる変換と、その逆。
+priv fn widen(x: str, have: u8, want: u8) -> str {
+    match (have, want) {
+        (0x7d, 0x7f) => "BF($x)"
+        (0x7d, 0x7e) => "(u64)BF($x)"
+        (0x7c, 0x7e) => "BD($x)"
+        (0x7f, 0x7e) => "(u64)$x"
+        _ => x.clone()
+    }
+}
+
+priv fn narrow(x: str, have: u8, want: u8) -> str {
+    match (have, want) {
+        (0x7f, 0x7d) => "FC($x)"
+        (0x7e, 0x7d) => "FC((u32)$x)"
+        (0x7e, 0x7c) => "DC($x)"
+        (0x7e, 0x7f) => "(u32)$x"
+        _ => x.clone()
+    }
+}
+
+/// 読み書きの幅を表す C の型。
+priv fn scalar(p: u8) -> str {
+    match p {
+        0x7f => "u8a"
+        0x7e => "s8a"
+        0x7d => "u8a"
+        0x7c => "s16a"
+        0x7b => "u16a"
+        0x78 | 0x77 => "u64a"
+        0x76 => "f32a"
+        0x75 => "f64a"
+        _ => "u32a"
+    }
+}
+
+priv fn look_at(from: Spot, i: u64, offset: u64, c: str) -> str {
+    match from {
+        .Flat(slots) => slots[i].text.clone()
+        .Memory { pointer, offset: base } => "(${if c.starts_with("s") { "(u32)(s32)" } else { "" }}*($c*)(HM+(u64)$pointer+${base + offset}ull))"
+    }
+}
+
+priv fn put_at(mut f: Step, to: Spot, i: u64, offset: u64, c: str, value: str) {
+    match to {
+        .Flat(slots) => f.out.push("${slots[i].text}=$value;")
+        .Memory { pointer, offset: base } => f.out.push("*($c*)(HM+(u64)$pointer+${base + offset}ull)=$value;")
+    }
+}
+
+/// レコードの項目など、置き場所の一部分。
+priv fn spot_part(p: Spot, skip: u64, n: u64, offset: u64) -> Spot {
+    match p {
+        .Flat(slots) => {
+            let out: Vec<NamedValue> = []
+            for i in skip..skip + n { out.push(NamedValue { text: slots[i].text.clone(), type_of: slots[i].type_of }) }
+            .Flat(out)
+        }
+        .Memory { pointer, offset: base } => .Memory { pointer: pointer.clone(), offset: base + offset }
+    }
+}
+
+// ---- 実体化と呼び出し ----
+
+priv fn is_component(data: [u8]) -> bool { data.len() >= 8 && data[4] == 0x0d && data[6] == 1 }
+
+priv fn define(mut s: Script, label: str, move data: Vec<u8>, path: str) {
+    if !is_component(data.view_of()) {
+        s.definitions.insert(label.clone(), .None)
+        return
+    }
+    let end = data.len()
+    s.k.closures.push(Closure { file: s.k.p.files.len(), from: 0, end, scope: NO_SCOPE })
+    s.k.p.files.push(data)
+    s.k.p.paths.push(path.clone())
+    s.definitions.insert(label.clone(), .Some(s.k.closures.len() - 1))
+}
+
+/// 正しくないコンポーネントとして拒めたか。
+priv fn rejected(move data: Vec<u8>) -> bool {
+    let end = data.len()
+    let k = new_linker(false)
+    k.p.paths.push("")
+    try {
+        let _ = elaborate(mut k, [data], Closure { file: 0, from: 0, end, scope: NO_SCOPE }, Map.new(), true)?
+        false
+    } catch {
+        Error.Invalid(_) | Error.Malformed(_) => true
+        Error.Unsupported(_) | Error.Unlinkable(_) => false
+    }
+}
+
+/// 定義を実体化し、起動する手順を書き足す。未対応なら None。stops があれば、起動がその理由で停止することを確かめる。
+priv fn start(mut s: Script, definition: u64, line: u64, stops: str) -> Option<Root> {
+    let _ = host_side(mut s.k)
+    let files: Vec<Vec<u8>> = []
+    std.mem.swap(mut files, mut s.k.p.files)
+    let first = s.k.p.layout.instances.len()
+    let c = s.k.closures[definition]
+    let bundle: Option<u64> = try { .Some(elaborate(mut s.k, files, c, s.providers, false)?) } catch {
+        Error.Unsupported(why) | Error.Unlinkable(why) => {
+            s.report.push("line $line: skip: $why\n")
+            .None
+        }
+        Error.Invalid(why) | Error.Malformed(why) => {
+            s.failed += 1
+            s.report.push("line $line: component: $why\n")
+            .None
+        }
+    }
+    std.mem.swap(mut files, mut s.k.p.files)
+    let .Some(b) = bundle else {
+        s.skipped += 1
+        // 途中まで作ったインスタンスは起動しない。
+        return .None
+    }
+    s.roots += 1
+    let id = s.steps.len()
+    s.code.push_str("static void begin$id(void){current=${s.roots};")
+    for i in first..s.k.p.layout.instances.len() { s.code.push_str("init$i();") }
+    s.code.push_str("}\n")
+    s.steps.push_str(if stops.is_empty() { "INIT($line,begin$id);\n" } else { "MAY_WAIT(0);STOPS($line,begin$id,${quote(stops)});\n" })
+    .Some(.Component { bundle: b, number: s.roots })
+}
+
+priv fn component(mut s: Script, c: std.json.Value, move data: Vec<u8>, path: str, stops: str) {
+    let label = field(c, "name")
+    define(mut s, "", move data, path)
+    let made: Option<Root> = if s.definitions.lookup("") is .Some(.Some(d)) { start(mut s, d, line_of(c), stops) } else { .None }
+    s.instances.insert("", made)
+    if label != "" { s.instances.insert(label, made) }
+}
+
+priv fn component_action(mut s: Script, c: std.json.Value, a: std.json.Value, bundle: u64, number: u64) fails { Error } {
+    let line = line_of(c)
+    let .Some(.Func(id)) = s.k.bundles[bundle].lookup(field(a, "field")) else {
+        s.skipped += 1
+        return
+    }
+    let side = host_side(mut s.k)
+    let core = lower(mut s.k, id, side, false)
+    let sig = s.k.functions[id].sig
+    let params = flat_params(s.k, sig)
+    let results = flat_result(s.k, sig)
+    let f = Step {}
+    let args = ""
+    let types = s.k.signatures[sig].params.clone()
+    let place: Spot = if params.len() > MAX_FLAT {
+        let (align, size) = extent(s.k, types)
+        f.out.push("u32 args=host_alloc($size,$align);")
+        args = "args"
+        .Memory { pointer: "args", offset: 0 }
+    } else {
+        let slots: Vec<NamedValue> = []
+        for i in 0..params.len() {
+            f.out.push("${c_type(params[i])} x$i;")
+            slots.push(NamedValue { text: "x$i", type_of: params[i] })
+            args.push(if i > 0 { ",OPAQUE(x$i)" } else { "OPAQUE(x$i)" })
+        }
+        .Flat(slots)
+    }
+    let slot: u64 = 0
+    let offset: u64 = 0
+    if a.get_view("args") is .Some(values) {
+        for i in 0..std.num.min(values.len(), types.len()) {
+            let t = types[i]
+            let n = s.k.types[t].flat.len()
+            offset = align_to(offset, s.k.types[t].align)
+            if values.at_view(i) is .Some(v) { literal_value(mut f, s.k, t, v, spot_part(place, slot, n, offset))? }
+            slot += n
+            offset += s.k.types[t].size
+        }
+    }
+    let kind = field(c, "type")
+    let source: Spot = .Flat([])
+    if results.len() > 1 {
+        let t = s.k.signatures[sig].result ?? 0
+        f.out.push("u32 out=host_alloc(${s.k.types[t].size},${s.k.types[t].align});w$core($args${if args.is_empty() { "" } else { "," }}out);")
+        source = .Memory { pointer: "out", offset: 0 }
+    } else if results.len() == 1 {
+        f.out.push("${c_type(results[0])} r=w$core($args);")
+        source = .Flat([NamedValue { text: "r", type_of: results[0] }])
+    } else { f.out.push("w$core($args);") }
+    let step = s.steps.len()
+    if kind == "assert_trap" || kind == "assert_exhaustion" {
+        s.code.push_str("static void step$step(void){ENTER($number);${f.out}}\n")
+        s.steps.push_str("TRAPS($line,step$step,${quote(field(c, "text"))});\n")
+        return
+    }
+    if s.k.signatures[sig].result is .Some(t) {
+        if c.get_view("expected") is .Some(want) {
+            if want.at_view(0) is .Some(v) { expect_value(mut f, s.k, t, v, source)? }
+        }
+    }
+    step_code(mut s, line, "ENTER($number);${f.out}")
+}
+
+priv fn truth(v: std.json.Value) -> bool { if v.get_view("value") is .Some(x) { x.as_bool() ?? false } else { false } }
+
+priv fn code_point(s: str) -> u32 {
+    utf8_first(s)
+}
+
+priv fn utf8_first(s: [u8]) -> u32 {
+    if s.is_empty() { return 0 }
+    let a = s[0].to_u32()
+    let n: u64 = if a < 0x80 { 1 } else if a < 0xe0 { 2 } else if a < 0xf0 { 3 } else { 4 }
+    let c = if n == 1 { a } else { a & (0x7fu32 >> n.to_u32()) }
+    for i in 1..n { c = c << 6 | (s[i].to_u32() & 63) }
+    c
+}
+
+/// 数値の定数を、レジスタに載せた形の C の式にする。
+priv fn scalar_literal(p: u8, v: std.json.Value) -> str {
+    let value = field(v, "value")
+    match p {
+        0x7f => if truth(v) { "1u" } else { "0u" }
+        0x74 => "${code_point(value)}u"
+        0x78 | 0x77 => "${integer(value)}ull"
+        0x76 => if value.starts_with("nan") { "FC(0x7fc00000u)" } else { "FC(${integer(value).to_u32()}u)" }
+        0x75 => if value.starts_with("nan") { "DC(0x7ff8000000000000ull)" } else { "DC(${integer(value)}ull)" }
+        _ => "${integer(value).to_u32()}u"
+    }
+}
+
+priv fn label_index(labels: Vec<str>, want: str) -> u64 {
+    for i in 0..labels.len() { if labels[i] == want { return i } }
+    labels.len()
+}
+
+/// variant・option・result・enum を、(ケース番号, 積み荷) に分ける。
+priv fn case_of(t: Type, v: std.json.Value) -> (u64, Option<view std.json.Value>) {
+    let .Some(x) = v.get_view("value") else { return (0, .None) }
+    let kind = field(v, "type")
+    match kind {
+        "enum" => (label_index(t.labels, x.as_str() ?? ""), .None)
+        "option" => if x.is_null() { (0, .None) } else { (1, .Some(x)) }
+        "result" => {
+            for (key, i) in [("Ok", 0u64), ("Err", 1)] {
+                if x.get_view(key) is .Some(p) { return (i, if p.is_null() { .None } else { .Some(p) }) }
+            }
+            (0, .None)
+        }
+        _ => {
+            let case = if x.get_view("case") is .Some(c) { c.as_str() ?? "" } else { "" }
+            let payload: Option<view std.json.Value> = if x.get_view("payload") is .Some(p) { if p.is_null() { .None } else { .Some(p) } } else { .None }
+            (label_index(t.labels, case), payload)
+        }
+    }
+}
+
+priv fn flag_bits(t: Type, v: std.json.Value) -> u64 {
+    let bits: u64 = 0
+    if v.get_view("value") is .Some(xs) {
+        for i in 0..xs.len() {
+            if xs.at_view(i) is .Some(x) {
+                let at = label_index(t.labels, x.as_str() ?? "")
+                if at < 32 { bits = bits | (1u64 << at) }
+            }
+        }
+    }
+    bits
+}
+
+/// 並びの i 番目。record は [名前, 値] の組で並ぶ。
+priv fn item_at(v: std.json.Value, i: u64) -> Option<view std.json.Value> {
+    let .Some(xs) = v.get_view("value") else { return .None }
+    let .Some(x) = xs.at_view(i) else { return .None }
+    if field(v, "type") == "record" { if x.at_view(1) is .Some(y) { return .Some(y) } }
+    .Some(x)
+}
+
+priv fn literal_value(mut f: Step, k: Linker, t: u64, v: std.json.Value, to: Spot) fails { Error } {
+    let ty = k.types[t]
+    match ty.shape {
+        .Prim(p) => {
+            if p == 0x73 {
+                let text = field(v, "value")
+                let q = fresh(mut f, "s")
+                f.out.push("u32 $q=host_alloc(${text.len},1);memcpy((void*)(HM+$q),${quote(text)},${text.len});")
+                put_at(mut f, to, 0, 0, "u32a", q)
+                put_at(mut f, to, 1, 4, "u32a", "${text.len}u")
+                return
+            }
+            let c = scalar(p)
+            put_at(mut f, to, 0, 0, c, scalar_literal(p, v))
+        }
+        .Flags(_) => put_at(mut f, to, 0, 0, "u${ty.size * 8}a", "${flag_bits(ty, v)}u")
+        .Record(fields) => {
+            let slot: u64 = 0
+            let offset: u64 = 0
+            for i in 0..fields.len() {
+                let x = k.types[fields[i]]
+                offset = align_to(offset, x.align)
+                if item_at(v, i) is .Some(e) { literal_value(mut f, k, fields[i], e, spot_part(to, slot, x.flat.len(), offset))? }
+                slot += x.flat.len()
+                offset += x.size
+            }
+        }
+        .Fixed { element, count } => {
+            let e = k.types[element]
+            for i in 0..count {
+                if item_at(v, i) is .Some(x) { literal_value(mut f, k, element, x, spot_part(to, i * e.flat.len(), if to is .Flat(_) { e.flat.len() } else { 0 }, i * e.size))? }
+            }
+        }
+        .List(element) => {
+            let e = k.types[element]
+            let n = if v.get_view("value") is .Some(xs) { xs.len() } else { 0 }
+            let q = fresh(mut f, "s")
+            f.out.push("u32 $q=host_alloc(${n * e.size},${e.align});")
+            for i in 0..n {
+                if item_at(v, i) is .Some(x) { literal_value(mut f, k, element, x, .Memory { pointer: q.clone(), offset: i * e.size })? }
+            }
+            put_at(mut f, to, 0, 0, "u32a", q)
+            put_at(mut f, to, 1, 4, "u32a", "${n}u")
+        }
+        .Variant(cases) => {
+            let (i, payload) = case_of(ty, v)
+            put_at(mut f, to, 0, 0, "u${discriminant_size(cases.len()) * 8}a", "${i}u")
+            if to is .Flat(slots) { for j in 1..slots.len() { f.out.push("${slots[j].text}=0;") } }
+            if payload is .Some(x) && i < cases.len() && cases[i] is .Some(inner) {
+                match to {
+                    .Memory { .. } => literal_value(mut f, k, inner, x, spot_part(to, 0, 0, payload_offset(k.types, cases)))?
+                    .Flat(slots) => {
+                        let own: Vec<NamedValue> = []
+                        let names: Vec<str> = []
+                        let flat = k.types[inner].flat.clone()
+                        for c in flat {
+                            let name = fresh(mut f, "v")
+                            f.out.push("${c_type(c)} $name;")
+                            names.push(name.clone())
+                            own.push(NamedValue { text: name, type_of: c })
+                        }
+                        literal_value(mut f, k, inner, x, .Flat(own))?
+                        for j in 0..flat.len() { f.out.push("${slots[j + 1].text}=${widen(names[j], flat[j], slots[j + 1].type_of)};") }
+                    }
+                }
+            }
+        }
+        .Own(_) | .Borrow(_) | .Stream(_) | .Future(_) => fail .Unsupported("resource, stream or future literals")
+    }
+}
+
+priv fn expect_value(mut f: Step, k: Linker, t: u64, v: std.json.Value, from: Spot) fails { Error } {
+    let ty = k.types[t]
+    match ty.shape {
+        .Prim(p) => {
+            if p == 0x73 {
+                let text = field(v, "value")
+                f.out.push("ok&=${look_at(from, 1, 4, "u32a")}==${text.len}&&!memcmp((void*)(HM+${look_at(from, 0, 0, "u32a")}),${quote(text)},${text.len});")
+                return
+            }
+            let c = scalar(p)
+            let x = look_at(from, 0, 0, c)
+            let value = field(v, "value")
+            f.out.push(match p {
+                0x76 => "ok&=${nan_check("BF($x)", value, 4)};"
+                0x75 => "ok&=${nan_check("BD($x)", value, 8)};"
+                _ => "ok&=$x==${scalar_literal(p, v)};"
+            })
+        }
+        .Flags(_) => f.out.push("ok&=${look_at(from, 0, 0, "u${ty.size * 8}a")}==${flag_bits(ty, v)}u;")
+        .Record(fields) => {
+            let slot: u64 = 0
+            let offset: u64 = 0
+            for i in 0..fields.len() {
+                let x = k.types[fields[i]]
+                offset = align_to(offset, x.align)
+                if item_at(v, i) is .Some(e) { expect_value(mut f, k, fields[i], e, spot_part(from, slot, x.flat.len(), offset))? }
+                slot += x.flat.len()
+                offset += x.size
+            }
+        }
+        .Fixed { element, count } => {
+            let e = k.types[element]
+            for i in 0..count {
+                if item_at(v, i) is .Some(x) { expect_value(mut f, k, element, x, spot_part(from, i * e.flat.len(), if from is .Flat(_) { e.flat.len() } else { 0 }, i * e.size))? }
+            }
+        }
+        .List(element) => {
+            let e = k.types[element]
+            let n = if v.get_view("value") is .Some(xs) { xs.len() } else { 0 }
+            let q = fresh(mut f, "s")
+            f.out.push("u32 $q=${look_at(from, 0, 0, "u32a")};ok&=${look_at(from, 1, 4, "u32a")}==$n;")
+            for i in 0..n {
+                if item_at(v, i) is .Some(x) { expect_value(mut f, k, element, x, .Memory { pointer: q.clone(), offset: i * e.size })? }
+            }
+        }
+        .Variant(cases) => {
+            let (i, payload) = case_of(ty, v)
+            f.out.push("ok&=${look_at(from, 0, 0, "u${discriminant_size(cases.len()) * 8}a")}==${i}u;")
+            if payload is .Some(x) && i < cases.len() && cases[i] is .Some(inner) {
+                match from {
+                    .Memory { .. } => expect_value(mut f, k, inner, x, spot_part(from, 0, 0, payload_offset(k.types, cases)))?
+                    .Flat(slots) => {
+                        let own: Vec<NamedValue> = []
+                        let flat = k.types[inner].flat.clone()
+                        for j in 0..flat.len() { own.push(NamedValue { text: narrow(slots[j + 1].text, slots[j + 1].type_of, flat[j]), type_of: flat[j] }) }
+                        expect_value(mut f, k, inner, x, .Flat(own))?
+                    }
+                }
+            }
+        }
+        .Own(_) | .Borrow(_) | .Stream(_) | .Future(_) => {}
+    }
+}

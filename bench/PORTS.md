@@ -131,7 +131,7 @@ ripple repeats 1,024 times: update 1 input and get a query 2 levels deep. parque
 
 Measured on an Apple M5, 10 cores, 32 GiB, macOS 26.6.2, Blood 0.0.22. The images are 1920 × 1080 RGBA8. The tables show the median (ms) per pair of images in memory. File I/O and start-up time are left out, and the columns for the difference image include allocating the output buffer.
 
-They were measured in this order and then in reverse: [Blood before optimisation](pixelmatch_scalar.blood), [the SIMD version](../pixelmatch_simd.blood), and [the same work in parallel with a pool 10 wide](../pixelmatch_parallel.blood). Each time, `std.perf.Bencher` measured 15 batches after 3 batches of warm-up, and the figures come from 30 samples in all. The count is checked for every version. For input where the difference image is measured, the number left out as anti-aliasing and every RGBA byte are also compared before measuring.
+They were measured in this order and then in reverse: [Blood before optimisation](../pkgs/pixelmatch/pixelmatch_scalar.blood), [the SIMD version](../pkgs/pixelmatch/pixelmatch_simd.blood), and [the same work in parallel with a pool 10 wide](../pkgs/pixelmatch/pixelmatch_parallel.blood). Each time, `std.perf.Bencher` measured 15 batches after 3 batches of warm-up, and the figures come from 30 samples in all. The count is checked for every version. For input where the difference image is measured, the number left out as anti-aliasing and every RGBA byte are also compared before measuring.
 
 ### Only counting the pixels that differ
 
@@ -182,4 +182,4 @@ The same work was measured in turns with the binaries from before and after the 
 | ripple: update an input and get a query 2 levels deep, 1,024 times | 22.06 (21.59–24.03) | 20.03 (19.48–20.81) |
 | parquet: restore 100,000 PLAIN INT64 values including NULLs | 413.70 (400.82–419.80) | 261.10 (257.24–272.86) |
 
-[ripple](../ripple.blood) looks up an existing key once, and compares and updates the value at the same position. [parquet](../parquet_pages.blood) restored a column in which 1 value in 16 is NULL, starting with the footer already parsed. Checking the page length, reserving the output capacity and writing the PLAIN values straight into `Option<i64>` brought the heap allocations per restore down from 18 to 2.
+[ripple](../pkgs/ripple/ripple.blood) looks up an existing key once, and compares and updates the value at the same position. [parquet](../pkgs/parquet_columns/parquet_pages.blood) restored a column in which 1 value in 16 is NULL, starting with the footer already parsed. Checking the page length, reserving the output capacity and writing the PLAIN values straight into `Option<i64>` brought the heap allocations per restore down from 18 to 2.
