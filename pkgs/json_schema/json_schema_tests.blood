@@ -1,0 +1,61 @@
+namespace json_schema
+
+priv fn read(text: str) -> Schema fails { Error } { compile(std.json.Value.parse(text) ?? .Null)? }
+
+priv fn broken(s: Schema, text: str) -> str fails { Error } {
+    let lines = [
+        "${p.value} ${p.rule}${if p.missing is .Some(name) { " $name" } else { "" }}"
+        for p in s.check(std.json.Value.parse(text) ?? .Null)?
+    ]
+    std.text.join(lines, ", ")
+}
+
+test "every broken rule is named" {
+    let size = "\"size\": {\"type\": \"number\", \"multipleOf\": 0.1, \"maximum\": 9007199254740992}"
+    let tags = "\"tags\": {\"items\": {\"pattern\": \"^(?=.*\\\\d)[^\\\\W]+$\"}, \"uniqueItems\": true}"
+    let s = read("{\"required\": [\"id\"], \"properties\": {$size, $tags}, \"additionalProperties\": false}")?
+    assert broken(s, "{\"id\": 1, \"size\": \"L\"}")? == "/id /additionalProperties, /size /properties/size/type"
+    assert broken(s, "{\"size\": 0.3, \"tags\": [\"a1\", \"é1\", \"a\"]}")?
+        == " /required id, /tags/1 /properties/tags/items/pattern, /tags/2 /properties/tags/items/pattern"
+    assert broken(s, "{\"size\": 9007199254740993, \"tags\": [\"1\", \"1\"]}")?
+        == " /required id, /size /properties/size/maximum, /tags /properties/tags/uniqueItems"
+    assert broken(s, "{\"id\": 1, \"size\": \"L\", \"size\": 1}")? == "/id /additionalProperties, /size /properties/size/type"
+}
+
+test "a stricter tree made from a loose one" {
+    let children = "\"children\": {\"items\": {\"$$dynamicRef\": \"#node\"}}"
+    let tree = "{\"$$id\": \"tree\", \"$$dynamicAnchor\": \"node\", \"properties\": {\"data\": true, $children}}"
+    let closed = "\"$$ref\": \"tree\", \"unevaluatedProperties\": false"
+    let strict = read("{\"$$id\": \"strict\", \"$$dynamicAnchor\": \"node\", $closed, \"$$defs\": {\"t\": $tree}}")?
+    assert broken(strict, "{\"children\": [{\"data\": 1}, {\"daat\": 1}]}")? == "/children/1/daat /unevaluatedProperties"
+    assert broken(read(tree)?, "{\"children\": [{\"daat\": 1}]}")? == ""
+}
+
+test "schemas that cannot be used" {
+    for (text, e) in [
+        ("{\"$$defs\": {\"a/b\": {\"minLength\": -1}}}", Error.Keyword { at: "/$$defs/a~1b/minLength" })
+        ("{\"items\": {\"pattern\": \"[\"}}", .Keyword { at: "/items/pattern" }), ("[]", .Keyword { at: "" })
+        ("{\"$$ref\": \"https://example.com/other\"}", .Reference { at: "/$$ref" })
+        ("{\"$$schema\": \"http://json-schema.org/draft-07/schema#\"}", .Draft { at: "/$$schema" })
+    ] {
+        assert (try read(text)) is .Err(got) && got == e
+    }
+}
+
+// a0 から an まで、次の節を times 回ずつ頼む。
+priv fn chain(n: u64, times: u64) -> str {
+    let links: Vec<str> = []
+    for i in 0..n {
+        let next: Vec<str> = std.Vec.filled(times, "{\"$$ref\": \"#/$$defs/a${i + 1}\"}")
+        links.push("\"a$i\": {\"allOf\": [${std.text.join(next, ", ")}]}")
+    }
+    "{\"$$ref\": \"#/$$defs/a0\", \"$$defs\": {${std.text.join(links, ", ")}, \"a$n\": true}}"
+}
+
+test "schemas made to run for ever" {
+    assert (try broken(read("{\"not\": {\"$$ref\": \"#\"}}")?, "1")) is .Err(.Loop { at }) && at == "/not/$$ref"
+    assert broken(read(chain(200, 1))?, "1")? == "" && (try broken(read(chain(400, 1))?, "1")) is .Err(.TooDeep)
+    assert (try broken(read(chain(40, 2))?, "1")) is .Err(.TooManySteps)
+    let s = read("{\"pattern\": \"^(?=a)(a+)+$\"}")?
+    assert (try broken(s, "\"${"a".repeat(40)}b\"")) is .Err(.TooManySteps)
+}

@@ -69,7 +69,7 @@ def inflector():
 
 
 def num_format():
-    source = (Path(__file__).resolve().parents[3] / "crates/num_format_data.blood").read_text()
+    source = (Path(__file__).resolve().parents[3] / "pkgs/num_format/num_format_data.blood").read_text()
     names = [n for row in re.findall(r', \d, " (.*) "', source) for n in row.split()]
     for name in names * 6 + ["", " ", "en ", "xx", "EN", "de fr"]:
         yield {"op": "num_format", "a": name, "xs": [rng.choice((rng.getrandbits(rng.randrange(1, 65)), 0, 999, 1000, (1 << 64) - 1234567, 1 << 63))]}

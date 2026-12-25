@@ -1,0 +1,662 @@
+namespace sqlite
+
+// CREATE / DROP と、索引の構築。
+
+priv const KEYWORDS: [str; 148] = [
+    "abort", "action", "add", "after", "all", "alter", "always", "analyze", "and", "as", "asc", "attach", "autoincrement", "before", "begin",
+    "between", "by", "cascade", "case", "cast", "check", "collate", "column", "commit", "conflict", "constraint", "create", "cross", "current",
+    "current_date", "current_time", "current_timestamp", "database", "default", "deferrable", "deferred", "delete", "desc", "detach", "distinct",
+    "do", "drop", "each", "else", "end", "escape", "except", "exclude", "exclusive", "exists", "explain", "fail", "filter", "first", "following",
+    "for", "foreign", "from", "full", "generated", "glob", "group", "groups", "having", "if", "ignore", "immediate", "in", "index", "indexed",
+    "initially", "inner", "insert", "instead", "intersect", "into", "is", "isnull", "join", "key", "last", "left", "like", "limit", "match",
+    "materialized", "natural", "no", "not", "nothing", "notnull", "null", "nulls", "of", "offset", "on", "or", "order", "others", "outer", "over",
+    "partition", "plan", "pragma", "preceding", "primary", "query", "raise", "range", "recursive", "references", "regexp", "reindex", "release",
+    "rename", "replace", "restrict", "returning", "right", "rollback", "row", "rows", "savepoint", "select", "set", "table", "temp", "temporary",
+    "then", "ties", "to", "transaction", "trigger", "unbounded", "union", "unique", "update", "using", "vacuum", "values", "view", "virtual", "when",
+    "where", "window", "with", "within", "without",
+]
+
+/// CREATE TABLE AS の定義に書く名前。必要なときだけ引用符で囲む。
+priv fn ident(name: str) -> str {
+    let z = std.bytes.of_str(name)
+    let plain = z.len() > 0 && !is_digit(z[0])
+    for c in z {
+        plain = plain && (is_digit(c) || (lower_byte(c) >= 'a' && lower_byte(c) <= 'z') || c == '_')
+    }
+    if plain {
+        for k in KEYWORDS {
+            plain = plain && !same_name(k, name)
+        }
+    }
+    if plain { name.clone() } else { quote_name(name) }
+}
+
+priv fn type_word(aff: u8) -> str {
+    match aff {
+        AFF_TEXT => " TEXT"
+        AFF_NUMERIC | AFF_FLEXNUM => " NUM"
+        AFF_INTEGER => " INT"
+        AFF_REAL => " REAL"
+        _ => ""
+    }
+}
+
+priv fn table_text(name: str, cols: [ColInfo]) -> str {
+    let n = ident_len(name)
+    for c in cols {
+        n += ident_len(c.name) + 5
+    }
+    let wide = n >= 50
+    let out = "CREATE TABLE ${ident(name)}("
+    for i in 0..cols.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        if wide {
+            out.push("\n  ")
+        }
+        out.push(ident(cols[i].name))
+        out.push(type_word(cols[i].aff))
+    }
+    out.push(if wide { "\n)" } else { ")" })
+    out
+}
+
+priv fn ident_len(name: str) -> u64 {
+    let n: u64 = 2
+    for c in std.bytes.of_str(name) {
+        n += if c == '"' { 2 } else { 1 }
+    }
+    n
+}
+
+// ---- 定義文 ----
+
+/// 定義を変える文を一つの文として実行する。
+pub fn Db.define(mut d: Db, mut c: Comp, s: Stmt, params: [Value], sql: str) -> Answer needs { std.sys.Fs } fails { Error } {
+    let m = d.open_statement()
+    let total = d.total
+    let done = try d.define_body(mut c, s, params, sql)
+    match done {
+        .Ok(_) => {
+            if d.query_only {
+                d.fail_statement(m, .Abort)?
+                d.uncount(total)
+                fail Error { code: READONLY, message: "attempt to write a readonly database" }
+            }
+            if (try d.close_statement(m)) is .Err(e) {
+                d.uncount(total)
+                fail e.clone()
+            }
+            // 本家は内部の検査に使う SELECT の列名を見せる。
+            let names: Vec<str> = match s {
+                .SetNotNull { .. } => ["sqlite_fail('constraint failed', 19)"]
+                .AddCheck { named, name, .. } => [if named { "sqlite_fail('constraint ${name.replace("'", "''")} already exists', 1)" } else { "sqlite_fail('constraint failed', 19)" }]
+                _ => []
+            }
+            Answer { names: move names, rows: [] }
+        }
+        .Err(e) => {
+            d.fail_statement(m, .Abort)?
+            d.uncount(total)
+            fail e
+        }
+    }
+}
+
+/// 失敗して元に戻した DROP TABLE が消した行を、件数から除く。
+priv fn Db.uncount(mut d: Db, total: i64) {
+    if d.total != total {
+        d.total = total
+        d.changes = 0
+    }
+}
+
+pub fn Db.define_body(mut d: Db, mut c: Comp, s: Stmt, params: [Value], sql: str) fails { Error } {
+    match s {
+        .CreateTable(t) => d.create_table(mut c, t, params, sql)?
+        .CreateIndex(i) => d.create_index(i, sql)?
+        .CreateView(v) => d.create_view(c, v, sql)?
+        .CreateTrigger(t) => d.create_trigger(c, t, sql)?
+        .CreateVirtual { module, if_not_exists, db, name } => {
+            let i = d.target_db(false, db, "")?
+            if if_not_exists && d.files[i.to_u64()].schema.table_at(name) != NONE {
+                d.start(i)?
+                return
+            }
+            fail sql_error("no such module: $module")
+        }
+        .Drop { kind, if_exists, db, name } => {
+            match kind {
+                "table" => d.drop_table(db, name, if_exists, false)?
+                "view" => d.drop_table(db, name, if_exists, true)?
+                "index" => d.drop_index(db, name, if_exists)?
+                _ => d.drop_trigger(db, name, if_exists)?
+            }
+        }
+        .RenameTable { db, table, to } => d.rename_table(db, table, to)?
+        .RenameColumn { db, table, from, shown, to, quoted } => d.rename_column(db, table, from, shown, to, quoted)?
+        .AddColumn(a) => d.add_column(a)?
+        .DropColumn { db, table, name, shown } => d.drop_column(db, table, name, shown)?
+        .AddCheck { db, table, name, named, e, text } => d.add_check(mut c, db, table, name, named, e, text)?
+        .DropCheck { db, table, name, column } => d.drop_check(db, table, name, column)?
+        .SetNotNull { db, table, name, text } => d.set_not_null(db, table, name, text)?
+        _ => fail sql_error("unsupported statement")
+    }
+}
+
+/// 作る先のデータベース
+pub fn Db.target_db(d: Db, temp: bool, db: str, qualified: str) -> u32 fails { Error } {
+    if temp {
+        if !db.is_empty() && !same_name(db, "temp") {
+            fail sql_error(qualified)
+        }
+        return 1
+    }
+    if db.is_empty() {
+        return 0
+    }
+    let i = d.schema_index(db)
+    if i == NONE {
+        fail sql_error("unknown database $db")
+    }
+    i
+}
+
+pub fn Db.check_name(d: Db, name: str) fails { Error } {
+    let z = lower_name(name)
+    if z.starts_with("sqlite_") && !d.writable_schema {
+        fail sql_error("object name reserved for internal use: $name")
+    }
+}
+
+/// 名前 name の索引がある (データベース, 表, 索引) を探す。
+pub fn Db.find_index(d: Db, db: str, name: str) -> Option<(u32, u32, u32)> {
+    let order: Vec<u32> = if db.is_empty() { search_order(d, "", NONE) } else { search_order(d, db, NONE) }
+    for i in order {
+        let tables = d.files[i.to_u64()].schema.tables
+        for t in 0..tables.len() {
+            for k in 0..tables[t].indexes.len() {
+                if same_name(tables[t].indexes[k].name, name) && !(tables[t].without_rowid && tables[t].indexes[k].origin is .Primary) {
+                    return .Some((i, t.to_u32(), k.to_u32()))
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn Db.create_table(mut d: Db, mut c: Comp, ct: CreateTable, params: [Value], sql: str) fails { Error } {
+    let i = d.target_db(ct.temp, ct.db, "temporary table name must be unqualified")?
+    d.check_name(ct.name)?
+    if d.name_taken(i, ct.name, ct.if_not_exists)? {
+        d.start(i)?
+        return
+    }
+    let f = i.to_u64()
+    let text = ""
+    let rows: Vec<Vec<Value>> = []
+    let def = ct.clone()
+    if ct.sel != NONE {
+        c.select(d, ct.sel)?
+        c.plan_all(d)?
+        c.q.others.push(i)
+        d.touch(c.q)?
+        text = table_text(ct.name, c.result_columns(ct.sel, [], AFF_BLOB))
+        let x = Exec.new(c.q, d, params.to_vec())
+        let made = try run_select(c.q, d, mut x, ct.sel, std.u64.MAX)
+        d.pin(x.opened)
+        d.random = x.random
+        rows = made?
+        let (s, _) = parse_definition(text)?
+        let .CreateTable(made) = move s else { fail sql_error("malformed CREATE TABLE") }
+        def = move made
+    } else {
+        text = "CREATE TABLE ${sql[ct.start.to_u64()..ct.end.to_u64()]}"
+    }
+    let t = build_table(def, i)?
+    validate_table(d, t, def)?
+    d.start(i)?
+    let root = d.files[f].pager.create_tree(t.without_rowid)
+    d.schema_insert(i, "table", t.name, t.name, root, text, true)
+    for ix in t.indexes {
+        if t.without_rowid && ix.origin is .Primary {
+            continue
+        }
+        let at = d.files[f].pager.create_tree(true)
+        d.schema_insert(i, "index", ix.name, t.name, at, "", false)
+    }
+    if t.autoincrement && d.files[f].schema.table_at("sqlite_sequence") == NONE {
+        let at = d.files[f].pager.create_tree(false)
+        d.schema_insert(i, "table", "sqlite_sequence", "sqlite_sequence", at, "CREATE TABLE sqlite_sequence(name,seq)", true)
+    }
+    d.bump(i)
+    d.reload(i)?
+    if rows.len() > 0 {
+        let at = d.files[f].schema.table_at(t.name).to_u64()
+        let made = d.files[f].schema.tables[at].clone()
+        let rowid: i64 = 0
+        for row in move rows {
+            rowid += 1
+            let im = Image { rowid, vals: move row }
+            settle_values(made, mut im, false)?
+            store_row(mut d, made, im, [])
+        }
+    }
+}
+
+/// 同じ名前の表・ビュー・索引があるか。IF NOT EXISTS なら真を返す。
+pub fn Db.name_taken(d: Db, i: u32, name: str, quiet: bool) -> bool fails { Error } {
+    let s = d.files[i.to_u64()].schema
+    let table = s.table_at(name) != NONE
+    if table || s.view_at(name) != NONE {
+        if quiet {
+            return true
+        }
+        fail sql_error("${if table { "table" } else { "view" }} ${name_text(name)} already exists")
+    }
+    if d.find_index(d.files[i.to_u64()].name, name) is .Some(_) {
+        fail sql_error("there is already an index named $name")
+    }
+    false
+}
+
+/// エラー文は元の字面で名前を示す。
+priv fn name_text(name: str) -> str { name.clone() }
+
+/// TEMP 以外のビューとトリガーは、ほかのデータベースを参照できない。
+priv fn Db.check_home(d: Db, q: Ast, i: u32, kind: str, name: str) fails { Error } {
+    if i == 1 {
+        return
+    }
+    for c in q.cores {
+        for s in c.from {
+            if !s.db.is_empty() && d.schema_index(s.db) != i {
+                fail sql_error("$kind $name cannot reference objects in database ${s.db}")
+            }
+        }
+    }
+}
+
+pub fn Db.create_view(mut d: Db, c: Comp, v: CreateView, sql: str) fails { Error } {
+    if c.q.params.len() > 0 {
+        fail sql_error("parameters are not allowed in views")
+    }
+    let i = d.target_db(v.temp, v.db, "temporary table name must be unqualified")?
+    d.check_name(v.name)?
+    if d.name_taken(i, v.name, v.if_not_exists)? {
+        d.start(i)?
+        return
+    }
+    d.check_home(c.q, i, "view", sql[v.start.to_u64()..v.name_end.to_u64()])?
+    d.start(i)?
+    d.schema_insert(i, "view", v.name, v.name, 0, "CREATE VIEW ${sql[v.start.to_u64()..v.end.to_u64()]}", true)
+    d.bump(i)
+    d.reload(i)?
+}
+
+pub fn Db.create_trigger(mut d: Db, c: Comp, t: CreateTrigger, sql: str) fails { Error } {
+    if t.temp && !t.db.is_empty() {
+        fail sql_error("temporary trigger may not have qualified name")
+    }
+    let i = d.target_db(t.temp, t.db, "")?
+    if t.db.is_empty() && !t.temp && d.find(t.table_db, t.table, NONE) is .Table { db: 1, .. } | .View { db: 1, .. } {
+        i = 1
+    }
+    if i != 1 && !t.table_db.is_empty() && d.schema_index(t.table_db) != i {
+        fail sql_error("trigger ${t.name} cannot reference objects in database ${t.table_db}")
+    }
+    let found = d.find(t.table_db, t.table, if i == 1 { NONE } else { i })
+    let shown = if i == 1 { if t.table_db.is_empty() { t.table.clone() } else { "${t.table_db}.${t.table}" } } else { t.table.clone() }
+    if found is .Nothing {
+        fail sql_error("no such table: ${if i == 1 { shown.clone() } else { "${d.files[i.to_u64()].name}.${t.table}" }}")
+    }
+    d.check_name(t.name)?
+    for x in d.files[i.to_u64()].schema.triggers {
+        if same_name(x.name, t.name) {
+            if t.if_not_exists {
+                d.start(i)?
+                return
+            }
+            fail sql_error("trigger ${t.name} already exists")
+        }
+    }
+    if found is .Master(_) || lower_name(t.table).starts_with("sqlite_") {
+        fail sql_error("cannot create trigger on system table")
+    }
+    if found is .View { .. } {
+        if !(t.timing is .Instead) {
+            fail sql_error("cannot create ${if t.timing is .Before { "BEFORE" } else { "AFTER" }} trigger on view: $shown")
+        }
+    } else if t.timing is .Instead {
+        fail sql_error("cannot create INSTEAD OF trigger on table: $shown")
+    }
+    if c.q.params.len() > 0 {
+        fail sql_error("trigger cannot use variables")
+    }
+    d.check_home(c.q, i, "trigger", t.name)?
+    let table = match found {
+        .Table { db: k, at } => d.files[k.to_u64()].schema.tables[at.to_u64()].name.clone()
+        .View { db: k, at } => d.files[k.to_u64()].schema.views[at.to_u64()].name.clone()
+        _ => t.table.clone()
+    }
+    d.start(i)?
+    d.schema_insert(i, "trigger", t.name, table, 0, "CREATE TRIGGER ${sql[t.start.to_u64()..t.end.to_u64()]}", true)
+    d.bump(i)
+    d.reload(i)?
+}
+
+pub fn Db.create_index(mut d: Db, ci: CreateIndex, sql: str) fails { Error } {
+    let i = d.target_db(false, ci.db, "")?
+    if ci.db.is_empty() && d.files[1].schema.table_at(ci.table) != NONE {
+        i = 1
+    }
+    let f = i.to_u64()
+    if is_schema_table(ci.table) {
+        fail sql_error("table ${ci.table} may not be indexed")
+    }
+    let at = d.files[f].schema.table_at(ci.table)
+    if at == NONE {
+        if d.files[f].schema.view_at(ci.table) != NONE {
+            fail sql_error("views may not be indexed")
+        }
+        fail sql_error("no such table: ${d.files[f].name}.${ci.table}")
+    }
+    if lower_name(ci.table).starts_with("sqlite_") && !d.writable_schema {
+        fail sql_error("table ${ci.table} may not be indexed")
+    }
+    d.check_name(ci.name)?
+    if d.files[f].schema.table_at(ci.name) != NONE || d.files[f].schema.view_at(ci.name) != NONE {
+        fail sql_error("there is already a table named ${ci.name}")
+    }
+    if d.find_index(d.files[f].name, ci.name) is .Some(_) {
+        if ci.if_not_exists {
+            d.start(i)?
+            return
+        }
+        fail sql_error("index ${ci.name} already exists")
+    }
+    let t = d.table_copy(i, at)
+    let text = "CREATE ${if ci.unique { "UNIQUE " } else { "" }}INDEX ${index_tail(sql, ci)}"
+    let ix = build_index(ci, t, true, text.clone())?
+    validate_index(d, t, ix)?
+    d.start(i)?
+    let root = d.files[f].pager.create_tree(true)
+    d.schema_insert(i, "index", ci.name, t.name, root, text, true)
+    d.bump(i)
+    // 索引を足しても表の中身は変わらないので、読み込んだ写しを残す。
+    let sheets = std.mem.replace(mut d.files[f].pager.sheets, [])
+    let loaded = try d.reload(i)
+    if loaded.is_err() {
+        sheets.retain(|s| s.loose)
+    }
+    d.files[f].pager.sheets = move sheets
+    if loaded is .Err(e) {
+        fail e
+    }
+    if !d.files[f].pager.adopt_order(t.root, root) {
+        d.fill_index(i, ci.name)?
+    }
+}
+
+/// 索引の定義文は、文末の ; の直前まで (空白も含めて) そのまま残す。
+priv fn index_tail(sql: str, ci: CreateIndex) -> str {
+    let z = std.bytes.of_str(sql)
+    let end = ci.end.to_u64()
+    let to = end
+    while to < z.len() && z[to] != ';' {
+        to += 1
+    }
+    if to >= z.len() { sql[ci.start.to_u64()..end] } else { sql[ci.start.to_u64()..to] }
+}
+
+/// 表の全行から索引を作り直す。
+pub fn Db.fill_index(mut d: Db, i: u32, name: str) fails { Error } {
+    let .Some((_, at, k)) = d.find_index(d.files[i.to_u64()].name, name) else { return }
+    if (try d.batch_index(d.table_copy(i, at), k.to_u64())).is_ok() {
+        return
+    }
+    let c = Comp.new(Ast.new())
+    c.q.tables.push(d.table_copy(i, at))
+    let g = empty_target(i, "")
+    g.table = 0
+    g.row = c.q.cursor()
+    g.codes = c.index_codes(d, 0, g.row)?
+    let t = c.q.tables[0].clone()
+    let x = Exec.new(c.q, d, [])
+    let entries: Vec<Vec<Value>> = []
+    let cur = Cursor.new()
+    let rec: Vec<u8> = []
+    let bound = needs_row(g)
+    d.files[i.to_u64()].pager.first(mut cur, t.root)
+    while cur.valid {
+        d.files[i.to_u64()].pager.read(cur, mut rec)
+        let im = unpack(t, rec, if t.without_rowid { 0 } else { d.files[i.to_u64()].pager.rowid(cur) })
+        if bound {
+            bind_image(mut x, g.row, 0, im)
+        }
+        let entry = entry_of(c.q, d, mut x, g, k.to_u64(), im)?
+        if !entry.is_empty() {
+            entries.push(move entry)
+        }
+        d.files[i.to_u64()].pager.next(mut cur)
+    }
+    let ix = t.indexes[k.to_u64()]
+    let spec = index_spec(ix)
+    let n = spec.len()
+    entries.sort_by(|a, b| key_order(a, b, spec, n))
+    if ix.unique {
+        let m = ix.keys.len()
+        for j in 1..entries.len() {
+            let same = key_order(entries[j - 1], entries[j], spec, m) is .Equal
+            for v in 0..m {
+                same = same && !entries[j][v].is_null()
+            }
+            if same {
+                fail unique_error(t, k, .Abort)
+            }
+        }
+    }
+    for e in entries {
+        d.files[i.to_u64()].pager.insert_key(ix.root, e, spec, encode_record(e))
+    }
+}
+
+// ---- DROP ----
+
+pub fn Db.drop_table(mut d: Db, db: str, name: str, quiet: bool, view: bool) fails { Error } {
+    let found = d.find(db, name, NONE)
+    let shown = if db.is_empty() { name.clone() } else { "$db.$name" }
+    match found {
+        .Nothing => {
+            if quiet {
+                d.start_named(db)?
+                return
+            }
+            fail sql_error("no such ${if view { "view" } else { "table" }}: $shown")
+        }
+        .Master(i) => fail sql_error("table ${if i == 1 { "sqlite_temp_master" } else { "sqlite_master" }} may not be dropped")
+        .View { db: i, at } => {
+            let real = d.files[i.to_u64()].schema.views[at.to_u64()].name.clone()
+            if !view {
+                fail sql_error("use DROP VIEW to delete view $real")
+            }
+            d.start(i)?
+            d.forget(i, real, [])?
+        }
+        .Table { db: i, at } => {
+            let t = d.table_copy(i, at)
+            let low = lower_name(t.name)
+            if low.starts_with("sqlite_") && !low.starts_with("sqlite_stat") {
+                fail sql_error("table ${t.name} may not be dropped")
+            }
+            if view {
+                fail sql_error("use DROP TABLE to delete table ${t.name}")
+            }
+            d.start(i)?
+            d.drop_references(t)?
+            let roots: Vec<u32> = [t.root]
+            for ix in t.indexes {
+                if ix.root != t.root {
+                    roots.push(ix.root)
+                }
+            }
+            if t.autoincrement {
+                d.delete_named(i, "sqlite_sequence", 0, t.name)
+            }
+            for n in ["sqlite_stat1", "sqlite_stat4"] {
+                d.delete_named(i, n, 0, t.name)
+            }
+            d.forget(i, t.name, roots)?
+        }
+    }
+}
+
+/// 外部キーで参照される表を消すと、全行を DELETE したのと同じ検査をする。
+pub fn Db.drop_references(mut d: Db, t: Table) fails { Error } {
+    if !d.foreign_keys {
+        return
+    }
+    let referenced = false
+    for x in d.files[t.db.to_u64()].schema.tables {
+        for f in x.foreigns {
+            referenced = referenced || same_name(f.table, t.name)
+        }
+    }
+    if !referenced {
+        let late = false
+        for f in t.foreigns {
+            late = late || f.deferred || d.defer_foreign
+        }
+        if !late {
+            return
+        }
+        // 本家はここから先を DELETE 文として数えるので、消す行がなくても changes() が変わる。
+        d.changes = 0
+        if d.deferred == 0 && d.deferred_now == 0 {
+            return
+        }
+    }
+    d.changes = 0
+    let ps = Programs.new()
+    ps.quiet = true
+    let c = Comp.new(Ast.new())
+    let plan = c.delete_plan(d, mut ps, Delete { ctes: [], db: d.files[t.db.to_u64()].name.clone(), table: t.name.clone(), alias: "", index: "", where_: NONE, returning: [] })?
+    c.plan_all(d)?
+    let x = Exec.new(c.q, d, [])
+    let r = Run.new()
+    run_delete(c.q, ps, mut d, mut x, mut r, plan, .Default)?
+    if r.immediate > 0 && !d.defer_foreign {
+        fail foreign_error()
+    }
+    d.changes = r.changes
+    d.total += r.changes
+}
+
+/// name に属する定義と木を消す。
+pub fn Db.forget(mut d: Db, i: u32, name: str, roots: [u32]) fails { Error } {
+    for r in schema_rows(d.files[i.to_u64()].pager) {
+        if same_name(r.table, name) {
+            d.schema_delete(i, r.rowid)
+        }
+    }
+    let list = roots.to_vec()
+    list.sort_by(|a, b| b.cmp(a))
+    for root in list {
+        d.files[i.to_u64()].pager.drop_tree(root)
+    }
+    if i != 1 {
+        // 別のデータベースの表に付いた一時トリガーも消える。
+        let gone: Vec<str> = []
+        for t in d.files[1].schema.triggers {
+            if same_name(t.table, name) && (if t.on.is_empty() { home_of(d, name) == i } else { d.schema_index(t.on) == i }) {
+                gone.push(t.name.clone())
+            }
+        }
+        if gone.len() > 0 {
+            for r in schema_rows(d.files[1].pager) {
+                if r.kind == "trigger" && has_name(gone, r.name) {
+                    d.schema_delete(1, r.rowid)
+                }
+            }
+            d.bump(1)
+            d.reload(1)?
+        }
+    }
+    d.bump(i)
+    d.reload(i)?
+}
+
+/// 内部表から、列 col が name の行を消す。
+pub fn Db.delete_named(mut d: Db, i: u32, table: str, col: u64, name: str) {
+    let at = d.files[i.to_u64()].schema.table_at(table)
+    if at == NONE {
+        return
+    }
+    let root = d.files[i.to_u64()].schema.tables[at.to_u64()].root
+    let gone: Vec<i64> = []
+    let c = Cursor.new()
+    let rec: Vec<u8> = []
+    d.files[i.to_u64()].pager.first(mut c, root)
+    while c.valid {
+        d.files[i.to_u64()].pager.read(c, mut rec)
+        let v = decode_record(rec)
+        if v.len() > col && compare_values(v[col], text_value(name), COLL_BINARY) is .Equal {
+            gone.push(d.files[i.to_u64()].pager.rowid(c))
+        }
+        d.files[i.to_u64()].pager.next(mut c)
+    }
+    for rowid in gone {
+        let k = Cursor.new()
+        if d.files[i.to_u64()].pager.seek_rowid(mut k, root, rowid) {
+            d.files[i.to_u64()].pager.delete_at(move k)
+        }
+    }
+}
+
+pub fn Db.drop_index(mut d: Db, db: str, name: str, quiet: bool) fails { Error } {
+    let .Some((i, at, k)) = d.find_index(db, name) else {
+        if quiet {
+            d.start_named(db)?
+            return
+        }
+        fail sql_error("no such index: ${if db.is_empty() { name.clone() } else { "$db.$name" }}")
+    }
+    let ix = d.files[i.to_u64()].schema.tables[at.to_u64()].indexes[k.to_u64()].clone()
+    if !(ix.origin is .Create) {
+        fail sql_error("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped")
+    }
+    d.start(i)?
+    for r in schema_rows(d.files[i.to_u64()].pager) {
+        if r.kind == "index" && same_name(r.name, name) {
+            d.schema_delete(i, r.rowid)
+        }
+    }
+    d.delete_named(i, "sqlite_stat1", 1, ix.name)
+    d.files[i.to_u64()].pager.drop_tree(ix.root)
+    d.bump(i)
+    d.reload(i)?
+}
+
+pub fn Db.drop_trigger(mut d: Db, db: str, name: str, quiet: bool) fails { Error } {
+    for i in search_order(d, db, NONE) {
+        for t in d.files[i.to_u64()].schema.triggers {
+            if !same_name(t.name, name) {
+                continue
+            }
+            d.start(i)?
+            for r in schema_rows(d.files[i.to_u64()].pager) {
+                if r.kind == "trigger" && same_name(r.name, name) {
+                    d.schema_delete(i, r.rowid)
+                }
+            }
+            d.bump(i)
+            d.reload(i)?
+            return
+        }
+    }
+    if !quiet {
+        fail sql_error("no such trigger: ${if db.is_empty() { name.clone() } else { "$db.$name" }}")
+    }
+    d.start_named(db)?
+}

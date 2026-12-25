@@ -1,0 +1,275 @@
+namespace itertools
+
+// each_* は要素列を借りてクロージャに渡す。途中で止めるときは fail で抜ける。
+
+/// Every run of `n` neighbours, sliding one item at a time. Nothing when `n` is 0 or exceeds `xs`.
+pub fn each_window<T: ?Discard>(xs: [T], n: u64, f: |[T]| -> () fails E) fails E {
+    if n == 0 || n > xs.len() { return }
+    for i in 0..=xs.len() - n { f(xs[i..i+n])? }
+}
+
+/// Consecutive pieces of `n` items; the last one may be shorter.
+pub fn each_chunk<T: ?Discard>(xs: [T], n: u64, f: |[T]| -> () fails E) fails E requires n > 0 {
+    let at: u64 = 0
+    while at < xs.len() {
+        let end = at + std.num.min(n, xs.len() - at)
+        f(xs[at..end])?
+        at = end
+    }
+}
+
+/// Maximal runs whose neighbours satisfy `same` (`chunk_by`).
+pub fn each_run<T: ?Discard>(xs: [T], same: |T, T| -> bool, f: |[T]| -> () fails E) fails E {
+    let start: u64 = 0
+    for i in 1..xs.len() {
+        if !same(xs[i-1], xs[i]) {
+            f(xs[start..i])?
+            start = i
+        }
+    }
+    if start < xs.len() { f(xs[start..xs.len()])? }
+}
+
+// 添字が変わった位置から後ろだけを詰め替える。
+priv fn refill<T: Clone>(xs: [T], at: [u64], mut row: Vec<T>, from: u64) {
+    row.truncate(from)
+    for i in from..at.len() { row.push(xs[at[i]].clone()) }
+}
+
+/// `k` items at a time in index order. `k == 0` yields one empty selection.
+pub fn each_combination<T: Clone>(xs: [T], k: u64, f: |[T]| -> () fails E) fails E {
+    let n = xs.len()
+    if k > n { return }
+    let at: Vec<u64> = [i for i in 0..k]
+    let row: Vec<T> = Vec.with_capacity(k)
+    refill(xs, at, mut row, 0)
+    loop {
+        f(row)?
+        let i = k
+        while i > 0 && at[i-1] == n - k + i - 1 { i -= 1 }
+        if i == 0 { return }
+        at[i-1] += 1
+        for j in i..k { at[j] = at[j-1] + 1 }
+        refill(xs, at, mut row, i - 1)
+    }
+}
+
+/// Like `each_combination`, but an item may be chosen again.
+pub fn each_multiset<T: Clone>(xs: [T], k: u64, f: |[T]| -> () fails E) fails E {
+    let n = xs.len()
+    if n == 0 && k > 0 { return }
+    let at: Vec<u64> = Vec.filled(k, 0)
+    let row: Vec<T> = Vec.with_capacity(k)
+    refill(xs, at, mut row, 0)
+    loop {
+        f(row)?
+        let i = k
+        while i > 0 && at[i-1] == n - 1 { i -= 1 }
+        if i == 0 { return }
+        let next = at[i-1] + 1
+        for j in i-1..k { at[j] = next }
+        refill(xs, at, mut row, i - 1)
+    }
+}
+
+/// Ordered selections of `k` distinct positions, in lexicographic order of position.
+pub fn each_permutation<T: Clone>(xs: [T], k: u64, f: |[T]| -> () fails E) fails E {
+    let n = xs.len()
+    if k > n { return }
+    let at: Vec<u64> = [i for i in 0..n]
+    // left[i] は位置 i で試していない候補の数。0 になったら元の並びに戻して一つ前へ進む。
+    let left: Vec<u64> = [n - i - 1 for i in 0..k]
+    let row: Vec<T> = Vec.with_capacity(k)
+    refill(xs, at[0..k], mut row, 0)
+    loop {
+        f(row)?
+        let i = k
+        while i > 0 && left[i-1] == 0 {
+            i -= 1
+            let head = at[i]
+            for j in i+1..n { at[j-1] = at[j] }
+            at[n-1] = head
+            left[i] = n - i - 1
+        }
+        if i == 0 { return }
+        at.swap(i - 1, n - left[i-1])
+        left[i-1] -= 1
+        refill(xs, at[0..k], mut row, i - 1)
+    }
+}
+
+/// Every subset, smallest first (`powerset`).
+pub fn each_subset<T: Clone>(xs: [T], f: |[T]| -> () fails E) fails E {
+    for k in 0..=xs.len() { each_combination(xs, k, { s => f(s)? })? }
+}
+
+/// One item from each list, the last list moving fastest (`multi_cartesian_product`).
+/// No lists yields one empty row; an empty list yields nothing.
+pub fn each_product<T: Clone>(lists: [Vec<T>], f: |[T]| -> () fails E) fails E {
+    for xs in lists { if xs.is_empty() { return } }
+    let k = lists.len()
+    let at: Vec<u64> = Vec.filled(k, 0)
+    let row: Vec<T> = [xs[0].clone() for xs in lists]
+    loop {
+        f(row)?
+        let i = k
+        while i > 0 && at[i-1] + 1 == lists[i-1].len() { i -= 1 }
+        if i == 0 { return }
+        at[i-1] += 1
+        for j in i..k { at[j] = 0 }
+        row.truncate(i - 1)
+        for j in i-1..k { row.push(lists[j][at[j]].clone()) }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EitherOrBoth<A, B> { Both(A, B), Left(A), Right(B) }
+
+/// Pairs up two lists and keeps the tail of the longer one.
+pub fn zip_longest<A: Clone, B: Clone>(a: [A], b: [B]) -> Vec<EitherOrBoth<A, B>> {
+    let out: Vec<EitherOrBoth<A, B>> = Vec.with_capacity(std.num.max(a.len(), b.len()))
+    for i in 0..std.num.max(a.len(), b.len()) {
+        out.push(if i >= b.len() { .Left(a[i].clone()) }
+            else if i >= a.len() { .Right(b[i].clone()) }
+            else { .Both(a[i].clone(), b[i].clone()) })
+    }
+    out
+}
+
+/// Alternates between two lists, then appends what is left of the longer one.
+pub fn interleave<T: Clone>(a: [T], b: [T]) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(a.len() + b.len())
+    for i in 0..std.num.max(a.len(), b.len()) {
+        if i < a.len() { out.push(a[i].clone()) }
+        if i < b.len() { out.push(b[i].clone()) }
+    }
+    out
+}
+
+pub fn intersperse<T: Clone>(xs: [T], sep: T) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(xs.len() * 2)
+    for i in 0..xs.len() {
+        if i > 0 { out.push(sep.clone()) }
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+/// Merges sorted lists into one sorted list. Equal items keep the order of their lists.
+pub fn kmerge<T: Ord + Clone>(lists: [Vec<T>]) -> Vec<T> {
+    let total: u64 = 0
+    // heap[i] は (リスト番号, 次の添字)。先頭が最小。
+    let heap: Vec<(u64, u64)> = []
+    for i in 0..lists.len() {
+        total += lists[i].len()
+        if lists[i].len() > 0 { heap.push((i, 0)) }
+    }
+    let i = heap.len() / 2
+    while i > 0 { i -= 1; sift(lists, mut heap, i) }
+    let out: Vec<T> = Vec.with_capacity(total)
+    while heap.len() > 0 {
+        let (list, at) = heap[0]
+        out.push(lists[list][at].clone())
+        if at + 1 < lists[list].len() { heap[0] = (list, at + 1) } else {
+            let _ = heap.swap_remove(0) ?? (0, 0)
+        }
+        sift(lists, mut heap, 0)
+    }
+    out
+}
+
+priv fn before<T: Ord>(lists: [Vec<T>], a: (u64, u64), b: (u64, u64)) -> bool {
+    match lists[a.0][a.1].cmp(lists[b.0][b.1]) {
+        .Less => true
+        .Equal => a.0 < b.0
+        .Greater => false
+    }
+}
+
+priv fn sift<T: Ord>(lists: [Vec<T>], mut heap: Vec<(u64, u64)>, start: u64) {
+    let i = start
+    loop {
+        let child = i * 2 + 1
+        if child >= heap.len() { return }
+        if child + 1 < heap.len() && before(lists, heap[child+1], heap[child]) { child += 1 }
+        if !before(lists, heap[child], heap[i]) { return }
+        heap.swap(i, child)
+        i = child
+    }
+}
+
+/// The first item for each key, in order of appearance.
+pub fn unique_by<T: Clone, K: Eq + Hash>(xs: [T], key: |T| -> K) -> Vec<T> {
+    let seen = Set.new<K>()
+    let out: Vec<T> = []
+    for x in xs { if seen.insert(key(x)) { out.push(x.clone()) } }
+    out
+}
+
+pub fn unique<T: Clone + Eq + Hash>(xs: [T]) -> Vec<T> {
+    let seen = Set.with_capacity<T>(xs.len())
+    for x in xs { let _ = seen.insert(x.clone()) }
+    seen.items()
+}
+
+/// Each repeated item once, at the position of its second appearance.
+pub fn duplicates<T: Clone + Eq + Hash>(xs: [T]) -> Vec<T> {
+    let seen = Map.new<T, bool>()
+    let out: Vec<T> = []
+    for x in xs {
+        match seen.lookup(x) {
+            .None => seen.insert(x.clone(), false)
+            .Some(false) => { seen.insert(x.clone(), true); out.push(x.clone()) }
+            .Some(true) => {}
+        }
+    }
+    out
+}
+
+/// How often each item appears. Keys keep the order of their first appearance.
+pub fn counts<T: Clone + Eq + Hash>(xs: [T]) -> Map<T, u64> {
+    let out = Map.new<T, u64>()
+    for x in xs {
+        let i = out.ensure(x.clone(), 0)
+        let n = out.values_view_mut()
+        n[i] += 1
+    }
+    out
+}
+
+/// Runs of equal neighbours with their lengths (`dedup_with_count`).
+pub fn run_lengths<T: Clone + Eq>(xs: [T]) -> Vec<(u64, T)> {
+    let out: Vec<(u64, T)> = []
+    let start: u64 = 0
+    for i in 1..=xs.len() {
+        if i < xs.len() && xs[i] == xs[start] { continue }
+        if start < xs.len() { out.push((i - start, xs[start].clone())) }
+        start = i
+    }
+    out
+}
+
+/// Items that pass `keep`, then the ones that do not.
+pub fn partition<T: Clone>(xs: [T], keep: |T| -> bool) -> (Vec<T>, Vec<T>) {
+    let yes: Vec<T> = []
+    let no: Vec<T> = []
+    for x in xs { if keep(x) { yes.push(x.clone()) } else { no.push(x.clone()) } }
+    (yes, no)
+}
+
+/// Positions of the first minimum and the last maximum, the ones `minmax` picks in Rust.
+pub fn minmax<T: Ord>(xs: [T]) -> Option<(u64, u64)> {
+    if xs.len() == 0 { return .None }
+    let lo: u64 = 0
+    let hi: u64 = 0
+    for i in 1..xs.len() {
+        if xs[i].cmp(xs[lo]) is .Less { lo = i }
+        if !(xs[i].cmp(xs[hi]) is .Less) { hi = i }
+    }
+    .Some((lo, hi))
+}
+
+pub fn all_equal<T: Eq>(xs: [T]) -> bool {
+    for i in 1..xs.len() { if xs[i] != xs[0] { return false } }
+    true
+}

@@ -9,10 +9,10 @@ This note uses [measurements of FlatBuffers](bench/README.md) as the example and
 With the same input, measure "only the preparation", "from the preparation to returning a result" and "the work repeated after the preparation" separately. In [the measuring code](bench/flat.blood), the difference is on which side of the measured part the line that makes the view stands.
 
 ```blood
-measure("sorted.check", count) { playground.snapshot.open(data)?.sorted()?.len() }?
-let sorted = playground.snapshot.open(data)?.sorted()?
+measure("sorted.check", count) { snapshot.open(data)?.sorted()?.len() }?
+let sorted = snapshot.open(data)?.sorted()?
 measure("sorted.batch64", expected) {
-    lookup_many(playground.snapshot.open(data)?.sorted()?, keys)?
+    lookup_many(snapshot.open(data)?.sorted()?, keys)?
 }?
 measure("sorted.warm64", expected) { lookup_many(sorted, keys)? }?
 ```
@@ -28,9 +28,9 @@ measure("sorted.warm64", expected) { lookup_many(sorted, keys)? }?
 | The same 64 keys, from sorted data | 1 check of the order and 64 binary searches | 46.79 µs |
 | Every entry, owned | Restoring everything with `decode` | 307.46 µs |
 
-[The lookup API](flat_snapshot.blood) returns `Option<[u8]>` and names what it borrows from with `from { v }`. If you finish comparing or printing while the original buffer is alive, no `str` has to be made for each value.
+[The lookup API](pkgs/snapshot/flat_snapshot.blood) returns `Option<[u8]>` and names what it borrows from with `from { v }`. If you finish comparing or printing while the original buffer is alive, no `str` has to be made for each value.
 
-Even code that borrows can allocate or copy somewhere inside a function. So the helper function in [the test that finds a 64 KiB value](flat_snapshot_tests.blood) has the limits below. They cover opening the buffer up to comparing the value. Making the test data is left outside.
+Even code that borrows can allocate or copy somewhere inside a function. So the helper function in [the test that finds a 64 KiB value](pkgs/snapshot/flat_snapshot_tests.blood) has the limits below. They cover opening the buffer up to comparing the value. Making the test data is left outside.
 
 ```blood
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
@@ -38,7 +38,7 @@ Even code that borrows can allocate or copy somewhere inside a function. So the 
 
 ## 3. Let a type carry a condition that was checked once
 
-[`SnapshotView.sorted()`](flat_snapshot.blood) checks where every key points, its length, its terminator, its UTF-8 and the order, and returns a `SortedSnapshotView`. Only this type can skip checking the keys again, on the same immutable buffer. If the key is at the same position in every row, that relative position is kept too. If the positions differ, the vtable of each row is read.
+[`SnapshotView.sorted()`](pkgs/snapshot/flat_snapshot.blood) checks where every key points, its length, its terminator, its UTF-8 and the order, and returns a `SortedSnapshotView`. Only this type can skip checking the keys again, on the same immutable buffer. If the key is at the same position in every row, that relative position is kept too. If the positions differ, the vtable of each row is read.
 
 The values have not been checked yet. A value is checked only when its row matches. Keep tests for input in reverse order, for corrupt keys and values, and for returning the first value when keys are duplicated.
 
@@ -46,9 +46,9 @@ The effect of this change was measured before trying inlining. Looking up 64 key
 
 ## 4. When processing everything, do less inside the loop
 
-- **If you know how many items will come out, reserve the capacity first.** [`read_tables`](flatbuffers.blood) checks that the input vector fits in the buffer and makes the destination with `std.Vec.with_capacity<T>(items.len())`. The allocations for the strings that each element owns remain.
-- **Do the conversion to a string and the check together.** [`read_string`](flatbuffers.blood) checks the bounds and the terminator, then restores the text with `std.bytes.to_str_ascii` if it is ASCII and with `std.text.from_utf8_slice` otherwise. This removed a full pass over the UTF-8 before the conversion. Input with a lot of Japanese may be read a little more, for the ASCII check, so measure with real data too.
-- **Compute at compile time what the types decide.** [The `@derive` implementation](flat_derive.blood) turned the field positions and the vtable of `Entry` into constants. Writing 1,000 entries went from 14.76 to 11.61 µs, and the output was the same byte for byte. `just flat-derive` shows the `push_u64_le` calls and fixed offsets in `write_table` of `Entry`.
+- **If you know how many items will come out, reserve the capacity first.** [`read_tables`](pkgs/flatbuffers/flatbuffers.blood) checks that the input vector fits in the buffer and makes the destination with `std.Vec.with_capacity<T>(items.len())`. The allocations for the strings that each element owns remain.
+- **Do the conversion to a string and the check together.** [`read_string`](pkgs/flatbuffers/flatbuffers.blood) checks the bounds and the terminator, then restores the text with `std.bytes.to_str_ascii` if it is ASCII and with `std.text.from_utf8_slice` otherwise. This removed a full pass over the UTF-8 before the conversion. Input with a lot of Japanese may be read a little more, for the ASCII check, so measure with real data too.
+- **Compute at compile time what the types decide.** [The `@derive` implementation](pkgs/flatbuffers/flat_derive.blood) turned the field positions and the vtable of `Entry` into constants. Writing 1,000 entries went from 14.76 to 11.61 µs, and the output was the same byte for byte. `just flat-derive` shows the `push_u64_le` calls and fixed offsets in `write_table` of `Entry`.
 
 In a separate measurement that changed only the reservation, restoring all 10,000 entries took 354.10 µs starting from an empty `Vec`, and 350.40 µs with the capacity given. Of 60 pairs run in alternating order, 42 got faster. The medians differ by about 1%, so reserving alone did not save much on this input.
 
@@ -56,7 +56,7 @@ In a separate measurement that changed only the reservation, restoring all 10,00
 
 The check of the order calls `table_at` from `Tables.get`, and `string_bounds` and `required` from `Table.string_range`, for every row. When these are expanded into the caller, the compiler can optimise the passing of tables and the computation of field positions together.
 
-To isolate the effect, only the 6 uses of `@inline(always)` in the current [flatbuffers.blood](flatbuffers.blood) were added or removed. Both versions were put in one executable, and these are medians of 60 pairs run in alternating order. The time is the total for checking the order of 10,000 entries and looking up 64 keys, measured separately from the ordinary benchmark at the top. The 256-byte keys are the 8-byte serial numbers followed by 248 bytes of the same character.
+To isolate the effect, only the 6 uses of `@inline(always)` in the current [flatbuffers.blood](pkgs/flatbuffers/flatbuffers.blood) were added or removed. Both versions were put in one executable, and these are medians of 60 pairs run in alternating order. The time is the total for checking the order of 10,000 entries and looking up 64 keys, measured separately from the ordinary benchmark at the top. The 256-byte keys are the 8-byte serial numbers followed by 248 bytes of the same character.
 
 | Key length | Left to the compiler | Forced inlining | Pairs that got faster |
 |---:|---:|---:|---:|

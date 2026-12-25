@@ -1,0 +1,507 @@
+// 3D の衝突判定。8 組を同時に処理し、接触面 (Patch) を作って拘束の行へ渡す。
+namespace rigid
+
+// 判定に使う 8 組分の入力。
+@derive(Copy)
+priv struct Scene3 {
+    dt: f32
+    // 速さで届く距離に足す余白。
+    margin: f32
+    bouncy: bool
+    // 余白つき AABB が変わったか。変わらなければ組は減らない。
+    check: bool
+    // 向きが大きく変わった物体があるか。
+    turned: bool
+    // 前回の力積を、差分ではなく全部加え直すか。
+    whole: bool
+    // 休んでいる物体があるか。
+    partial: bool
+}
+
+@inline(always)
+priv fn overlap3(fat: [Duo], a: u32, b: u32) -> bool {
+    let fa = fat[a.to_u64()]
+    let fb = fat[b.to_u64()]
+    // (最小, 最大) の片方ずつを入れ替えて比べる。
+    ((fa.p <= fb.q) & (fb.p <= fa.q)).all()
+}
+
+// 軸の番号で要素を選ぶ。one と two は番号が 1, 2 のレーン。
+@inline(always)
+priv fn by_axis(one: simd<bool, 8>, two: simd<bool, 8>, v: V3) -> simd<f32, 8> { pick(two, v.z, pick(one, v.y, v.x)) }
+// 選んだ軸が先頭に来るよう巡回させる。
+@inline(always)
+priv fn turn3(one: simd<bool, 8>, two: simd<bool, 8>, v: V3) -> V3 {
+    V3 { x: by_axis(one, two, v), y: by_axis(one, two, v3(v.y, v.z, v.x)), z: by_axis(one, two, v3(v.z, v.x, v.y)) }
+}
+
+// 辺どうしの外積を軸にした判定。最も離れた軸を残す。
+@derive(Copy)
+priv struct Edge {
+    gap: simd<f32, 8>
+    // 3 * (A の軸) + (B の軸)
+    code: simd<f32, 8>
+    // A の座標で表した法線の、A の軸の次と次の次の成分。
+    p: simd<f32, 8>
+    q: simd<f32, 8>
+}
+@inline(always)
+priv fn edge_axis(best: Edge, code: f32, d1: simd<f32, 8>, d2: simd<f32, 8>, c1: simd<f32, 8>, c2: simd<f32, 8>, own: simd<f32, 8>, reach: simd<f32, 8>) -> Edge {
+    // own は 2 辺の向きの内積。平行に近い組は面の軸と同じ結果になるので捨てる。
+    let square = fnma(own, own, splat(1.0))
+    let inv = splat(1.0) / sqrt(max(square, splat(1.0e-6)))
+    let along = fnma(d1, c2, d2 * c1)
+    let gap = pick(square > splat(1.0e-3), (abs(along) - reach) * inv, splat(-1.0e9))
+    let better = gap > best.gap
+    let s = sign(along) * inv
+    Edge { gap: max(gap, best.gap), code: pick(better, splat(code), best.code), p: pick(better, zero_minus(c2 * s), best.p), q: pick(better, c1 * s, best.q) }
+}
+@inline(always) priv fn zero_minus(v: simd<f32, 8>) -> simd<f32, 8> { splat(0.0) - v }
+
+// 面を切り取った候補点。2 辺 × 2 本 × 両端 + 基準の面の 4 隅。
+priv struct Clip {
+    u: [simd<f32, 8>; 12]
+    v: [simd<f32, 8>; 12]
+    z: [simd<f32, 8>; 12]
+    on: [simd<bool, 8>; 12]
+}
+// 中点 (u, v, z)、向き (eu, ev, ez) の辺を長方形で切り取り、両端を at と at + 1 に置く。
+@inline(always)
+priv fn clip_edge(mut c: Clip, at: u64, m: V3, e: V3, inv_u: simd<f32, 8>, inv_v: simd<f32, 8>, half_u: simd<f32, 8>, half_v: simd<f32, 8>, reach: simd<f32, 8>) {
+    let one = splat(1.0)
+    let mid_u = zero_minus(m.x * inv_u)
+    let mid_v = zero_minus(m.y * inv_v)
+    let lo = max(max(mid_u - half_u, mid_v - half_v), zero_minus(one))
+    let hi = min(min(mid_u + half_u, mid_v + half_v), one)
+    let inside = lo <= hi
+    for side in 0..2u64 {
+        let t = if side == 0 { lo } else { hi }
+        let z = fma(t, e.z, m.z)
+        c.u[at + side] = fma(t, e.x, m.x)
+        c.v[at + side] = fma(t, e.y, m.y)
+        c.z[at + side] = z
+        c.on[at + side] = inside & (z < reach)
+    }
+}
+
+// 選んだ 1 点。score が負の大きな値なら点なし。
+@derive(Copy)
+priv struct Spot {
+    score: simd<f32, 8>
+    u: simd<f32, 8>
+    v: simd<f32, 8>
+    z: simd<f32, 8>
+}
+@inline(always)
+priv fn better(best: Spot, score: simd<f32, 8>, u: simd<f32, 8>, v: simd<f32, 8>, z: simd<f32, 8>) -> Spot {
+    let m = score > best.score
+    Spot { score: max(score, best.score), u: pick(m, u, best.u), v: pick(m, v, best.v), z: pick(m, z, best.z) }
+}
+priv const NEVER: f32 = -1.0e9
+
+// 分離軸判定の結果。
+priv struct Sat {
+    pa: Twin
+    pb: Twin
+    sa: Twin
+    sb: Twin
+    ra: Basis
+    rb: Basis
+    d: V3
+    da: V3
+    db: V3
+    // c.x は A の x 軸と B の 3 軸の内積。
+    c: Basis
+    // 基準の面を持つのが B か、その面の軸の番号が 1 か 2 か。
+    flip: simd<bool, 8>
+    f_one: simd<bool, 8>
+    f_two: simd<bool, 8>
+    // 面の軸で測った隙間。
+    gap: simd<f32, 8>
+    edge: Edge
+    // 辺どうしの接触か。その法線は A の座標で表す。
+    crossed: simd<bool, 8>
+    edge_n: V3
+    a_axis1: simd<bool, 8>
+    a_axis2: simd<bool, 8>
+    dv: V3
+    // 隙間が、相対速度と余白で届く範囲にあるか。
+    close: simd<bool, 8>
+}
+
+@inline(always)
+priv fn sat3(ia: [u64; 8], ib: [u64; 8], base: [Duo], pose: [Duo], shape: [Duo], dt: f32, margin: f32) -> Sat {
+    let zero = splat(0.0)
+    let half = splat(0.5)
+    let slop = splat(SLOP)
+    let pa = gather_twin(pose, ia)
+    let pb = gather_twin(pose, ib)
+    let sa = gather_twin(shape, ia)
+    let sb = gather_twin(shape, ib)
+    let ha = head(sa.p)
+    let hb = head(sb.p)
+    let ra = basis(pa.q)
+    let rb = basis(pb.q)
+    let d = sub3(head(pb.p), head(pa.p))
+    let da = into(ra, d)
+    let db = into(rb, d)
+    let c = Basis { x: into(rb, ra.x), y: into(rb, ra.y), z: into(rb, ra.z) }
+    let k = Basis { x: abs3(c.x), y: abs3(c.y), z: abs3(c.z) }
+
+    // 面の軸。
+    let ga = sub3(sub3(abs3(da), ha), v3(dot(k.x, hb), dot(k.y, hb), dot(k.z, hb)))
+    let gb = sub3(sub3(abs3(db), hb), axpy(ha.x, k.x, axpy(ha.y, k.y, scale3(ha.z, k.z))))
+    let a_two = ga.z > max(ga.x, ga.y)
+    let a_one = (ga.y > ga.x) & !a_two
+    let b_two = gb.z > max(gb.x, gb.y)
+    let b_one = (gb.y > gb.x) & !b_two
+    let gap_a = max(max(ga.x, ga.y), ga.z)
+    let gap_b = max(max(gb.x, gb.y), gb.z)
+    // 面を選ぶ側が毎回入れ替わらないよう、A を少しだけ優先する。
+    let flip = gap_b > gap_a + slop * splat(0.1)
+    let gap = max(gap_a, gap_b)
+
+    let va = gather_twin(base, ia)
+    let vb = gather_twin(base, ib)
+    let dv = sub3(head(vb.p), head(va.p))
+    // 空きレーンは番兵どうしなので、どちらも動かない。
+    let real = va.p.w + vb.p.w > zero
+    let close = real & (gap < fma(sqrt(dot(dv, dv)), splat(dt), splat(margin)))
+
+    // 辺どうしの軸。どれか 1 組でも軸が平行なら面の軸だけで足りるので、積み木ではほぼ通らない。
+    let edge = Edge { gap: splat(NEVER), code: zero, p: zero, q: zero }
+    let most = max(max(max(max(k.x.x, k.x.y), k.x.z), max(max(k.y.x, k.y.y), k.y.z)), max(max(k.z.x, k.z.y), k.z.z))
+    let skew = close & (most < splat(0.9999))
+    if skew.bitmask() != 0 {
+        edge = edge_axis(edge, 0.0, da.y, da.z, c.y.x, c.z.x, c.x.x, fma(ha.y, k.z.x, fma(ha.z, k.y.x, fma(hb.y, k.x.z, hb.z * k.x.y))))
+        edge = edge_axis(edge, 1.0, da.y, da.z, c.y.y, c.z.y, c.x.y, fma(ha.y, k.z.y, fma(ha.z, k.y.y, fma(hb.z, k.x.x, hb.x * k.x.z))))
+        edge = edge_axis(edge, 2.0, da.y, da.z, c.y.z, c.z.z, c.x.z, fma(ha.y, k.z.z, fma(ha.z, k.y.z, fma(hb.x, k.x.y, hb.y * k.x.x))))
+        edge = edge_axis(edge, 3.0, da.z, da.x, c.z.x, c.x.x, c.y.x, fma(ha.z, k.x.x, fma(ha.x, k.z.x, fma(hb.y, k.y.z, hb.z * k.y.y))))
+        edge = edge_axis(edge, 4.0, da.z, da.x, c.z.y, c.x.y, c.y.y, fma(ha.z, k.x.y, fma(ha.x, k.z.y, fma(hb.z, k.y.x, hb.x * k.y.z))))
+        edge = edge_axis(edge, 5.0, da.z, da.x, c.z.z, c.x.z, c.y.z, fma(ha.z, k.x.z, fma(ha.x, k.z.z, fma(hb.x, k.y.y, hb.y * k.y.x))))
+        edge = edge_axis(edge, 6.0, da.x, da.y, c.x.x, c.y.x, c.z.x, fma(ha.x, k.y.x, fma(ha.y, k.x.x, fma(hb.y, k.z.z, hb.z * k.z.y))))
+        edge = edge_axis(edge, 7.0, da.x, da.y, c.x.y, c.y.y, c.z.y, fma(ha.x, k.y.y, fma(ha.y, k.x.y, fma(hb.z, k.z.x, hb.x * k.z.z))))
+        edge = edge_axis(edge, 8.0, da.x, da.y, c.x.z, c.y.z, c.z.z, fma(ha.x, k.y.z, fma(ha.y, k.x.z, fma(hb.x, k.z.y, hb.y * k.z.x))))
+    }
+    let crossed = edge.gap > gap + slop * half
+    let a_axis1 = (edge.code > splat(2.5)) & (edge.code < splat(5.5))
+    let a_axis2 = edge.code > splat(5.5)
+    let edge_n = v3(pick(a_axis2, edge.p, pick(a_axis1, edge.q, zero)), pick(a_axis2, edge.q, pick(a_axis1, zero, edge.p)), pick(a_axis2, zero, pick(a_axis1, edge.p, edge.q)))
+    Sat {
+        pa, pb, sa, sb, ra, rb, d, da, db, c, flip, f_one: (flip & b_one) | ((!flip) & a_one), f_two: (flip & b_two) | ((!flip) & a_two)
+        gap, edge, crossed, edge_n, a_axis1, a_axis2, dv, close
+    }
+}
+
+// 待っている組の行。前回判定したときの A から見た B の位置、2 物体が回った量の合計、隙間の下限。
+priv const WAIT3_D: u64 = 0
+priv const WAIT3_TURN: u64 = 3
+priv const WAIT3_GAP: u64 = 4
+priv const WAIT3: u64 = 5
+// 待っている 8 組を調べた結果。d は A から見た B の位置、gap は隙間の下限、near は触れそうなレーン。
+priv struct View {
+    near: u64
+    d: V3
+    gap: simd<f32, 8>
+}
+@inline(always)
+priv fn pick_eight(t: [f32], i: [u64; 8]) -> simd<f32, 8> { std.simd.f32x8.from_array([t[i[0]], t[i[1]], t[i[2]], t[i[3]], t[i[4]], t[i[5]], t[i[6]], t[i[7]]]) }
+// 前回の判定から近づいた距離が、そのときの隙間に届くかもしれないレーン。
+@inline(always)
+priv fn closing3(r: [f32], ids: [u32], trace: [simd<f32, 4>], fall: f32) -> u64 {
+    let a = gather(trace, eight(ids, 0))
+    let b = gather(trace, eight(ids, 8))
+    let d = sub3(sub3(head(b), head(a)), row3(r, WAIT3_D))
+    let room = row(r, WAIT3_GAP) - splat(SLOP * 4.0 + fall) - (a.w + b.w - row(r, WAIT3_TURN))
+    ((room > splat(0.0)) & (dot(d, d) < room * room)).bitmask().to_u64() ^ 255
+}
+
+// 待っている 8 組の箱のうち、接触として解き始めるレーンのビット集合。
+// 解いている接触を戻す距離より少し厳しくし、境目で行き来しないようにする。
+@inline(always)
+priv fn near_boxes3(ia: [u64; 8], ib: [u64; 8], base: [Duo], pose: [Duo], shape: [Duo], dt: f32, margin: f32) -> View {
+    let s = sat3(ia, ib, base, pose, shape, dt, margin)
+    if s.close.bitmask() == 0 { return View { near: 0, d: s.d, gap: s.gap } }
+    let box = Basis { x: pick3(s.flip, s.rb.x, s.ra.x), y: pick3(s.flip, s.rb.y, s.ra.y), z: pick3(s.flip, s.rb.z, s.ra.z) }
+    let face = pick3(s.f_two, box.z, pick3(s.f_one, box.y, box.x))
+    let normal = pick3(s.crossed, out_of(s.ra, s.edge_n), scale3(sign(dot(face, s.d)), face))
+    let reach = fma(max(zero_minus(dot(s.dv, normal)), splat(0.0)), splat(dt), splat(margin - SLOP))
+    View { near: (s.close & (max(s.gap, s.edge.gap) < reach)).bitmask().to_u64(), d: s.d, gap: s.gap }
+}
+
+// 8 組の箱どうし。下から 8 ビットずつ、触れているレーン、強くぶつかったレーン、力積を失ったレーンのビット集合を返す。
+@inline(always)
+priv fn boxes3(
+    mut r: [f32], mut e: [f32], ids: [u32], mut vel: [Duo], base: [Duo], pose: [Duo], shape: [Duo], scene: Scene3
+) -> u64 {
+    let zero = splat(0.0)
+    let one = splat(1.0)
+    let half = splat(0.5)
+    let slop = splat(SLOP)
+    let ia = eight(ids, 0)
+    let ib = eight(ids, 8)
+    let s = sat3(ia, ib, base, pose, shape, scene.dt, scene.margin)
+    if s.close.bitmask() == 0 { return release3(mut r, ids, mut vel, scene.whole) << 16 }
+    let sa = s.sa
+    let sb = s.sb
+    let ha = head(sa.p)
+    let hb = head(sb.p)
+    let ra = s.ra
+    let rb = s.rb
+    let d = s.d
+    let da = s.da
+    let db = s.db
+    let c = s.c
+    let flip = s.flip
+    let f_one = s.f_one
+    let f_two = s.f_two
+    let edge = s.edge
+    let edge_n = s.edge_n
+    let crossed = s.crossed
+    let a_axis1 = s.a_axis1
+    let a_axis2 = s.a_axis2
+    let dv = s.dv
+    let close = s.close
+
+    // 基準の箱 X の座標で相手の箱 Y を表し、面の軸を先頭に並べ替える。m.x は面の法線と Y の 3 軸の内積。
+    let hx = turn3(f_one, f_two, pick3(flip, hb, ha))
+    let hy = pick3(flip, ha, hb)
+    let off = turn3(f_one, f_two, pick3(flip, v3(zero_minus(db.x), zero_minus(db.y), zero_minus(db.z)), da))
+    let m1 = turn3(f_one, f_two, pick3(flip, c.x, v3(c.x.x, c.y.x, c.z.x)))
+    let m2 = turn3(f_one, f_two, pick3(flip, c.y, v3(c.x.y, c.y.y, c.z.y)))
+    let m3 = turn3(f_one, f_two, pick3(flip, c.z, v3(c.x.z, c.y.z, c.z.z)))
+    let dir = sign(off.x)
+    let world = Basis { x: pick3(flip, rb.x, ra.x), y: pick3(flip, rb.y, ra.y), z: pick3(flip, rb.z, ra.z) }
+    let face = v3(by_axis(f_one, f_two, v3(world.x.x, world.y.x, world.z.x)), by_axis(f_one, f_two, v3(world.x.y, world.y.y, world.z.y)), by_axis(f_one, f_two, v3(world.x.z, world.y.z, world.z.z)))
+    let side = pick(flip, splat(-1.0), one)
+    let normal = pick3(crossed, out_of(ra, edge_n), scale3(dir * side, face))
+    let frame = face_frame(r, normal)
+
+    let closing = max(zero_minus(dot(dv, normal)), zero)
+    let reach = fma(closing, splat(scene.dt), splat(scene.margin))
+
+    // Y の面のうち、基準の面に最も正対するもの。中心と 2 本の半辺を (u, v, 基準の面からの高さ) で表す。
+    let n1 = dir * m1.x
+    let n2 = dir * m2.x
+    let n3 = dir * m3.x
+    let away = abs3(v3(n1, n2, n3))
+    let g_two = away.z > max(away.x, away.y)
+    let g_one = (away.y > away.x) & !g_two
+    let col_z = turn3(g_one, g_two, v3(n1, n2, n3))
+    let col_u = turn3(g_one, g_two, v3(m1.y, m2.y, m3.y))
+    let col_v = turn3(g_one, g_two, v3(m1.z, m2.z, m3.z))
+    let hy = turn3(g_one, g_two, hy)
+    let drop = zero_minus(sign(col_z.x) * hy.x)
+    let center = v3(fma(drop, col_u.x, off.y), fma(drop, col_v.x, off.z), fma(drop, col_z.x, abs(off.x) - hx.x))
+    let es = scale3(hy.y, v3(col_u.y, col_v.y, col_z.y))
+    let et = scale3(hy.z, v3(col_u.z, col_v.z, col_z.z))
+
+    // 幅をわずかに広げ、ぴったり重なった辺が丸め誤差で外れないようにする。
+    let wide_u = fma(slop, splat(0.1), hx.y)
+    let wide_v = fma(slop, splat(0.1), hx.z)
+    let empty: [simd<f32, 8>; 12] = [zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero]
+    let never = zero > one
+    let clip = Clip { u: empty, v: empty, z: empty, on: [never, never, never, never, never, never, never, never, never, never, never, never] }
+    let tiny = splat(1.0e-9)
+    let inv_su = one / pick(abs(es.x) < tiny, tiny, es.x)
+    let inv_sv = one / pick(abs(es.y) < tiny, tiny, es.y)
+    let inv_tu = one / pick(abs(et.x) < tiny, tiny, et.x)
+    let inv_tv = one / pick(abs(et.y) < tiny, tiny, et.y)
+    let half_su = abs(wide_u * inv_su)
+    let half_sv = abs(wide_v * inv_sv)
+    let half_tu = abs(wide_u * inv_tu)
+    let half_tv = abs(wide_v * inv_tv)
+    clip_edge(mut clip, 0, add3(center, et), es, inv_su, inv_sv, half_su, half_sv, reach)
+    clip_edge(mut clip, 2, sub3(center, et), es, inv_su, inv_sv, half_su, half_sv, reach)
+    clip_edge(mut clip, 4, add3(center, es), et, inv_tu, inv_tv, half_tu, half_tv, reach)
+    clip_edge(mut clip, 6, sub3(center, es), et, inv_tu, inv_tv, half_tu, half_tv, reach)
+    // 基準の面の 4 隅が Y の面の内側にあるか。
+    let area = fnma(es.y, et.x, es.x * et.y)
+    let inv_area = one / pick(abs(area) < tiny, tiny, area)
+    for k in 0..4u64 {
+        let u = if k == 0 || k == 3 { hx.y } else { zero_minus(hx.y) }
+        let v = if k < 2 { hx.z } else { zero_minus(hx.z) }
+        let du = u - center.x
+        let dv = v - center.y
+        let s = fnma(dv, et.x, du * et.y) * inv_area
+        let t = fnma(du, es.y, dv * es.x) * inv_area
+        let z = fma(s, es.z, fma(t, et.z, center.z))
+        clip.u[8 + k] = u
+        clip.v[8 + k] = v
+        clip.z[8 + k] = z
+        clip.on[8 + k] = (max(abs(s), abs(t)) <= splat(1.0001)) & (z < reach)
+    }
+
+    // 接線 1 を (u, v) で表し、点の選び方を接線に対して固定する。
+    let across = turn3(f_one, f_two, into(world, frame.y))
+    let hand = dir * side
+    let t1u = across.y
+    let t1v = across.z
+    let t2u = zero_minus(hand * t1v)
+    let t2v = hand * t1u
+    let look_u = fma(t2u, splat(0.37), t1u)
+    let look_v = fma(t2v, splat(0.37), t1v)
+    let none = Spot { score: splat(NEVER), u: zero, v: zero, z: zero }
+    // 1 点目は決まった向きに最も遠い点、2 点目は 1 点目から最も遠い点、3・4 点目は 2 点を結ぶ線の両側で最も遠い点。
+    let s1 = none
+    for k in 0..12u64 { s1 = better(s1, pick(clip.on[k], fma(clip.u[k], look_u, clip.v[k] * look_v), splat(NEVER)), clip.u[k], clip.v[k], clip.z[k]) }
+    let s2 = none
+    for k in 0..12u64 {
+        let du = clip.u[k] - s1.u
+        let dv = clip.v[k] - s1.v
+        s2 = better(s2, pick(clip.on[k], fma(du, du, dv * dv), splat(NEVER)), clip.u[k], clip.v[k], clip.z[k])
+    }
+    let lu = hand * (s2.u - s1.u)
+    let lv = hand * (s2.v - s1.v)
+    let s3 = none
+    let s4 = none
+    for k in 0..12u64 {
+        let turn = fnma(clip.u[k] - s1.u, lv, (clip.v[k] - s1.v) * lu)
+        s3 = better(s3, pick(clip.on[k], turn, splat(NEVER)), clip.u[k], clip.v[k], clip.z[k])
+        s4 = better(s4, pick(clip.on[k], zero_minus(turn), splat(NEVER)), clip.u[k], clip.v[k], clip.z[k])
+    }
+    let flat = !crossed & close
+    let least = splat(SLOP * SLOP)
+    let on1 = flat & (s1.score > splat(NEVER))
+    let on2 = flat & (s2.score > least)
+    let on3 = on2 & (s3.score > max(least, s2.score * splat(0.01)))
+    let on4 = on2 & (s4.score > max(least, s2.score * splat(0.01)))
+
+    // 接線方向の位置を A の中心から測り直す。
+    let shift1 = pick(flip, dot(d, frame.y), zero)
+    let shift2 = pick(flip, dot(d, frame.z), zero)
+    let x1 = fma(s1.u, t1u, fma(s1.v, t1v, shift1))
+    let y1 = fma(s1.u, t2u, fma(s1.v, t2v, shift2))
+    let x2 = fma(s2.u, t1u, fma(s2.v, t1v, shift1))
+    let y2 = fma(s2.u, t2u, fma(s2.v, t2v, shift2))
+    let x3 = fma(s3.u, t1u, fma(s3.v, t1v, shift1))
+    let y3 = fma(s3.u, t2u, fma(s3.v, t2v, shift2))
+    let x4 = fma(s4.u, t1u, fma(s4.v, t1v, shift1))
+    let y4 = fma(s4.u, t2u, fma(s4.v, t2v, shift2))
+    let o1 = pick(on1, one, zero)
+    let o2 = pick(on2, one, zero)
+    let o3 = pick(on3, one, zero)
+    let o4 = pick(on4, one, zero)
+    let mean = fma(s1.z, o1, fma(s2.z, o2, fma(s3.z, o3, s4.z * o4))) / max((o1 + o2) + (o3 + o4), one)
+    // 接触点は 2 つの面の中間に置く。
+    let rise = fma(mean, half, hx.x)
+    let height = pick(flip, dot(d, normal) - rise, rise)
+    let z1 = s1.z
+
+    let hit = crossed & close & (edge.gap < reach)
+    if hit.bitmask() != 0 {
+        // 2 辺の最も近い点の中間。A の座標で求める。
+        let ei = v3(pick(a_axis1 | a_axis2, zero, one), pick(a_axis1, one, zero), pick(a_axis2, one, zero))
+        let j = edge.code - pick(a_axis2, splat(6.0), pick(a_axis1, splat(3.0), zero))
+        let ej = v3(pick(j < half, one, zero), pick((j > half) & (j < splat(1.5)), one, zero), pick(j > splat(1.5), one, zero))
+        let nb = axpy(edge_n.x, c.x, axpy(edge_n.y, c.y, scale3(edge_n.z, c.z)))
+        let qa = mul3(mul3(v3(sign(edge_n.x), sign(edge_n.y), sign(edge_n.z)), ha), sub3(v3(one, one, one), ei))
+        let qb = mul3(mul3(v3(sign(nb.x), sign(nb.y), sign(nb.z)), hb), sub3(v3(one, one, one), ej))
+        let start = sub3(da, v3(dot(c.x, qb), dot(c.y, qb), dot(c.z, qb)))
+        let bj = v3(dot(c.x, ej), dot(c.y, ej), dot(c.z, ej))
+        let gap3 = sub3(start, qa)
+        let b = dot(ei, bj)
+        let re = dot(gap3, ei)
+        let rj = dot(gap3, bj)
+        let inv = one / max(fnma(b, b, one), splat(1.0e-6))
+        let s = fnma(b, rj, re) * inv
+        let t = fnma(rj, one, b * re) * inv
+        let mid = scale3(half, add3(axpy(s, ei, qa), axpy(t, bj, start)))
+        let at = out_of(ra, mid)
+        x1 = pick(crossed, dot(at, frame.y), x1)
+        y1 = pick(crossed, dot(at, frame.z), y1)
+        z1 = pick(crossed, edge.gap, z1)
+        height = pick(crossed, dot(at, normal), height)
+        o1 = pick(crossed, pick(hit, one, zero), o1)
+    }
+    let any = ((o1 + o2) + (o3 + o4) > zero).bitmask()
+    if any == 0 { return release3(mut r, ids, mut vel, scene.whole) << 16 }
+    let patch = Patch { frame, height, x: [x1, x2, x3, x4], y: [y1, y2, y3, y4], z: [z1, s2.z, s3.z, s4.z], on: [o1, o2, o3, o4] }
+    let lost = prepare3(mut r, mut e, ia, ib, mut vel, base, d, ra, rb, head(sa.q), head(sb.q), patch, false, nothing_held(), scene.bouncy, scene.whole, false)
+    any.to_u64() | (((closing > splat(KNOCK_SPEED)).bitmask() & any).to_u64() << 8) | (lost << 16)
+}
+
+// 球が絡む 8 組の最も近い点。球は大きさ 0 の箱に半径を付けたものとして扱う。
+priv struct Touch {
+    sa: Twin
+    sb: Twin
+    ra: Basis
+    rb: Basis
+    d: V3
+    // A が球で、B を箱とみなしたか。
+    flip: simd<bool, 8>
+    normal: V3
+    z: simd<f32, 8>
+    // 相対速度と余白を足した距離から隙間を引いた値。正なら触れている。
+    slack: simd<f32, 8>
+    closing: simd<f32, 8>
+}
+@inline(always)
+priv fn closest3(ia: [u64; 8], ib: [u64; 8], base: [Duo], pose: [Duo], shape: [Duo], dt: f32, margin: f32) -> Touch {
+    let zero = splat(0.0)
+    let one = splat(1.0)
+    let pa = gather_twin(pose, ia)
+    let pb = gather_twin(pose, ib)
+    let sa = gather_twin(shape, ia)
+    let sb = gather_twin(shape, ib)
+    let ra = basis(pa.q)
+    let rb = basis(pb.q)
+    let d = sub3(head(pb.p), head(pa.p))
+    let flip = sa.p.w > zero
+    let box = Basis { x: pick3(flip, rb.x, ra.x), y: pick3(flip, rb.y, ra.y), z: pick3(flip, rb.z, ra.z) }
+    let h = pick3(flip, head(sb.p), head(sa.p))
+    let side = pick(flip, splat(-1.0), one)
+    let at = into(box, scale3(side, d))
+    let near = v3(max(min(at.x, h.x), zero_minus(h.x)), max(min(at.y, h.y), zero_minus(h.y)), max(min(at.z, h.z), zero_minus(h.z)))
+    let gap = sub3(at, near)
+    let far = dot(gap, gap)
+    let outside = far > splat(1.0e-10)
+    let len = sqrt(max(far, splat(1.0e-10)))
+    // 中心が箱の中にあるときは、最も近い面から押し出す。
+    let room = sub3(h, abs3(at))
+    let use_z = room.z < min(room.x, room.y)
+    let use_y = (room.y < room.x) & !use_z
+    let inner = v3(pick(use_y | use_z, zero, sign(at.x)), pick(use_y, sign(at.y), zero), pick(use_z, sign(at.z), zero))
+    let local = pick3(outside, scale3(one / len, gap), inner)
+    let dist = pick(outside, len, zero_minus(min(min(room.x, room.y), room.z)))
+    let normal = scale3(side, out_of(box, local))
+    let z = dist - sa.p.w - sb.p.w
+
+    let va = gather_twin(base, ia)
+    let vb = gather_twin(base, ib)
+    let closing = max(zero_minus(dot(sub3(head(vb.p), head(va.p)), normal)), zero)
+    // 空きレーンは番兵どうしなので、どちらも動かない。
+    let slack = pick(va.p.w + vb.p.w > zero, fma(closing, splat(dt), splat(margin)) - z, splat(-1.0))
+    Touch { sa, sb, ra, rb, d, flip, normal, z, slack, closing }
+}
+
+@inline(always)
+priv fn near_balls3(ia: [u64; 8], ib: [u64; 8], base: [Duo], pose: [Duo], shape: [Duo], dt: f32, margin: f32) -> View {
+    let t = closest3(ia, ib, base, pose, shape, dt, margin)
+    View { near: (t.slack > splat(SLOP)).bitmask().to_u64(), d: t.d, gap: t.z }
+}
+
+// 少なくとも片方が球の 8 組。
+@inline(always)
+priv fn balls3(
+    mut r: [f32], mut e: [f32], ids: [u32], mut vel: [Duo], base: [Duo], pose: [Duo], shape: [Duo], scene: Scene3
+) -> u64 {
+    let zero = splat(0.0)
+    let one = splat(1.0)
+    let ia = eight(ids, 0)
+    let ib = eight(ids, 8)
+    let t = closest3(ia, ib, base, pose, shape, scene.dt, scene.margin)
+    let on = t.slack > zero
+    let any = on.bitmask()
+    if any == 0 { return release3(mut r, ids, mut vel, scene.whole) << 16 }
+    // 箱でない側の中心から、接触点までの腕は法線に沿う。
+    let frame = face_frame(r, t.normal)
+    let ball = pick(t.flip, t.sa.p.w, t.sb.p.w)
+    let reach = fma(t.z, splat(0.5), ball)
+    let height = pick(t.flip, reach, dot(t.d, t.normal) - reach)
+    let x = pick(t.flip, zero, dot(t.d, frame.y))
+    let y = pick(t.flip, zero, dot(t.d, frame.z))
+    let patch = Patch { frame, height, x: [x, zero, zero, zero], y: [y, zero, zero, zero], z: [t.z, zero, zero, zero], on: [pick(on, one, zero), zero, zero, zero] }
+    let lost = prepare3(mut r, mut e, ia, ib, mut vel, base, t.d, t.ra, t.rb, head(t.sa.q), head(t.sb.q), patch, false, nothing_held(), scene.bouncy, scene.whole, true)
+    any.to_u64() | (((t.closing > splat(KNOCK_SPEED)).bitmask() & any).to_u64() << 8) | (lost << 16)
+}

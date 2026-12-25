@@ -18,23 +18,23 @@ def run(*args, status=0):
 def check_rejected_fields(directory):
     package = directory / "negative"
     package.mkdir()
-    (package / "package.blood").write_text('Package { name: "playground" }\n')
+    (package / "package.blood").write_text('Package { name: "flatbuffers" }\n')
     for source in ["flat_derive.blood", "flat_schema.blood", "flat_writer.blood", "flatbuffers.blood"]:
-        shutil.copy(source, package)
+        shutil.copy(Path("pkgs/flatbuffers") / source, package)
     (package / "invalid.blood").write_text("""
-namespace playground
-@derive(playground.flatbuffers.FlatBuffers)
+namespace flatbuffers.invalid
+@derive(flatbuffers.FlatBuffers)
 struct Unsupported { enabled: bool }
-@derive(playground.flatbuffers.FlatBuffers)
+@derive(flatbuffers.FlatBuffers)
 struct UnsupportedVector { words: Vec<str> }
-@derive(playground.flatbuffers.FlatBuffers)
-@playground.flatbuffers.FlatBuffers(identifier: "BAD")
+@derive(flatbuffers.FlatBuffers)
+@flatbuffers.FlatBuffers(identifier: "BAD")
 struct WrongId { name: str }
-@derive(playground.flatbuffers.FlatBuffers)
-@playground.flatbuffers.FlatBuffers(identifier: "")
+@derive(flatbuffers.FlatBuffers)
+@flatbuffers.FlatBuffers(identifier: "")
 struct EmptyId { name: str }
-@derive(playground.flatbuffers.FlatBuffers)
-struct Misplaced { @playground.flatbuffers.FlatBuffers(extension: "txt") label: str }
+@derive(flatbuffers.FlatBuffers)
+struct Misplaced { @flatbuffers.FlatBuffers(extension: "txt") label: str }
 """)
     checked = subprocess.run(["blood", "check", "--all-errors", "--json"], cwd=package, capture_output=True)
     errors = json.loads(checked.stdout)["diagnostics"]

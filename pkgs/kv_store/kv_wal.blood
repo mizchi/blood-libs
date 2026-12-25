@@ -1,0 +1,85 @@
+namespace kv_store
+
+pub const FILE_MAGIC: str = "BKV-WAL1"
+priv const HEADER_SIZE: u64 = 16
+priv const MAX_PAYLOAD: u64 = 16 * 1024 * 1024
+
+// BKV1 | JSON のバイト数 | JSON の CRC32 | 先頭 12 バイトの CRC32 | JSON
+priv fn encode(change: Change) -> std.bytes.Bytes fails { WalError } {
+    let payload = std.json.encode(change)
+    if payload.len() > MAX_PAYLOAD { fail .TooLarge }
+    let frame = std.bytes.Bytes.new()
+    frame.push_str("BKV1")
+    frame.push_u32_le(payload.len().to_u32())
+    frame.push_u32_le(std.hash.crc32(payload))
+    let checksum = std.hash.crc32(frame.view_of())
+    frame.push_u32_le(checksum)
+    frame.push_str(payload)
+    frame
+}
+
+// 長さの破損を「末尾が書きかけ」と誤認しないよう、長さを使う前に検査する。
+priv fn payload_size(header: [u8], offset: u64) -> u64 fails { WalError } {
+    let n = std.bytes.load_u32_le(header, 4).to_u64()
+    if !std.bytes.starts_with(header, b"BKV1")
+        || std.hash.crc32(header[..12]) != std.bytes.load_u32_le(header, 12)
+        || n == 0 || n > MAX_PAYLOAD {
+        fail .Corrupt { offset }
+    }
+    n
+}
+
+priv fn decode(payload: [u8], checksum: u32, offset: u64) -> Change fails { WalError } {
+    if std.hash.crc32(payload) != checksum { fail .Corrupt { offset } }
+    let text = std.text.from_utf8_slice(payload) ?? fail .Corrupt { offset }
+    std.json.decode<Change>(text) ?? fail .Corrupt { offset }
+}
+
+priv fn replay(fd: std.os.Fd, mut entries: Map<str, Entry>) -> (u64, u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, WalError } {
+    let size = std.sys.Fs.size(fd)?
+    let buf = std.bytes.Bytes.new()
+    let magic_len = FILE_MAGIC.len()
+    if std.sys.Fs.read_at(fd, 0, magic_len, mut buf)? != magic_len || !std.bytes.starts_with(buf.view_of(), FILE_MAGIC) {
+        fail .Corrupt { offset: 0 }
+    }
+    let pos = magic_len
+    let stale: u64 = 0
+    while pos < size {
+        buf.clear()
+        let available = std.num.min(1 + HEADER_SIZE, size - pos)
+        if std.sys.Fs.read_at(fd, pos, available, mut buf)? != available { fail .ShortRead }
+        let marker = buf.view_of()[0]
+        let header = buf.view_of()[1..]
+        if marker == 0 {
+            // 未確定レコードは末尾に最大 1 件。後続の記録を巻き込む場合は停止する。
+            if size - pos > 1 + HEADER_SIZE + MAX_PAYLOAD { fail .Corrupt { offset: pos } }
+            if header.len() == HEADER_SIZE {
+                if (try payload_size(header, pos)) is .Ok(n) && n < size - pos - 1 - HEADER_SIZE {
+                    fail .Corrupt { offset: pos }
+                }
+            }
+            break
+        }
+        if marker != '!' { fail .Corrupt { offset: pos } }
+        if header.len() < HEADER_SIZE {
+            let prefix = header[..std.num.min(header.len(), 4)]
+            if !std.bytes.starts_with(b"BKV1", prefix) { fail .Corrupt { offset: pos } }
+            break
+        }
+        let n = payload_size(header, pos)?
+        let body = pos + 1 + HEADER_SIZE
+        if n > size - body { break }
+        let crc = std.bytes.load_u32_le(header, 8)
+        buf.clear()
+        if std.sys.Fs.read_at(fd, body, n, mut buf)? != n { fail .ShortRead }
+        stale += apply(mut entries, decode(buf.view_of(), crc, pos)?, body + n - pos)
+        pos = body + n
+    }
+    // 途中で切れた末尾を残すと、次に追記したレコードまで読めなくなる。
+    if pos < size {
+        std.sys.Fs.truncate(fd, pos)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    (pos, stale)
+}

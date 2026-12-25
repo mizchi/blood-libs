@@ -1,0 +1,547 @@
+namespace wasm
+
+// AArch64 の命令の組み立てと、共通の部分（wasm_fast.blood）から呼ぶもの。対象は内積命令のある CPU。
+//
+// 命令は 32 ビットの固定長なので、オペランドを除いたビット列をそのまま命令の名前として使う。
+// コードの置き場所は実行するまで決まらないので、コードの中は相対の分岐だけでつなぎ、定数も関数の後ろに置く。
+
+// 命令 1 つの中だけで使うもの。番地や即値を組み立てる 16 番と、値を通す 17 番。
+priv const X16: u64 = 16
+priv const X17: u64 = 17
+priv const V30: u64 = 62
+priv const V31: u64 = 63
+// 31 番は、命令によってスタックポインタか、常に 0 のレジスタになる。
+priv const XZR: u64 = 31
+// 実行中は変わらない番地。最初のメモリの先頭と、状態の領域の HEAD_AT の位置。
+// C の側は、この 2 つを使わないようにコンパイルする。
+priv const PIN_MEMORY: u64 = 27
+priv const PIN_STATE: u64 = 28
+
+/// 64 ビットの演算。
+priv const SF: u64 = 0x80000000
+/// 倍精度の演算。
+priv const DOUBLE: u64 = 0x400000
+
+/// 条件分岐と定数の読み込みは前後 1 MiB までしか届かない。関数がこれより大きければ、2 命令で書く。
+priv const A64_NEAR: u64 = 0xf0000
+
+/// AArch64 での決まり。macOS では 4GiB より下を使えず、64GiB から 448GiB は GPU の予約域なので、その上に置く。
+/// 18 番は OS のもの、29 番はフレームの連なりを指すものなので、どちらも触らない。
+priv fn a64_target() -> Target {
+    Target {
+        arm: true, state: 0xf000000000, pool: 0xf040000000, code: 0, table: 0xf100000000, tables: 0xf200000000, memory: 0x10000000000,
+        sp: 31, scratch: X17, scratch_fp: V31, callee: 9,
+        arguments: [0, 1, 2, 3, 4, 5, 6, 7],
+        kept: [19, 20, 21, 22, 23, 24, 25, 26], kept_fp: [40, 41, 42, 43, 44, 45, 46, 47],
+        lost: [8, 13, 14, 15, 7, 6, 5, 4, 3, 2, 1],
+        lost_fp: [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 39, 38, 37, 36, 35, 34, 33],
+        // x0、x9 から x12 と、v0、v26 から v29。
+        always: 0x3c00000100001e01, temps: 0x3fff00ff0000ffff,
+    }
+}
+
+// 条件。最下位ビットを反転すると逆の条件になる。
+priv const A_EQ: u64 = 0
+priv const A_NE: u64 = 1
+priv const A_HS: u64 = 2
+priv const A_LO: u64 = 3
+priv const A_MI: u64 = 4
+priv const A_PL: u64 = 5
+priv const A_VS: u64 = 6
+priv const A_HI: u64 = 8
+priv const A_LS: u64 = 9
+priv const A_GE: u64 = 10
+priv const A_LT: u64 = 11
+priv const A_GT: u64 = 12
+priv const A_LE: u64 = 13
+
+// 読み書き。12 ビットの変位を足す形で持ち、ほかの形にはここから直す。
+priv const LDR_W: u64 = 0xb9400000
+priv const LDR_X: u64 = 0xf9400000
+priv const STR_W: u64 = 0xb9000000
+priv const STR_X: u64 = 0xf9000000
+priv const LDRB: u64 = 0x39400000
+priv const LDRH: u64 = 0x79400000
+priv const STRB: u64 = 0x39000000
+priv const STRH: u64 = 0x79000000
+priv const LDR_S: u64 = 0xbd400000
+priv const LDR_D: u64 = 0xfd400000
+priv const LDR_Q: u64 = 0x3dc00000
+priv const STR_S: u64 = 0xbd000000
+priv const STR_D: u64 = 0xfd000000
+priv const STR_Q: u64 = 0x3d800000
+
+@inline(always)
+priv fn word(mut f: Fast, w: u64) { f.code.push_u32_le(w.to_u32()) }
+
+/// d = op(n, m)
+@inline(always)
+priv fn op3(mut f: Fast, op: u64, d: u64, n: u64, m: u64) { word(mut f, op | (m & 31) << 16 | (n & 31) << 5 | d & 31) }
+
+/// d = op(n)
+@inline(always)
+priv fn op2(mut f: Fast, op: u64, d: u64, n: u64) { word(mut f, op | (n & 31) << 5 | d & 31) }
+
+// ---- 即値 ----
+
+/// 16 ビットずつ組み立てる。上位も下位も同じ並びの繰り返しなら 1 命令で済む。フラグは変えない。
+priv fn a64_imm(mut f: Fast, r: u64, v: u64) {
+    if v <= 0xffffffff && v >> 16 == 0xffff && v & 0xffff != 0xffff {
+        word(mut f, 0x12800000 | ((v & 0xffff) ^ 0xffff) << 5 | r)
+        return
+    }
+    let zeros: u64 = 0
+    let ones: u64 = 0
+    for k in 0..4 {
+        let h = v >> (k * 16) & 0xffff
+        if h == 0 { zeros += 1 } else if h == 0xffff { ones += 1 }
+    }
+    if zeros < 3 && ones < 3 {
+        if logical(v) is .Some(bits) {
+            word(mut f, SF | 0x32000000 | bits | XZR << 5 | r)
+            return
+        }
+        if v <= 0xffffffff && logical(v | v << 32) is .Some(bits) {
+            // 32 ビットの形では、64 ビットを表す印を付けない。
+            word(mut f, 0x32000000 | bits & 0x3fffff | XZR << 5 | r)
+            return
+        }
+    }
+    let flip: u64 = if ones > zeros { 0xffff } else { 0 }
+    let first = true
+    for k in 0..4 {
+        let h = v >> (k * 16) & 0xffff
+        if h == flip { continue }
+        if first { word(mut f, SF | (if flip == 0 { 0x52800000u64 } else { 0x12800000 }) | k << 21 | (h ^ flip) << 5 | r) }
+        else { word(mut f, SF | 0x72800000 | k << 21 | h << 5 | r) }
+        first = false
+    }
+    if first { word(mut f, SF | (if flip == 0 { 0x52800000u64 } else { 0x12800000 }) | r) }
+}
+
+/// 論理演算の即値。同じ幅の並びの繰り返しで、その中の 1 が（輪に見て）ひと続きなら表せる。
+priv fn logical(v: u64) -> Option<u64> {
+    if v == 0 || v == 0xffffffffffffffff { return .None }
+    let size: u64 = 64
+    while size > 2 {
+        let half = size / 2
+        let mask = (1u64 << half) - 1
+        if v & mask != v >> half & mask { break }
+        size = half
+    }
+    let mask = if size == 64 { 0xffffffffffffffff } else { (1u64 << size) - 1 }
+    let x = v & mask
+    let ones = x.popcount()
+    let turn: u64 = 0
+    if x & 1 == 0 {
+        let low = x.trailing_zeros()
+        if x >> low != (1u64 << ones) - 1 { return .None }
+        turn = size - low
+    } else {
+        // 端をまたぐ並び。0 の側がひと続きかを見る。
+        let y = x ^ mask
+        let low = y.trailing_zeros()
+        if y >> low != (1u64 << (size - ones)) - 1 { return .None }
+        turn = ones - low
+    }
+    let wide: u64 = if size == 64 { 1 << 22 } else { 0 }
+    let shape = if size == 64 { 0 } else { (size * 2 - 1) ^ 63 & 63 }
+    .Some(wide | (turn & (size - 1)) << 16 | (shape | ones - 1) << 10)
+}
+
+/// 加減算の即値。12 ビットか、その 4096 倍。
+priv fn imm12(v: u64) -> Option<u64> {
+    if v < 4096 { return .Some(v << 10) }
+    if v & 4095 == 0 && v < 1 << 24 { return .Some(1 << 22 | v >> 12 << 10) }
+    .None
+}
+
+/// d = n + v か d = n - v。v は 2^24 未満。31 番はスタックポインタを指す。
+priv fn a64_adjust(mut f: Fast, down: bool, d: u64, n: u64, v: u64) {
+    let op: u64 = if down { 0xd1000000 } else { 0x91000000 }
+    let from = n
+    if v >> 12 != 0 {
+        word(mut f, op | 1 << 22 | v >> 12 << 10 | from << 5 | d)
+        from = d
+    }
+    if v & 4095 != 0 || v == 0 && d != n { word(mut f, op | (v & 4095) << 10 | from << 5 | d) }
+}
+
+// ---- 読み書き ----
+
+/// 番地の書き方を選んで読み書きする。絶対番地は PIN_STATE からの距離で表す。x16 を使うことがある。
+priv fn a64_mem(mut f: Fast, op: u64, r: u64, m: Mem) {
+    let base = m.base
+    let disp = m.disp
+    let down = false
+    if base == NOREG {
+        let pin = f.target.state + HEAD_AT
+        base = PIN_STATE
+        down = disp < pin
+        disp = if down { pin - disp } else { disp - pin }
+    }
+    let plain = op - 0x01000000
+    if m.index != NOREG {
+        word(mut f, plain | 0x00206800 | (if m.scale != 0 { 0x1000u64 } else { 0 }) | m.index << 16 | base << 5 | r & 31)
+        return
+    }
+    let scale = if op & 0x04800000 == 0x04800000 { 4 } else { op >> 30 }
+    if !down && disp & ((1 << scale) - 1) == 0 && disp >> scale < 4096 {
+        word(mut f, op | disp >> scale << 10 | base << 5 | r & 31)
+        return
+    }
+    if disp < 256 {
+        word(mut f, plain | ((if down { 512 - disp } else { disp }) & 511) << 12 | base << 5 | r & 31)
+        return
+    }
+    if disp >= 0xfff000 {
+        a64_imm(mut f, X16, m.disp)
+        if m.base != NOREG { word(mut f, 0x8b206000 | X16 << 16 | base << 5 | X16) }
+        word(mut f, op | X16 << 5 | r & 31)
+        return
+    }
+    // 上の桁だけを先に足し、残りを変位にする。
+    let high = if down { (disp + 4095) >> 12 } else { disp >> 12 }
+    let rest = if down { (high << 12) - disp } else { disp & 4095 }
+    a64_adjust(mut f, down, X16, base, high << 12)
+    if rest & ((1 << scale) - 1) != 0 {
+        a64_adjust(mut f, false, X16, X16, rest)
+        rest = 0
+    }
+    word(mut f, op | rest >> scale << 10 | X16 << 5 | r & 31)
+}
+
+priv fn a64_read(mut f: Fast, r: u64, m: Mem, t: u8) {
+    a64_mem(mut f, if !is_fp(t) { LDR_X } else if t == V128 { LDR_Q } else if t == F64 { LDR_D } else { LDR_S }, r, m)
+}
+priv fn a64_write(mut f: Fast, m: Mem, t: u8, r: u64) {
+    a64_mem(mut f, if !is_fp(t) { STR_X } else if t == V128 { STR_Q } else if t == F64 { STR_D } else { STR_S }, r, m)
+}
+priv fn a64_read_narrow(mut f: Fast, r: u64, m: Mem) { a64_mem(mut f, LDR_W, r, m) }
+
+priv fn a64_write_const(mut f: Fast, m: Mem, e: Entry) -> bool {
+    if e.t == V128 || e.bits != 0 { return false }
+    a64_mem(mut f, STR_X, XZR, m)
+    true
+}
+
+// ---- 値の移動 ----
+
+priv fn a64_move(mut f: Fast, to: u64, from: u64) {
+    if to >= FP { op3(mut f, 0x4ea01c00, to, from, from) } else { op3(mut f, 0xaa000000, to, XZR, from) }
+}
+
+/// 浮動小数点の命令が 8 ビットで表せる値。
+priv fn imm_float(t: u8, bits: u64) -> Option<u64> {
+    let v = bits
+    if t == F32 {
+        // 指数部を倍精度の幅に直して、同じ形にそろえる。
+        let e = v >> 25 & 63
+        if v & 0x7ffff != 0 || e != 0x20 && e != 0x1f { return .None }
+        return .Some((v >> 31) << 7 | (if e == 0x1f { 0x40u64 } else { 0 }) | v >> 19 & 63)
+    }
+    let e = v >> 54 & 0x1ff
+    if v & 0xffffffffffff != 0 || e != 0x100 && e != 0xff { return .None }
+    .Some((v >> 63) << 7 | (if e == 0xff { 0x40u64 } else { 0 }) | v >> 48 & 63)
+}
+
+priv fn a64_const(mut f: Fast, r: u64, t: u8, bits: u64) {
+    if !is_fp(t) {
+        a64_imm(mut f, r, bits)
+        return
+    }
+    if t == V128 {
+        let at = bits - f.pool_at
+        let lo = std.bytes.load_u64_le(f.pool.view_of(), at)
+        let hi = std.bytes.load_u64_le(f.pool.view_of(), at + 8)
+        a64_vector(mut f, r, lo, hi)
+        return
+    }
+    if bits == 0 {
+        word(mut f, 0x2f00e400 | r & 31)
+        return
+    }
+    if imm_float(t, bits) is .Some(i) {
+        word(mut f, 0x1e201000 | (if t == F64 { DOUBLE } else { 0 }) | i << 13 | r & 31)
+        return
+    }
+    if t == F32 {
+        a64_imm(mut f, X16, bits)
+        op2(mut f, 0x1e270000, r, X16)
+        return
+    }
+    let parts: u64 = 0
+    for k in 0..4 { if bits >> (k * 16) & 0xffff != 0 { parts += 1 } }
+    if parts <= 2 {
+        a64_imm(mut f, X16, bits)
+        op2(mut f, 0x9e670000, r, X16)
+    } else { a64_literal(mut f, r, bits, 0, 8) }
+}
+
+/// 8 ビットの即値を、ベクトルの命令の 2 か所に分けて入れる。
+@inline(always)
+priv fn split8(v: u64) -> u64 { (v >> 5) << 16 | (v & 31) << 5 }
+
+priv fn a64_vector(mut f: Fast, r: u64, lo: u64, hi: u64) {
+    let d = r & 31
+    if lo == hi {
+        // バイトごとに 0 か 0xff の並び。
+        let mask: u64 = 0
+        for k in 0..8 {
+            let b = lo >> (k * 8) & 255
+            if b == 255 { mask |= 1u64 << k } else if b != 0 { mask = 256 }
+            if mask >= 256 { break }
+        }
+        if mask < 256 {
+            word(mut f, 0x6f00e400 | split8(mask) | d)
+            return
+        }
+        if lo == splat64(lo & 255, 8) {
+            word(mut f, 0x4f00e400 | split8(lo & 255) | d)
+            return
+        }
+        for bits in [16u64, 32] {
+            let one = lo & ((1u64 << bits) - 1)
+            if lo != splat64(one, bits) { continue }
+            for k in 0..bits / 8 {
+                if one & ~(255u64 << (k * 8)) == 0 {
+                    word(mut f, (if bits == 16 { 0x4f008400u64 } else { 0x4f000400 }) | k << 13 | split8(one >> (k * 8)) | d)
+                    return
+                }
+            }
+        }
+    }
+    a64_literal(mut f, r, lo, hi, 16)
+}
+
+/// 関数の後ろに置いた定数を読む。遠すぎるときは即値から組み立てる。
+priv fn a64_literal(mut f: Fast, r: u64, lo: u64, hi: u64, size: u64) {
+    if f.far {
+        a64_imm(mut f, X16, lo)
+        op2(mut f, 0x9e670000, r, X16)
+        if size == 16 {
+            a64_imm(mut f, X16, hi)
+            op2(mut f, 0x4e181c00, r, X16)
+        }
+        return
+    }
+    let at: u64 = NOREG
+    let known = false
+    for x in f.literals {
+        if x.lo == lo && x.hi == hi && x.size == size {
+            at = x.label
+            known = true
+        }
+    }
+    if !known {
+        at = label(mut f)
+        f.literals.push(Literal { lo, hi, size, label: at })
+    }
+    f.fixes.push(Fix { at: f.code.len(), to: at })
+    word(mut f, (if size == 16 { 0x9c000000u64 } else { 0x5c000000 }) | r & 31)
+}
+
+// ---- 飛び先 ----
+
+priv fn a64_jump(mut f: Fast, l: u64) {
+    f.fixes.push(Fix { at: f.code.len(), to: l })
+    word(mut f, 0x14000000)
+}
+
+priv fn a64_branch(mut f: Fast, cc: u64, l: u64) {
+    if f.far {
+        // 逆の条件なら、次の無条件の分岐を飛び越す。
+        word(mut f, 0x54000040 | cc ^ 1)
+        a64_jump(mut f, l)
+        return
+    }
+    f.fixes.push(Fix { at: f.code.len(), to: l })
+    word(mut f, 0x54000000 | cc)
+}
+
+/// この関数の中に置く、停止への中継。
+priv fn trap_relay(mut f: Fast, kind: u64) -> u64 {
+    if f.relays.is_empty() { f.relays = Vec.filled<u64>(15, NOREG) }
+    if f.relays[kind] == NOREG {
+        let l = label(mut f)
+        f.relays[kind] = l
+    }
+    f.relays[kind]
+}
+
+priv fn a64_trap_if(mut f: Fast, cc: u64, kind: u64) {
+    let to = trap_relay(mut f, kind)
+    a64_branch(mut f, cc, to)
+}
+
+priv fn a64_trap(mut f: Fast, kind: u64) {
+    let at = f.code.len()
+    word(mut f, 0x14000000)
+    let to = f.traps[kind]
+    f.outs.push(Fix { at, to })
+    a64_patch(mut f, at, to)
+}
+
+/// 分岐と、相対の番地から読む命令の飛び先を書き換える。
+@overflow(wrap)
+priv fn a64_patch(mut f: Fast, at: u64, to: u64) {
+    let w = std.bytes.load_u32_le(f.code.view_of(), at).to_u64()
+    let far = (to - at) >> 2
+    if w & 0x7c000000 == 0x14000000 { f.code.put_u32_le(at, (w & 0xfc000000 | far & 0x3ffffff).to_u32()) }
+    else { f.code.put_u32_le(at, (w & 0xff00001f | (far & 0x7ffff) << 5).to_u32()) }
+}
+
+/// 関数の後ろに、停止への中継と定数を置く。
+priv fn a64_tail(mut f: Fast) {
+    for kind in 0..f.relays.len() {
+        let l = f.relays[kind]
+        if l == NOREG { continue }
+        f.labels[l] = f.code.len()
+        a64_trap(mut f, kind)
+    }
+    for size in [16u64, 8] {
+        for i in 0..f.literals.len() {
+            let x = f.literals[i]
+            if x.size != size { continue }
+            while f.code.len() & (size - 1) != 0 { word(mut f, 0) }
+            f.labels[x.label] = f.code.len()
+            f.code.push_u64_le(x.lo)
+            if size == 16 { f.code.push_u64_le(x.hi) }
+        }
+    }
+}
+
+priv fn a64_jump_table(mut f: Fast, targets: Vec<u64>) {
+    let n = targets.len() - 1
+    if n <= 4 {
+        for i in 0..n {
+            word(mut f, 0x7100001f | i << 10 | X17 << 5)
+            a64_branch(mut f, A_EQ, targets[i])
+        }
+        a64_jump(mut f, targets[n])
+        return
+    }
+    if n < 4096 { word(mut f, 0x7100001f | n << 10 | X17 << 5) } else {
+        a64_imm(mut f, X16, n)
+        op3(mut f, 0x6b000000, XZR, X17, X16)
+    }
+    a64_branch(mut f, A_HS, targets[n])
+    // 表は、飛ぶ命令のすぐ後ろにある。中身は表の先頭からの距離。
+    word(mut f, 0x10000000 | 4 << 5 | X16)
+    word(mut f, 0xb8a07800 | X17 << 16 | X16 << 5 | X17)
+    op3(mut f, 0x8b000000, X16, X16, X17)
+    word(mut f, 0xd61f0000 | X16 << 5)
+    let base = f.code.len()
+    for i in 0..n {
+        f.switches.push(Switch { at: f.code.len(), to: targets[i], base })
+        word(mut f, 0)
+    }
+}
+
+priv fn a64_test(mut f: Fast, r: u64) -> u64 {
+    word(mut f, 0x7100001f | r << 5)
+    A_NE
+}
+
+// ---- 呼び出し ----
+
+/// 行き先を後から埋める分岐。
+priv fn a64_call(mut f: Fast, last: bool) { word(mut f, if last { 0x14000000 } else { 0x94000000 }) }
+
+priv fn a64_call_through(mut f: Fast, m: Mem, last: bool) {
+    a64_mem(mut f, LDR_X, X16, m)
+    word(mut f, (if last { 0xd61f0000u64 } else { 0xd63f0000 }) | X16 << 5)
+}
+
+priv fn a64_check_index(mut f: Fast, cell: Mem, i: u64, kind: u64) {
+    a64_mem(mut f, LDR_W, X16, cell)
+    op3(mut f, 0x6b000000, XZR, i, X16)
+    a64_trap_if(mut f, A_HS, kind)
+}
+
+priv fn a64_check_signature(mut f: Fast, sig: u64) {
+    word(mut f, LDR_W | 2 << 10 | X17 << 5 | X16)
+    if sig >= 4096 { word(mut f, 0x51400000 | (sig >> 12) << 10 | X16 << 5 | X16) }
+    word(mut f, 0x7100001f | (sig & 4095) << 10 | X16 << 5)
+    a64_trap_if(mut f, A_NE, 5)
+}
+
+priv fn a64_table_slot(mut f: Fast, base: u64, i: u64, write: bool, r: u64) {
+    a64_imm(mut f, X16, base)
+    a64_mem(mut f, if write { STR_X } else { LDR_X }, r, Mem { base: X16, index: i, scale: 3 })
+}
+
+// ---- 関数の出入り ----
+
+/// 退避するレジスタ。2 つずつ組にして読み書きできるよう、種類ごとに並べる。
+priv fn a64_saves(f: Fast) -> Vec<u64> {
+    let out: Vec<u64> = if f.leaf { [] } else { [30] }
+    for r in f.saved { if r < FP { out.push(r) } }
+    for r in f.saved { if r >= FP { out.push(r) } }
+    out
+}
+
+priv fn a64_saved_space(f: Fast, calls: bool) -> u64 { (f.saved.len() * 8 + (if calls { 8 } else { 0 }) + 15) / 16 * 16 }
+
+/// 退避か復帰。i 番目から始まる組を at に置き、書いた数を返す。
+priv fn a64_save_pair(mut f: Fast, regs: Vec<u64>, i: u64, load: bool) -> u64 {
+    let a = regs[i]
+    let way: u64 = if load { DOUBLE } else { 0 }
+    if i + 1 < regs.len() && regs[i + 1] >= FP == a >= FP {
+        word(mut f, (if a >= FP { 0x6d000000u64 } else { 0xa9000000 }) | way | i << 15 | (regs[i + 1] & 31) << 10 | XZR << 5 | a & 31)
+        return 2
+    }
+    word(mut f, (if a >= FP { 0xfd000000u64 } else { 0xf9000000 }) | way | i << 10 | XZR << 5 | a & 31)
+    1
+}
+
+priv fn a64_enter(mut f: Fast) {
+    // 大きなフレームでは、スタックの端の保護ページを飛び越えないよう 1 ページずつ触る。
+    let left = f.frame
+    while left > 4096 {
+        a64_adjust(mut f, true, 31, 31, 4096)
+        word(mut f, STR_X | 31 << 5 | XZR)
+        left -= 4096
+    }
+    if left > 0 { a64_adjust(mut f, true, 31, 31, left) }
+    let regs = a64_saves(f)
+    let i: u64 = 0
+    while i < regs.len() { i += a64_save_pair(mut f, regs, i, false) }
+}
+
+priv fn a64_leave(mut f: Fast) {
+    let regs = a64_saves(f)
+    let i: u64 = 0
+    while i < regs.len() { i += a64_save_pair(mut f, regs, i, true) }
+    if f.frame >= 1 << 24 {
+        a64_imm(mut f, X16, f.frame)
+        word(mut f, 0x8b206000 | X16 << 16 | 31 << 5 | 31)
+    } else if f.frame > 0 { a64_adjust(mut f, false, 31, 31, f.frame) }
+}
+
+priv fn a64_return(mut f: Fast) { word(mut f, 0xd65f03c0) }
+
+priv fn a64_push_link(mut f: Fast) { word(mut f, 0xf81f0ffe) }
+priv fn a64_pop_link(mut f: Fast) {
+    word(mut f, 0xf84107fe)
+    a64_return(mut f)
+}
+
+priv fn a64_check_least(mut f: Fast, cell: u64, least: u64) {
+    a64_mem(mut f, LDR_X, X17, absolute(cell))
+    a64_imm(mut f, X16, least)
+    op3(mut f, 0xeb000000, XZR, X17, X16)
+    a64_trap_if(mut f, A_LO, 14)
+}
+
+priv fn a64_shift_right(mut f: Fast, r: u64, n: u64) { word(mut f, 0xd340fc00 | n << 16 | r << 5 | r) }
+
+/// 停止の入口。スタックはいつも 16 バイトに整列しているので、種類を渡すだけでよい。
+priv fn a64_stubs(mut f: Fast) {
+    for kind in 0..15 {
+        f.traps.push(f.code.len())
+        a64_imm(mut f, 0, kind)
+        let helper = absolute(f.target.state + HELPERS_AT + H_TRAP * 8)
+        a64_call_through(mut f, helper, true)
+    }
+}

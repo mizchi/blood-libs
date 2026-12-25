@@ -1,0 +1,277 @@
+namespace playground.sqlite
+
+// コマンドライン。`--lines` は差分テスト用で、1 行 1 要求の JSON を読んで 1 行で答える。
+
+priv fn push_text_json(mut out: Vec<u8>, s: str) {
+    out.push_bytes(std.bytes.of_str(std.json.encode(s)))
+}
+
+priv fn put(mut out: Vec<u8>, s: str) {
+    out.push_bytes(std.bytes.of_str(s))
+}
+
+priv fn hex_digit(x: u8) -> u8 { if x < 10 { '0' + x } else { 'a' + x - 10 } }
+
+priv fn hex_value(c: u8) -> u8 { if c <= '9' { c - '0' } else { (c & 0x5f) - 'A' + 10 } }
+
+priv fn push_hex(mut out: Vec<u8>, b: [u8]) {
+    for c in b {
+        out.push(hex_digit(c >> 4))
+        out.push(hex_digit(c & 15))
+    }
+}
+
+/// 値を型ごと書く。i: 整数, r: 実数のビット列, t: 文字列, x: UTF-8 でない文字列, b: BLOB
+priv fn push_cell(mut out: Vec<u8>, v: sqlite.Value) {
+    match v {
+        .Null => put(mut out, "null")
+        .Int(i) => put(mut out, "{\"i\":\"$i\"}")
+        .Real(r) => {
+            put(mut out, "{\"r\":\"")
+            let bits = r.to_bits()
+            for k in 0..16u64 {
+                out.push(hex_digit(((bits >> (60 - 4 * k)) & 15).to_u8()))
+            }
+            put(mut out, "\"}")
+        }
+        .Text(z) => {
+            if (try std.text.from_utf8_slice(z)).ok() is .Some(s) {
+                put(mut out, "{\"t\":")
+                push_text_json(mut out, s)
+                put(mut out, "}")
+            } else {
+                put(mut out, "{\"x\":\"")
+                push_hex(mut out, z)
+                put(mut out, "\"}")
+            }
+        }
+        .Blob(b) => {
+            put(mut out, "{\"b\":\"")
+            push_hex(mut out, b)
+            put(mut out, "\"}")
+        }
+    }
+}
+
+priv fn from_hex(s: str) -> Vec<u8> {
+    let z = std.bytes.of_str(s)
+    [hex_value(z[2 * i]) * 16 + hex_value(z[2 * i + 1]) for i in 0..z.len() / 2]
+}
+
+priv fn read_cell(c: std.json.Cursor) -> sqlite.Value fails { std.json.Bad } {
+    if c.kind()? is .Null {
+        return .Null
+    }
+    if c.opt_str("i")? is .Some(s) {
+        return .Int(sqlite.Value.Text(std.bytes.of_str(s).clone()).to_int())
+    }
+    if c.opt_str("r")? is .Some(s) {
+        let v: u64 = 0
+        for h in from_hex(s) {
+            v = (v << 8) | h.to_u64()
+        }
+        return .Real(std.f64.from_bits(v))
+    }
+    if c.opt_str("t")? is .Some(s) {
+        return .Text(std.bytes.of_str(s).clone())
+    }
+    if c.opt_str("x")? is .Some(s) {
+        return .Text(from_hex(s))
+    }
+    .Blob(from_hex(c.str_or("b", "")?))
+}
+
+priv fn push_text_json_list(mut out: Vec<u8>, names: [str]) {
+    out.push('[')
+    for i in 0..names.len() {
+        if i > 0 {
+            out.push(',')
+        }
+        push_text_json(mut out, names[i])
+    }
+    out.push(']')
+}
+
+priv fn answer_line(mut d: sqlite.Db, line: str) -> str needs { std.sys.Fs } fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(line))
+    if c.bool_or("new", false)? {
+        let made = try sqlite.Db.open(c.str_or("path", "")?)
+        match move made {
+            .Ok(x) => {
+                let batch = d.batch
+                let chunk = d.chunk
+                let notes = d.notes.clone()
+                d = move x
+                d.batch = batch
+                d.chunk = chunk
+                d.notes = move notes
+            }
+            .Err(e) => return "{\"error\":${std.json.encode(e.message)},\"code\":${e.code}}\n"
+        }
+        return "{}\n"
+    }
+    if c.bool_or("notes", false)? {
+        // 一括実行の成否の内訳
+        let out: Vec<u8> = []
+        for (why, n) in d.notes.entries() {
+            put(mut out, if out.is_empty() { "{" } else { "," })
+            push_text_json(mut out, why)
+            put(mut out, ":$n")
+        }
+        put(mut out, if out.is_empty() { "{}\n" } else { "}\n" })
+        return std.text.from_utf8_lossy(out)
+    }
+    let sql = c.str_or("sql", "")?
+    d.now = c.i64_or("now", d.now)?
+    let params: Vec<sqlite.Value> = []
+    if c.opt_field("params")? is .Some(list) {
+        let items = list
+        while items.next_elem()? is .Some(e) {
+            params.push(read_cell(e)?)
+        }
+    }
+    let out: Vec<u8> = []
+    let began = std.perf.now_ns()
+    let done = try d.execute(sql, params)
+    let took = std.perf.now_ns() - began
+    match done {
+        .Ok(a) => {
+            put(mut out, "{\"names\":")
+            push_text_json_list(mut out, a.names)
+            put(mut out, ",\"rows\":[")
+            for i in 0..a.rows.len() {
+                if i > 0 {
+                    put(mut out, ",")
+                }
+                put(mut out, "[")
+                for j in 0..a.rows[i].len() {
+                    if j > 0 {
+                        put(mut out, ",")
+                    }
+                    push_cell(mut out, a.rows[i][j])
+                }
+                put(mut out, "]")
+            }
+            put(mut out, "]")
+        }
+        .Err(e) => {
+            put(mut out, "{\"error\":")
+            push_text_json(mut out, e.message)
+            put(mut out, ",\"code\":${e.code}")
+        }
+    }
+    put(mut out, ",\"changes\":${d.changes},\"total\":${d.total},\"last\":${d.last_rowid},\"ns\":$took}\n")
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn serve(option: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let d = sqlite.Db.new()
+    d.batch_option(option)
+    let r = std.io.StdinLineReader.new(std.io.Options.bounded(1 << 26))
+    loop {
+        let line = try { r.next_line()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("入力を読めません")
+                return 2
+            }
+        }
+        let .Some(z) = line else { break }
+        let out = try { answer_line(mut d, z)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("要求が JSON ではありません: $z")
+                return 2
+            }
+        }
+        std.sys.Stdio.write_out(out)?
+        continue()
+    }
+    0
+}
+
+/// 一行を | 区切りで書く。NULL は空、BLOB は中身をそのまま出す。
+priv fn push_row(mut out: Vec<u8>, row: [sqlite.Value]) {
+    for i in 0..row.len() {
+        if i > 0 {
+            out.push('|')
+        }
+        out.push_bytes(row[i].to_text())
+    }
+    out.push('\n')
+}
+
+/// SQL を一文ずつ実行し、結果を順に書き出す。失敗した文で止まる。
+priv fn run_script(path: str, sql: str, header: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let opened = try sqlite.Db.open(path)
+    let d = match move opened {
+        .Ok(x) => move x
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Error: ${e.message}")
+            return 1
+        }
+    }
+    if (try std.sys.Random.bytes(8)).ok() is .Some(b) {
+        for x in b {
+            d.random = (d.random << 8) ^ x.to_u64()
+        }
+        d.random = d.random | 1
+    }
+    let p = sqlite.Parser.new(sql)
+    loop {
+        d.now = std.sys.Clock.wall().ns / 1000000
+        match try d.step(mut p, [], sql) {
+            .Ok(.None) => break
+            .Ok(.Some(a)) => {
+                let out: Vec<u8> = []
+                if header && a.rows.len() > 0 {
+                    push_row(mut out, [.Text(std.bytes.of_str(n).clone()) for n in a.names])
+                }
+                for row in a.rows {
+                    push_row(mut out, row)
+                }
+                std.sys.Stdio.write_out(out)?
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("Error: ${e.message}")
+                return 1
+            }
+        }
+        continue()
+    }
+    0
+}
+
+priv const USAGE: str = "just sqlite [--header] [DB [SQL]]\n  DB を省くか :memory: とするとメモリー上で動く。SQL を省くと標準入力から読む。\njust sqlite --lines [--batch N]\n  1 行 1 要求の JSON を読み、1 行ずつ JSON で答える。N は一括実行を試みる行数の下限で、0 なら必ず試み、off なら使わない。N:K とすると K 行ずつ処理する。"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let header = false
+    let rest: Vec<str> = []
+    for a in args {
+        if a == "--lines" && (args.len() == 1 || (args.len() == 3 && args[1] == "--batch")) {
+            return serve(if args.len() == 1 { "" } else { args[2] })?
+        }
+        if a == "--help" {
+            std.sys.Stdio.write_out("$USAGE\n")?
+            return 0
+        }
+        if a == "--header" {
+            header = true
+        } else {
+            rest.push(a.clone())
+        }
+    }
+    if rest.len() > 2 || (rest.len() > 0 && rest[0].starts_with("--")) {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let sql = if rest.len() == 2 {
+        rest[1].clone()
+    } else {
+        let b = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut b)? > 0 {
+        }
+        std.text.from_utf8_lossy(b.view_of())
+    }
+    run_script(if rest.len() > 0 { rest[0] } else { ":memory:" }, sql, header)?
+}

@@ -1,0 +1,35 @@
+/// SeaHash: a fast 64-bit hash whose value never changes, for checksums and hash tables on disk.
+/// It does not stop someone who picks the input to make hashes collide.
+namespace seahash
+
+priv const MIX: u64 = 0x6eed0e9da4d94a4f
+
+@overflow(wrap)
+priv fn diffuse(x: u64) -> u64 {
+    let y = x * MIX
+    (y ^ (y >> 32) >> (y >> 60)) * MIX
+}
+
+pub fn hash(data: [u8]) -> u64 { hash_seeded(data, [0x16f11fe89b0d677c, 0xb480a793d8e6c86c, 0x6fe2e5aaf078ebc9, 0x14f994a4c5259381]) }
+
+pub fn hash_seeded(data: [u8], seeds: [u64; 4]) -> u64 {
+    // 4 本の列を順に回す。長い入力では 32 バイトずつ並べて混ぜる。
+    let s = seeds
+    let at: u64 = 0
+    while at + 32 <= data.len() {
+        s[0] = diffuse(s[0] ^ std.bytes.load_u64_le(data, at))
+        s[1] = diffuse(s[1] ^ std.bytes.load_u64_le(data, at + 8))
+        s[2] = diffuse(s[2] ^ std.bytes.load_u64_le(data, at + 16))
+        s[3] = diffuse(s[3] ^ std.bytes.load_u64_le(data, at + 24))
+        at += 32
+    }
+    for i in 0..4 {
+        if at >= data.len() { break }
+        let end = std.num.min(at + 8, data.len())
+        let word: u64 = 0
+        for k in at..end { word |= data[k].to_u64() << ((k - at) * 8) }
+        s[i] = diffuse(s[i] ^ word)
+        at = end
+    }
+    diffuse(s[0] ^ s[1] ^ s[2] ^ s[3] ^ data.len())
+}

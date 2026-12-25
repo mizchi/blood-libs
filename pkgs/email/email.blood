@@ -1,0 +1,128 @@
+/// E-mail addresses as RFC 5321 and 5322 define them, the internationalized ones of RFC 6531
+/// included. Comments and line folding are not accepted.
+namespace email
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// No `@`.
+    NoAt
+    /// A local part, a domain or a label of the domain is missing.
+    Empty
+    /// Over 64 bytes in the local part, 254 in the domain or 63 in one of its labels.
+    TooLong
+    Character
+    /// A name before the address without the address in `<` and `>`.
+    NoBrackets
+}
+
+/// The domain is kept in lower case, so two spellings of one mailbox are equal. The local part is
+/// kept as written: only the receiving host may say whether its case matters.
+@derive(Eq, Hash)
+pub struct Address { priv local: str, priv domain: str }
+
+pub fn Address.local(a: Address) -> view str { a.local }
+pub fn Address.domain(a: Address) -> view str { a.domain }
+
+impl std.Show for Address {
+    fn show(a: Self, mut out: str) { out.push("${a.local}@${a.domain}") }
+}
+
+/// The `mailto:` link.
+pub fn Address.uri(a: Address) -> str {
+    let out = "mailto:"
+    std.enc.push_percent(mut out, a.local, .Component)
+    out.push("@")
+    std.enc.push_percent(mut out, a.domain, .Component)
+    out
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+
+pub fn parse(s: str) -> Address fails { Error } {
+    // 引用符の中の @ は区切りではない。ドメインには現れないので、最後の @ で分ける。
+    let at = last_at(s) ?? fail Error.NoAt
+    check_local(s[..at])?
+    check_domain(s[at + 1..])?
+    let host = s[at + 1..].clone()
+    let domain = std.text.ascii_lower_str(host)
+    Address { local: s[..at].clone(), domain }
+}
+
+/// Reads `Name <address>` as in a `From:` header. The name is empty for a bare address and keeps its quotes.
+pub fn parse_mailbox(s: str) -> (str, Address) fails { Error } {
+    let bytes: [u8] = s
+    let open: Option<u64> = .None
+    let quoted = false
+    let escaped = false
+    for i in 0..s.len() {
+        if !quoted && bytes[i] == ' ' && i + 1 < s.len() && bytes[i + 1] == '<' { open = .Some(i) }
+        if escaped { escaped = false }
+        else if quoted && bytes[i] == '\\' { escaped = true }
+        else if bytes[i] == '"' { quoted = !quoted }
+    }
+    let i = open ?? return ("", parse(s)?)
+    let rest = std.text.trim_end(s)
+    if !rest.ends_with(">") { fail Error.NoBrackets }
+    let a = parse(std.text.trim_start(s[i + 2..rest.len() - 1]))?
+    (std.text.trim(s[..i]).clone(), a)
+}
+
+priv fn last_at(s: str) -> Option<u64> {
+    let bytes: [u8] = s
+    let found: Option<u64> = .None
+    for i in 0..bytes.len() { if bytes[i] == '@' { found = .Some(i) } }
+    found
+}
+
+priv fn check_local(s: str) fails { Error } {
+    if s.is_empty() || s == "\"" || s == "\"\"" { fail Error.Empty }
+    if s.len() > 64 { fail Error.TooLong }
+    if s.starts_with("\"") && s.ends_with("\"") {
+        let escaped = false
+        for c: u32 in s[1..s.len() - 1].chars() {
+            if escaped {
+                if c < 0x21 || c > 0x7e { fail Error.Character }
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if (c < ' ' && c != '\t') || c == '"' || c == 0x7f {
+                fail Error.Character
+            }
+        }
+        if escaped { fail Error.Character }
+        return
+    }
+    for atom in s.split(".") { check_atom(atom)? }
+}
+
+priv fn check_domain(s: str) fails { Error } {
+    if s.is_empty() { fail Error.Empty }
+    if s.len() > 254 { fail Error.TooLong }
+    if s.starts_with("[") && s.ends_with("]") {
+        for c: u32 in s[1..s.len() - 1].chars() {
+            if c <= ' ' || (c >= '[' && c <= ']') || c == 0x7f { fail Error.Character }
+        }
+        return
+    }
+    for label in s.split(".") {
+        if label.is_empty() { fail Error.Empty }
+        let first: Option<std.text.Char> = .None
+        let last: Option<std.text.Char> = .None
+        for c in label.chars() {
+            if first is .None { first = .Some(c) }
+            last = .Some(c)
+        }
+        if first is .Some(c) && !std.text.is_alphanumeric(c) { fail Error.Character }
+        if last is .Some(c) && !std.text.is_alphanumeric(c) { fail Error.Character }
+        if label.len() > 63 { fail Error.TooLong }
+        check_atom(label)?
+    }
+}
+
+priv const MARKS: [u8; 19] = b"!#$%&'*+-/=?^_`{|}~"
+
+priv fn check_atom(s: str) fails { Error } {
+    if s.is_empty() { fail Error.Character }
+    let bytes: [u8] = s
+    for b in bytes { if !is_letter(b) && b <= 127 && std.bytes.find_byte(MARKS, 0, 19, b) == 19 { fail Error.Character } }
+}

@@ -168,7 +168,7 @@ need("wasm-merge", "npm install -g binaryen")
 args.work = args.work.resolve()
 args.work.mkdir(parents=True, exist_ok=True)
 engine = args.work / "engine"
-subprocess.run(["blood", "build", "playground.wasm.cli.main", "--release", "--opt", "3", "-o", engine], check=True, cwd=ROOT, stdout=sys.stderr)
+subprocess.run(["blood", "build", "playground.wasm.main", "--release", "--opt", "3", "-o", engine], check=True, cwd=ROOT, stdout=sys.stderr)
 if args.first:
     (args.work / "input").mkdir(exist_ok=True)
     for name, source in sources.items():

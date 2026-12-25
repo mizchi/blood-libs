@@ -1,4 +1,4 @@
-"""crates/ の移植を、同じ入力を与えた本物の crate の出力と突き合わせる。
+"""pkgs/ にある crate の移植を、同じ入力を与えた本物の crate の出力と突き合わせる。
 
     python3 tests/crates/check.py            全部
     python3 tests/crates/check.py heck strsim  選んだものだけ
@@ -112,7 +112,7 @@ def segmentation():
 
 
 def crc():
-    names = re.findall(r'"(CRC-.*?)" =>', (ROOT / "crates/crc_data.blood").read_text())
+    names = re.findall(r'"(CRC-.*?)" =>', (ROOT / "pkgs/crc/crc_data.blood").read_text())
     assert len(names) == 112
     for name in names:
         for data in (b"", b"123456789", rng.randbytes(1), rng.randbytes(300)):
@@ -365,7 +365,7 @@ def humantime():
 
 
 def encoding():
-    source = (ROOT / "crates/encoding_data.blood").read_text()
+    source = (ROOT / "pkgs/encoding/encoding_data.blood").read_text()
     labels = [re.findall(r'"(.*?)"', line) for line in source.splitlines() if "=> .Some(" in line]
     assert len(labels) == 40
     for names in labels:
@@ -535,7 +535,7 @@ def rust():
 
 def blood():
     exe = OUT / "blood"
-    subprocess.run(["blood", "build", "playground.crates.oracle.main", "--release", "-o", exe],
+    subprocess.run(["blood", "build", "oracle.main", "--release", "-o", exe],
                    cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
     return exe
 

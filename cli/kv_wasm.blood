@@ -1,0 +1,47 @@
+namespace playground.kv.wasm
+
+// WASI からは標準入出力のみを使う。WAL は 1 回の起動中だけ MemFs に置く。
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    provide { std.sys.MemFs } {
+        if std.bytes.starts_with(input.view_of(), kv_store.FILE_MAGIC) {
+            std.sys.Fs.write("/input.wal", input.into_vec())?
+            return playground.kv.run_args(["--db", "/input.wal", "list"])?
+        }
+        let text = input.to_str() ?? {
+            std.sys.Stdio.eprintln("UTF-8 の JSON または WAL を入力してください")
+            return 2
+        }
+        let commands = std.json.decode<Vec<Vec<str>>>(text) ?? {
+            std.sys.Stdio.eprintln("コマンドの配列を指定してください。例 [[\"put\",\"x\",\"1\"],[\"get\",\"x\"]]")
+            return 2
+        }
+        for args in commands {
+            let code = playground.kv.run_args(args)?
+            if code != 0 { return code }
+        }
+    }
+    0
+}
+
+test "a batch shares its WAL only until the program exits" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(r#"[["put","x","旧"],["--compact-bytes","1","put","x","新"],["get","x"]]"#)
+        assert main()? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "OK\nOK\n新\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text(r#"[["list"]]"#)
+        assert main()? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{}\n"
+    }
+}
+
+test "a batch stops on a missing key" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(r#"[["get","missing"],["put","x","late"]]"#)
+        assert main()? == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("キーが見つかりません")
+    }
+}

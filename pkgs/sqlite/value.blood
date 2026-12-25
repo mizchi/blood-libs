@@ -1,0 +1,504 @@
+namespace sqlite
+
+// 値と動的型付けの規則: 比較、照合順序、型親和性、CAST。
+
+/// SQLite の 5 つのストレージクラス。
+/// 本家は不正な UTF-8 や NUL も TEXT に保持できるため、本文はバイト列で持つ。
+pub enum Value {
+    Null
+    Int(i64)
+    Real(f64)
+    Text(Vec<u8>)
+    Blob(Vec<u8>)
+}
+
+/// SQL の失敗。code は SQLite の拡張結果コード。
+pub struct Error {
+    pub code: u32
+    pub message: str
+    /// 違反したときの動作
+    act: Conflict = .Default
+    /// RAISE() による失敗
+    raised: bool = false
+}
+
+pub const ERROR: u32 = 1
+pub const ABORT: u32 = 4
+pub const BUSY: u32 = 5
+pub const READONLY: u32 = 8
+pub const IOERR: u32 = 10
+pub const CORRUPT: u32 = 11
+pub const FULL: u32 = 13
+pub const CANTOPEN: u32 = 14
+pub const TOOBIG: u32 = 18
+pub const CONSTRAINT: u32 = 19
+pub const MISMATCH: u32 = 20
+pub const AUTH: u32 = 23
+pub const NOTADB: u32 = 26
+pub const CONSTRAINT_CHECK: u32 = 275
+pub const CONSTRAINT_FOREIGNKEY: u32 = 787
+pub const CONSTRAINT_NOTNULL: u32 = 1299
+pub const CONSTRAINT_PRIMARYKEY: u32 = 1555
+pub const CONSTRAINT_TRIGGER: u32 = 1811
+pub const CONSTRAINT_UNIQUE: u32 = 2067
+pub const CONSTRAINT_ROWID: u32 = 2579
+pub const CONSTRAINT_DATATYPE: u32 = 3091
+
+priv const AFF_NONE: u8 = '@'
+priv const AFF_BLOB: u8 = 'A'
+priv const AFF_TEXT: u8 = 'B'
+priv const AFF_NUMERIC: u8 = 'C'
+priv const AFF_INTEGER: u8 = 'D'
+priv const AFF_REAL: u8 = 'E'
+priv const AFF_FLEXNUM: u8 = 'F'
+
+priv const COLL_BINARY: u8 = 0
+priv const COLL_NOCASE: u8 = 1
+priv const COLL_RTRIM: u8 = 2
+
+priv fn sql_error(message: str) -> Error {
+    Error { code: ERROR, message: message.clone() }
+}
+
+/// 診断文に埋め込むため、バイト列を文字列にする。
+priv fn lossy(b: [u8]) -> str {
+    std.text.from_utf8_lossy(b)
+}
+
+pub fn Value.is_null(v: Value) -> bool {
+    v is .Null
+}
+
+/// The value as text, like `CAST(v AS TEXT)`. NULL is empty, and a BLOB is returned as it is.
+pub fn Value.to_text(v: Value) -> Vec<u8> { value_text(v) }
+
+/// The value as an integer, like `sqlite3_column_int64`. Never fails: text that is not a number counts as far as it is one.
+pub fn Value.to_int(v: Value) -> i64 { value_int(v) }
+
+/// The value as a floating-point number, like `sqlite3_column_double`.
+pub fn Value.to_real(v: Value) -> f64 { value_real(v) }
+
+priv fn text_value(s: str) -> Value {
+    .Text(std.bytes.of_str(s))
+}
+
+priv fn bool_value(b: bool) -> Value {
+    .Int(if b { 1 } else { 0 })
+}
+
+/// NaN は SQL では NULL になる。
+priv fn real_value(r: f64) -> Value {
+    if r.is_nan() { .Null } else { .Real(r) }
+}
+
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn upper_byte(c: u8) -> u8 {
+    if c >= 'a' && c <= 'z' { c - 32 } else { c }
+}
+
+/// ASCII の大文字小文字を区別しない識別子の一致。
+priv fn same_name(a: str, b: str) -> bool {
+    a.len() == b.len() && std.bytes.eq_ignore_ascii_case(a, 0, a.len(), b)
+}
+
+priv fn upper_name(s: str) -> str {
+    lossy([upper_byte(c) for c in std.bytes.of_str(s)])
+}
+
+priv fn lower_name(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    for c in mut b {
+        c = lower_byte(c)
+    }
+    lossy(b)
+}
+
+priv fn compare_text(a: [u8], b: [u8], coll: u8) -> Ordering {
+    if coll == COLL_NOCASE {
+        let n = std.num.min(a.len(), b.len())
+        for i in 0..n {
+            let x = lower_byte(a[i])
+            let y = lower_byte(b[i])
+            if x != y {
+                return x.cmp(y)
+            }
+            if x == 0 {
+                break
+            }
+        }
+        return a.len().cmp(b.len())
+    }
+    if coll == COLL_RTRIM {
+        return std.bytes.cmp(trim_spaces(a), trim_spaces(b))
+    }
+    std.bytes.cmp(a, b)
+}
+
+priv fn trim_spaces(a: [u8]) -> [u8] {
+    let n = a.len()
+    while n > 0 && a[n - 1] == ' ' {
+        n -= 1
+    }
+    a[0..n]
+}
+
+priv fn compare_int_real(i: i64, r: f64) -> Ordering {
+    if r < -9223372036854775808.0 {
+        return .Greater
+    }
+    if r >= 9223372036854775808.0 {
+        return .Less
+    }
+    let y = r.to_i64()
+    if i != y {
+        return i.cmp(y)
+    }
+    let x = i.to_f64()
+    if x < r { .Less } else if x > r { .Greater } else { .Equal }
+}
+
+priv fn compare_real(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// ストレージクラスをまたぐ全順序。NULL < 数値 < TEXT < BLOB。
+priv fn compare_values(a: Value, b: Value, coll: u8) -> Ordering {
+    match (a, b) {
+        (.Null, .Null) => .Equal
+        (.Null, _) => .Less
+        (_, .Null) => .Greater
+        (.Int(x), .Int(y)) => x.cmp(y)
+        (.Int(x), .Real(y)) => compare_int_real(x, y)
+        (.Real(x), .Int(y)) => compare_int_real(y, x).reverse()
+        (.Real(x), .Real(y)) => compare_real(x, y)
+        (.Int(_), _) | (.Real(_), _) => .Less
+        (_, .Int(_)) | (_, .Real(_)) => .Greater
+        (.Text(x), .Text(y)) => compare_text(x, y, coll)
+        (.Text(_), .Blob(_)) => .Less
+        (.Blob(_), .Text(_)) => .Greater
+        (.Blob(x), .Blob(y)) => std.bytes.cmp(x, y)
+    }
+}
+
+priv fn real_to_int(r: f64) -> i64 {
+    if r < -9223372036854774784.0 {
+        return std.i64.MIN
+    }
+    if r > 9223372036854774784.0 {
+        return std.i64.MAX
+    }
+    r.to_i64()
+}
+
+priv fn real_same_as_int(r: f64, i: i64) -> bool {
+    r == 0.0 || (r.to_bits() == i.to_f64().to_bits() && i >= -2251799813685248 && i < 2251799813685248)
+}
+
+/// 値を失わずに整数で表せる REAL だけを整数にする。
+priv fn integer_if_exact(r: f64, from_text: bool) -> Value {
+    let i = real_to_int(r)
+    if i.to_f64() == r && i < std.i64.MAX && (!from_text || i > std.i64.MIN) && (i != 0 || (r.to_bits() >> 63) == 0) {
+        return .Int(i)
+    }
+    .Real(r)
+}
+
+/// 全体が数値である TEXT だけを数値にする。
+priv fn numeric_text(z: [u8], try_int: bool) -> Option<Value> {
+    let s = scan_real(z)
+    if !s.whole || s.value.is_infinite() && !s.integer && has_inf_word(z) {
+        return .None
+    }
+    if s.integer {
+        let i = real_to_int(s.value)
+        if real_same_as_int(s.value, i) {
+            return .Some(.Int(i))
+        }
+        let n = scan_int(z)
+        if n.code == 0 {
+            return .Some(.Int(n.value))
+        }
+    }
+    .Some(if try_int { integer_if_exact(s.value, true) } else { .Real(s.value) })
+}
+
+/// "Inf" という語は AtoF では読めるが、親和性の変換対象ではない。
+priv fn has_inf_word(z: [u8]) -> bool {
+    for c in z {
+        if c == 'i' || c == 'I' {
+            return true
+        }
+        if is_digit(c) {
+            return false
+        }
+    }
+    false
+}
+
+/// 列や比較の型親和性を適用する。変換できない値はそのまま返す。
+priv fn apply_affinity(move v: Value, aff: u8) -> Value {
+    if aff >= AFF_NUMERIC {
+        return match v {
+            .Text(t) => numeric_text(t, true) ?? move v
+            .Real(r) if aff <= AFF_REAL => integer_if_exact(r, false)
+            _ => move v
+        }
+    }
+    if aff == AFF_TEXT {
+        return match v {
+            .Int(_) | .Real(_) => .Text(value_text(v))
+            _ => move v
+        }
+    }
+    v
+}
+
+/// 列へ保存するときの親和性。REAL 列では整数も REAL になる。
+priv fn store_affinity(move v: Value, aff: u8) -> Value {
+    let out = apply_affinity(move v, aff)
+    if aff == AFF_REAL {
+        if out is .Int(i) {
+            return .Real(i.to_f64())
+        }
+    }
+    out
+}
+
+/// 数値はテキスト表現、TEXT/BLOB は本文。NULL は空。
+priv fn value_text(v: Value) -> Vec<u8> {
+    match v {
+        .Null => []
+        .Int(i) => {
+            let out: Vec<u8> = []
+            out.push_i64(i)
+            out
+        }
+        .Real(r) => real_text(r)
+        .Text(t) | .Blob(t) => t.clone()
+    }
+}
+
+/// sqlite3_value_int64 と同じ、失敗しない整数化。
+priv fn value_int(v: Value) -> i64 {
+    match v {
+        .Null => 0
+        .Int(i) => i
+        .Real(r) => real_to_int(r)
+        .Text(t) | .Blob(t) => scan_int(t).value
+    }
+}
+
+priv fn value_real(v: Value) -> f64 {
+    match v {
+        .Null => 0.0
+        .Int(i) => i.to_f64()
+        .Real(r) => r
+        .Text(t) | .Blob(t) => scan_real(t).value
+    }
+}
+
+/// 算術演算のための数値化。整数で表せるものは整数を保つ。
+priv fn to_number(v: Value) -> Value {
+    match v {
+        .Null => .Null
+        .Int(i) => .Int(i)
+        .Real(r) => .Real(r)
+        .Text(t) | .Blob(t) => {
+            let s = scan_real(t)
+            if s.integer || !s.prefix {
+                let n = scan_int(t)
+                if n.code == 0 || (n.code <= 1 && !(s.prefix && s.whole)) {
+                    return .Int(n.value)
+                }
+            }
+            .Real(s.value)
+        }
+    }
+}
+
+/// 条件式としての真偽。NULL は None。
+priv fn truth(v: Value) -> Option<bool> {
+    match v {
+        .Null => .None
+        .Int(i) => .Some(i != 0)
+        .Real(r) => .Some(r != 0.0)
+        .Text(t) | .Blob(t) => .Some(scan_real(t).value != 0.0)
+    }
+}
+
+priv fn cast_value(move v: Value, aff: u8) -> Value {
+    if v is .Null {
+        return .Null
+    }
+    if aff == AFF_BLOB || aff == AFF_NONE {
+        return match move v {
+            .Blob(b) => .Blob(move b)
+            .Text(b) => .Blob(move b)
+            other => .Blob(value_text(other))
+        }
+    }
+    if aff == AFF_TEXT {
+        return match move v {
+            .Blob(b) => .Text(move b)
+            .Text(b) => .Text(move b)
+            other => .Text(value_text(other))
+        }
+    }
+    if aff == AFF_INTEGER {
+        return .Int(value_int(v))
+    }
+    if aff == AFF_REAL {
+        return .Real(value_real(v))
+    }
+    match v {
+        .Text(t) | .Blob(t) => {
+            let s = scan_real(t)
+            if s.integer || !s.prefix {
+                let n = scan_int(t)
+                if n.code < 2 {
+                    return .Int(n.value)
+                }
+            }
+            let i = real_to_int(s.value)
+            if real_same_as_int(s.value, i) { .Int(i) } else { .Real(s.value) }
+        }
+        _ => move v
+    }
+}
+
+/// 型名から親和性を決める (sqlite3AffinityType)。
+priv fn affinity_of_type(name: str) -> u8 {
+    if name.is_empty() {
+        return AFF_BLOB
+    }
+    let t = lower_name(name)
+    if t.contains("int") {
+        return AFF_INTEGER
+    }
+    if t.contains("char") || t.contains("clob") || t.contains("text") {
+        return AFF_TEXT
+    }
+    if t.contains("blob") {
+        return AFF_BLOB
+    }
+    if t.contains("real") || t.contains("floa") || t.contains("doub") {
+        return AFF_REAL
+    }
+    AFF_NUMERIC
+}
+
+/// 等しい値が同じバイト列になる符号化。重複除去と集合検索に使う。
+priv fn push_key(mut out: Vec<u8>, v: Value, coll: u8) {
+    match v {
+        .Null => out.push(0)
+        .Int(i) => {
+            out.push(1)
+            out.push_u64_le(i.to_u64())
+        }
+        .Real(r) => {
+            let i = real_to_int(r)
+            if i.to_f64() == r && compare_int_real(i, r) is .Equal {
+                out.push(1)
+                out.push_u64_le(i.to_u64())
+            } else {
+                out.push(2)
+                out.push_u64_le(r.to_bits())
+            }
+        }
+        .Text(t) => {
+            out.push(3)
+            let body = if coll == COLL_RTRIM { trim_spaces(t) } else { t.view_of() }
+            out.push_u64_le(body.len())
+            if coll == COLL_NOCASE {
+                // 比較は最初の NUL で終わり、あとは長さだけを見る。
+                for c in body {
+                    out.push(lower_byte(c))
+                    if c == 0 {
+                        break
+                    }
+                }
+            } else {
+                out.push_bytes(body)
+            }
+        }
+        .Blob(b) => {
+            out.push(4)
+            out.push_u64_le(b.len())
+            out.push_bytes(b)
+        }
+    }
+}
+
+/// UTF-8 の 1 文字を読む。不正なバイト列も sqlite3Utf8Read と同じ規則で進む。
+@overflow(wrap)
+priv fn read_utf8(z: [u8], mut at: u64) -> u32 {
+    let c = z[at].to_u32()
+    at += 1
+    if c < 0xc0 {
+        return c
+    }
+    c = if c < 0xe0 { c & 0x1f } else if c < 0xf0 { c & 0x0f } else if c < 0xf8 { c & 0x07 } else if c < 0xfc { c & 0x03 } else if c < 0xfe { c & 0x01 } else { 0 }
+    while at < z.len() && (z[at] & 0xc0) == 0x80 {
+        c = (c << 6) + (z[at] & 0x3f).to_u32()
+        at += 1
+    }
+    if c < 0x80 || (c & 0xfffff800) == 0xd800 {
+        c = 0xfffd
+    }
+    c
+}
+
+priv fn push_utf8(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 {
+        out.push(c.to_u8())
+    } else if c < 0x800 {
+        out.push(0xc0 + (c >> 6).to_u8())
+        out.push(0x80 + (c & 0x3f).to_u8())
+    } else if c < 0x10000 {
+        out.push(0xe0 + (c >> 12).to_u8())
+        out.push(0x80 + ((c >> 6) & 0x3f).to_u8())
+        out.push(0x80 + (c & 0x3f).to_u8())
+    } else {
+        out.push(0xf0 + ((c >> 18) & 7).to_u8())
+        out.push(0x80 + ((c >> 12) & 0x3f).to_u8())
+        out.push(0x80 + ((c >> 6) & 0x3f).to_u8())
+        out.push(0x80 + (c & 0x3f).to_u8())
+    }
+}
+
+/// 文字数。sqlite3 の length() と同じく、継続バイトを数えない。
+priv fn char_count(z: [u8]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < z.len() {
+        let c = z[i]
+        i += 1
+        if c >= 0xc0 {
+            while i < z.len() && (z[i] & 0xc0) == 0x80 {
+                i += 1
+            }
+        }
+        n += 1
+    }
+    n
+}
+
+/// 先頭から n 文字進んだバイト位置。
+priv fn char_offset(z: [u8], n: u64) -> u64 {
+    let i: u64 = 0
+    let left = n
+    while left > 0 && i < z.len() {
+        let c = z[i]
+        i += 1
+        if c >= 0xc0 {
+            while i < z.len() && (z[i] & 0xc0) == 0x80 {
+                i += 1
+            }
+        }
+        left -= 1
+    }
+    i
+}

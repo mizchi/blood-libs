@@ -1,0 +1,569 @@
+namespace sqlite
+
+// CREATE 文の構文木から表・索引の定義を組み立て、sqlite_schema から読み戻す。
+
+priv const STRICT_TYPES: [str; 6] = ["ANY", "BLOB", "INT", "INTEGER", "REAL", "TEXT"]
+
+/// CHECK 制約の名前。引用符で始まる式は、最初の識別子だけが名前になる。
+priv fn check_name(k: CheckDef) -> str {
+    if !k.name.is_empty() {
+        return k.name.clone()
+    }
+    let text = k.text.trim()
+    let z = std.bytes.of_str(text)
+    if z.len() > 0 && z[0] is '"' | '\'' | '`' | '[' {
+        let toks = tokenize(z)
+        return lossy(dequote(z[toks[0].start.to_u64()..toks[0].end.to_u64()]))
+    }
+    text
+}
+
+priv fn build_column(d: ColumnDef, strict: bool) -> Column {
+    Column {
+        name: d.name.clone(), decl: d.decl.clone(), aff: if strict && same_name(d.decl, "ANY") { AFF_BLOB } else { affinity_of_type(d.decl) },
+        coll: if d.coll.is_empty() { COLL_BINARY } else { collation_code(d.coll) ?? COLL_BINARY },
+        coll_name: if d.coll.is_empty() { "BINARY" } else { d.coll.clone() },
+        not_null: d.not_null, not_null_on: d.not_null_on, pk: 0, default: d.default.clone(), has_default: d.has_default,
+        generated: d.generated.clone(), gen_kind: if !d.is_generated { 0 } else if d.stored { 2 } else { 1 }, fill: .Null,
+    }
+}
+
+/// CREATE TABLE の構文木から表の定義を作る。根のページはまだ決めない。
+priv fn build_table(ct: CreateTable, db: u32) -> Table fails { Error } {
+    let t = empty_table(db, ct.name)
+    t.strict = ct.strict
+    t.without_rowid = ct.without_rowid
+    if ct.cols.len() > 2000 {
+        fail sql_error("too many columns on ${ct.name}")
+    }
+    for d in ct.cols {
+        if t.column(d.name) != NONE {
+            fail sql_error("duplicate column name: ${d.name}")
+        }
+        if d.is_generated && d.has_default {
+            fail sql_error("cannot use DEFAULT on a generated column")
+        }
+        t.cols.push(build_column(d, ct.strict))
+    }
+    let has_primary = false
+    let ipk_desc = false
+    for u in ct.uniques {
+        if u.primary {
+            if has_primary {
+                fail sql_error("table \"${ct.name}\" has more than one primary key")
+            }
+            has_primary = true
+            for k in u.cols {
+                let at = if k.name.is_empty() { NONE } else { t.column(k.name) }
+                if at != NONE && t.cols[at.to_u64()].gen_kind != 0 {
+                    fail sql_error("generated columns cannot be part of the PRIMARY KEY")
+                }
+            }
+            if u.cols.len() == 1 && !u.column_desc && !u.cols[0].name.is_empty() {
+                let at = t.column(u.cols[0].name)
+                if at != NONE && same_name(t.cols[at.to_u64()].decl, "INTEGER") {
+                    t.ipk = at
+                    t.ipk_conflict = u.conflict
+                    t.autoincrement = u.autoincrement
+                    ipk_desc = u.cols[0].desc
+                    continue
+                }
+            }
+            if u.autoincrement {
+                fail sql_error("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY")
+            }
+        }
+        add_unique(mut t, u)?
+    }
+    for f in ct.foreigns {
+        t.foreigns.push(build_foreign(ct, f, t)?)
+    }
+    for k in ct.checks {
+        t.checks.push(Check { name: check_name(k), text: k.text.clone() })
+    }
+    let pk_cols: Vec<u32> = []
+    if t.ipk != NONE {
+        pk_cols.push(t.ipk)
+    }
+    for ix in t.indexes {
+        if ix.origin is .Primary {
+            for k in ix.keys {
+                pk_cols.push(k.col)
+            }
+        }
+    }
+    for i in 0..pk_cols.len() {
+        let at = pk_cols[i].to_u64()
+        if t.cols[at].pk == 0 {
+            t.cols[at].pk = (i + 1).to_u32()
+        }
+    }
+    if ct.strict {
+        for i in 0..t.cols.len() {
+            let c = t.cols[i]
+            let known = false
+            for name in STRICT_TYPES {
+                known = known || same_name(name, c.decl)
+            }
+            if !known {
+                if c.decl.is_empty() {
+                    fail sql_error("missing datatype for ${t.name}.${c.name}")
+                }
+                fail sql_error("unknown datatype for ${t.name}.${c.name}: \"${c.decl}\"")
+            }
+            if c.pk != 0 && t.ipk != i.to_u32() && !c.not_null {
+                t.cols[i].not_null = true
+                t.cols[i].not_null_on = .Abort
+            }
+        }
+    }
+    if ct.without_rowid {
+        if t.autoincrement {
+            fail sql_error("AUTOINCREMENT not allowed on WITHOUT ROWID tables")
+        }
+        if !has_primary {
+            fail sql_error("PRIMARY KEY missing on table ${t.name}")
+        }
+        for i in 0..t.cols.len() {
+            if t.cols[i].pk != 0 && !t.cols[i].not_null {
+                t.cols[i].not_null = true
+                t.cols[i].not_null_on = .Abort
+            }
+        }
+        if t.ipk != NONE {
+            let name = t.cols[t.ipk.to_u64()].name.clone()
+            let conflict = t.ipk_conflict
+            t.ipk = NONE
+            let k = IndexCol { e: NONE, name: move name, coll: "", desc: ipk_desc, text: "" }
+            add_unique(mut t, UniqueDef { cols: [move k], primary: true, conflict, autoincrement: false, column_desc: false })?
+        }
+    }
+    let plain = 0u32
+    for c in t.cols {
+        if c.gen_kind == 0 {
+            plain += 1
+        }
+    }
+    if plain == 0 && t.cols.len() > 0 {
+        fail sql_error("must have at least one non-generated column")
+    }
+    finish_layout(mut t)
+    t
+}
+
+/// 索引の末尾に付く列と、記録の中の列の位置を決める。
+priv fn finish_layout(mut t: Table) {
+    t.place = std.Vec.filled(t.cols.len(), NONE)
+    let next: u32 = 0
+    if t.without_rowid {
+        let pk = primary_index(t)
+        let keys: Vec<IndexKey> = []
+        for k in t.indexes[pk].keys {
+            if !has_key(keys, k) {
+                keys.push(k.clone())
+            }
+        }
+        for k in keys {
+            if t.place[k.col.to_u64()] == NONE {
+                t.place[k.col.to_u64()] = next
+            }
+            next += 1
+        }
+        let rest: Vec<IndexKey> = []
+        for i in 0..t.cols.len() {
+            if t.place[i] == NONE && t.cols[i].gen_kind != 1 {
+                rest.push(IndexKey { col: i.to_u32(), text: "", coll: t.cols[i].coll, coll_name: t.cols[i].coll_name.clone(), desc: false })
+                t.place[i] = next
+                next += 1
+            }
+        }
+        t.indexes[pk].keys = move keys
+        t.indexes[pk].rest = move rest
+    } else {
+        for i in 0..t.cols.len() {
+            if t.cols[i].gen_kind != 1 {
+                t.place[i] = next
+                next += 1
+            }
+        }
+    }
+    t.plain = true
+    for i in 0..t.cols.len() {
+        if t.place[i] != i.to_u32() {
+            t.plain = false
+        }
+    }
+    for i in 0..t.indexes.len() {
+        if t.without_rowid && t.indexes[i].origin is .Primary {
+            continue
+        }
+        t.indexes[i].rest = index_rest(t, t.indexes[i].keys)
+    }
+}
+
+priv fn has_key(keys: [IndexKey], k: IndexKey) -> bool {
+    for x in keys {
+        if x.col == k.col && x.coll == k.coll && x.col != NONE {
+            return true
+        }
+    }
+    false
+}
+
+/// 索引の項目から表の行を特定するための列
+priv fn index_rest(t: Table, keys: [IndexKey]) -> Vec<IndexKey> {
+    if !t.without_rowid {
+        return [IndexKey { col: ROWID_COL, text: "", coll: COLL_BINARY, coll_name: "BINARY", desc: false }]
+    }
+    let out: Vec<IndexKey> = []
+    for k in t.indexes[primary_index(t)].keys {
+        if !has_key(keys, k) {
+            out.push(IndexKey { col: k.col, text: "", coll: k.coll, coll_name: k.coll_name.clone(), desc: false })
+        }
+    }
+    out
+}
+
+/// UNIQUE / PRIMARY KEY 制約の自動索引を加える。同じ列の制約は一つにまとめる。
+priv fn add_unique(mut t: Table, u: UniqueDef) fails { Error } {
+    let keys: Vec<IndexKey> = []
+    for k in u.cols {
+        if k.name.is_empty() {
+            fail sql_error("expressions prohibited in PRIMARY KEY and UNIQUE constraints")
+        }
+        let at = t.column(k.name)
+        if at == NONE {
+            if k.text.starts_with("\"") {
+                fail sql_error("expressions prohibited in PRIMARY KEY and UNIQUE constraints")
+            }
+            fail sql_error("no such column: ${k.name}")
+        }
+        keys.push(IndexKey { col: at, text: "", coll: if k.coll.is_empty() { t.cols[at.to_u64()].coll } else { collation_code(k.coll)? }, coll_name: if k.coll.is_empty() { t.cols[at.to_u64()].coll_name.clone() } else { k.coll.clone() }, desc: k.desc })
+    }
+    for i in 0..t.indexes.len() {
+        let same = t.indexes[i].keys.len() == keys.len()
+        if same {
+            for j in 0..keys.len() {
+                same = same && t.indexes[i].keys[j].col == keys[j].col && t.indexes[i].keys[j].coll == keys[j].coll
+            }
+        }
+        if same {
+            if t.indexes[i].conflict != u.conflict {
+                if !(t.indexes[i].conflict is .Default) && !(u.conflict is .Default) {
+                    fail sql_error("conflicting ON CONFLICT clauses specified")
+                }
+                if t.indexes[i].conflict is .Default {
+                    t.indexes[i].conflict = u.conflict
+                }
+            }
+            if u.primary {
+                t.indexes[i].origin = .Primary
+            }
+            return
+        }
+    }
+    t.indexes.push(Index {
+        name: "sqlite_autoindex_${t.name}_${t.indexes.len() + 1}", table: t.name.clone(), root: 0, unique: true, conflict: u.conflict,
+        origin: if u.primary { .Primary } else { .Unique }, keys: move keys, rest: [], where_: "", sql: "",
+    })
+}
+
+priv fn build_foreign(ct: CreateTable, f: ForeignDef, t: Table) -> Foreign fails { Error } {
+    if f.refs.len() > 0 && f.refs.len() != f.cols.len() {
+        // 列制約として書かれたものは、列定義と同じ位置を指す。
+        for c in ct.cols {
+            if f.cols_at.len() == 1 && c.name_start == f.cols_at[0].start {
+                fail sql_error("foreign key on ${c.name} should reference only one column of table ${f.table}")
+            }
+        }
+        fail sql_error("number of columns in foreign key does not match the number of columns in the referenced table")
+    }
+    let cols: Vec<u32> = []
+    for n in f.cols {
+        let at = t.column(n)
+        if at == NONE {
+            fail sql_error("unknown column \"$n\" in foreign key definition")
+        }
+        cols.push(at)
+    }
+    Foreign { cols: move cols, table: f.table.clone(), refs: f.refs.clone(), on_delete: f.on_delete, on_update: f.on_update, deferred: f.deferred }
+}
+
+/// CREATE INDEX の構文木から索引の定義を作る。
+priv fn build_index(ci: CreateIndex, t: Table, desc_ok: bool, move sql: str) -> Index fails { Error } {
+    let keys: Vec<IndexKey> = []
+    for k in ci.cols {
+        let at = if k.name.is_empty() { NONE } else { t.column(k.name) }
+        keys.push(IndexKey {
+            col: at, text: if at == NONE { k.text.clone() } else { "" },
+            coll: if !k.coll.is_empty() { collation_code(k.coll)? } else if at != NONE { t.cols[at.to_u64()].coll } else { COLL_BINARY },
+            coll_name: if !k.coll.is_empty() { k.coll.clone() } else if at != NONE { t.cols[at.to_u64()].coll_name.clone() } else { "BINARY" }, desc: k.desc && desc_ok,
+        })
+    }
+    let rest = index_rest(t, keys)
+    Index {
+        name: ci.name.clone(), table: t.name.clone(), root: 0, unique: ci.unique, conflict: if ci.unique { .Abort } else { .Default }, origin: .Create,
+        keys: move keys, rest: move rest, where_: ci.where_text.clone(), sql: move sql,
+    }
+}
+
+// ---- 検証 ----
+
+/// CREATE 時に、制約や式に現れる名前を確かめる。
+priv fn validate_table(db: Db, t: Table, ct: CreateTable) fails { Error } {
+    let c = Comp.new(Ast.new())
+    c.q.tables.push(t.clone())
+    let cur = c.q.cursor()
+    for d in ct.cols {
+        if d.has_default {
+            check_default(db, d)?
+        }
+    }
+    for k in t.checks {
+        let e = c.parse_expr(k.text)?
+        c.resolve_on_row(db, e, cur, 0, "CHECK constraints")?
+    }
+    for i in 0..t.cols.len() {
+        if t.cols[i].gen_kind != 0 {
+            let _ = c.generated(db, cur, 0, t.cols[i].generated)?
+        }
+    }
+    let _ = c.generation_order(db, 0, cur)?
+}
+
+/// 既定値は定数でなければならない。
+priv fn check_default(db: Db, d: ColumnDef) fails { Error } {
+    let c = Comp.new(Ast.new())
+    let e = c.parse_expr(d.default)?
+    let ok = c.q.params.is_empty() && c.q.selects.is_empty() && c.q.names.is_empty()
+    if ok {
+        let _ = c.scalar(db, e) ?? ()
+    } else {
+        // TRUE / FALSE だけは名前として現れてよい。
+        ok = c.q.params.is_empty() && c.q.selects.is_empty()
+        for n in c.q.names {
+            ok = ok && n.tab.is_empty() && (n.quoted || same_name(n.col, "true") || same_name(n.col, "false"))
+        }
+    }
+    if !ok {
+        fail sql_error("default value of column [${d.name}] is not constant")
+    }
+}
+
+/// 生成列の計算順。ほかの生成列を読む列は、その列より後になる。
+pub fn Comp.generation_order(mut c: Comp, db: Db, table: u32, cur: u32) -> Vec<(u32, u32)> fails { Error } {
+    let n = c.q.tables[table.to_u64()].cols.len()
+    let left: Vec<(u32, u32, ColSet)> = []
+    for i in 0..n {
+        if c.q.tables[table.to_u64()].cols[i].gen_kind != 0 {
+            let info = table_columns(c.q.tables[table.to_u64()])
+            let text = c.q.tables[table.to_u64()].cols[i].generated.clone()
+            let e = c.generated(db, cur, table, text)?
+            let used = ColSet.new()
+            column_use(c.q, cur, e, mut used)
+            left.push((i.to_u32(), c.q.add(.Store { a: c.strict_column(e, table, i.to_u32()), aff: info[i].aff, coll: info[i].coll, cur: NONE }), move used))
+        }
+    }
+    let out: Vec<(u32, u32)> = []
+    while left.len() > 0 {
+        let waiting: Vec<(u32, u32, ColSet)> = []
+        let stored: Vec<u32> = [g.0 for g in left if c.q.tables[table.to_u64()].cols[g.0.to_u64()].gen_kind == 2]
+        let progress = false
+        for g in move left {
+            let free = true
+            for k in stored {
+                free = free && !g.2.has(k)
+            }
+            if free {
+                out.push((g.0, g.1))
+                progress = true
+            } else {
+                waiting.push(move g)
+            }
+        }
+        if !progress {
+            fail sql_error("generated column loop on \"${c.q.tables[table.to_u64()].cols[waiting[0].0.to_u64()].name}\"")
+        }
+        left = move waiting
+    }
+    out
+}
+
+priv fn validate_index(db: Db, t: Table, ix: Index) fails { Error } {
+    let c = Comp.new(Ast.new())
+    c.q.tables.push(t.clone())
+    let cur = c.q.cursor()
+    for k in ix.keys {
+        if k.col == NONE {
+            let e = c.parse_expr(k.text)?
+            c.resolve_on_row(db, e, cur, 0, "index expressions")?
+        }
+    }
+    if !ix.where_.is_empty() {
+        let e = c.parse_expr(ix.where_)?
+        c.resolve_on_row(db, e, cur, 0, "partial index WHERE clauses")?
+    }
+}
+
+// ---- sqlite_schema の読み書き ----
+
+pub struct SchemaRow { rowid: i64, kind: str, name: str, table: str, root: u32, sql: str, has_sql: bool }
+
+priv fn schema_rows(p: Pager) -> Vec<SchemaRow> {
+    let out: Vec<SchemaRow> = []
+    let c = Cursor.new()
+    p.first(mut c, 1)
+    let buf: Vec<u8> = []
+    while c.valid {
+        p.read(c, mut buf)
+        let v = decode_record(buf)
+        while v.len() < 5 {
+            v.push(.Null)
+        }
+        out.push(SchemaRow {
+            rowid: p.rowid(c), kind: lossy(value_text(v[0])), name: lossy(value_text(v[1])), table: lossy(value_text(v[2])),
+            root: (value_int(v[3]) & 0xffffffff).to_u32(), sql: lossy(value_text(v[4])), has_sql: !v[4].is_null(),
+        })
+        p.next(mut c)
+    }
+    out
+}
+
+/// 定義の文字列を構文木にする。
+priv fn parse_definition(sql: str) -> (Stmt, Ast) fails { Error } {
+    let p = Parser.new(sql)
+    let s = p.command()?
+    (move s, std.mem.replace(mut p.q, Ast.new()))
+}
+
+priv fn load_schema(p: Pager, db: u32) -> Schema fails { Error } {
+    let out = Schema { tables: [], views: [], triggers: [] }
+    let rows = schema_rows(p)
+    let desc_ok = p.header(44) >= 4 || p.header(44) == 0
+    for r in rows {
+        if !r.has_sql || r.kind == "index" || r.kind == "trigger" {
+            continue
+        }
+        let parsed = try parse_definition(r.sql)
+        match parsed {
+            .Ok((s, _)) => match s {
+                .CreateTable(ct) => {
+                    let t = build_table(ct, db) ?? { fail broken_schema(r) }
+                    t.root = r.root
+                    t.sql = r.sql.clone()
+                    if t.without_rowid {
+                        let pk = primary_index(t)
+                        t.indexes[pk].root = r.root
+                    }
+                    fill_defaults(mut t, p)
+                    out.tables.push(move t)
+                }
+                .CreateView(v) => out.views.push(View { name: r.name.clone(), cols: v.cols.clone(), sql: r.sql.clone() })
+                .CreateVirtual { module, .. } => fail sql_error("no such module: $module")
+                _ => fail broken_schema(r)
+            }
+            .Err(_) => fail broken_schema(r)
+        }
+    }
+    for r in rows {
+        if r.kind == "index" {
+            let at = out.table_at(r.table)
+            if at == NONE {
+                fail broken_schema(r)
+            }
+            if r.has_sql {
+                let parsed = try parse_definition(r.sql)
+                match parsed {
+                    .Ok((s, _)) => {
+                        let .CreateIndex(ci) = s else { fail broken_schema(r) }
+                        let ix = build_index(ci, out.tables[at.to_u64()], desc_ok, r.sql.clone())?
+                        ix.root = r.root
+                        out.tables[at.to_u64()].indexes.push(move ix)
+                    }
+                    .Err(_) => fail broken_schema(r)
+                }
+            } else {
+                for i in 0..out.tables[at.to_u64()].indexes.len() {
+                    if same_name(out.tables[at.to_u64()].indexes[i].name, r.name) {
+                        out.tables[at.to_u64()].indexes[i].root = r.root
+                    }
+                }
+            }
+        }
+        if r.kind == "trigger" {
+            let parsed = try parse_definition(r.sql)
+            match parsed {
+                .Ok((s, _)) => {
+                    let .CreateTrigger(tr) = s else { fail broken_schema(r) }
+                    out.triggers.push(Trigger {
+                        name: r.name.clone(), table: r.table.clone(), on: tr.table_db.clone(), timing: tr.timing, event: tr.event, of: tr.of.clone(), sql: r.sql.clone(),
+                    })
+                }
+                .Err(_) => fail broken_schema(r)
+            }
+        }
+    }
+    load_statistics(mut out, p)
+    out
+}
+
+priv fn broken_schema(r: SchemaRow) -> Error {
+    Error { code: CORRUPT, message: "malformed database schema (${r.name})" }
+}
+
+/// ADD COLUMN より前の行が取る既定値を求める。
+priv fn fill_defaults(mut t: Table, p: Pager) {
+    for i in 0..t.cols.len() {
+        if t.cols[i].has_default {
+            let c = Comp.new(Ast.new())
+            let e = c.parse_expr(t.cols[i].default) ?? continue
+            t.cols[i].fill = store_affinity(constant_value(c.q, e) ?? .Null, t.cols[i].aff)
+        }
+    }
+}
+
+/// 定数式の値。計算が必要な式は None (ADD COLUMN では使えない)。
+priv fn constant_value(q: Ast, e: u32) -> Option<Value> {
+    match q.expr(e) {
+        .Lit(i) => .Some(q.lits[i.to_u64()].clone())
+        .Un { op: .Neg, a } => .Some(arithmetic(.Sub, .Int(0), constant_value(q, a) ?? { return .None }))
+        .Un { op: .Plus, a } => constant_value(q, a)
+        .Cast { a, aff } => .Some(cast_value(constant_value(q, a) ?? { return .None }, aff))
+        .Name(n) => {
+            let x = q.names[n.to_u64()]
+            .Some(if same_name(x.col, "true") { .Int(1) } else if same_name(x.col, "false") { .Int(0) } else { text_value(x.col) })
+        }
+        _ => .None
+    }
+}
+
+pub fn Db.reload(mut d: Db, i: u32) fails { Error } {
+    let s = load_schema(d.files[i.to_u64()].pager, i)?
+    d.files[i.to_u64()].schema = move s
+    d.files[i.to_u64()].pager.sheets.retain(|s| s.loose)
+    d.generation += 1
+}
+
+pub fn Db.schema_insert(mut d: Db, i: u32, kind: str, name: str, table: str, root: u32, sql: str, has_sql: bool) {
+    let rec = encode_record([text_value(kind), text_value(name), text_value(table), .Int(root.to_i64()), if has_sql { text_value(sql) } else { .Null }])
+    let (max, _) = d.files[i.to_u64()].pager.max_rowid(1)
+    d.files[i.to_u64()].pager.insert_row(1, max + 1, rec)
+}
+
+pub fn Db.schema_delete(mut d: Db, i: u32, rowid: i64) {
+    let c = Cursor.new()
+    if d.files[i.to_u64()].pager.seek_rowid(mut c, 1, rowid) {
+        d.files[i.to_u64()].pager.delete_at(move c)
+    }
+}
+
+pub fn Db.schema_update(mut d: Db, i: u32, r: SchemaRow) {
+    let rec = encode_record([text_value(r.kind), text_value(r.name), text_value(r.table), .Int(r.root.to_i64()), if r.has_sql { text_value(r.sql) } else { .Null }])
+    d.files[i.to_u64()].pager.insert_row(1, r.rowid, rec)
+}
+
+/// スキーマの版を進める。
+pub fn Db.bump(mut d: Db, i: u32) {
+    let n = d.files[i.to_u64()].pager.header(40)
+    d.files[i.to_u64()].pager.set_header(40, if n == 0xffffffff { 1 } else { n + 1 })
+}

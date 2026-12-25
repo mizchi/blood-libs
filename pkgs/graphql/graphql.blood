@@ -1,0 +1,829 @@
+/// Reads and prints GraphQL: queries as well as schemas, as the edition of October 2021 describes them.
+namespace graphql
+
+/// What stands at byte `at` does not belong there, or brackets are nested too deeply.
+@derive(Copy)
+pub enum Error { Unexpected { at: u64 } }
+
+/// Numbers keep their digits as written, because the language sets no limit on them.
+pub enum Value {
+    Variable(str)
+    Int(str)
+    Float(str)
+    Text(str)
+    Bool(bool)
+    Null
+    Enum(str)
+    List(Vec<Value>)
+    Object(Vec<Argument>)
+}
+
+pub struct Argument { name: str, value: Value }
+
+pub enum Type { Named(str), List(Type), Required(Type) }
+
+pub struct Directive { name: str, arguments: Vec<Argument> }
+
+pub struct Field { alias: Option<str> = .None, name: str, arguments: Vec<Argument>, directives: Vec<Directive>, items: Vec<Selection> }
+
+pub enum Selection {
+    Field(Field)
+    /// `...name`
+    Spread { name: str, directives: Vec<Directive> }
+    /// `... on type { … }`
+    Inline { on: Option<str>, directives: Vec<Directive>, items: Vec<Selection> }
+}
+
+@derive(Copy, Eq)
+pub enum Action { Query, Mutation, Subscription }
+
+pub struct Variable { name: str, kind: Type, default: Option<Value>, directives: Vec<Directive> }
+
+/// `short` is a query that is written as its fields only.
+pub struct Operation { action: Action, short: bool = false, name: Option<str>, variables: Vec<Variable>, directives: Vec<Directive>, items: Vec<Selection> }
+
+pub struct Fragment { name: str, on: str, directives: Vec<Directive>, items: Vec<Selection> }
+
+/// A parameter of a field or directive, or a field of an input type.
+pub struct Input { description: Option<str>, name: str, kind: Type, default: Option<Value>, directives: Vec<Directive> }
+
+pub struct Member { description: Option<str>, name: str, inputs: Vec<Input>, kind: Type, directives: Vec<Directive> }
+
+pub struct Constant { description: Option<str>, name: str, directives: Vec<Directive> }
+
+pub enum Shape {
+    Scalar
+    Object { interfaces: Vec<str>, fields: Vec<Member> }
+    Interface { interfaces: Vec<str>, fields: Vec<Member> }
+    Union(Vec<str>)
+    Enum(Vec<Constant>)
+    Input(Vec<Input>)
+}
+
+/// A type, or with `extend` an addition to one.
+pub struct Declaration { description: Option<str>, extend: bool, name: str, directives: Vec<Directive>, shape: Shape }
+
+pub struct Schema { description: Option<str>, extend: bool, directives: Vec<Directive>, roots: Vec<(Action, str)> }
+
+pub struct Rule { description: Option<str>, name: str, inputs: Vec<Input>, repeatable: bool, places: Vec<str> }
+
+pub enum Definition {
+    Operation(Operation)
+    Fragment(Fragment)
+    Schema(Schema)
+    Type(Declaration)
+    /// `directive @name(…) on …`
+    Directive(Rule)
+}
+
+@derive(Copy, Eq)
+priv enum Sort { Mark, Name, Int, Float, Text, Block, End }
+
+@derive(Copy)
+priv struct Token { sort: Sort, start: u64, end: u64 }
+
+// 括弧の深さ。これを越える入れ子は、呼び出しの深さを守るために断る。
+priv const DEEPEST: u64 = 100
+
+priv fn tokens(text: str) -> Vec<Token> fails { Error } {
+    let b: [u8] = text
+    let out: Vec<Token> = []
+    let at: u64 = 0
+    let depth: u64 = 0
+    while at < b.len() {
+        let start = at
+        let c = b[at]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' { at += 1; continue }
+        if c == '#' {
+            while at < b.len() && b[at] != '\n' && b[at] != '\r' { at += 1 }
+            continue
+        }
+        if text[at..b.len()].starts_with("\u{feff}") { at += 3; continue }
+        let sort: Sort = .Mark
+        match c {
+            '(' | '[' | '{' => {
+                depth += 1
+                if depth > DEEPEST { fail .Unexpected { at } }
+                at += 1
+            }
+            ')' | ']' | '}' => {
+                if depth > 0 { depth -= 1 }
+                at += 1
+            }
+            '!' | '$' | ':' | '=' | '@' | '|' | '&' => at += 1
+            '.' => {
+                if !text[at..b.len()].starts_with("...") { fail .Unexpected { at } }
+                at += 3
+            }
+            '"' => {
+                sort = if text[at..b.len()].starts_with("\"\"\"") { .Block } else { .Text }
+                at = quoted_end(text, at, sort == .Block)?
+            }
+            _ => {
+                if is_letter(c) {
+                    while at < b.len() && (is_letter(b[at]) || std.text.is_ascii_digit(b[at])) { at += 1 }
+                    sort = .Name
+                } else {
+                    let (end, whole) = number_end(b, at)?
+                    at = end
+                    sort = if whole { .Int } else { .Float }
+                }
+            }
+        }
+        out.push(Token { sort, start, end: at })
+    }
+    out.push(Token { sort: .End, start: at, end: at })
+    out
+}
+
+priv fn is_letter(c: u8) -> bool { c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+priv fn quoted_end(text: str, start: u64, block: bool) -> u64 fails { Error } {
+    let b: [u8] = text
+    let at = start + if block { 3 } else { 1 }
+    while at < b.len() {
+        if block {
+            let rest = text[at..b.len()]
+            if rest.starts_with("\"\"\"") { return at + 3 }
+            at += if rest.starts_with("\\\"\"\"") { 4 } else { 1 }
+        } else {
+            if b[at] == '"' { return at + 1 }
+            if b[at] == '\n' || b[at] == '\r' { break }
+            at += if b[at] == '\\' { 2 } else { 1 }
+        }
+        while at < b.len() && b[at] & 0xc0 == 0x80 { at += 1 }
+    }
+    fail .Unexpected { at: start }
+}
+
+priv fn number_end(b: [u8], start: u64) -> (u64, bool) fails { Error } {
+    let at = start
+    if b[at] == '-' { at += 1 }
+    let first = at
+    at = digits_end(b, at, start)?
+    if b[first] == '0' && at > first + 1 { fail .Unexpected { at: start } }
+    let whole = true
+    if at < b.len() && b[at] == '.' { at = digits_end(b, at + 1, start)?; whole = false }
+    if at < b.len() && b[at] | 32 == 'e' {
+        at += 1
+        if at < b.len() && (b[at] == '+' || b[at] == '-') { at += 1 }
+        at = digits_end(b, at, start)?
+        whole = false
+    }
+    if at < b.len() && (is_letter(b[at]) || b[at] == '.') { fail .Unexpected { at: start } }
+    (at, whole)
+}
+
+priv fn digits_end(b: [u8], from: u64, start: u64) -> u64 fails { Error } {
+    let at = from
+    while at < b.len() && std.text.is_ascii_digit(b[at]) { at += 1 }
+    if at == from { fail .Unexpected { at: start } }
+    at
+}
+
+priv struct Parser { text: str, tokens: Vec<Token>, next: u64 }
+
+/// Reads a document of at least one definition.
+pub fn parse(text: str) -> Vec<Definition> fails { Error } {
+    let p = Parser { text: text.clone(), tokens: tokens(text)?, next: 0 }
+    let out: Vec<Definition> = [p.definition()?]
+    while p.token().sort != .End { out.push(p.definition()?) }
+    out
+}
+
+/// The same document with everything left out that does not carry meaning.
+pub fn minify(text: str) -> str fails { Error } {
+    let out: str = ""
+    let after_word = false
+    for t in tokens(text)? {
+        if t.sort == .End { break }
+        let word = t.sort != .Mark
+        // ... の前の数は続きと読まれるので、間を空ける。
+        if after_word && (word || text[t.start..t.end] == "...") { out.push(" ") }
+        out.push(text[t.start..t.end])
+        after_word = word
+    }
+    out
+}
+
+priv fn Parser.token(p: Parser) -> Token { p.tokens[p.next] }
+
+priv fn Parser.word(p: Parser) -> str {
+    let t = p.token()
+    p.text[t.start..t.end].clone()
+}
+
+// 文字列の中身と取り違えないように、記号と名前だけを比べる。
+priv fn Parser.sees(p: Parser, word: str) -> bool {
+    let t = p.token()
+    (t.sort == .Mark || t.sort == .Name) && p.text[t.start..t.end] == word
+}
+
+priv fn Parser.eat(mut p: Parser, word: str) -> bool {
+    if !p.sees(word) { return false }
+    p.next += 1
+    true
+}
+
+priv fn Parser.expect(mut p: Parser, word: str) fails { Error } { if !p.eat(word) { p.wrong()? } }
+
+priv fn Parser.wrong(p: Parser) fails { Error } { fail .Unexpected { at: p.token().start } }
+
+priv fn Parser.name(mut p: Parser) -> str fails { Error } {
+    if p.token().sort != .Name { p.wrong()? }
+    let name = p.word()
+    p.next += 1
+    name
+}
+
+priv fn Parser.definition(mut p: Parser) -> Definition fails { Error } {
+    if p.sees("{") {
+        return .Operation(Operation { action: .Query, short: true, name: .None, variables: [], directives: [], items: p.selections()? })
+    }
+    let start = p.token().start
+    let description = p.description()?
+    let extend = !(description is .Some(_)) && p.eat("extend")
+    let word = p.name()?
+    match word {
+        "schema" => {
+            let directives = p.directives(true)?
+            let roots: Vec<(Action, str)> = []
+            if !extend || p.sees("{") {
+                p.expect("{")?
+                loop {
+                    let at = p.token().start
+                    let action = action_of(p.name()?, at)?
+                    for (seen, _) in roots { if seen == action { fail .Unexpected { at } } }
+                    p.expect(":")?
+                    roots.push((action, p.name()?))
+                    if p.eat("}") { break }
+                }
+            }
+            if directives.is_empty() && roots.is_empty() { p.wrong()? }
+            .Schema(Schema { description, extend, directives, roots })
+        }
+        "scalar" | "type" | "interface" | "union" | "enum" | "input" => p.declaration(word, description, extend)?
+        "directive" => {
+            if extend { fail .Unexpected { at: start } }
+            p.expect("@")?
+            let name = p.name()?
+            let inputs = p.inputs("(", ")")?
+            let repeatable = p.eat("repeatable")
+            p.expect("on")?
+            .Directive(Rule { description, name, inputs, repeatable, places: p.places()? })
+        }
+        _ => {
+            if extend || description is .Some(_) { fail .Unexpected { at: start } }
+            if word == "fragment" {
+                if p.sees("on") { p.wrong()? }
+                let name = p.name()?
+                p.expect("on")?
+                return .Fragment(Fragment { name, on: p.name()?, directives: p.directives(false)?, items: p.selections()? })
+            }
+            let action = action_of(word, start)?
+            let name: Option<str> = if p.token().sort == .Name { .Some(p.name()?) } else { .None }
+            .Operation(Operation { action, name, variables: p.variables()?, directives: p.directives(false)?, items: p.selections()? })
+        }
+    }
+}
+
+priv fn action_of(word: str, at: u64) -> Action fails { Error } {
+    match word { "query" => .Query, "mutation" => .Mutation, "subscription" => .Subscription, _ => fail .Unexpected { at } }
+}
+
+priv fn Parser.variables(mut p: Parser) -> Vec<Variable> fails { Error } {
+    let out: Vec<Variable> = []
+    if !p.eat("(") { return out }
+    loop {
+        p.expect("$$")?
+        let name = p.name()?
+        p.expect(":")?
+        let kind = p.kind()?
+        let default = p.default()?
+        out.push(Variable { name, kind, default, directives: p.directives(true)? })
+        if p.eat(")") { return out }
+    }
+}
+
+priv fn Parser.selections(mut p: Parser) -> Vec<Selection> fails { Error } {
+    p.expect("{")?
+    let out: Vec<Selection> = []
+    loop {
+        out.push(p.selection()?)
+        if p.eat("}") { return out }
+    }
+}
+
+priv fn Parser.selection(mut p: Parser) -> Selection fails { Error } {
+    if p.eat("...") {
+        if p.token().sort == .Name && !p.sees("on") { return .Spread { name: p.name()?, directives: p.directives(false)? } }
+        let on: Option<str> = if p.eat("on") { .Some(p.name()?) } else { .None }
+        return .Inline { on, directives: p.directives(false)?, items: p.selections()? }
+    }
+    let name = p.name()?
+    let alias: Option<str> = .None
+    if p.eat(":") { alias = .Some(name); name = p.name()? }
+    let arguments = p.arguments(false)?
+    let directives = p.directives(false)?
+    let items: Vec<Selection> = if p.sees("{") { p.selections()? } else { [] }
+    .Field(Field { alias, name, arguments, directives, items })
+}
+
+priv fn Parser.arguments(mut p: Parser, constant: bool) -> Vec<Argument> fails { Error } {
+    let out: Vec<Argument> = []
+    if !p.eat("(") { return out }
+    loop {
+        out.push(p.argument(constant)?)
+        if p.eat(")") { return out }
+    }
+}
+
+priv fn Parser.argument(mut p: Parser, constant: bool) -> Argument fails { Error } {
+    let name = p.name()?
+    p.expect(":")?
+    Argument { name, value: p.value(constant)? }
+}
+
+// 定義の側に書く値では、変数を使えない。
+priv fn Parser.directives(mut p: Parser, constant: bool) -> Vec<Directive> fails { Error } {
+    let out: Vec<Directive> = []
+    while p.eat("@") { out.push(Directive { name: p.name()?, arguments: p.arguments(constant)? }) }
+    out
+}
+
+priv fn Parser.default(mut p: Parser) -> Option<Value> fails { Error } { if p.eat("=") { .Some(p.value(true)?) } else { .None } }
+
+priv fn Parser.value(mut p: Parser, constant: bool) -> Value fails { Error } {
+    let t = p.token()
+    let word = p.word()
+    p.next += 1
+    match t.sort {
+        .Int => .Int(word)
+        .Float => .Float(word)
+        .Text => .Text(unquote(word, t.start)?)
+        .Block => .Text(unindent(word))
+        .Name => match word { "true" => .Bool(true), "false" => .Bool(false), "null" => .Null, _ => .Enum(word) }
+        .End => fail .Unexpected { at: t.start }
+        .Mark => match word {
+            "$$" => {
+                if constant { fail .Unexpected { at: t.start } }
+                .Variable(p.name()?)
+            }
+            "[" => {
+                let out: Vec<Value> = []
+                while !p.eat("]") { out.push(p.value(constant)?) }
+                .List(out)
+            }
+            "{" => {
+                let out: Vec<Argument> = []
+                while !p.eat("}") { out.push(p.argument(constant)?) }
+                .Object(out)
+            }
+            _ => fail .Unexpected { at: t.start }
+        }
+    }
+}
+
+priv fn Parser.kind(mut p: Parser) -> Type fails { Error } {
+    let kind: Type = .Named("")
+    if p.eat("[") {
+        kind = .List(p.kind()?)
+        p.expect("]")?
+    } else {
+        kind = .Named(p.name()?)
+    }
+    if p.eat("!") { .Required(kind) } else { kind }
+}
+
+priv fn Parser.description(mut p: Parser) -> Option<str> fails { Error } {
+    let t = p.token()
+    if t.sort != .Text && t.sort != .Block { return .None }
+    let word = p.word()
+    p.next += 1
+    .Some(if t.sort == .Block { unindent(word) } else { unquote(word, t.start)? })
+}
+
+priv fn Parser.declaration(mut p: Parser, word: str, description: Option<str>, extend: bool) -> Definition fails { Error } {
+    let name = p.name()?
+    let interfaces: Vec<str> = []
+    if (word == "type" || word == "interface") && p.eat("implements") { interfaces = p.names("&")? }
+    let directives = p.directives(true)?
+    let empty = interfaces.is_empty() && directives.is_empty()
+    let shape: Shape = match word {
+        "scalar" => .Scalar
+        "type" => .Object { interfaces, fields: p.members()? }
+        "interface" => .Interface { interfaces, fields: p.members()? }
+        "union" => .Union(if p.eat("=") { p.names("|")? } else { [] })
+        "enum" => .Enum(p.constants()?)
+        _ => .Input(p.inputs("{", "}")?)
+    }
+    // 何も足さない extend は書けない。
+    if extend && empty {
+        let nothing = match shape {
+            .Scalar => true
+            .Object { interfaces: _, fields } | .Interface { interfaces: _, fields } => fields.is_empty()
+            .Union(names) => names.is_empty()
+            .Enum(constants) => constants.is_empty()
+            .Input(inputs) => inputs.is_empty()
+        }
+        if nothing { p.wrong()? }
+    }
+    .Type(Declaration { description: description.clone(), extend, name, directives, shape })
+}
+
+// A | B | C。先頭にも区切りを書いてよい。
+priv fn Parser.names(mut p: Parser, separator: str) -> Vec<str> fails { Error } {
+    let _ = p.eat(separator)
+    let out: Vec<str> = [p.name()?]
+    while p.eat(separator) { out.push(p.name()?) }
+    out
+}
+
+priv const PLACES: [str; 19] = [
+    "QUERY", "MUTATION", "SUBSCRIPTION", "FIELD", "FRAGMENT_DEFINITION", "FRAGMENT_SPREAD", "INLINE_FRAGMENT", "VARIABLE_DEFINITION", "SCHEMA", "SCALAR",
+    "OBJECT", "FIELD_DEFINITION", "ARGUMENT_DEFINITION", "INTERFACE", "UNION", "ENUM", "ENUM_VALUE", "INPUT_OBJECT", "INPUT_FIELD_DEFINITION",
+]
+
+priv fn Parser.places(mut p: Parser) -> Vec<str> fails { Error } {
+    let at = p.token().start
+    let names = p.names("|")?
+    for name in names {
+        let known = false
+        for place in PLACES { known = known || name == place }
+        if !known { fail .Unexpected { at } }
+    }
+    names
+}
+
+priv fn Parser.members(mut p: Parser) -> Vec<Member> fails { Error } {
+    let out: Vec<Member> = []
+    if !p.eat("{") { return out }
+    loop {
+        let description = p.description()?
+        let name = p.name()?
+        let inputs = p.inputs("(", ")")?
+        p.expect(":")?
+        out.push(Member { description, name, inputs, kind: p.kind()?, directives: p.directives(true)? })
+        if p.eat("}") { return out }
+    }
+}
+
+priv fn Parser.constants(mut p: Parser) -> Vec<Constant> fails { Error } {
+    let out: Vec<Constant> = []
+    if !p.eat("{") { return out }
+    loop {
+        let description = p.description()?
+        if p.sees("true") || p.sees("false") || p.sees("null") { p.wrong()? }
+        out.push(Constant { description, name: p.name()?, directives: p.directives(true)? })
+        if p.eat("}") { return out }
+    }
+}
+
+priv fn Parser.inputs(mut p: Parser, open: str, close: str) -> Vec<Input> fails { Error } {
+    let out: Vec<Input> = []
+    if !p.eat(open) { return out }
+    loop {
+        let description = p.description()?
+        let name = p.name()?
+        p.expect(":")?
+        let kind = p.kind()?
+        let default = p.default()?
+        out.push(Input { description, name, kind, default, directives: p.directives(true)? })
+        if p.eat(close) { return out }
+    }
+}
+
+priv fn unquote(quoted: str, start: u64) -> str fails { Error } {
+    let b: [u8] = quoted
+    let end = b.len() - 1
+    let out: str = ""
+    let at: u64 = 1
+    while at < end {
+        if b[at] != '\\' {
+            let from = at
+            while at < end && b[at] != '\\' { at += 1 }
+            out.push(quoted[from..at])
+            continue
+        }
+        let c = b[at + 1]
+        at += 2
+        match c {
+            '"' | '\\' | '/' => out.push(quoted[at - 1..at])
+            'b' => out.push("\u{8}")
+            'f' => out.push("\u{c}")
+            'n' => out.push("\n")
+            'r' => out.push("\r")
+            't' => out.push("\t")
+            'u' => {
+                let unit = unicode(b, at, start)?
+                at += 4
+                // 基本面の外の文字は、2 つ組で書かれる。
+                if unit >= 0xd800 && unit < 0xdc00 {
+                    if !quoted[at..b.len()].starts_with("\\u") { fail .Unexpected { at: start } }
+                    let low = unicode(b, at + 2, start)?
+                    if low < 0xdc00 || low >= 0xe000 { fail .Unexpected { at: start } }
+                    at += 6
+                    unit = 0x10000 + (unit - 0xd800 << 10) + low - 0xdc00
+                } else if unit >= 0xdc00 && unit < 0xe000 {
+                    fail .Unexpected { at: start }
+                }
+                out.push_char(std.text.Char(unit))
+            }
+            _ => fail .Unexpected { at: start }
+        }
+    }
+    out
+}
+
+priv fn unicode(b: [u8], at: u64, start: u64) -> u32 fails { Error } {
+    if at + 4 >= b.len() { fail .Unexpected { at: start } }
+    let n: u32 = 0
+    for c in b[at..at + 4] {
+        let l = c | 32
+        let d = if std.text.is_ascii_digit(c) { c - '0' } else if l >= 'a' && l <= 'f' { l - 'a' + 10 } else { fail .Unexpected { at: start } }
+        n = n << 4 | d.to_u32()
+    }
+    n
+}
+
+priv fn is_blank(line: str) -> bool { indent_of(line) == line.len() }
+
+priv fn indent_of(line: str) -> u64 {
+    let b: [u8] = line
+    let n: u64 = 0
+    while n < b.len() && (b[n] == ' ' || b[n] == '\t') { n += 1 }
+    n
+}
+
+// """ の中身。共通の字下げと、前後の空行を落とす。
+priv fn unindent(quoted: str) -> str {
+    let b: [u8] = quoted
+    let lines: Vec<str> = [l.clone() for l in quoted[3..b.len() - 3].clone().replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    let common = b.len()
+    for i in 1..lines.len() { if !is_blank(lines[i]) { common = std.num.min(common, indent_of(lines[i])) } }
+    let from: u64 = 0
+    let to = lines.len()
+    while from < to && is_blank(lines[from]) { from += 1 }
+    while to > from && is_blank(lines[to - 1]) { to -= 1 }
+    let out: str = ""
+    for i in from..to {
+        if i > from { out.push("\n") }
+        let line = lines[i]
+        let skip = if i == 0 { 0 } else { std.num.min(common, line.len()) }
+        out.push(line[skip..line.len()].clone().replace("\\\"\"\"", "\"\"\""))
+    }
+    out
+}
+
+priv struct Printer { out: str, step: u64, level: u64 = 0 }
+
+/// The document in the usual layout, with one field to a line.
+pub fn print(document: [Definition], indent: u64 = 2) -> str {
+    let w = Printer { out: "", step: indent }
+    for d in document {
+        if !w.out.is_empty() { w.out.push("\n") }
+        match d {
+            .Operation(o) => w.operation(o)
+            .Fragment(f) => {
+                w.out.push("fragment ${f.name} on ${f.on}")
+                w.directives(f.directives)
+                w.selections(f.items)
+            }
+            .Schema(s) => {
+                w.description(s.description)
+                w.out.push(if s.extend { "extend schema" } else { "schema" })
+                w.directives(s.directives)
+                w.block(s.roots.len()) { (mut w: Printer, i: u64) -> () => w.out.push("${action_name(s.roots[i].0)}: ${s.roots[i].1}\n") }
+            }
+            .Type(t) => w.declaration(t)
+            .Directive(r) => {
+                w.description(r.description)
+                w.out.push("directive @${r.name}")
+                w.inputs(r.inputs)
+                w.out.push("${if r.repeatable { " repeatable" } else { "" }} on ${std.text.join(r.places, " | ")}\n")
+            }
+        }
+    }
+    w.out
+}
+
+priv fn action_name(a: Action) -> str { match a { .Query => "query", .Mutation => "mutation", .Subscription => "subscription" } }
+
+priv fn Printer.indent(mut w: Printer) { for _ in 0..w.level * w.step { w.out.push(" ") } }
+
+// n 行の { … }。1 行もなければ、行を終えるだけ。
+priv fn Printer.block(mut w: Printer, n: u64, row: |mut Printer, u64| -> ()) {
+    if n == 0 { w.out.push("\n"); return }
+    w.out.push(" {\n")
+    w.level += 1
+    for i in 0..n { w.indent(); row(mut w, i) }
+    w.level -= 1
+    w.indent()
+    w.out.push("}\n")
+}
+
+priv fn Printer.operation(mut w: Printer, o: Operation) {
+    if o.short {
+        w.selections(o.items)
+        return
+    }
+    w.out.push(action_name(o.action))
+    if o.name is .Some(name) { w.out.push(" $name") }
+    if !o.variables.is_empty() {
+        w.out.push("(")
+        for i in 0..o.variables.len() {
+            let v = o.variables[i]
+            w.out.push("${if i > 0 { ", " } else { "" }}$$${v.name}: ")
+            w.kind(v.kind)
+            w.default(v.default)
+            w.directives(v.directives)
+        }
+        w.out.push(")")
+    }
+    w.directives(o.directives)
+    w.selections(o.items)
+}
+
+priv fn Printer.selections(mut w: Printer, items: [Selection]) {
+    // 名前のない問い合わせは { から始まる。
+    if w.out.is_empty() || w.out.ends_with("\n") { w.out.push("{\n") } else { w.out.push(" {\n") }
+    w.level += 1
+    for item in items {
+        w.indent()
+        match item {
+            .Field(f) => {
+                if f.alias is .Some(alias) { w.out.push("$alias: ") }
+                w.out.push(f.name)
+                w.arguments(f.arguments)
+                w.directives(f.directives)
+                if f.items.is_empty() { w.out.push("\n") } else { w.selections(f.items) }
+            }
+            .Spread { name, directives } => {
+                w.out.push("...$name")
+                w.directives(directives)
+                w.out.push("\n")
+            }
+            .Inline { on, directives, items } => {
+                w.out.push("...")
+                if on is .Some(name) { w.out.push(" on $name") }
+                w.directives(directives)
+                w.selections(items)
+            }
+        }
+    }
+    w.level -= 1
+    w.indent()
+    w.out.push("}\n")
+}
+
+priv fn Printer.arguments(mut w: Printer, arguments: [Argument]) {
+    if arguments.is_empty() { return }
+    w.out.push("(")
+    w.pairs(arguments)
+    w.out.push(")")
+}
+
+priv fn Printer.pairs(mut w: Printer, arguments: [Argument]) {
+    for i in 0..arguments.len() {
+        w.out.push("${if i > 0 { ", " } else { "" }}${arguments[i].name}: ")
+        w.value(arguments[i].value)
+    }
+}
+
+priv fn Printer.directives(mut w: Printer, directives: [Directive]) {
+    for d in directives {
+        w.out.push(" @${d.name}")
+        w.arguments(d.arguments)
+    }
+}
+
+priv fn Printer.default(mut w: Printer, value: Option<Value>) {
+    if value is .Some(v) {
+        w.out.push(" = ")
+        w.value(v)
+    }
+}
+
+priv fn Printer.kind(mut w: Printer, kind: Type) {
+    match kind {
+        .Named(name) => w.out.push(name)
+        .List(of) => { w.out.push("["); w.kind(of); w.out.push("]") }
+        .Required(of) => { w.kind(of); w.out.push("!") }
+    }
+}
+
+priv fn Printer.value(mut w: Printer, value: Value) {
+    match value {
+        .Variable(name) => w.out.push("$$$name")
+        .Int(s) | .Float(s) | .Enum(s) => w.out.push(s)
+        .Text(s) => w.quoted(s)
+        .Bool(b) => w.out.push(if b { "true" } else { "false" })
+        .Null => w.out.push("null")
+        .List(items) => {
+            w.out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { w.out.push(", ") }
+                w.value(items[i])
+            }
+            w.out.push("]")
+        }
+        .Object(fields) => { w.out.push("{"); w.pairs(fields); w.out.push("}") }
+    }
+}
+
+priv fn Printer.quoted(mut w: Printer, s: str) {
+    if s.contains("\n") {
+        let block: str = "\"\"\"\n"
+        let gap: str = ""
+        for _ in 0..(w.level + 1) * w.step { gap.push(" ") }
+        for line in s.split("\n") {
+            if !line.is_empty() { block.push(gap); block.push(line.replace("\"\"\"", "\\\"\"\"")) }
+            block.push("\n")
+        }
+        for _ in 0..w.level * w.step { block.push(" ") }
+        block.push("\"\"\"")
+        // 行頭の空白や見えない文字を含む文字列は、""" では元に戻らないことがある。
+        if unindent(block) == s && !has_control(s) { w.out.push(block); return }
+    }
+    w.out.push("\"")
+    for c in s.chars() {
+        match c {
+            '"' => w.out.push("\\\"")
+            '\\' => w.out.push("\\\\")
+            '\n' => w.out.push("\\n")
+            '\r' => w.out.push("\\r")
+            '\t' => w.out.push("\\t")
+            _ => if c < 32 { w.out.push(if c < 16 { "\\u000" } else { "\\u001" }); w.out.push("0123456789abcdef"[c.to_u64() & 15..(c.to_u64() & 15) + 1]) } else { w.out.push_char(c) }
+        }
+    }
+    w.out.push("\"")
+}
+
+priv fn has_control(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if c < 32 && c != '\n' && c != '\t' { return true } }
+    false
+}
+
+priv fn Printer.description(mut w: Printer, text: Option<str>) {
+    if text is .Some(s) {
+        w.quoted(s)
+        w.out.push("\n")
+        w.indent()
+    }
+}
+
+// 括弧や列挙の中では、説明を同じ行に置く。
+priv fn Printer.input(mut w: Printer, input: Input) {
+    if input.description is .Some(s) { w.quoted(s); w.out.push(" ") }
+    w.out.push("${input.name}: ")
+    w.kind(input.kind)
+    w.default(input.default)
+    w.directives(input.directives)
+}
+
+priv fn Printer.inputs(mut w: Printer, inputs: [Input]) {
+    if inputs.is_empty() { return }
+    w.out.push("(")
+    for i in 0..inputs.len() {
+        if i > 0 { w.out.push(", ") }
+        w.input(inputs[i])
+    }
+    w.out.push(")")
+}
+
+priv fn Printer.declaration(mut w: Printer, t: Declaration) {
+    w.description(t.description)
+    if t.extend { w.out.push("extend ") }
+    w.out.push(match t.shape { .Scalar => "scalar ", .Object { .. } => "type ", .Interface { .. } => "interface ", .Union(_) => "union ", .Enum(_) => "enum ", .Input(_) => "input " })
+    w.out.push(t.name)
+    match t.shape {
+        .Object { interfaces, fields: _ } | .Interface { interfaces, fields: _ } => if !interfaces.is_empty() { w.out.push(" implements ${std.text.join(interfaces, " & ")}") }
+        .Scalar | .Union(_) | .Enum(_) | .Input(_) => ()
+    }
+    w.directives(t.directives)
+    match t.shape {
+        .Scalar => w.out.push("\n")
+        .Object { interfaces: _, fields } | .Interface { interfaces: _, fields } => {
+            w.block(fields.len()) { (mut w: Printer, i: u64) -> () =>
+                w.description(fields[i].description)
+                w.out.push(fields[i].name)
+                w.inputs(fields[i].inputs)
+                w.out.push(": ")
+                w.kind(fields[i].kind)
+                w.directives(fields[i].directives)
+                w.out.push("\n")
+            }
+        }
+        .Union(names) => w.out.push(if names.is_empty() { "\n" } else { " = ${std.text.join(names, " | ")}\n" })
+        .Enum(constants) => {
+            w.block(constants.len()) { (mut w: Printer, i: u64) -> () =>
+                if constants[i].description is .Some(s) { w.quoted(s); w.out.push(" ") }
+                w.out.push(constants[i].name)
+                w.directives(constants[i].directives)
+                w.out.push("\n")
+            }
+        }
+        .Input(inputs) => w.block(inputs.len()) { (mut w: Printer, i: u64) -> () => w.input(inputs[i]); w.out.push("\n") }
+    }
+}

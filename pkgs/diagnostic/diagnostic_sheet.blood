@@ -1,0 +1,169 @@
+namespace diagnostic
+
+// 色は SGR の番号で持つ。FRAME は枠、行番号、副の印の青。
+priv const PLAIN: u64 = 0
+priv const BOLD: u64 = 1
+priv const FRAME: u64 = 94
+
+@derive(Copy)
+priv struct Cell { glyph: std.text.Char, ink: u64 }
+
+/// One group being drawn, a character per cell.
+priv struct Sheet {
+    rows: Vec<Vec<Cell>>
+    unicode: bool
+    width: u64
+    /// Columns for the line numbers.
+    gutter: u64
+    /// How many ranges over several lines run side by side.
+    depth: u64
+    tone: u64
+}
+
+/// A range over several lines, seen from the left margin.
+@derive(Copy)
+priv struct Rail { depth: u64, main: bool, opens: bool }
+
+/// Where things go in an excerpt: the margin, the code, and the columns of it that are shown.
+@derive(Copy)
+priv struct View { base: u64, code: u64, cut: Cut }
+
+/// The column on the sheet of a column of the code, when `left` of them are cut off.
+priv fn column(v: View, cell: u64, left: u64) -> u64 { (v.code + cell).saturating_sub(left) }
+
+/// What the lines around a mark are drawn with.
+@derive(Copy)
+priv struct Pen {
+    ink: u64
+    line: std.text.Char
+    /// The first cell of an underline whose text hangs below.
+    head: std.text.Char
+    stem: std.text.Char
+    bar: std.text.Char
+    run: std.text.Char
+    /// The beginning of a range that takes in the whole line.
+    whole: std.text.Char
+    turn: std.text.Char
+    flat: std.text.Char
+    corner_top: std.text.Char
+    corner_left: std.text.Char
+    corner_right: std.text.Char
+    tee: std.text.Char
+}
+
+priv fn tone(level: Level) -> u64 { match level { .Error => 91, .Warning => 33, .Info => 94, .Note => 92, .Help => 96 } }
+
+priv fn name(level: Level) -> str {
+    match level { .Error => "error", .Warning => "warning", .Info => "info", .Note => "note", .Help => "help" }
+}
+
+priv fn pen(s: Sheet, m: Mark) -> Pen {
+    let set = match (s.unicode, m.main) { (true, true) => "━┯│┃━┏╿┛┏┗┙┥", (true, false) => "─┬││─┌│┘┌└┘┤", (_, true) => "^^||_/^^ |||", _ => "--||_/-- |||" }
+    let c: Vec<std.text.Char> = [c for c in set.chars()]
+    Pen {
+        ink: if m.main { s.tone } else { FRAME }
+        line: c[0], head: c[1], stem: c[2], bar: c[3], run: c[4], whole: c[5], turn: c[6], flat: c[7]
+        corner_top: c[8], corner_left: c[9], corner_right: c[10], tee: c[11]
+    }
+}
+
+priv fn put_char(mut s: Sheet, y: u64, x: u64, c: std.text.Char, ink: u64) {
+    while s.rows.len() <= y { s.rows.push([]) }
+    while s.rows[y].len() <= x { s.rows[y].push(Cell { glyph: std.text.Char(' '), ink: PLAIN }) }
+    s.rows[y][x] = Cell { glyph: c, ink: ink }
+}
+
+priv fn put(mut s: Sheet, y: u64, x: u64, text: str, ink: u64) {
+    let at = x
+    for c in text.chars() { put_char(mut s, y, at, c, ink); at += 1 }
+}
+
+priv fn append(mut s: Sheet, y: u64, text: str, ink: u64) {
+    let x = if y < s.rows.len() { s.rows[y].len() } else { 0 }
+    put(mut s, y, x, text, ink)
+}
+
+/// Text that may have several lines, the later ones moved in by `pad`.
+priv fn append_lines(mut s: Sheet, y: u64, text: str, pad: u64, ink: u64, barred: bool) {
+    let row = y
+    for line in clean(text).split("\n") {
+        if row > y {
+            append(mut s, row, std.text.repeat(" ", pad), PLAIN)
+            if barred { bar(mut s, row) }
+        }
+        append(mut s, row, line, ink)
+        row += 1
+    }
+}
+
+priv fn bar(mut s: Sheet, y: u64) { put(mut s, y, s.gutter + 1, if s.unicode { "│" } else { "|" }, FRAME) }
+
+priv fn close(mut s: Sheet, y: u64) { put(mut s, y, s.gutter + 1, if s.unicode { "╰╴" } else { "|" }, FRAME) }
+
+priv fn rail(mut s: Sheet, y: u64, v: View, rail: Rail, dotted: bool) {
+    let glyph = if !s.unicode { "|" } else if rail.main { if dotted { "┇" } else { "┃" } } else if dotted { "┆" } else { "│" }
+    put(mut s, y, v.base + rail.depth - 1, glyph, if rail.main { s.tone } else { FRAME })
+}
+
+/// The line that names a place. `first` and `alone` tell whether it is joined to what is above and below.
+priv fn origin(mut s: Sheet, y: u64, place: str, main: bool, first: bool, alone: bool) {
+    let arrow = if !s.unicode {
+        if main { "--> " } else { "::: " }
+    } else if !main { " ⸬  " } else if !first { " ├▸ " } else if alone { " ─▸ " } else { " ╭▸ " }
+    put(mut s, y, s.gutter, arrow, FRAME)
+    append(mut s, y, place, PLAIN)
+}
+
+priv fn dots(s: Sheet) -> str { if s.unicode { "…" } else { "..." } }
+
+/// Puts dots in the place of the cells `from..to`.
+priv fn shorten(mut s: Sheet, y: u64, from: u64, to: u64) {
+    let row = s.rows[y].clone()
+    if from >= to || to > row.len() { return }
+    s.rows[y].truncate(from)
+    append(mut s, y, dots(s), FRAME)
+    for cell in row[to..row.len()] { s.rows[y].push(cell) }
+}
+
+priv fn write_to(s: Sheet, mut out: str, color: bool) {
+    for y in 0..s.rows.len() {
+        if y > 0 { out.push("\n") }
+        let ink = PLAIN
+        for cell in s.rows[y] {
+            if color && cell.ink != ink {
+                if ink != PLAIN { out.push("\u{1b}[0m") }
+                if cell.ink != PLAIN { out.push("\u{1b}[1m") }
+                if cell.ink > BOLD { out.push("\u{1b}[${cell.ink}m") }
+                ink = cell.ink
+            }
+            out.push_char(cell.glyph)
+        }
+        if ink != PLAIN { out.push("\u{1b}[0m") }
+    }
+}
+
+priv fn cells(text: str) -> u64 {
+    let sum = 0
+    for c in text.chars() { sum += std.text.char_width(c) }
+    sum
+}
+
+/// Spaces for tabs, and visible symbols for the characters that would act on the terminal.
+priv fn clean(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        match c {
+            '\t' => out.push("    ")
+            '\n' => out.push("\n")
+            0x7f => out.push("␡")
+            // 絵文字をつなぐ印は、端末によって幅が変わるので落とす。
+            0x200d => {}
+            v => {
+                if v < ' ' { out.push_char(std.text.Char(0x2400 + v)) }
+                else if v >= 0x80 && v < 0xa0 || v >= 0x202a && v <= 0x202e || v >= 0x2066 && v <= 0x2069 { out.push("\u{fffd}") }
+                else { out.push_char(c) }
+            }
+        }
+    }
+    out
+}

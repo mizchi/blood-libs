@@ -1,0 +1,179 @@
+/// The Ogg container (RFC 3533): packets of several streams, such as Vorbis, Opus and Theora, mixed into one file of pages.
+namespace ogg
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// No page anywhere in the data.
+    NoPage
+    /// A page of an unknown version of the format.
+    Version { at: u64 }
+    Truncated { at: u64 }
+    Checksum { at: u64 }
+    /// A page that does not follow from those before it: a stream without a beginning, or a packet without its other part.
+    Lost { at: u64 }
+}
+
+pub struct Packet {
+    data: Vec<u8>
+    /// The number that tells the streams in one file apart.
+    stream: u32
+    /// Where the stream stands after this packet, in units of its codec (samples, for sound).
+    /// Known only for the last packet that ends on a page.
+    position: Option<u64>
+    /// The first packet of its stream.
+    first: bool
+    /// The last packet of its stream.
+    last: bool
+}
+
+@derive(Copy)
+priv struct Page { stream: u32, position: u64, first: bool, last: bool, lace: u64, lace_end: u64, final_lace: u64, body: u64 }
+
+pub struct Reader {
+    priv data: [u8]
+    priv at: u64
+    priv page: Page
+    // 始まった stream ごとの、次のページへ続く packet の途中まで。
+    priv held: Map<u32, Vec<u8>>
+}
+
+pub fn Reader.new(data: [u8]) -> Reader {
+    Reader { data, at: 0, page: Page { stream: 0, position: 0, first: false, last: false, lace: 0, lace_end: 0, final_lace: 0, body: 0 }, held: Map.new() }
+}
+
+/// The next packet in the file, of any stream, or nothing at the end. Bytes between pages are skipped.
+pub fn Reader.next(mut r: Reader) -> Option<Packet> fails { Error } {
+    loop {
+        let p = r.page
+        if p.lace == p.lace_end {
+            if !r.turn()? { return .None }
+            continue
+        }
+        let size: u64 = 0
+        let lace = p.lace
+        let done = false
+        while lace < p.lace_end && !done {
+            size += r.data[lace].to_u64()
+            done = r.data[lace] < 255
+            lace += 1
+        }
+        r.page.lace = lace
+        r.page.body = p.body + size
+        let data = r.held.remove(p.stream) ?? []
+        data.push_bytes(r.data[p.body..p.body + size])
+        if !done { r.held.insert(p.stream, move data); continue }
+        r.held.insert(p.stream, [])
+        r.page.first = false
+        let final = lace > p.final_lace
+        return .Some(Packet { data: move data, stream: p.stream, position: if final { .Some(p.position) } else { .None }, first: p.first, last: p.last && final })
+    }
+}
+
+// 次のページを読んで、始めの packet の前に立つ。
+priv fn Reader.turn(mut r: Reader) -> bool fails { Error } {
+    let (p, at, continued) = page_after(r.data, r.at)? ?? return false
+    let open = r.held.get_view(p.stream)
+    let known = open is .Some(_)
+    let waits = if open is .Some(v) { !v.is_empty() } else { false }
+    if known == p.first || waits != continued { fail .Lost { at } }
+    if !known { r.held.insert(p.stream, []) }
+    r.at = at
+    r.page = p
+    true
+}
+
+// 位置 from から後の最初のページと、その終わり、前のページからの続きで始まるかどうか。
+priv fn page_after(d: [u8], from: u64) -> Option<(Page, u64, bool)> fails { Error } {
+    let at = d.find(from, d.len, b"OggS")
+    if at == d.len { if from == 0 { fail .NoPage } else { return .None } }
+    if d.len - at < 27 { fail .Truncated { at } }
+    if d[at + 4] != 0 { fail .Version { at } }
+    let body = at + 27 + d[at + 26].to_u64()
+    if body > d.len { fail .Truncated { at } }
+    let end = body
+    let final_lace = body
+    for i in at + 27..body {
+        end += d[i].to_u64()
+        if d[i] < 255 { final_lace = i }
+    }
+    if end > d.len { fail .Truncated { at } }
+    if checksum(d[at..end]) != std.bytes.load_u32_le(d, at + 22) { fail .Checksum { at } }
+    let flags = d[at + 5]
+    let page = Page {
+        stream: std.bytes.load_u32_le(d, at + 14), position: std.bytes.load_u64_le(d, at + 6),
+        first: flags & 2 != 0, last: flags & 4 != 0, lace: at + 27, lace_end: body, final_lace, body,
+    }
+    .Some((page, end, flags & 1 != 0))
+}
+
+priv const CRC: crc.Crc = crc.Crc.new(crc.Algorithm { width: 32, poly: 0x04c11db7, init: 0, refin: false, refout: false, xorout: 0 })
+
+// ページ自身の検査値の場所は 0 とみなして計算する。
+priv fn checksum(page: [u8]) -> u32 {
+    let sum = CRC.update(CRC.update(CRC.start(), page[..22]), [0, 0, 0, 0])
+    CRC.finish(CRC.update(sum, page[26..])).to_u32()
+}
+
+@derive(Copy, Eq)
+pub enum End {
+    /// More packets may share the page.
+    Packet
+    /// The page ends here, so that a player can seek to the next packet.
+    Page
+    /// The stream ends here.
+    Stream
+}
+
+priv struct Open { stream: u32, pages: u32, lacing: Vec<u8>, body: Vec<u8>, continued: bool, position: u64 }
+
+pub struct Writer { priv out: Vec<u8>, priv open: Vec<Open> }
+
+pub fn Writer.new() -> Writer { Writer { out: [], open: [] } }
+
+/// Adds a packet to a stream, which begins with its first packet.
+/// `position` is where the stream stands after the packet: see [[Packet]].
+pub fn Writer.push(mut w: Writer, stream: u32, data: [u8], position: u64, end: End = .Packet) {
+    let i = w.open.find_index { o => o.stream == stream } ?? w.open.len()
+    if i == w.open.len() { w.open.push(Open { stream, pages: 0, lacing: [], body: [], continued: false, position: NOWHERE }) }
+    // 255 の倍数の長さでは、終わりを示す長さ 0 の区切りが要る。
+    for k in 0..data.len / 255 + 1 {
+        let to = std.num.min(255 * k + 255, data.len)
+        w.open[i].lacing.push((to - 255 * k).to_u8())
+        w.open[i].body.push_bytes(data[255 * k..to])
+        let done = to - 255 * k < 255
+        if done { w.open[i].position = position }
+        if w.open[i].lacing.len() == 255 { flush(mut w.out, mut w.open[i], done && end == .Stream) }
+    }
+    if end != .Packet && w.open[i].lacing.len() > 0 { flush(mut w.out, mut w.open[i], end == .Stream) }
+    if end == .Stream { let _ = w.open.try_remove(i) }
+}
+
+/// The file. Streams that were not ended keep all their packets but have no end mark.
+pub fn Writer.finish(move w: Writer) -> Vec<u8> {
+    for i in 0..w.open.len() { if w.open[i].lacing.len() > 0 { flush(mut w.out, mut w.open[i], false) } }
+    w.out
+}
+
+// どの packet も終わらないページの位置は、すべてのビットを 1 にする決まり。
+priv const NOWHERE: u64 = 0xffffffffffffffff
+
+priv fn flush(mut out: Vec<u8>, mut o: Open, last: bool) {
+    let at = out.len()
+    let flags: u8 = (if o.continued { 1 } else { 0 }) | (if o.pages == 0 { 2 } else { 0 }) | (if last { 4 } else { 0 })
+    out.push_str("OggS")
+    out.push(0)
+    out.push(flags)
+    out.push_u64_le(o.position)
+    out.push_u32_le(o.stream)
+    out.push_u32_le(o.pages)
+    out.push_u32_le(0)
+    out.push(o.lacing.len().to_u8())
+    out.push_bytes(o.lacing)
+    out.push_bytes(o.body)
+    out.put_u32_le(at + 22, checksum(out[at..]))
+    o.continued = o.lacing[o.lacing.len() - 1] == 255
+    o.pages += 1
+    o.position = NOWHERE
+    o.lacing.clear()
+    o.body.clear()
+}

@@ -39,7 +39,7 @@ When reading, a run of RGBA rows with the Paeth filter is restored with SIMD, 4 
 
 ## Writing (ms)
 
-`--standard` in Blood combines compression level 6, as before, with the new row filters. The default is level 5, and `--fast` is level 3. If the filtered data is 64 KiB or more, the latter two modes first try compressing the middle 8 KiB, and switch to level 6 for images judged hard to compress. See also [how that is decided, and the API](../PORTS.md#combining-the-png-part-of-image-with-pixelmatch).
+`--standard` in Blood combines compression level 6, as before, with the new row filters. The default is level 5, and `--fast` is level 3. If the filtered data is 64 KiB or more, the latter two modes first try compressing the middle 8 KiB, and switch to level 6 for images judged hard to compress. See also [how that is decided, and the API](../pkgs/png/README.md#combining-the-png-part-of-image-with-pixelmatch).
 
 | Input | MoonBit | libpng | Blood `--standard` | Blood default | Blood `--fast` |
 | --- | ---: | ---: | ---: | ---: | ---: |

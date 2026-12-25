@@ -1,0 +1,610 @@
+namespace wasm
+
+// WASI の実装。前半はホスト OS への薄い層で、preview1 と 0.2 の両方が使う。
+priv const WASI: str = r#"
+SHARED(int, guest_argc,)
+SHARED(char **, guest_argv,)
+SHARED(char **, guest_env,)
+SHARED(u32, guest_envc,)
+
+enum { E_BADF = 8, E_EXIST = 20, E_FAULT = 21, E_INVAL = 28, E_IO = 29, E_LOOP = 32, E_NAMETOOLONG = 37,
+  E_NOSYS = 52, E_NOTDIR = 54, E_NOTSUP = 58, E_PERM = 63, E_NOTCAPABLE = 76 };
+COLD LIB u32 errno_of(int e) {
+  switch (e) {
+  case 0: return 0; case E2BIG: return 1; case EACCES: return 2; case EAGAIN: return 6; case EALREADY: return 7;
+  case EBADF: return 8; case EBUSY: return 10; case ECONNRESET: return 15; case EDEADLK: return 16; case EDOM: return 18;
+  case EDQUOT: return 19; case EEXIST: return 20; case EFAULT: return 21; case EFBIG: return 22; case EILSEQ: return 25;
+  case EINPROGRESS: return 26; case EINTR: return 27; case EINVAL: return 28; case EIO: return 29; case EISDIR: return 31;
+  case ELOOP: return 32; case EMFILE: return 33; case EMLINK: return 34; case EMSGSIZE: return 35;
+  case ENAMETOOLONG: return 37; case ENFILE: return 41; case ENOBUFS: return 42; case ENODEV: return 43; case ENOENT: return 44;
+  case ENOEXEC: return 45; case ENOLCK: return 46; case ENOMEM: return 48; case ENOSPC: return 51; case ENOSYS: return 52;
+  case ENOTDIR: return 54; case ENOTEMPTY: return 55; case ENOTSOCK: return 57; case ENOTSUP: return 58; case ENOTTY: return 59;
+  case ENXIO: return 60; case EOVERFLOW: return 61; case EPERM: return 63; case EPIPE: return 64; case ERANGE: return 68;
+  case EROFS: return 69; case ESPIPE: return 70; case ESRCH: return 71; case ESTALE: return 72; case ETIMEDOUT: return 73;
+  case ETXTBSY: return 74; case EXDEV: return 75; default: return 29;
+  }
+}
+
+// 起動時の設定は環境変数で受け取る。WASM_ENV はゲストへ渡す環境変数の名前（カンマ区切り）、
+// WASM_DIRS はゲストへ見せるディレクトリ（改行区切りの host::guest）。
+typedef struct { int fd; char *name; } Preopen;
+SHARED(Preopen *, preopens,)
+SHARED(u32, preopen_count,)
+
+LIB u32 split(char *s, char separator, char ***out) {
+  u32 n = 0;
+  if (!s || !*s) return 0;
+  char by[2] = {separator, 0};
+  for (char *p = s; *p; p++) n += *p == separator;
+  char **v = malloc((n + 1) * sizeof *v);
+  u32 k = 0;
+  for (char *p = strtok(s, by); p; p = strtok(0, by)) v[k++] = p;
+  *out = v;
+  return k;
+}
+
+LIB void wasi_start(int argc, char **argv) {
+  guest_argc = argc;
+  guest_argv = argv;
+  char *env = getenv("WASM_ENV"), *dirs = getenv("WASM_DIRS"), *arg0 = getenv("WASM_ARG0");
+  if (arg0 && argc) argv[0] = arg0;
+  if (env) {
+    char **names = 0;
+    u32 n = split(strdup(env), ',', &names);
+    guest_env = calloc(n + 1, sizeof *guest_env);
+    for (u32 i = 0; i < n; i++) {
+      char *value = getenv(names[i]);
+      if (value && asprintf(&guest_env[guest_envc], "%s=%s", names[i], value) >= 0) guest_envc++;
+    }
+  }
+  if (dirs) {
+    char **lines = 0;
+    u32 n = split(strdup(dirs), '\n', &lines);
+    preopens = calloc(n + 1, sizeof *preopens);
+    for (u32 i = 0; i < n; i++) {
+      char *at = strstr(lines[i], "::");
+      if (at) *at = 0;
+      int fd = open(lines[i], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      if (fd < 0) { fprintf(stderr, "wasm: cannot open directory %s: %s\n", lines[i], strerror(errno)); exit(70); }
+      preopens[preopen_count++] = (Preopen){fd, at ? at + 2 : lines[i]};
+    }
+  }
+}
+
+LIB u64 clock_now(clockid_t id) {
+  struct timespec t;
+  clock_gettime(id, &t);
+  return (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec;
+}
+LIB u64 clock_resolution(clockid_t id) {
+  struct timespec t;
+  clock_getres(id, &t);
+  return (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec;
+}
+
+LIB int random_fill(void *p, size_t n) {
+  while (n) {
+    size_t k = n > 256 ? 256 : n;
+    if (getentropy(p, k)) return errno;
+    p = (u8 *)p + k;
+    n -= k;
+  }
+  return 0;
+}
+
+// ゲストのパスを、起点のディレクトリから出ないように 1 要素ずつたどる。
+// シンボリックリンクも自分で展開し、絶対パスと起点より上への .. は拒む。
+typedef struct { int fd; int depth; int stack[64]; int directory; char leaf[258]; } Place;
+
+LIB void place_done(Place *p) {
+  for (int i = 1; i <= p->depth; i++) close(p->stack[i]);
+  p->depth = 0;
+}
+
+LIB int place_find(Place *p, int dir, const char *path, size_t len, int follow) {
+  char rest[PATH_MAX * 2], target[PATH_MAX];
+  int links = 0;
+  p->depth = 0;
+  p->stack[0] = p->fd = dir;
+  p->directory = 0;
+  strcpy(p->leaf, ".");
+  if (len >= PATH_MAX) return ENAMETOOLONG;
+  if (!len) return ENOENT;
+  if (memchr(path, 0, len)) return EINVAL;
+  memcpy(rest, path, len);
+  rest[len] = 0;
+  char *at = rest;
+  if (*at == '/') return EPERM;
+  for (;;) {
+    while (*at == '/') at++;
+    if (!*at) return 0;
+    char *end = at;
+    while (*end && *end != '/') end++;
+    char *next = end;
+    while (*next == '/') next++;
+    int last = !*next;
+    p->directory = last && *end == '/';
+    size_t n = (size_t)(end - at);
+    if (n > 255) { place_done(p); return ENAMETOOLONG; }
+    char name[256];
+    memcpy(name, at, n);
+    name[n] = 0;
+    at = next;
+    if (!strcmp(name, ".")) { p->directory = 1; strcpy(p->leaf, "."); if (last) return 0; continue; }
+    if (!strcmp(name, "..")) {
+      if (!p->depth) return EPERM;
+      close(p->stack[p->depth--]);
+      p->fd = p->stack[p->depth];
+      p->directory = 1;
+      strcpy(p->leaf, ".");
+      if (last) return 0;
+      continue;
+    }
+    if (!last || follow || p->directory) {
+      ssize_t k = readlinkat(p->fd, name, target, sizeof target - 1);
+      if (k >= 0) {
+        target[k] = 0;
+        size_t tail = strlen(at);
+        if (++links > 40) { place_done(p); return ELOOP; }
+        if (target[0] == '/') { place_done(p); return EPERM; }
+        if ((size_t)k + tail + 2 > sizeof rest) { place_done(p); return ENAMETOOLONG; }
+        char joined[PATH_MAX * 2];
+        memcpy(joined, target, (size_t)k);
+        joined[k] = '/';
+        memcpy(joined + k + 1, at, tail + 1);
+        if (last && !p->directory) joined[k] = 0;
+        strcpy(rest, joined);
+        at = rest;
+        continue;
+      }
+    }
+    if (last) { strcpy(p->leaf, name); return 0; }
+    if (p->depth == 63) { place_done(p); return ENAMETOOLONG; }
+    int fd = openat(p->fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) { int e = errno; place_done(p); return e; }
+    p->stack[++p->depth] = p->fd = fd;
+  }
+}
+
+// 末尾の / を戻した名前。作成と削除では、/ の付いた名前が指す先の検査をカーネルに任せる。
+LIB char *place_name(Place *p) {
+  size_t n = strlen(p->leaf);
+  if (p->directory && p->leaf[n - 1] != '/' && strcmp(p->leaf, ".")) strcpy(p->leaf + n, "/");
+  return p->leaf;
+}
+
+#ifdef __APPLE__
+#define ST_TIME(s, k) ((u64)(s).st_##k##timespec.tv_sec * 1000000000ull + (u64)(s).st_##k##timespec.tv_nsec)
+#else
+#define ST_TIME(s, k) ((u64)(s).st_##k##tim.tv_sec * 1000000000ull + (u64)(s).st_##k##tim.tv_nsec)
+#endif
+
+LIB struct timespec time_spec(u64 ns) { return (struct timespec){(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)}; }
+
+// ns だけ、すべてのビットが 1 ならいつまでも、どれかのファイルを待つ。
+LIB int wait_files(struct pollfd *p, u32 n, u64 ns) {
+#ifdef __APPLE__
+  u64 ms = ns / 1000000 + (ns % 1000000 != 0);
+  return poll(p, n, ns == ~0ull ? -1 : ms > INT_MAX ? INT_MAX : (int)ms);
+#else
+  struct timespec limit = time_spec(ns);
+  return ppoll(p, n, ns == ~0ull ? 0 : &limit, 0);
+#endif
+}
+
+// Sightglass の計測区間。
+SHARED(u64, bench_at,)
+COLD LIB void bench_start(void) { bench_at = clock_now(CLOCK_MONOTONIC); }
+COLD LIB void bench_end(void) {
+  u64 t = clock_now(CLOCK_MONOTONIC) - bench_at;
+  fprintf(stderr, "bench: %llu ns\n", (unsigned long long)t);
+}
+"#
+
+priv const WASI_P1: str = r#"
+// ---- preview1 ----
+// m はゲストのメモリの先頭、n は現在の大きさ。ゲストの番地は必ず AT で検査してから使う。
+#define AT(p, len) ({ if ((u64)(p) + (len) > n) return E_FAULT; (void *)(m + (p)); })
+#define P1(name, ...) static u32 p1_##name(u64 m, u64 n, ##__VA_ARGS__)
+
+typedef struct { int fd; u8 used, dir; u16 flags; char *name; DIR *stream; u64 position, rights, inheriting; } File;
+enum { R_READ = 1 << 1, R_WRITE = 1 << 6, R_TRUNCATE = 1 << 19, R_ALL = 0x1fffffff,
+  // ファイルにはパスの操作がなく、ディレクトリには中身の読み書きとシークがない。
+  R_FILE = 0x08e001ff, R_DIRECTORY = R_ALL & ~0x00400167, R_STREAM = R_ALL & ~0x24 };
+static File *files;
+static u32 file_count;
+
+static u32 file_add(File f) {
+  f.used = 1;
+  for (u32 i = 0; i < file_count; i++) if (!files[i].used) { files[i] = f; return i; }
+  u32 grown = file_count ? file_count * 2 : 16;
+  files = realloc(files, grown * sizeof *files);
+  memset(files + file_count, 0, (grown - file_count) * sizeof *files);
+  u32 at = file_count;
+  file_count = grown;
+  files[at] = f;
+  return at;
+}
+static void p1_start(void) {
+  for (int i = 0; i < 3; i++) file_add((File){.fd = i, .rights = R_ALL, .inheriting = R_ALL});
+  for (u32 i = 0; i < preopen_count; i++) file_add((File){.fd = preopens[i].fd, .dir = 1, .name = preopens[i].name, .rights = R_DIRECTORY, .inheriting = R_ALL});
+}
+#define FILE_OF(fd) ({ if ((fd) >= file_count || !files[fd].used) return E_BADF; &files[fd]; })
+#define ALLOW(right) do { if (!(f->rights & (right))) return E_BADF; } while (0)
+#define CHECK(call) do { if ((call) < 0) return errno_of(errno); } while (0)
+
+static u32 put_strings(u64 m, u64 n, char **v, u32 count, u32 at, u32 buf) {
+  u32 *ptrs = AT(at, 4ull * count);
+  for (u32 i = 0; i < count; i++) {
+    size_t len = strlen(v[i]) + 1;
+    memcpy(AT(buf, len), v[i], len);
+    ptrs[i] = buf;
+    buf += (u32)len;
+  }
+  return 0;
+}
+static u32 put_sizes(u64 m, u64 n, char **v, u32 count, u32 at, u32 size_at) {
+  u32 total = 0;
+  for (u32 i = 0; i < count; i++) total += (u32)strlen(v[i]) + 1;
+  *(u32a *)AT(at, 4) = count;
+  *(u32a *)AT(size_at, 4) = total;
+  return 0;
+}
+P1(args_get, u32 at, u32 buf) { return put_strings(m, n, guest_argv, (u32)guest_argc, at, buf); }
+P1(args_sizes_get, u32 at, u32 size) { return put_sizes(m, n, guest_argv, (u32)guest_argc, at, size); }
+P1(environ_get, u32 at, u32 buf) { return put_strings(m, n, guest_env, guest_envc, at, buf); }
+P1(environ_sizes_get, u32 at, u32 size) { return put_sizes(m, n, guest_env, guest_envc, at, size); }
+
+static const clockid_t p1_clocks[] = {CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID};
+P1(clock_res_get, u32 id, u32 out) {
+  if (id > 3) return E_INVAL;
+  *(u64a *)AT(out, 8) = clock_resolution(p1_clocks[id]);
+  return 0;
+}
+P1(clock_time_get, u32 id, u64 precision, u32 out) {
+  if (id > 3) return E_INVAL;
+  *(u64a *)AT(out, 8) = clock_now(p1_clocks[id]);
+  return 0;
+}
+P1(random_get, u32 buf, u32 len) { return errno_of(random_fill(AT(buf, len), len)); }
+P1(sched_yield) { sched_yield(); return 0; }
+_Noreturn static void p1_proc_exit(u32 code) { fflush(stderr); _exit((int)code); }
+
+static u8 filetype(mode_t mode) {
+  return S_ISBLK(mode) ? 1 : S_ISCHR(mode) ? 2 : S_ISDIR(mode) ? 3 : S_ISREG(mode) ? 4 : S_ISSOCK(mode) ? 6 : S_ISLNK(mode) ? 7 : 0;
+}
+static u32 put_stat(u64 m, u64 n, u32 out, struct stat *s) {
+  u64a *p = AT(out, 64);
+  p[0] = (u64)s->st_dev; p[1] = s->st_ino; p[2] = filetype(s->st_mode); p[3] = s->st_nlink; p[4] = (u64)s->st_size;
+  p[5] = ST_TIME(*s, a); p[6] = ST_TIME(*s, m); p[7] = ST_TIME(*s, c);
+  return 0;
+}
+
+// iovec は 1 回の呼び出しにつき 64 個まで渡す。短い書き込みとして返せば、呼び手が残りを続ける。
+#define VECTOR(iovs, count) \
+  struct iovec v[64]; \
+  u32 vn = (count) > 64 ? 64 : (count); \
+  { u32a *q = AT(iovs, 8ull * (count)); \
+    for (u32 i = 0; i < vn; i++) { v[i].iov_len = q[2 * i + 1]; v[i].iov_base = AT(q[2 * i], q[2 * i + 1]); } }
+#define FINISH_IO(call) do { ssize_t k; do k = (call); while (k < 0 && errno == EINTR); \
+  if (k < 0) return errno_of(errno); *(u32a *)AT(out, 4) = (u32)k; return 0; } while (0)
+
+P1(fd_write, u32 fd, u32 iovs, u32 count, u32 out) { File *f = FILE_OF(fd); ALLOW(R_WRITE); VECTOR(iovs, count); FINISH_IO(writev(f->fd, v, (int)vn)); }
+P1(fd_read, u32 fd, u32 iovs, u32 count, u32 out) { File *f = FILE_OF(fd); ALLOW(R_READ); VECTOR(iovs, count); FINISH_IO(readv(f->fd, v, (int)vn)); }
+P1(fd_pwrite, u32 fd, u32 iovs, u32 count, u64 at, u32 out) { File *f = FILE_OF(fd); ALLOW(R_WRITE); VECTOR(iovs, count); FINISH_IO(pwritev(f->fd, v, (int)vn, (off_t)at)); }
+P1(fd_pread, u32 fd, u32 iovs, u32 count, u64 at, u32 out) { File *f = FILE_OF(fd); ALLOW(R_READ); VECTOR(iovs, count); FINISH_IO(preadv(f->fd, v, (int)vn, (off_t)at)); }
+
+P1(fd_close, u32 fd) {
+  File *f = FILE_OF(fd);
+  int e = 0;
+  if (f->stream) closedir(f->stream);
+  if (f->fd > 2 && close(f->fd)) e = errno;
+  *f = (File){0};
+  return errno_of(e);
+}
+P1(fd_seek, u32 fd, u64 offset, u32 whence, u32 out) {
+  File *f = FILE_OF(fd);
+  if (whence > 2) return E_INVAL;
+  if (f->dir) return E_BADF;
+  static const int kinds[] = {SEEK_SET, SEEK_CUR, SEEK_END};
+  off_t at = lseek(f->fd, (off_t)offset, kinds[whence]);
+  if (at < 0) return errno_of(errno);
+  *(u64a *)AT(out, 8) = (u64)at;
+  return 0;
+}
+P1(fd_tell, u32 fd, u32 out) { return p1_fd_seek(m, n, fd, 0, 1, out); }
+P1(fd_sync, u32 fd) { File *f = FILE_OF(fd); CHECK(fsync(f->fd)); return 0; }
+P1(fd_datasync, u32 fd) { File *f = FILE_OF(fd); CHECK(fsync(f->fd)); return 0; }
+P1(fd_advise, u32 fd, u64 offset, u64 len, u32 advice) { (void)FILE_OF(fd); return advice > 5 ? E_INVAL : 0; }
+P1(fd_allocate, u32 fd, u64 offset, u64 len) {
+  File *f = FILE_OF(fd);
+  struct stat s;
+  ALLOW(R_WRITE);
+  CHECK(fstat(f->fd, &s));
+  if (offset + len < offset) return E_INVAL;
+  if ((u64)s.st_size < offset + len) CHECK(ftruncate(f->fd, (off_t)(offset + len)));
+  return 0;
+}
+P1(fd_fdstat_get, u32 fd, u32 out) {
+  File *f = FILE_OF(fd);
+  struct stat s;
+  CHECK(fstat(f->fd, &s));
+  u8 *p = AT(out, 24);
+  memset(p, 0, 24);
+  p[0] = filetype(s.st_mode);
+  int flags = fcntl(f->fd, F_GETFL);
+  *(u16a *)(p + 2) = (u16)((flags & O_APPEND ? 1 : 0) | (flags & O_NONBLOCK ? 4 : 0) | (f->flags & 26));
+  // 端末でシークを許すと、libc が標準出力を通常ファイルとして扱い、行単位で書き出さなくなる。
+  *(u64a *)(p + 8) = p[0] == 2 ? f->rights & R_STREAM : f->rights;
+  *(u64a *)(p + 16) = f->inheriting;
+  return 0;
+}
+P1(fd_fdstat_set_flags, u32 fd, u32 flags) {
+  File *f = FILE_OF(fd);
+  int now = fcntl(f->fd, F_GETFL);
+  now = (now & ~(O_APPEND | O_NONBLOCK)) | (flags & 1 ? O_APPEND : 0) | (flags & 4 ? O_NONBLOCK : 0);
+  CHECK(fcntl(f->fd, F_SETFL, now));
+  return 0;
+}
+P1(fd_fdstat_set_rights, u32 fd, u64 base, u64 inheriting) {
+  File *f = FILE_OF(fd);
+  if (base & ~f->rights || inheriting & ~f->inheriting) return E_NOTCAPABLE;
+  f->rights = base;
+  f->inheriting = inheriting;
+  return 0;
+}
+P1(fd_filestat_get, u32 fd, u32 out) { File *f = FILE_OF(fd); struct stat s; CHECK(fstat(f->fd, &s)); return put_stat(m, n, out, &s); }
+P1(fd_filestat_set_size, u32 fd, u64 size) { File *f = FILE_OF(fd); CHECK(ftruncate(f->fd, (off_t)size)); return 0; }
+static u32 p1_times(struct timespec t[2], u64 a, u64 b, u32 flags) {
+  if ((flags & 3) == 3 || (flags & 12) == 12) return E_INVAL;
+  t[0] = flags & 1 ? time_spec(a) : (struct timespec){0, flags & 2 ? UTIME_NOW : UTIME_OMIT};
+  t[1] = flags & 4 ? time_spec(b) : (struct timespec){0, flags & 8 ? UTIME_NOW : UTIME_OMIT};
+  return 0;
+}
+P1(fd_filestat_set_times, u32 fd, u64 a, u64 b, u32 flags) {
+  File *f = FILE_OF(fd);
+  struct timespec t[2];
+  u32 e = p1_times(t, a, b, flags);
+  if (e) return e;
+  CHECK(futimens(f->fd, t));
+  return 0;
+}
+P1(fd_prestat_get, u32 fd, u32 out) {
+  File *f = FILE_OF(fd);
+  if (!f->name) return E_BADF;
+  u32a *p = AT(out, 8);
+  p[0] = 0;
+  p[1] = (u32)strlen(f->name);
+  return 0;
+}
+P1(fd_prestat_dir_name, u32 fd, u32 buf, u32 len) {
+  File *f = FILE_OF(fd);
+  if (!f->name) return E_BADF;
+  if (len < strlen(f->name)) return E_NAMETOOLONG;
+  memcpy(AT(buf, len), f->name, strlen(f->name));
+  return 0;
+}
+P1(fd_renumber, u32 from, u32 to) {
+  File *a = FILE_OF(from), *b = FILE_OF(to);
+  if (from == to) return 0;
+  if (b->stream) closedir(b->stream);
+  if (b->fd > 2) close(b->fd);
+  *b = *a;
+  *a = (File){0};
+  return 0;
+}
+P1(fd_readdir, u32 fd, u32 buf, u32 len, u64 cookie, u32 out) {
+  File *f = FILE_OF(fd);
+  u8 *to = AT(buf, len);
+  if (!f->stream) {
+    int copy = openat(f->fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (copy < 0 || !(f->stream = fdopendir(copy))) return errno_of(errno);
+    f->position = 0;
+  }
+  if (cookie != f->position) {
+    rewinddir(f->stream);
+    for (f->position = 0; f->position < cookie && readdir(f->stream); f->position++) {}
+  }
+  u32 used = 0;
+  while (used < len) {
+    struct dirent *d = readdir(f->stream);
+    if (!d) break;
+    u32 name = (u32)strlen(d->d_name);
+    static const u8 kinds[16] = {[DT_BLK] = 1, [DT_CHR] = 2, [DT_DIR] = 3, [DT_REG] = 4, [DT_SOCK] = 6, [DT_LNK] = 7};
+    u8 entry[24 + 256] = {0};
+    *(u64a *)entry = f->position + 1;
+    *(u64a *)(entry + 8) = d->d_ino;
+    *(u32a *)(entry + 16) = name;
+    entry[20] = kinds[d->d_type & 15];
+    memcpy(entry + 24, d->d_name, name);
+    u32 want = 24 + name, take = want < len - used ? want : len - used;
+    memcpy(to + used, entry, take);
+    used += take;
+    f->position++;
+    if (take < want) { f->position = ~0ull; break; }
+  }
+  *(u32a *)AT(out, 4) = used;
+  return 0;
+}
+
+#define PLACE(fd, path, len, follow) \
+  File *base = FILE_OF(fd); \
+  if (!base->dir) return E_NOTDIR; \
+  Place at; \
+  { int e = place_find(&at, base->fd, AT(path, len), len, follow); if (e) return errno_of(e); }
+#define LEAVE(call) do { int e = (call) < 0 ? errno : 0; place_done(&at); return errno_of(e); } while (0)
+
+P1(path_open, u32 fd, u32 lookup, u32 path, u32 len, u32 oflags, u64 rights, u64 inheriting, u32 fdflags, u32 out) {
+  PLACE(fd, path, len, lookup & 1);
+  if (oflags & 8 && !(base->rights & R_TRUNCATE)) { place_done(&at); return E_NOTCAPABLE; }
+  int reads = !!(rights & (1u << 1 | 1u << 14)), writes = !!(rights & (1u << 0 | 1u << 6 | 1u << 8 | 1u << 22));
+  int flags = O_CLOEXEC | O_NOFOLLOW | (oflags & 1 ? O_CREAT : 0) | (oflags & 2 || at.directory ? O_DIRECTORY : 0) |
+    (oflags & 4 ? O_EXCL : 0) | (oflags & 8 ? O_TRUNC : 0) | (fdflags & 1 ? O_APPEND : 0) | (fdflags & 4 ? O_NONBLOCK : 0) |
+    (fdflags & 2 ? O_DSYNC : 0) | (fdflags & 24 ? O_SYNC : 0);
+  if (oflags & 2) writes = !!(rights & R_WRITE);
+  flags |= writes ? (reads ? O_RDWR : O_WRONLY) : O_RDONLY;
+  int got = openat(at.fd, at.leaf, flags, 0666);
+  if (got < 0 && errno == EISDIR && !(oflags & 11)) got = openat(at.fd, at.leaf, (flags & ~O_ACCMODE) | O_RDONLY);
+  int e = got < 0 ? errno : 0;
+  place_done(&at);
+  if (e) return errno_of(e);
+  struct stat s;
+  fstat(got, &s);
+  int dir = S_ISDIR(s.st_mode);
+  u32 id = file_add((File){.fd = got, .dir = dir, .flags = (u16)fdflags, .inheriting = R_ALL,
+    .rights = dir ? R_DIRECTORY : (R_FILE & ~(R_READ | R_WRITE)) | (rights & (R_READ | R_WRITE))});
+  *(u32a *)AT(out, 4) = id;
+  return 0;
+}
+P1(path_create_directory, u32 fd, u32 path, u32 len) { PLACE(fd, path, len, 0); LEAVE(mkdirat(at.fd, at.leaf, 0777)); }
+P1(path_remove_directory, u32 fd, u32 path, u32 len) { PLACE(fd, path, len, 0); LEAVE(unlinkat(at.fd, at.leaf, AT_REMOVEDIR)); }
+P1(path_unlink_file, u32 fd, u32 path, u32 len) { PLACE(fd, path, len, 0); LEAVE(unlinkat(at.fd, place_name(&at), 0)); }
+P1(path_filestat_get, u32 fd, u32 lookup, u32 path, u32 len, u32 out) {
+  PLACE(fd, path, len, lookup & 1);
+  struct stat s;
+  int e = fstatat(at.fd, at.leaf, &s, AT_SYMLINK_NOFOLLOW) ? errno : 0;
+  place_done(&at);
+  if (e) return errno_of(e);
+  return put_stat(m, n, out, &s);
+}
+P1(path_filestat_set_times, u32 fd, u32 lookup, u32 path, u32 len, u64 a, u64 b, u32 flags) {
+  PLACE(fd, path, len, lookup & 1);
+  struct timespec t[2];
+  u32 bad = p1_times(t, a, b, flags);
+  if (bad) { place_done(&at); return bad; }
+  LEAVE(utimensat(at.fd, at.leaf, t, AT_SYMLINK_NOFOLLOW));
+}
+P1(path_readlink, u32 fd, u32 path, u32 len, u32 buf, u32 size, u32 out) {
+  PLACE(fd, path, len, 0);
+  char *to = AT(buf, size);
+  ssize_t k = readlinkat(at.fd, at.leaf, to, size);
+  int e = k < 0 ? errno : 0;
+  place_done(&at);
+  if (e) return errno_of(e);
+  *(u32a *)AT(out, 4) = (u32)k;
+  return 0;
+}
+P1(path_symlink, u32 from, u32 from_len, u32 fd, u32 path, u32 len) {
+  char target[PATH_MAX];
+  if (from_len >= PATH_MAX) return E_NAMETOOLONG;
+  memcpy(target, AT(from, from_len), from_len);
+  target[from_len] = 0;
+  if (target[0] == '/') return E_PERM;
+  PLACE(fd, path, len, 0);
+  LEAVE(symlinkat(target, at.fd, place_name(&at)));
+}
+static u32 p1_two(u64 m, u64 n, u32 fd, u32 path, u32 len, u32 fd2, u32 path2, u32 len2, int follow, int move) {
+  Place from;
+  File *a = FILE_OF(fd);
+  if (!a->dir) return E_NOTDIR;
+  int e = place_find(&from, a->fd, AT(path, len), len, follow);
+  if (e) return errno_of(e);
+  File *b = fd2 < file_count && files[fd2].used ? &files[fd2] : 0;
+  Place to;
+  if (!b || !b->dir || (u64)path2 + len2 > n) { place_done(&from); return b ? E_FAULT : E_BADF; }
+  e = place_find(&to, b->fd, (char *)(m + path2), len2, 0);
+  if (!e) {
+    if ((move ? renameat(from.fd, from.leaf, to.fd, to.leaf) : linkat(from.fd, place_name(&from), to.fd, place_name(&to), 0)) < 0) e = errno;
+    place_done(&to);
+  }
+  place_done(&from);
+  return errno_of(e);
+}
+P1(path_rename, u32 fd, u32 path, u32 len, u32 fd2, u32 path2, u32 len2) { return p1_two(m, n, fd, path, len, fd2, path2, len2, 0, 1); }
+P1(path_link, u32 fd, u32 lookup, u32 path, u32 len, u32 fd2, u32 path2, u32 len2) { return p1_two(m, n, fd, path, len, fd2, path2, len2, lookup & 1, 0); }
+
+P1(poll_oneoff, u32 in, u32 to, u32 count, u32 out) {
+  if (!count) return E_INVAL;
+  u8 *subs = AT(in, 48ull * count), *events = AT(to, 32ull * count);
+  struct pollfd *p = calloc(count, sizeof *p);
+  u64 wait = ~0ull, now[2] = {clock_now(CLOCK_REALTIME), clock_now(CLOCK_MONOTONIC)};
+  u64 *delay = calloc(count, sizeof *delay);
+  for (u32 i = 0; i < count; i++) {
+    u8 *s = subs + 48 * i;
+    p[i].fd = -1;
+    if (s[8] == 0) {
+      u64 t = *(u64a *)(s + 24), clock = now[*(u32a *)(s + 16) == 1];
+      delay[i] = *(u16a *)(s + 40) & 1 ? (t > clock ? t - clock : 0) : t;
+      if (delay[i] < wait) wait = delay[i];
+    } else {
+      u32 fd = *(u32a *)(s + 16);
+      if (fd < file_count && files[fd].used) p[i] = (struct pollfd){files[fd].fd, s[8] == 1 ? POLLIN : POLLOUT, 0};
+      else { p[i].revents = POLLNVAL; wait = 0; }
+    }
+  }
+  int ready = wait_files(p, count, wait);
+  u32 done = 0;
+  for (u32 i = 0; i < count; i++) {
+    u8 *s = subs + 48 * i;
+    u32 bad = s[8] != 0 && (p[i].revents & POLLNVAL) ? E_BADF : 0;
+    if (s[8] == 0 ? !(ready <= 0 && delay[i] <= wait) : !p[i].revents) continue;
+    u8 event[32] = {0};
+    *(u64a *)event = *(u64a *)s;
+    *(u16a *)(event + 8) = (u16)bad;
+    event[10] = s[8];
+    if (s[8]) { *(u64a *)(event + 16) = 1; *(u16a *)(event + 24) = p[i].revents & POLLHUP ? 1 : 0; }
+    memcpy(events + 32 * done++, event, 32);
+  }
+  free(p);
+  free(delay);
+  *(u32a *)AT(out, 4) = done;
+  return 0;
+}
+P1(proc_raise, u32 signal) { return E_NOSYS; }
+P1(sock_accept, u32 fd, u32 flags, u32 out) { return E_NOTSUP; }
+P1(sock_recv, u32 fd, u32 iovs, u32 count, u32 flags, u32 out, u32 roflags) { return E_NOTSUP; }
+P1(sock_send, u32 fd, u32 iovs, u32 count, u32 flags, u32 out) { return E_NOTSUP; }
+P1(sock_shutdown, u32 fd, u32 how) {
+  File *f = FILE_OF(fd);
+  if (!how || how > 3) return E_INVAL;
+  CHECK(shutdown(f->fd, how == 1 ? SHUT_RD : how == 2 ? SHUT_WR : SHUT_RDWR));
+  return 0;
+}
+"#
+
+/// preview1 の関数名と引数の型。戻り値はすべて i32 の errno。
+priv const P1: [(str, str); 45] = [
+    ("args_get", "ii"), ("args_sizes_get", "ii"), ("environ_get", "ii"), ("environ_sizes_get", "ii"),
+    ("clock_res_get", "ii"), ("clock_time_get", "iji"), ("fd_advise", "ijji"), ("fd_allocate", "ijj"),
+    ("fd_close", "i"), ("fd_datasync", "i"), ("fd_fdstat_get", "ii"), ("fd_fdstat_set_flags", "ii"),
+    ("fd_fdstat_set_rights", "ijj"), ("fd_filestat_get", "ii"), ("fd_filestat_set_size", "ij"),
+    ("fd_filestat_set_times", "ijji"), ("fd_pread", "iiiji"), ("fd_prestat_get", "ii"),
+    ("fd_prestat_dir_name", "iii"), ("fd_pwrite", "iiiji"), ("fd_read", "iiii"), ("fd_readdir", "iiiji"),
+    ("fd_renumber", "ii"), ("fd_seek", "ijii"), ("fd_sync", "i"), ("fd_tell", "ii"), ("fd_write", "iiii"),
+    ("path_create_directory", "iii"), ("path_filestat_get", "iiiii"), ("path_filestat_set_times", "iiiijji"),
+    ("path_link", "iiiiiii"), ("path_open", "iiiiijjii"), ("path_readlink", "iiiiii"),
+    ("path_remove_directory", "iii"), ("path_rename", "iiiiii"), ("path_symlink", "iiiii"),
+    ("path_unlink_file", "iii"), ("poll_oneoff", "iiii"), ("proc_raise", "i"), ("sched_yield", ""),
+    ("random_get", "ii"), ("sock_accept", "iii"), ("sock_recv", "iiiiii"), ("sock_send", "iiiii"),
+    ("sock_shutdown", "ii"),
+]
+
+priv fn from_letters(s: [u8]) -> Vec<u8> {
+    let types: Vec<u8> = []
+    for c in s {
+        types.push(match c {
+            'i' => I32
+            'j' => I64
+            'f' => F32
+            'd' => F64
+            'v' => V128
+            'x' => EXTERNREF
+            _ => FUNCREF
+        })
+    }
+    types
+}
+
+/// preview1 の 1 関数を、呼び手のメモリに結び付けて用意する。
+priv fn preview1(mut l: Layout, field: str, memory: Option<u64>) -> Option<Item> {
+    let mem = if memory is .Some(id) { "M$id,N$id" } else { "0,0" }
+    if field == "proc_exit" { return .Some(host(mut l, [I32], [], "p1_proc_exit(a0);")) }
+    for i in 0..P1.len() {
+        if P1[i].0 != field { continue }
+        let params = from_letters(P1[i].1)
+        let args = args_text(params.len())
+        let list = if params.is_empty() { mem } else { "$mem,$args" }
+        return .Some(host(mut l, params, [I32], "return p1_$field($list);"))
+    }
+    .None
+}

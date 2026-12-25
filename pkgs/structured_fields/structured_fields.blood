@@ -1,0 +1,342 @@
+/// Structured field values (RFC 9651), the common syntax of newer HTTP headers: an item, a list or a dictionary.
+namespace structured_fields
+
+pub enum Value {
+    /// At most 15 digits.
+    Integer { value: i64 }
+    /// A decimal number times 1000, which always fits: there are at most 3 digits after the point and 12 before it.
+    Decimal { thousandths: i64 }
+    /// Printable ASCII.
+    Str { value: str }
+    /// A word without quotes, such as `gzip` or `text/html`.
+    Token { value: str }
+    Bytes { data: Vec<u8> }
+    Bool { value: bool }
+    /// Seconds since 1970.
+    Date { seconds: i64 }
+    /// Any text, for people to read.
+    Display { value: str }
+}
+
+pub struct Item { value: Value, params: Vec<(str, Value)> }
+
+/// A member of a list or a dictionary: one item, or several in parentheses with parameters of their own.
+pub enum Member { One { item: Item }, Inner { items: Vec<Item>, params: Vec<(str, Value)> } }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Not what may come here: the start of a value, a comma, a closing parenthesis or the end.
+    Unexpected { at: u64 }
+    /// Too many digits, or none where there must be one.
+    Number { at: u64 }
+    /// A string, byte sequence or display string with something wrong inside, or without its end.
+    Text { at: u64 }
+    /// A value to write that has no form in this syntax.
+    Unwritable
+}
+
+pub fn parse_item(text: str) -> Item fails { Error } {
+    let at = skip(text, 0, false)
+    let item = read_item(text, mut at)?
+    at = skip(text, at, false)
+    if at < text.len() { fail .Unexpected { at } }
+    item
+}
+
+pub fn parse_list(text: str) -> Vec<Member> fails { Error } {
+    let out: Vec<Member> = []
+    let at = skip(text, 0, false)
+    while at < text.len() {
+        out.push(read_member(text, mut at)?)
+        next_member(text, mut at)?
+    }
+    out
+}
+
+/// The members in the order in which their keys first came; the last value of a key counts.
+pub fn parse_dictionary(text: str) -> Vec<(str, Member)> fails { Error } {
+    let out: Vec<(str, Member)> = []
+    let places: Map<str, u64> = Map.new()
+    let at = skip(text, 0, false)
+    while at < text.len() {
+        let key = read_key(text, mut at)?
+        let member = if at < text.len() && text.byte(at) == '=' {
+            at += 1
+            read_member(text, mut at)?
+        } else {
+            Member.One { item: Item { value: .Bool { value: true }, params: read_params(text, mut at)? } }
+        }
+        if places.lookup_str(key) is .Some(i) { out[i] = (key, member) } else {
+            places.insert(key.clone(), out.len())
+            out.push((key, member))
+        }
+        next_member(text, mut at)?
+    }
+    out
+}
+
+priv fn skip(text: str, from: u64, tabs: bool) -> u64 {
+    let at = from
+    while at < text.len() && (text.byte(at) == ' ' || (tabs && text.byte(at) == '\t')) { at += 1 }
+    at
+}
+
+/// Moves over a comma to the next member, or to the end.
+priv fn next_member(text: str, mut at: u64) fails { Error } {
+    at = skip(text, at, true)
+    if at == text.len() { return }
+    if text.byte(at) != ',' { fail .Unexpected { at } }
+    let comma = at
+    at = skip(text, at + 1, true)
+    if at == text.len() { fail .Unexpected { at: comma } }
+}
+
+priv fn read_member(text: str, mut at: u64) -> Member fails { Error } {
+    if at == text.len() || text.byte(at) != '(' { return .One { item: read_item(text, mut at)? } }
+    at += 1
+    let items: Vec<Item> = []
+    while true {
+        let from = at
+        at = skip(text, at, false)
+        if at == text.len() { fail .Unexpected { at } }
+        if text.byte(at) == ')' { break }
+        if at == from && !items.is_empty() { fail .Unexpected { at } }
+        items.push(read_item(text, mut at)?)
+    }
+    at += 1
+    .Inner { items, params: read_params(text, mut at)? }
+}
+
+priv fn read_item(text: str, mut at: u64) -> Item fails { Error } {
+    let value = read_value(text, mut at)?
+    Item { value, params: read_params(text, mut at)? }
+}
+
+priv fn read_params(text: str, mut at: u64) -> Vec<(str, Value)> fails { Error } {
+    let out: Vec<(str, Value)> = []
+    while at < text.len() && text.byte(at) == ';' {
+        at = skip(text, at + 1, false)
+        let key = read_key(text, mut at)?
+        let value = Value.Bool { value: true }
+        if at < text.len() && text.byte(at) == '=' {
+            at += 1
+            value = read_value(text, mut at)?
+        }
+        // 引数は少ないので、順に探す。
+        let i = out.find_index(|p| p.0 == key) ?? out.len()
+        if i < out.len() { out[i] = (key, value) } else { out.push((key, value)) }
+    }
+    out
+}
+
+priv fn is_key_byte(b: u8, first: bool) -> bool {
+    (b >= 'a' && b <= 'z') || b == '*' || (!first && ((b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'))
+}
+
+priv fn is_token_byte(b: u8, first: bool) -> bool {
+    if first { std.text.is_ascii_alpha(b) || b == '*' } else { http_text.is_token_byte(b) || b == ':' || b == '/' }
+}
+
+priv fn read_word(text: str, mut at: u64, allowed: (u8, bool) -> bool) -> str fails { Error } {
+    let from = at
+    while at < text.len() && allowed(text.byte(at), at == from) { at += 1 }
+    if at == from { fail .Unexpected { at } }
+    text[from..at].clone()
+}
+
+priv fn read_key(text: str, mut at: u64) -> str fails { Error } { read_word(text, mut at, is_key_byte)? }
+
+priv fn read_value(text: str, mut at: u64) -> Value fails { Error } {
+    let from = at
+    let c = if at < text.len() { text.byte(at) } else { 0 }
+    if c == '-' || (c >= '0' && c <= '9') { return read_number(text, mut at)? }
+    if is_token_byte(c, true) { return .Token { value: read_word(text, mut at, is_token_byte)? } }
+    at += 1
+    match c {
+        '"' => .Str { value: read_string(text, mut at, from, '\\')? }
+        '%' => {
+            if at == text.len() || text.byte(at) != '"' { fail .Text { at: from } }
+            at += 1
+            .Display { value: read_string(text, mut at, from, '%')? }
+        }
+        ':' => {
+            let stop = std.bytes.find_byte(text, at, text.len(), ':')
+            if stop == text.len() { fail .Text { at: from } }
+            at = stop + 1
+            .Bytes { data: read_base64(text[from + 1..stop]) ?? fail .Text { at: from } }
+        }
+        '?' => {
+            let b = if at < text.len() { text.byte(at) } else { 0 }
+            if b != '0' && b != '1' { fail .Unexpected { at } }
+            at += 1
+            .Bool { value: b == '1' }
+        }
+        '@' => {
+            let .Integer { value } = read_number(text, mut at)? else { fail .Number { at: from } }
+            .Date { seconds: value }
+        }
+        _ => fail .Unexpected { at: from }
+    }
+}
+
+priv fn read_number(text: str, mut at: u64) -> Value fails { Error } {
+    let from = at
+    if at < text.len() && text.byte(at) == '-' { at += 1 }
+    let sign: i64 = if at > from { -1 } else { 1 }
+    let whole: i64 = 0
+    let digits = read_digits(text, mut at, mut whole)
+    if digits == 0 || digits > 15 { fail .Number { at: from } }
+    if at == text.len() || text.byte(at) != '.' { return .Integer { value: sign * whole } }
+    at += 1
+    let point = at
+    let places = read_digits(text, mut at, mut whole)
+    if digits > 12 || places == 0 || places > 3 { fail .Number { at: from } }
+    for _ in at - point..3 { whole *= 10 }
+    .Decimal { thousandths: sign * whole }
+}
+
+/// Adds the digits at `at` to the end of `n`, and stops after 16 of them.
+priv fn read_digits(text: str, mut at: u64, mut n: i64) -> u64 {
+    let from = at
+    while at < text.len() && at - from < 16 && text.byte(at) >= '0' && text.byte(at) <= '9' {
+        if at - from < 15 { n = n.saturating_mul(10).saturating_add((text.byte(at) - '0').to_i64()) }
+        at += 1
+    }
+    at - from
+}
+
+/// Reads up to the closing quote. After `mark` comes a quote or a backslash if it is one itself, otherwise two hexadecimal digits.
+priv fn read_string(text: str, mut at: u64, from: u64, mark: u8) -> str fails { Error } {
+    let out: Vec<u8> = []
+    while at < text.len() {
+        let c = text.byte(at)
+        at += 1
+        if c == '"' { return out.into_str() catch { std.Malformed { .. } => fail .Text { at: from } } }
+        if c < 32 || c > 126 { fail .Text { at: at - 1 } }
+        if c == mark {
+            if mark == '\\' {
+                if at == text.len() || (text.byte(at) != '"' && text.byte(at) != '\\') { fail .Text { at: at - 1 } }
+                c = text.byte(at)
+                at += 1
+            } else {
+                if at + 2 > text.len() { fail .Text { at: at - 1 } }
+                let .Some(hi) = lower_hex(text.byte(at)) else { fail .Text { at: at - 1 } }
+                let .Some(lo) = lower_hex(text.byte(at + 1)) else { fail .Text { at: at - 1 } }
+                c = hi << 4 | lo
+                at += 2
+            }
+        }
+        out.push(c)
+    }
+    fail .Text { at: from }
+}
+
+priv fn lower_hex(b: u8) -> Option<u8> { if b >= 'A' && b <= 'F' { .None } else { std.enc.hex_nibble(b) } }
+
+// = が足りなくても、最後の文字の余ったビットが 0 でなくても読む(RFC 9651 の 4.2.7)。
+priv fn read_base64(s: str) -> Option<Vec<u8>> {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '=' { end -= 1 }
+    if end % 4 == 1 || s.len() - end > (4 - end % 4) % 4 { return .None }
+    http_text.base64_decode(std.bytes.of_str(s)[..end])
+}
+
+pub fn item_to_str(item: Item) -> str fails { Error } {
+    let out: str = ""
+    write_item(mut out, item)?
+    out
+}
+
+/// An empty list is an empty string: leave the header out then.
+pub fn list_to_str(list: Vec<Member>) -> str fails { Error } {
+    let out: str = ""
+    for m in list {
+        if !out.is_empty() { out.push(", ") }
+        write_member(mut out, m)?
+    }
+    out
+}
+
+/// An empty dictionary is an empty string: leave the header out then.
+pub fn dictionary_to_str(dictionary: Vec<(str, Member)>) -> str fails { Error } {
+    let out: str = ""
+    for e in dictionary {
+        if !out.is_empty() { out.push(", ") }
+        write_word(mut out, e.0, is_key_byte)?
+        if e.1 is .One { item } && item.value is .Bool { value: true } { write_params(mut out, item.params)? } else {
+            out.push("=")
+            write_member(mut out, e.1)?
+        }
+    }
+    out
+}
+
+priv fn write_member(mut out: str, m: Member) fails { Error } {
+    match m {
+        .One { item } => write_item(mut out, item)?
+        .Inner { items, params } => {
+            out.push("(")
+            for i in 0..items.len() {
+                if i > 0 { out.push(" ") }
+                write_item(mut out, items[i])?
+            }
+            out.push(")")
+            write_params(mut out, params)?
+        }
+    }
+}
+
+priv fn write_item(mut out: str, item: Item) fails { Error } {
+    write_value(mut out, item.value)?
+    write_params(mut out, item.params)?
+}
+
+priv fn write_params(mut out: str, params: Vec<(str, Value)>) fails { Error } {
+    for p in params {
+        out.push(";")
+        write_word(mut out, p.0, is_key_byte)?
+        if p.1 is .Bool { value: true } { continue }
+        out.push("=")
+        write_value(mut out, p.1)?
+    }
+}
+
+priv fn write_word(mut out: str, word: str, allowed: (u8, bool) -> bool) fails { Error } {
+    if word.is_empty() { fail .Unwritable }
+    for i in 0..word.len() { if !allowed(word.byte(i), i == 0) { fail .Unwritable } }
+    out.push(word)
+}
+
+priv fn write_integer(mut out: str, n: i64) fails { Error } {
+    if n.unsigned_abs() > 999_999_999_999_999 { fail .Unwritable }
+    out.push("$n")
+}
+
+priv fn write_value(mut out: str, v: Value) fails { Error } {
+    match v {
+        .Integer { value } => write_integer(mut out, value)?
+        .Date { seconds } => { out.push("@"); write_integer(mut out, seconds)? }
+        .Bool { value } => out.push(if value { "?1" } else { "?0" })
+        .Token { value } => write_word(mut out, value, is_token_byte)?
+        .Bytes { data } => out.push(":${std.enc.base64_str(data, .Standard)}:")
+        .Decimal { thousandths } => {
+            let n = thousandths.unsigned_abs()
+            if n > 999_999_999_999_999 { fail .Unwritable }
+            if thousandths < 0 { out.push("-") }
+            let rest = "${n % 1000 + 1000}"
+            let end: u64 = if n % 10 != 0 { 4 } else if n % 100 != 0 { 3 } else { 2 }
+            out.push("${n / 1000}.${rest[1..end]}")
+        }
+        .Str { value } => {
+            for b in std.bytes.of_str(value) { if b < 32 || b > 126 { fail .Unwritable } }
+            http_text.push_quoted(mut out, value)
+        }
+        .Display { value } => {
+            out.push("%\"")
+            for b in std.bytes.of_str(value) {
+                if b < 32 || b > 126 || b == '%' || b == '"' { out.push("%${std.text.fmt_hex_u64(b.to_u64(), 2)}") } else { out.push_char(std.text.Char(b.to_u32())) }
+            }
+            out.push("\"")
+        }
+    }
+}

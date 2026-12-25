@@ -1,0 +1,113 @@
+namespace plan
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Task {
+    name: str
+    seconds: u64
+    deps: Vec<str> = []
+}
+
+pub struct Span {
+    name: str
+    start: u64
+    finish: u64
+}
+
+pub struct Plan {
+    spans: Vec<Span>
+    serial: u64
+    elapsed: u64
+    critical: Vec<str>
+}
+
+pub enum PlanError {
+    Empty
+    BadName
+    ZeroSeconds(str)
+    Duplicate(str)
+    Unknown { task: str, dep: str }
+    Cycle(Vec<str>)
+    Overflow
+}
+
+// タスクの添字を ID として使い、計算中に変わる値だけを別に持つ。
+priv struct Node {
+    waiting: u64
+    dependents: Vec<u64> = []
+    start: u64 = 0
+    previous: Option<u64> = .None
+}
+
+priv fn graph(tasks: [Task]) -> Vec<Node> fails { PlanError } {
+    if tasks.is_empty() { fail .Empty }
+    let ids = Map.new<str, u64>()
+    let nodes: Vec<Node> = []
+    for task in tasks {
+        if task.name.trim().is_empty() { fail .BadName }
+        for c in task.name.chars() {
+            if c < 32 || c == 127 { fail .BadName }
+        }
+        if task.seconds == 0 { fail .ZeroSeconds(task.name.clone()) }
+        if ids.contains(task.name) { fail .Duplicate(task.name.clone()) }
+        ids.insert(task.name.clone(), nodes.len())
+        nodes.push(Node { waiting: task.deps.len() })
+    }
+    // 先に名前をすべて登録するので、後の行にあるタスクも参照できる。
+    for i in 0..tasks.len() {
+        for dep in tasks[i].deps {
+            let .Some(parent) = ids.lookup(dep) else {
+                fail .Unknown { task: tasks[i].name.clone(), dep: dep.clone() }
+            }
+            nodes[parent].dependents.push(i)
+        }
+    }
+    nodes
+}
+
+pub fn schedule(tasks: [Task]) -> Plan fails { PlanError } {
+    let nodes = graph(tasks)?
+    let ready = [i for i in 0..nodes.len() if nodes[i].waiting == 0]
+    let spans: Vec<Span> = []
+    let serial: u64 = 0
+    let elapsed: u64 = 0
+    let last: Option<u64> = .None
+
+    // Kahn 法。依存先がすべて確定したタスクをキューの末尾に追加する。
+    while spans.len() < ready.len() {
+        let i = ready[spans.len()]
+        let start = nodes[i].start
+        serial = std.u64.checked_add(serial, tasks[i].seconds) ?? fail .Overflow
+        let finish = start + tasks[i].seconds
+        spans.push(Span { name: tasks[i].name.clone(), start, finish })
+        if finish > elapsed {
+            elapsed = finish
+            last = .Some(i)
+        }
+        // 一番遅く終わる依存先が、次のタスクの開始時刻を決める。
+        let children = std.mem.take(mut nodes[i].dependents)
+        for child in children {
+            if finish > nodes[child].start {
+                nodes[child].start = finish
+                nodes[child].previous = .Some(i)
+            }
+            nodes[child].waiting -= 1
+            if nodes[child].waiting == 0 { ready.push(child) }
+        }
+    }
+    if spans.len() < tasks.len() {
+        fail .Cycle([tasks[i].name.clone() for i in 0..tasks.len() if nodes[i].waiting > 0])
+    }
+
+    // 最後に完了したタスクから、開始時刻を決めた依存先をたどる。
+    let critical: Vec<str> = []
+    while last is .Some(i) {
+        critical.push(tasks[i].name.clone())
+        last = nodes[i].previous
+    }
+    critical.reverse()
+    spans.sort_by { a, b =>
+        if a.start == b.start { a.name.cmp(b.name) } else { a.start.cmp(b.start) }
+    }
+    Plan { spans: move spans, serial, elapsed, critical: move critical }
+}

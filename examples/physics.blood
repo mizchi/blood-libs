@@ -1,0 +1,246 @@
+// 物理エンジンの動きを 1 枚の PNG に並べる。左から右へ時間が進む。
+namespace playground.physdemo
+
+priv struct Canvas {
+    width: u64
+    height: u64
+    rgba: Vec<u8>
+    depth: Vec<f32>
+    // いま描いている場面の横の範囲。
+    left: u64
+    right: u64
+}
+
+priv fn Canvas.new(width: u64, height: u64, back: (u8, u8, u8)) -> Canvas {
+    let c = Canvas { width, height, rgba: std.Vec.filled<u8>(width * height * 4, 255), depth: std.Vec.filled<f32>(width * height, std.f32.INFINITY), left: 0, right: width }
+    for y in 0..height { for x in 0..width { c.put(x.to_i64(), y.to_i64(), std.f32.MAX, back) } }
+    c
+}
+
+priv fn Canvas.put(mut c: Canvas, x: i64, y: i64, depth: f32, color: (u8, u8, u8)) {
+    if y < 0 || x < c.left.to_i64() || x >= c.right.to_i64() || y.to_u64() >= c.height { return }
+    let at = y.to_u64() * c.width + x.to_u64()
+    if depth >= c.depth[at] { return }
+    c.depth[at] = depth
+    c.rgba[at * 4] = color.0
+    c.rgba[at * 4 + 1] = color.1
+    c.rgba[at * 4 + 2] = color.2
+}
+
+// n 枚並べるうちの i 枚目に描く。
+priv fn Canvas.frame(mut c: Canvas, i: u64, n: u64) {
+    c.left = c.width / n * i
+    c.right = c.left + c.width / n - 1
+}
+
+priv fn level(x: f32) -> u8 { std.num.clamp(x, 0.0, 255.0).to_u8() }
+priv fn shade(c: (f32, f32, f32), light: f32) -> (u8, u8, u8) { (level(c.0 * light), level(c.1 * light), level(c.2 * light)) }
+
+priv fn hue(i: u64) -> (f32, f32, f32) {
+    let all = [(231.0f32, 111.0f32, 81.0f32), (244.0f32, 162.0f32, 97.0f32), (233.0f32, 196.0f32, 106.0f32), (42.0f32, 157.0f32, 143.0f32), (106.0f32, 153.0f32, 208.0f32), (190.0f32, 149.0f32, 196.0f32)]
+    all[i * 7 % 6]
+}
+
+// 1 物質 1 色。セルの上位 4 ビットで少しだけ明るさを変える。
+priv fn paint_sand(mut c: Canvas, w: sand.World, left: u64) {
+    let colors = [
+        (22.0f32, 24.0f32, 34.0f32), (255.0f32, 140.0f32, 40.0f32), (150.0f32, 170.0f32, 185.0f32), (75.0f32, 75.0f32, 85.0f32)
+        (120.0f32, 80.0f32, 50.0f32), (60.0f32, 120.0f32, 215.0f32), (140.0f32, 225.0f32, 70.0f32), (240.0f32, 80.0f32, 30.0f32)
+        (225.0f32, 190.0f32, 115.0f32), (255.0f32, 100.0f32, 30.0f32), (110.0f32, 105.0f32, 115.0f32), (140.0f32, 95.0f32, 60.0f32)
+        (125.0f32, 130.0f32, 140.0f32), (180.0f32, 190.0f32, 205.0f32), (210.0f32, 90.0f32, 160.0f32), (0.0f32, 0.0f32, 0.0f32)
+    ]
+    for y in 0..w.height {
+        for x in 0..w.width {
+            let cell = w.raw(x, y)
+            let light: f32 = if cell & 15 == 0 { 1.0 } else { 0.88 + (cell >> 4).to_f32() * 0.012 }
+            c.put((left + x).to_i64(), y.to_i64(), 0.0, shade(colors[(cell & 15).to_u64()], light))
+        }
+    }
+}
+
+priv fn sand() -> Canvas needs { std.tasks.Tasks } {
+    let w = sand.World.new(320, 240, 7)
+    let stone = sand.STONE
+    w.fill_rect(0, 228, 320, 240, stone)
+    w.fill_rect(20, 150, 130, 156, stone)
+    w.fill_rect(20, 118, 26, 156, stone)
+    w.fill_rect(27, 122, 128, 150, sand.WATER)
+    w.fill_rect(150, 170, 230, 228, sand.WOOD)
+    w.fill_rect(160, 180, 220, 228, sand.OIL)
+    w.fill_rect(260, 190, 312, 228, sand.POWDER)
+    w.fill_circle(90, 50, 34, sand.SAND)
+    w.fill_circle(190, 60, 12, sand.LAVA)
+    let c = Canvas.new(320 * 4, 240, (22, 24, 34))
+    for shot in 0..4u64 {
+        for i in 0..70 {
+            if shot == 1 && i == 0 { w.explode(72, 152, 26, 5.0) }
+            w.step()
+        }
+        c.frame(shot, 4)
+        paint_sand(mut c, w, shot * 320)
+    }
+    c
+}
+
+// 1m を 8 画素で描く。
+priv fn paint_boxes(mut c: Canvas, w: rigid.World2, sizes: Vec<(f32, f32, f32)>, left: f32) {
+    let scale: f32 = 8.0
+    for i in 1..w.len() + 1 {
+        let p = w.position(i)
+        let s = sizes[i]
+        let cos = std.f32.cos(w.angle(i))
+        let sin = std.f32.sin(w.angle(i))
+        let reach = (std.num.min(s.0 + s.1 + s.2, 30.0) * scale).to_i64() + 1
+        let mx = left + p.0 * scale
+        let my = c.height.to_f32() - 16.0 - p.1 * scale
+        for dy in 0 - reach..reach + 1 {
+            for dx in 0 - reach..reach + 1 {
+                let x = dx.to_f32() / scale
+                let y = 0.0 - dy.to_f32() / scale
+                let u = (x * cos + y * sin).abs() - s.0
+                let v = (y * cos - x * sin).abs() - s.1
+                let out = (std.num.max(u, 0.0) * std.num.max(u, 0.0) + std.num.max(v, 0.0) * std.num.max(v, 0.0)).sqrt() + std.num.min(std.num.max(u, v), 0.0) - s.2
+                let px = mx.to_i64() + dx
+                if out > 0.0 { continue }
+                c.put(px, my.to_i64() + dy, 0.0, shade(if i == 1 { (90.0, 95.0, 110.0) } else { hue(i) }, if out > -0.13 { 0.6 } else { 1.0 }))
+            }
+        }
+    }
+}
+
+priv fn rigid2() -> Canvas {
+    let w = rigid.World2.new(0.0, -10.0)
+    let sizes: Vec<(f32, f32, f32)> = [(0.0, 0.0, 0.0), (40.0, 1.0, 0.0)]
+    let _ = w.add(rigid.Body2.fixed(0.0, -1.0, 40.0, 1.0))
+    for i in 0..16u64 {
+        for j in i..16u64 {
+            let _ = w.add(rigid.Body2.box((i + 1).to_f32() * 0.5 + (j - i).to_f32() - 8.0, i.to_f32() + 0.5, 0.5, 0.5))
+            sizes.push((0.5, 0.5, 0.0))
+        }
+    }
+    let _ = w.add(rigid.Body2 { vx: 42.0, density: 6.0, ..rigid.Body2.circle(-28.0, 5.0, 1.6) })
+    sizes.push((0.0, 0.0, 1.6))
+    let c = Canvas.new(320 * 4, 180, (22, 24, 34))
+    for shot in 0..4u64 {
+        for _ in 0..33 { w.step(1.0 / 60.0) }
+        c.frame(shot, 4)
+        paint_boxes(mut c, w, sizes, (shot * 320 + 160).to_f32())
+    }
+    c
+}
+
+// 斜め上から見た平行投影。画面の右、上、奥の向き。
+@derive(Copy)
+priv struct Camera { x: f32, y: f32, scale: f32 }
+priv fn Camera.at(m: Camera, p: (f32, f32, f32)) -> (f32, f32, f32) {
+    let right = p.0 * 0.8 + p.2 * 0.6
+    let back = p.2 * 0.8 - p.0 * 0.6
+    (m.x + right * m.scale, m.y - (p.1 * 0.9 + back * 0.436) * m.scale, back * 0.9 - p.1 * 0.436)
+}
+
+// ボクセルの見えている面だけを、画素の間隔より細かい点で埋める。
+priv fn paint_voxels(mut c: Canvas, w: rigid.VoxelWorld, m: Camera, balls: [(u64, f32)]) {
+    for i in 1..w.len() + 1 {
+        let shape = w.model(i)
+        if w.voxels(i) == 0 { continue }
+        let size = shape.size()
+        let f = w.lattice(i)
+        for z in 0..size.2 {
+            for y in 0..size.1 {
+                for x in 0..size.0 {
+                    if !shape.get(x, y, z) { continue }
+                    for side in 0..6u64 {
+                        let step: u64 = side & 1
+                        let axis = side / 2
+                        let at = [x, y, z]
+                        if step == 0 && at[axis] == 0 {} else {
+                            let next = at
+                            next[axis] = if step == 1 { at[axis] + 1 } else { at[axis] - 1 }
+                            if shape.get(next[0], next[1], next[2]) { continue }
+                        }
+                        let n = f[axis + 1]
+                        let sign: f32 = if step == 1 { 1.0 } else { -1.0 }
+                        // 光は左上の手前から当てる。
+                        let light = sign * (n.0 * -0.35 + n.1 * 0.8 + n.2 * -0.49) / w.size
+                        let color = shade(if i == 5 { (175.0, 180.0, 190.0) } else { hue(i) }, 0.62 + 0.42 * light)
+                        let u = f[(axis + 1) % 3 + 1]
+                        let v = f[(axis + 2) % 3 + 1]
+                        let from = [x.to_f32(), y.to_f32(), z.to_f32()]
+                        if step == 1 { from[axis] += 1.0 }
+                        let corner = (
+                            f[0].0 + f[1].0 * from[0] + f[2].0 * from[1] + f[3].0 * from[2], f[0].1 + f[1].1 * from[0] + f[2].1 * from[1] + f[3].1 * from[2]
+                            f[0].2 + f[1].2 * from[0] + f[2].2 * from[1] + f[3].2 * from[2]
+                        )
+                        for k in 0..36u64 {
+                            let a = ((k % 6).to_f32() + 0.5) / 6.0
+                            let b = ((k / 6).to_f32() + 0.5) / 6.0
+                            let q = m.at((corner.0 + u.0 * a + v.0 * b, corner.1 + u.1 * a + v.1 * b, corner.2 + u.2 * a + v.2 * b))
+                            c.put(q.0.floor().to_i64(), q.1.floor().to_i64(), q.2, color)
+                            // 光と同じ向きに地面へ落とした影。
+                            if k % 9 != 0 { continue }
+                            let drop = (corner.1 + u.1 * a + v.1 * b) / 0.8
+                            let s = m.at((corner.0 + u.0 * a + v.0 * b + drop * 0.35, 0.0, corner.2 + u.2 * a + v.2 * b + drop * 0.49))
+                            c.put(s.0.floor().to_i64(), s.1.floor().to_i64(), 1e9, (58, 62, 74))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for b in balls {
+        let q = m.at(w.position(b.0))
+        let r = (b.1 * m.scale).to_i64()
+        for dy in 0 - r..r + 1 {
+            for dx in 0 - r..r + 1 {
+                let left = (r * r - dx * dx - dy * dy).to_f32()
+                if left < 0.0 { continue }
+                let near = left.sqrt() / m.scale
+                let light = 0.55 + 0.5 * (near / b.1 * 0.6 - (dx + dy).to_f32() / r.to_f32() * 0.5)
+                c.put(q.0.to_i64() + dx, q.1.to_i64() + dy, q.2 - near, shade((205.0, 70.0, 75.0), light))
+            }
+        }
+    }
+}
+
+priv fn voxel() -> Canvas {
+    let w = rigid.VoxelWorld.new(0.1, 0.0, -10.0, 0.0)
+    let _ = w.add_body(rigid.Body3.fixed(0.0, -1.0, 0.0, 100.0, 1.0, 100.0))
+    let balls: Vec<(u64, f32)> = []
+    for i in 0..3u64 {
+        let b = rigid.Body3 { vz: 34.0, density: 6.0, ..rigid.Body3.ball(i.to_f32() * 1.5 - 1.5, 3.4 + (i % 2).to_f32() * 2.2, -4.0 - i.to_f32() * 2.0, 0.45) }
+        balls.push((w.add_body(b), 0.45))
+    }
+    // 柱、床、窓のある壁でできた 3 階建て。
+    let m = rigid.Model.new(56, 72, 40)
+    for x in [0u64, 25u64, 50u64] { for z in [0u64, 34u64] { m.fill((x, 0, z), (x + 6, 72, z + 6), true) } }
+    for floor in 1..4u64 { m.fill((0, floor * 24 - 3, 0), (56, floor * 24, 40), true) }
+    m.fill((0, 0, 1), (56, 72, 4), true)
+    for floor in 0..3u64 { for x in [9u64, 34u64] { m.fill((x, floor * 24 + 7, 0), (x + 12, floor * 24 + 17, 5), false) } }
+    let _ = w.add(m, rigid.Voxels { x: 0.0, y: 3.6, z: 0.0, rooted: true })
+    let c = Canvas.new(400 * 4, 420, (86, 92, 106))
+    for shot in 0..4u64 {
+        // 鉄球が抜けたら、1 階の柱と壁を爆破する。右側ほど大きく壊し、右へ倒す。
+        if shot == 2 {
+            for z in [-1.7f32, 1.7f32] { for x in [-2.5f32, -1.2f32, 0.0f32, 1.2f32, 2.5f32] { w.explode(x, 0.9, z, 0.8 + (x + 2.5) * 0.12, 5.0) } }
+        }
+        for _ in 0..[1u64, 22u64, 70u64, 110u64][shot] { w.step(1.0 / 60.0) }
+        c.frame(shot, 4)
+        paint_voxels(mut c, w, Camera { x: (shot * 400 + 200).to_f32(), y: 360.0, scale: 34.0 }, balls.view_of())
+    }
+    c
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, png.Error } {
+    let args = std.os.args()
+    let scene = if args.len() == 1 { args[0].clone() } else { "" }
+    if scene != "sand" && scene != "rigid2" && scene != "voxel" {
+        std.sys.Stdio.eprintln("使い方: just physics-demo <sand|rigid2|voxel> > out.png")
+        return 2
+    }
+    provide { std.tasks.PoolTasks } {
+        let c = if scene == "sand" { sand() } else if scene == "rigid2" { rigid2() } else { voxel() }
+        let png = png.encode(png.Image { width: c.width, height: c.height, rgba: move c.rgba }, .Parallel)?
+        std.sys.Stdio.write_out(png.view_of())?
+    }
+    0
+}

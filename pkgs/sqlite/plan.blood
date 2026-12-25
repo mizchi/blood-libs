@@ -1,0 +1,2976 @@
+namespace sqlite
+
+// 問い合わせ計画。src/where.c の費用見積もりと経路探索に合わせ、
+// ORDER BY のない問い合わせでも SQLite と同じ順序で行が出るようにする。
+// 元の条件は必ず評価し直すので、経路の選択は結果の行の集合を変えない。
+
+/// 索引を引くキー 1 列分
+@derive(Copy)
+pub struct Probe {
+    /// '=' '='  'i' IS  'n' IS NULL  'l' IN (リスト)  's' IN (SELECT)  't' 行値の IN (SELECT)  '<' '>' 範囲
+    how: u8
+    /// 値の式。how が 't' なら行値の何番目か
+    e: u32
+    /// how が 'l' ならリスト、's' と 't' なら問い合わせの番号
+    list: u32
+    aff: u8
+    coll: u8
+    /// 範囲の端を含まない
+    open: bool
+    /// LIKE / GLOB の範囲。文字列と BLOB の 2 回に分けて探す。
+    like: bool = false
+}
+
+pub struct Level {
+    src: u32
+    cur: u32
+    /// 's' 全件, 'r' rowid, 'i' 索引, 'a' 自動索引, 'q' 実体化した行
+    kind: u8
+    index: u32
+    covering: bool
+    /// 索引だけで読むときの、表の列から索引の列への対応 (最後は rowid)
+    map: Vec<u32>
+    eq: Vec<Probe>
+    /// 自動索引のキーになる列と、並びを決める残りの列
+    auto_cols: Vec<u32>
+    lo: Option<Probe>
+    hi: Option<Probe>
+    reverse: bool
+    join: Join
+    on: Vec<u32>
+    where_: Vec<u32>
+    /// RIGHT / FULL JOIN で、まだ相手のない行だけを読む
+    unmatched: bool = false
+    /// 表値関数へ渡す引数
+    args: Vec<Probe> = []
+    /// OR の条件ごとに引数を変えて表値関数を呼ぶときの、それぞれの読み方
+    alts: Vec<Alt> = []
+}
+
+/// OR の条件 1 つ分の読み方。conds を満たす行のうち、前の条件で読んだ rowid でないものを使う。
+pub struct Alt { args: Vec<Probe>, conds: Vec<u32>, alts: Vec<Alt> }
+
+pub struct Plan {
+    ready: bool
+    levels: Vec<Level>
+    /// どの表にも依存しない条件
+    first: Vec<u32>
+    /// ORDER BY / GROUP BY の順に行が届く
+    ordered: bool
+    outer: bool
+    /// 見積もった行数 (LogEst)
+    rows: i64
+    /// 0: なし, 1: min() , 2: max() が最初の行で決まる
+    extreme: u8
+    /// 一意索引により、DISTINCT を調べなくても行が重複しない
+    unique: bool = false
+    /// RIGHT / FULL JOIN で相手のない行を読む経路と、その段の番号
+    rights: Vec<(u64, Level)> = []
+}
+
+pub fn Plan.empty() -> Plan {
+    Plan { ready: false, levels: [], first: [], ordered: false, outer: false, rows: 0, extreme: 0 }
+}
+
+priv const OP_EQ: u32 = 1
+priv const OP_IS: u32 = 2
+priv const OP_IN: u32 = 4
+priv const OP_NULL: u32 = 8
+priv const OP_LT: u32 = 16
+priv const OP_LE: u32 = 32
+priv const OP_GT: u32 = 64
+priv const OP_GE: u32 = 128
+priv const OP_RANGE: u32 = 240
+
+priv const EXPR_COL: u32 = 0xfffffffd
+
+@derive(Copy)
+priv struct Term {
+    /// 元の式
+    e: u32
+    ops: u32
+    /// 左辺の表と列。表は FROM の番号。
+    tab: u32
+    col: u32
+    left: u32
+    right: u32
+    list: u32
+    aff: u8
+    coll: u8
+    right_mask: u64
+    all: u64
+    /// OUTER JOIN の ON 句なら結合先の FROM の番号
+    outer: u32
+    /// INNER JOIN の ON 句
+    inner_on: u32
+    virtual: bool
+    parent: u32
+    truth: i64
+    /// LIKE / GLOB から作った範囲条件。下限と上限が必ず続けて並ぶ。
+    like: bool = false
+    /// 行値の IN を列ごとに分けたときの、何番目か
+    field: u32 = NONE
+    /// OR の両側から取り出した条件の、もとの OR
+    from: u32 = NONE
+    /// 右辺が左辺と同じ表を読む。
+    own: bool = false
+}
+
+priv const F_IPK: u32 = 1
+priv const F_INDEXED: u32 = 2
+priv const F_ONLY: u32 = 4
+priv const F_EQ: u32 = 8
+priv const F_IN: u32 = 16
+priv const F_NULL: u32 = 32
+priv const F_RANGE: u32 = 64
+priv const F_BTM: u32 = 128
+priv const F_TOP: u32 = 256
+priv const F_ONEROW: u32 = 512
+priv const F_AUTO: u32 = 1024
+priv const F_BIGNULL: u32 = 2048
+priv const F_VIRTUAL: u32 = 4096
+priv const F_CONSTRAINT: u32 = 120
+
+priv struct Loop {
+    tab: u32
+    prereq: u64
+    flags: u32
+    setup: i64
+    run: i64
+    out: i64
+    neq: u64
+    /// Src.indexes の番号。rowid や自動索引では NONE。
+    index: u32
+    terms: Vec<u32>
+    sort: u32
+    /// Where.calls の番号
+    call: u32 = NONE
+}
+
+priv struct IndexInfo {
+    /// Table.indexes の番号
+    id: u32
+    cols: Vec<u32>
+    colls: Vec<u8>
+    descs: Vec<bool>
+    exprs: Vec<u32>
+    keys: u64
+    est: Vec<i64>
+    unique: bool
+    /// 全列が NOT NULL の一意索引
+    solid: bool
+    partial: bool
+    usable: bool
+    size: i64
+    primary: bool
+    cover: bool
+    /// ANALYZE の結果がある
+    measured: bool
+}
+
+priv struct Src {
+    cur: u32
+    table: u32
+    join: Join
+    /// 後ろに RIGHT / FULL JOIN がある
+    before_right: bool
+    rows: i64
+    used: ColSet
+    indexes: Vec<IndexInfo>
+    size: i64
+    sub: bool
+    correlated: bool
+    recursive: bool
+    virtual: bool
+    indexed_by: bool
+    not_indexed: bool
+    without_rowid: bool
+    ipk: u32
+}
+
+@derive(Copy)
+priv struct SortKey { e: u32, desc: bool, coll: u8, big: bool }
+
+priv struct Path { mask: u64, rev: u64, rows: i64, cost: i64, unsort: i64, ordered: i64, loops: Vec<u32> }
+
+priv struct Where {
+    terms: Vec<Term>
+    base: u64
+    srcs: Vec<Src>
+    loops: Vec<Loop>
+    order: Vec<SortKey>
+    group: bool
+    distinct_by: bool
+    distinct: bool
+    limit: i64
+    width: u64
+    sorts_rows: bool
+    onepass: bool
+    unmatched: bool
+    calls: Vec<Invoke>
+    /// 表値関数の引数になり得る OR の条件
+    splits: Vec<Split>
+}
+
+/// 表値関数の呼び方
+priv struct Invoke {
+    args: Vec<Probe>
+    /// 引数にしたので、後から調べなくてよい条件
+    terms: Vec<u32>
+    /// 先に読む表
+    need: u64
+    run: i64
+    out: i64
+    /// OR の条件ごとに呼ぶなら Where.splits の番号
+    split: u32 = NONE
+}
+
+/// OR でつないだ条件。term は元の条件の番号。
+priv struct Split { term: u32, choices: Vec<Choice> }
+
+/// OR の条件 1 つ分を AND で分けたものと、その中の OR
+priv struct Choice { terms: Vec<Term>, splits: Vec<Split> }
+
+// ---- 対数で表した見積もり (LogEst) ----
+
+priv fn log_est(value: u64) -> i64 {
+    if value < 2 {
+        return 0
+    }
+    let x = value
+    let y: i64 = 40
+    if x < 8 {
+        while x < 8 {
+            y -= 10
+            x = x << 1
+        }
+    } else {
+        let i = 60 - x.leading_zeros()
+        y += i.to_i64() * 10
+        x = x >> i
+    }
+    let a: [i64; 8] = [0, 2, 3, 5, 6, 7, 8, 9]
+    a[x & 7] + y - 10
+}
+
+priv fn log_add(a: i64, b: i64) -> i64 {
+    let hi = std.num.max(a, b)
+    let d = hi - std.num.min(a, b)
+    if d > 49 {
+        return hi
+    }
+    if d > 31 {
+        return hi + 1
+    }
+    let x: [i64; 32] = [10, 10, 9, 9, 8, 8, 7, 7, 7, 6, 6, 6, 5, 5, 5, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2]
+    hi + x[d.to_u64()]
+}
+
+/// 探索の深さ
+priv fn log_depth(n: i64) -> i64 {
+    if n <= 10 { 0 } else { log_est(n.to_u64()) - 33 }
+}
+
+/// 列幅の見積もり (整数を 1 とする)
+priv fn column_size(decl: str) -> i64 {
+    let d = std.text.ascii_upper_str(decl)
+    let aff = affinity_of_type(decl)
+    if d.is_empty() {
+        return 1
+    }
+    if aff == AFF_TEXT || aff == AFF_BLOB {
+        if d.contains("CHAR") || d.contains("BLOB(") {
+            let v: i64 = 0
+            let seen = false
+            for ch in std.bytes.of_str(d) {
+                if is_digit(ch) {
+                    seen = true
+                    v = std.num.min(v * 10 + (ch - '0').to_i64(), 100000)
+                } else if seen {
+                    break
+                }
+            }
+            return std.num.min(v / 4 + 1, 255)
+        }
+        return 5
+    }
+    1
+}
+
+// ---- 式が参照する表 ----
+
+priv fn add_masks(q: Ast, owner: [u32], items: [u32], mut m: u64) {
+    for e in items {
+        add_mask(q, owner, e, mut m)
+    }
+}
+
+priv fn add_mask(q: Ast, owner: [u32], e: u32, mut m: u64) {
+    if e == NONE {
+        return
+    }
+    match q.expr(e) {
+        .Store { a, cur: NONE, .. } => add_mask(q, owner, a, mut m)
+        .Store { cur, .. } | .Col { cur, .. } => {
+            let s = owner[cur.to_u64()]
+            if s != NONE {
+                m = m | (1u64 << s.to_u64())
+            }
+        }
+        .Strict { a, .. } | .Un { a, .. } | .Truth { a, .. } | .IsNull { a, .. } | .Cast { a, .. } | .Collate { a, .. } => add_mask(q, owner, a, mut m)
+        .Bin { a, b, .. } | .Cmp { a, b, .. } | .CmpRow { a, b, .. } | .Merge { a, b } => {
+            add_mask(q, owner, a, mut m)
+            add_mask(q, owner, b, mut m)
+        }
+        .Between { a, list, .. } | .InList { a, list, .. } => {
+            add_mask(q, owner, a, mut m)
+            add_masks(q, owner, q.lists[list.to_u64()], mut m)
+        }
+        .InSel { a, sel, .. } => {
+            add_mask(q, owner, a, mut m)
+            select_mask(q, owner, sel, mut m)
+        }
+        .Case { base, list, last, .. } => {
+            add_mask(q, owner, base, mut m)
+            add_masks(q, owner, q.lists[list.to_u64()], mut m)
+            add_mask(q, owner, last, mut m)
+        }
+        .Func(f) | .Agg(f) | .Win(f) => {
+            let c = q.calls[f.to_u64()]
+            add_masks(q, owner, c.args, mut m)
+            add_mask(q, owner, c.filter, mut m)
+            for o in c.order {
+                add_mask(q, owner, o.e, mut m)
+            }
+        }
+        .Sub(s) | .Exists(s) => select_mask(q, owner, s, mut m)
+        .Pick { sel, .. } => select_mask(q, owner, sel, mut m)
+        .Row(l) => add_masks(q, owner, q.lists[l.to_u64()], mut m)
+        _ => {}
+    }
+}
+
+priv fn select_mask(q: Ast, owner: [u32], sel: u32, mut m: u64) {
+    let s = q.selects[sel.to_u64()]
+    if !s.correlated {
+        return
+    }
+    for k in s.cores {
+        let c = q.cores[k.to_u64()]
+        for r in c.cols {
+            add_mask(q, owner, r.e, mut m)
+        }
+        for row in c.values {
+            add_masks(q, owner, row, mut m)
+        }
+        for f in c.from {
+            add_mask(q, owner, f.on, mut m)
+            add_masks(q, owner, f.args, mut m)
+            if f.sel != NONE && !f.recursive {
+                select_mask(q, owner, f.sel, mut m)
+            }
+        }
+        add_mask(q, owner, c.where_, mut m)
+        add_mask(q, owner, c.having, mut m)
+        add_masks(q, owner, c.group, mut m)
+        for w in c.wins {
+            let win = q.windows[q.calls[w.to_u64()].window.to_u64()]
+            add_masks(q, owner, win.partition, mut m)
+            for o in win.order {
+                add_mask(q, owner, o.e, mut m)
+            }
+        }
+    }
+    for o in s.order {
+        add_mask(q, owner, o.e, mut m)
+    }
+    add_mask(q, owner, s.limit, mut m)
+    add_mask(q, owner, s.offset, mut m)
+}
+
+// ---- 条件の分解 ----
+
+priv fn split_and(q: Ast, e: u32, mut out: Vec<u32>) {
+    if q.expr(skip_likely(q, e)) is .Bin { op: .And, a, b } && !q.ranges.contains(skip_likely(q, e)) {
+        split_and(q, a, mut out)
+        split_and(q, b, mut out)
+        return
+    }
+    out.push(e)
+}
+
+priv fn skip_likely(q: Ast, e: u32) -> u32 {
+    if q.expr(e) is .Func(f) && q.calls[f.to_u64()].f is .Likely { skip_likely(q, q.calls[f.to_u64()].args[0]) } else { e }
+}
+
+/// likely() などが示す確率。なければ 1。
+priv fn truth_of(q: Ast, e: u32) -> i64 {
+    if q.expr(e) is .Func(f) && q.calls[f.to_u64()].f is .Likely {
+        let c = q.calls[f.to_u64()]
+        let p = if same_name(c.name, "likely") { 0.9375 } else if same_name(c.name, "unlikely") { 0.0625 } else if q.expr(c.args[1]) is .Lit(l) { value_real(q.lits[l.to_u64()]) } else { 1.0 }
+        return log_est((134217728.0 * p).to_u64()) - 270
+    }
+    1
+}
+
+priv fn op_bit(op: Op) -> u32 {
+    match op {
+        .Eq => OP_EQ
+        .Is => OP_IS
+        .Lt => OP_LT
+        .Le => OP_LE
+        .Gt => OP_GT
+        .Ge => OP_GE
+        _ => 0
+    }
+}
+
+priv fn flip_op(op: Op) -> Op {
+    match op {
+        .Lt => .Gt
+        .Le => .Ge
+        .Gt => .Lt
+        .Ge => .Le
+        _ => op
+    }
+}
+
+priv fn plain_term(e: u32, truth: i64) -> Term {
+    Term {
+        e, ops: 0, tab: NONE, col: NONE, left: NONE, right: NONE, list: NONE, aff: 0, coll: 0, right_mask: 0, all: 0, outer: NONE,
+        inner_on: NONE, virtual: false, parent: NONE, truth,
+    }
+}
+
+/// 式が FROM の表の列、または索引の式ならその位置を返す。
+priv fn indexable(q: Ast, w: Where, owner: [u32], e: u32) -> Option<(u32, u32)> {
+    let x = skip_collate(q, e)
+    if q.expr(x) is .Col { cur, col, .. } {
+        let s = owner[cur.to_u64()]
+        return if s == NONE { .None } else { .Some((s, col)) }
+    }
+    if q.fixed.lookup(x) is .Some((cur, col)) && owner[cur.to_u64()] != NONE {
+        return .Some((owner[cur.to_u64()], col))
+    }
+    for i in 0..w.srcs.len() {
+        for ix in w.srcs[i].indexes {
+            for k in 0..ix.keys {
+                if ix.cols[k] == NONE && q.same(x, ix.exprs[k]) {
+                    return .Some((i.to_u32(), EXPR_COL))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// 比較の一方を索引で引ける形の Term にする。
+priv fn compare_term(q: Ast, w: Where, owner: [u32], base: Term, op: Op, left: u32, right: u32, aff: u8, coll: u8) -> Option<Term> {
+    let .Some((tab, col)) = indexable(q, w, owner, left) else { return .None }
+    let m: u64 = 0
+    add_mask(q, owner, right, mut m)
+    .Some(Term { ops: op_bit(op), tab, col, left: skip_collate(q, left), right, aff, coll, right_mask: m | outer_right(base), own: (m >> tab.to_u64() & 1) != 0, ..base })
+}
+
+/// ON 句の条件は、左側の表がすべて決まってから使う。
+priv fn outer_right(t: Term) -> u64 {
+    if t.outer == NONE { 0 } else { (1u64 << t.outer.to_u64()) - 1 }
+}
+
+/// 1 つの条件を Term にする。
+pub fn Comp.add_term(mut c: Comp, mut w: Where, owner: [u32], e: u32, outer: u32, inner_on: u32) {
+    let truth = truth_of(c.q, e)
+    let x = skip_likely(c.q, e)
+    let base = plain_term(e, truth)
+    base.outer = outer
+    base.inner_on = inner_on
+    add_mask(c.q, owner, e, mut base.all)
+    if outer != NONE {
+        base.all = base.all | (1u64 << outer.to_u64())
+    }
+    let at = w.terms.len().to_u32()
+    match c.q.expr(x) {
+        .Cmp { op, a, b, aff, coll } if op_bit(op) != 0 => {
+            let l = compare_term(c.q, w, owner, base, op, a, b, aff, coll)
+            // 定数に置き換えた列は、左側にあるときだけ列として扱う。
+            let r: Option<Term> = if c.q.fixed.contains(skip_collate(c.q, b)) { .None } else { compare_term(c.q, w, owner, base, flip_op(op), b, a, aff, coll) }
+            if l is .Some(t) {
+                w.terms.push(t)
+                if r is .Some(u) {
+                    w.terms.push(Term { virtual: true, parent: at, truth: 1, ..u })
+                }
+            } else if r is .Some(u) {
+                w.terms.push(u)
+            } else {
+                w.terms.push(base)
+            }
+        }
+        .CmpRow { op: .Eq, a, b, rules } => {
+            w.terms.push(base)
+            if c.q.expr(a) is .Row(l) && c.q.expr(b) is .Row(r) {
+                for i in 0..c.q.lists[l.to_u64()].len() {
+                    let rule = c.q.lists[rules.to_u64()][i]
+                    let e2 = c.q.add(.Cmp { op: .Eq, a: c.q.lists[l.to_u64()][i], b: c.q.lists[r.to_u64()][i], aff: (rule & 0xff).to_u8(), coll: (rule >> 8).to_u8() })
+                    c.virtual_term(mut w, owner, e2, base, at)
+                }
+            }
+        }
+        .Between { .. } => w.terms.push(base)
+        .InList { a, list, neg: false, aff, coll, .. } => {
+            if indexable(c.q, w, owner, a) is .Some((tab, col)) {
+                let m: u64 = 0
+                add_masks(c.q, owner, c.q.lists[list.to_u64()], mut m)
+                w.terms.push(Term { ops: OP_IN, tab, col, left: skip_collate(c.q, a), list, aff, coll, right_mask: m | outer_right(base), own: (m >> tab.to_u64() & 1) != 0, ..base })
+            } else {
+                w.terms.push(base)
+            }
+        }
+        .InSel { a, sel, neg: false, rules } => {
+            if !(c.q.expr(a) is .Row(_)) && indexable(c.q, w, owner, a) is .Some((tab, col)) {
+                let m: u64 = 0
+                select_mask(c.q, owner, sel, mut m)
+                let r = c.q.lists[rules.to_u64()][0]
+                w.terms.push(Term { ops: OP_IN, tab, col, left: skip_collate(c.q, a), right: sel, aff: (r & 0xff).to_u8(), coll: (r >> 8).to_u8(), right_mask: m | outer_right(base), own: (m >> tab.to_u64() & 1) != 0, ..base })
+            } else {
+                w.terms.push(base)
+                if c.q.expr(a) is .Row(l) && c.q.selects[sel.to_u64()].cores.len() == 1 && c.q.cores[c.q.selects[sel.to_u64()].cores[0].to_u64()].wins.is_empty() {
+                    c.field_terms(mut w, owner, l, sel, rules, Term { virtual: true, parent: at, truth: 1, ..base })
+                }
+            }
+        }
+        .IsNull { a, neg: false } => {
+            if indexable(c.q, w, owner, a) is .Some((tab, col)) {
+                w.terms.push(Term { ops: OP_NULL, tab, col, left: skip_collate(c.q, a), right_mask: outer_right(base), ..base })
+            } else {
+                w.terms.push(base)
+            }
+        }
+        .Bin { op: .And, a, b } => {
+            // BETWEEN は 2 つの範囲条件として索引に使う。
+            w.terms.push(base)
+            c.virtual_term(mut w, owner, a, base, at)
+            c.virtual_term(mut w, owner, b, base, at)
+        }
+        .Bin { op: .Or, .. } => {
+            w.terms.push(base)
+            if c.or_to_in(x) is .Some(e2) {
+                c.virtual_term(mut w, owner, e2, base, at)
+            }
+            c.shared_terms(mut w, owner, x, base, at)
+        }
+        .Func(f) if c.q.calls[f.to_u64()].f is .Like | .Glob => {
+            w.terms.push(base)
+            c.like_terms(mut w, owner, f, base, at)
+        }
+        _ => w.terms.push(base)
+    }
+}
+
+/// 行値の IN (SELECT) を、表値関数の隠し列ごとの条件に分ける。
+pub fn Comp.field_terms(mut c: Comp, mut w: Where, owner: [u32], row: u32, sel: u32, rules: u32, base: Term) {
+    let m: u64 = 0
+    select_mask(c.q, owner, sel, mut m)
+    for i in 0..c.q.lists[row.to_u64()].len() {
+        let left = skip_collate(c.q, c.q.lists[row.to_u64()][i])
+        if indexable(c.q, w, owner, left) is .Some((tab, col)) && w.srcs[tab.to_u64()].virtual {
+            let r = c.q.lists[rules.to_u64()][i]
+            w.terms.push(Term { ops: OP_IN, tab, col, left, right: sel, aff: (r & 0xff).to_u8(), coll: (r >> 8).to_u8(), right_mask: m | outer_right(base), own: (m >> tab.to_u64() & 1) != 0, field: i.to_u32(), ..base })
+        }
+    }
+}
+
+pub fn Comp.virtual_term(mut c: Comp, mut w: Where, owner: [u32], e: u32, base: Term, parent: u32) {
+    let from = w.terms.len()
+    c.add_term(mut w, owner, e, base.outer, base.inner_on)
+    for i in from..w.terms.len() {
+        w.terms[i].virtual = true
+        w.terms[i].parent = parent
+        w.terms[i].truth = 1
+    }
+}
+
+/// 2 つの条件の OR で、両側に同じ列と同じ値の比較があれば、それだけを取り出した条件を足す (whereCombineDisjuncts)。
+/// もとの OR は残して調べる。
+pub fn Comp.shared_terms(mut c: Comp, mut w: Where, owner: [u32], e: u32, base: Term, at: u32) {
+    let parts: Vec<u32> = []
+    split_or(c.q, e, mut parts)
+    // 列どうしの比較は、向きを変えた写しも OR の項に数える。
+    if parts.len() != 2 || parts.any(|p| c.q.expr(p) is .Cmp { a, b, .. } && c.q.expr(skip_collate(c.q, a)) is .Col { .. } && c.q.expr(skip_collate(c.q, b)) is .Col { .. }) {
+        return
+    }
+    let left: Vec<u32> = []
+    let right: Vec<u32> = []
+    split_and(c.q, parts[0], mut left)
+    split_and(c.q, parts[1], mut right)
+    for x in left {
+        let .Cmp { op, a, b, aff, coll } = c.q.expr(x) else { continue }
+        if indexable(c.q, w, owner, a) is .None && indexable(c.q, w, owner, b) is .None {
+            continue
+        }
+        for y in right {
+            if c.q.expr(y) is .Cmp { op: op2, a: a2, b: b2, .. } && either_op(op, op2) is .Some(both) && c.q.same(a, a2) && c.q.same(b, b2) {
+                let e2 = c.q.add(.Cmp { op: both, a, b, aff, coll })
+                let from = w.terms.len()
+                c.virtual_term(mut w, owner, e2, base, NONE)
+                for i in from..w.terms.len() {
+                    w.terms[i].from = at
+                }
+            }
+        }
+    }
+}
+
+/// a か b が成り立つときに必ず成り立つ、同じ向きの比較
+priv fn either_op(a: Op, b: Op) -> Option<Op> {
+    if a == b && (a is .Eq | .Lt | .Le | .Gt | .Ge) {
+        return .Some(a)
+    }
+    match (a, b) {
+        (.Eq | .Lt | .Le, .Eq | .Lt | .Le) => .Some(.Le)
+        (.Eq | .Gt | .Ge, .Eq | .Gt | .Ge) => .Some(.Ge)
+        _ => .None
+    }
+}
+
+/// 仮想表が補助の条件として受け取る <>, IS NOT, NOT NULL, LIKE などの、列の表 (isAuxiliaryVtabOperator)
+priv fn auxiliary(q: Ast, w: Where, owner: [u32], e: u32) -> u32 {
+    let (a, b) = match q.expr(e) {
+        .Cmp { op: .Ne, a, b, .. } | .Cmp { op: .IsNot, a, b, .. } => (a, b)
+        .IsNull { a, neg: true } => (a, a)
+        .Func(f) if q.calls[f.to_u64()].f is .Like | .Glob && q.calls[f.to_u64()].args.len() == 2 => (q.calls[f.to_u64()].args[1], q.calls[f.to_u64()].args[1])
+        _ => return NONE
+    }
+    for x in [b, a] {
+        if q.expr(x) is .Col { cur, .. } && owner[cur.to_u64()] != NONE && w.srcs[owner[cur.to_u64()].to_u64()].virtual {
+            return owner[cur.to_u64()]
+        }
+    }
+    NONE
+}
+
+/// 同じ列への等値比較を OR でつないだものを IN に直す。
+pub fn Comp.or_to_in(mut c: Comp, e: u32) -> Option<u32> {
+    let parts: Vec<u32> = []
+    split_or(c.q, e, mut parts)
+    let .Cmp { op: .Eq, a, b, .. } = c.q.expr(parts[0]) else { return .None }
+    for side in [a, b] {
+        if c.q.expr(side) is .Col { .. } && c.same_side(parts, side) is .Some(x) {
+            return .Some(x)
+        }
+    }
+    .None
+}
+
+/// parts がどれも side と何かの等値比較なら、IN の式を作る。
+pub fn Comp.same_side(mut c: Comp, parts: [u32], side: u32) -> Option<u32> {
+    let values: Vec<u32> = []
+    let shared: Option<(u8, u8)> = .None
+    for p in parts {
+        let .Cmp { op: .Eq, a, b, aff, coll } = c.q.expr(p) else { return .None }
+        let r = if c.q.same(side, a) { b } else if c.q.same(side, b) { a } else { return .None }
+        let other = c.q.affinity(r)
+        // 右辺も列なら、値の変換が要らないときだけ直せる。
+        if other > AFF_NONE && other != c.q.affinity(side) {
+            return .None
+        }
+        let differs = match shared {
+            .Some((x, y)) => x != aff || y != coll
+            .None => false
+        }
+        if differs {
+            return .None
+        }
+        shared = .Some((aff, coll))
+        values.push(r)
+    }
+    let .Some((aff, coll)) = shared else { return .None }
+    let list = c.q.list(move values)
+    .Some(c.q.add(.InList { a: side, list, neg: false, aff, coll, fixed: false }))
+}
+
+priv fn split_or(q: Ast, e: u32, mut out: Vec<u32>) {
+    if q.expr(e) is .Bin { op: .Or, a, b } {
+        split_or(q, a, mut out)
+        split_or(q, b, mut out)
+        return
+    }
+    out.push(e)
+}
+
+/// 前方一致の LIKE / GLOB を範囲条件に直す (isLikeOrGlob)。
+pub fn Comp.like_terms(mut c: Comp, mut w: Where, owner: [u32], f: u32, base: Term, parent: u32) {
+    let call = c.q.calls[f.to_u64()]
+    let glob = call.f is .Glob
+    let target = call.args[1]
+    let .Lit(l) = c.q.expr(skip_collate(c.q, call.args[0])) else { return }
+    let .Text(p) = c.q.lits[l.to_u64()] else { return }
+    let many: u8 = if glob { '*' } else { '%' }
+    let one: u8 = if glob { '?' } else { '_' }
+    let escape: u8 = 0
+    if call.args.len() == 3 {
+        let .Lit(x) = c.q.expr(call.args[2]) else { return }
+        let .Text(z) = c.q.lits[x.to_u64()] else { return }
+        if z.len() != 1 || z[0] == 0 || z[0] == many || z[0] == one {
+            return
+        }
+        escape = z[0]
+    }
+    // ワイルドカードより前の部分を、エスケープを外して取り出す。
+    let low: Vec<u8> = []
+    let n: u64 = 0
+    while n < p.len() && p[n] != 0 && p[n] != many && p[n] != one && !(glob && p[n] == '[') {
+        if escape != 0 && p[n] == escape && n + 1 < p.len() && p[n + 1] > 0 && p[n + 1] < 0x80 {
+            low.push(p[n + 1])
+            n += 2
+            continue()
+        }
+        if p[n] < 0x80 {
+            low.push(p[n])
+            n += 1
+            continue()
+        }
+        let end = n
+        let code = read_utf8(p, mut end)
+        if p[n] == 0xff || code >= 0xfffd || code == 0x7ff || code == 0xd7ff {
+            break
+        }
+        for k in n..end {
+            low.push(p[k])
+        }
+        n = end
+    }
+    if n == 0 || (n == 1 && p[0] == escape) {
+        return
+    }
+    let text_column = c.q.expr(skip_collate(c.q, target)) is .Col { .. } | .Store { .. } && c.q.affinity(target) == AFF_TEXT && !(c.q.expr(target) is .Col { cur, .. } && w.srcs.any(|s| s.cur == cur && s.virtual))
+    if !text_column {
+        // 数値の表記と一致しうる接頭辞では、数値の行を落としてしまう。
+        let spare = low.len() < p.len()
+        let next = low.clone()
+        next[next.len() - 1] = next[next.len() - 1] + 1
+        if numeric_prefix(low, spare) || numeric_prefix(next, spare) {
+            return
+        }
+    }
+    let fold = !glob && !c.like_sensitive
+    let complete = n < p.len() && p[n] == many && (n + 1 == p.len() || p[n + 1] == 0)
+    let high = low.clone()
+    if fold {
+        for ch in mut low {
+            ch = upper_byte(ch)
+        }
+        for ch in mut high {
+            ch = lower_byte(ch)
+        }
+        complete = complete && high[high.len() - 1] != '@'
+    }
+    let at = high.len() - 1
+    while at > 0 && high[at] == 0xbf {
+        high[at] = 0x80
+        at -= 1
+    }
+    high[at] = high[at] + 1
+    let coll: u8 = if fold { COLL_NOCASE } else { COLL_BINARY }
+    let aff = c.q.affinity(target)
+    if aff != AFF_TEXT {
+        aff = if aff < AFF_TEXT { AFF_BLOB } else { AFF_NUMERIC }
+    }
+    let a = c.q.lit(.Text(move low))
+    let b = c.q.lit(.Text(move high))
+    let lo = c.q.add(.Cmp { op: .Ge, a: target, b: a, aff, coll })
+    let hi = c.q.add(.Cmp { op: .Lt, a: target, b, aff, coll })
+    let from = w.terms.len()
+    let owner_term = if complete { parent } else { NONE }
+    c.virtual_term(mut w, owner, lo, base, owner_term)
+    c.virtual_term(mut w, owner, hi, base, owner_term)
+    for i in from..w.terms.len() {
+        w.terms[i].like = true
+    }
+}
+
+/// 整数や実数を文字列にしたものの先頭になりうるか (isNumericPrefix)
+priv fn numeric_prefix(z: [u8], spare: bool) -> bool {
+    if !(apply_affinity(.Text(z.to_vec()), AFF_NUMERIC) is .Text(_)) {
+        return true
+    }
+    if spare {
+        let more = z.to_vec()
+        more.push('0')
+        if !(apply_affinity(.Text(move more), AFF_NUMERIC) is .Text(_)) {
+            return true
+        }
+    }
+    let rest = if z[0] == '-' { z[1..] } else { z }
+    let word: [u8; 3] = ['i', 'n', 'f']
+    if rest.is_empty() || rest.len() > 3 {
+        return false
+    }
+    for i in 0..rest.len() {
+        if lower_byte(rest[i]) != word[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// a = b と b = 定数から a = 定数を導く。
+priv fn add_transitive(q: Ast, mut w: Where) {
+    let n = w.terms.len()
+    for i in 0..n {
+        let t = w.terms[i]
+        if (t.ops & (OP_EQ | OP_IS)) == 0 || t.outer != NONE || t.col == EXPR_COL || t.right == NONE {
+            continue
+        }
+        if q.has_collate(t.e) {
+            continue
+        }
+        let .Col { cur, col, aff: right_aff, coll: right_coll } = q.expr(t.right) else { continue }
+        let .Col { aff: left_aff, coll: left_coll, .. } = q.expr(t.left) else { continue }
+        if left_coll != right_coll || (left_aff != right_aff && (left_aff < AFF_NUMERIC || right_aff < AFF_NUMERIC)) {
+            continue
+        }
+        for j in 0..n {
+            let u = w.terms[j]
+            if u.ops == 0 || j == i || u.outer != NONE {
+                continue
+            }
+            if !(q.expr(u.left) is .Col { cur: c2, col: k2, .. } && c2 == cur && k2 == col) {
+                continue
+            }
+            if u.right != NONE && u.list == NONE && (u.ops & OP_IN) == 0 && q.same(u.right, t.left) {
+                continue
+            }
+            if (u.right_mask & (1u64 << t.tab.to_u64())) != 0 {
+                continue
+            }
+            w.terms.push(Term { tab: t.tab, col: t.col, left: t.left, virtual: true, parent: j.to_u32(), ..u })
+        }
+    }
+}
+
+// ---- 経路の候補 ----
+
+priv fn is_numeric_aff(a: u8) -> bool {
+    a >= AFF_NUMERIC
+}
+
+/// 比較の親和性が、列の値の索引順と両立するか。
+priv fn index_affinity_ok(aff: u8, column: u8) -> bool {
+    if aff < AFF_TEXT { true } else if aff == AFF_TEXT { column == AFF_TEXT } else { is_numeric_aff(column) }
+}
+
+/// OUTER JOIN の相手側の表には、その ON 句の条件だけが使える。
+priv fn join_allows(t: Term, s: Src, at: u32) -> bool {
+    if s.join is .Left | .Right | .Full {
+        return t.outer == at
+    }
+    if s.before_right {
+        return t.outer == at || t.inner_on == at
+    }
+    true
+}
+
+priv fn column_affinity(q: Ast, s: Src, col: u32) -> u8 {
+    if s.table == NONE { AFF_BLOB } else { q.tables[s.table.to_u64()].cols[col.to_u64()].aff }
+}
+
+/// 表 tab の索引列に使える条件か
+priv fn term_fits(q: Ast, w: Where, t: Term, tab: u32, ix: u32, j: u64, mask: u32) -> bool {
+    if t.tab != tab || (t.ops & mask) == 0 {
+        return false
+    }
+    let s = w.srcs[tab.to_u64()]
+    if ix == NONE {
+        return t.col == ROWID_COL
+    }
+    let x = s.indexes[ix.to_u64()]
+    let col = x.cols[j]
+    if col == ROWID_COL {
+        return t.col == ROWID_COL
+    }
+    if col == NONE {
+        if t.col != EXPR_COL || !q.same(t.left, x.exprs[j]) {
+            return false
+        }
+    } else if t.col != col {
+        return false
+    }
+    if (t.ops & OP_NULL) != 0 {
+        return true
+    }
+    let aff = if col == NONE { q.affinity(x.exprs[j]) } else { column_affinity(q, s, col) }
+    index_affinity_ok(t.aff, aff) && t.coll == x.colls[j]
+}
+
+priv fn has_all(big: u64, small: u64) -> bool {
+    (big & small) == small
+}
+
+/// x が y の条件の真部分集合だけを使い、より安いと主張しているか
+priv fn cheaper_subset(x: Loop, y: Loop) -> bool {
+    if x.run > y.run && x.out > y.out {
+        return false
+    }
+    if x.neq < y.neq && x.index == y.index {
+        return true
+    }
+    if x.terms.len() >= y.terms.len() {
+        return false
+    }
+    for t in x.terms {
+        if !y.terms.contains(t) {
+            return false
+        }
+    }
+    !((x.flags & F_ONLY) != 0 && (y.flags & F_ONLY) == 0)
+}
+
+/// from 番目以降で、t に負けるか t を不要にする候補を探す。
+/// 戻り値は (番号, 0: なし / 1: 置き換える / 2: t は不要)
+priv fn find_lesser(loops: [Loop], from: u64, t: Loop) -> (u64, u8) {
+    for i in from..loops.len() {
+        let p = loops[i]
+        if p.tab != t.tab || p.sort != t.sort {
+            continue
+        }
+        if (p.flags & F_AUTO) != 0 && (t.flags & F_INDEXED) != 0 && (t.flags & F_EQ) != 0 && has_all(p.prereq, t.prereq) {
+            return (i, 1)
+        }
+        if has_all(t.prereq, p.prereq) && p.setup <= t.setup && p.run <= t.run && p.out <= t.out {
+            return (i, 2)
+        }
+        if has_all(p.prereq, t.prereq) && p.run >= t.run && p.out >= t.out {
+            return (i, 1)
+        }
+    }
+    (loops.len(), 0)
+}
+
+priv fn insert_loop(mut w: Where, template: Loop) {
+    let t = template.clone()
+    if (t.flags & F_INDEXED) != 0 {
+        for p in w.loops {
+            if p.tab != t.tab || (p.flags & F_INDEXED) == 0 {
+                continue
+            }
+            if cheaper_subset(p, t) {
+                t.run = std.num.min(p.run, t.run)
+                t.out = std.num.min(p.out - 1, t.out)
+            } else if cheaper_subset(t, p) {
+                t.run = std.num.max(p.run, t.run)
+                t.out = std.num.max(p.out + 1, t.out)
+            }
+        }
+    }
+    let (at, what) = find_lesser(w.loops, 0, t)
+    if what == 2 {
+        return
+    }
+    if what == 0 {
+        w.loops.push(move t)
+        return
+    }
+    let from = at + 1
+    loop {
+        let (k, more) = find_lesser(w.loops, from, t)
+        if more != 1 {
+            break
+        }
+        let _ = w.loops.try_remove(k)
+        from = k
+        continue()
+    }
+    w.loops[at] = move t
+}
+
+/// 残りの条件で減る行数を見積もる。
+priv fn adjust_output(q: Ast, w: Where, mut l: Loop, rows: i64) {
+    if w.srcs.len() <= 1 && w.order.is_empty() {
+        return
+    }
+    let me = 1u64 << l.tab.to_u64()
+    let ready = l.prereq | me
+    let reduce: i64 = 0
+    for i in 0..w.terms.len() {
+        let t = w.terms[i]
+        if t.virtual || (t.all & ~ready) != 0 || (t.all & me) == 0 {
+            continue
+        }
+        let used = false
+        for u in l.terms {
+            if u.to_u64() == i || w.terms[u.to_u64()].parent == i.to_u32() {
+                used = true
+            }
+        }
+        if used {
+            continue
+        }
+        if t.truth <= 0 {
+            l.out += t.truth
+            continue
+        }
+        l.out -= 1
+        if is_equality(q, t.e) {
+            let k: i64 = 20
+            if equality_right(q, t.e) is .Some(v) && v >= -1 && v <= 1 {
+                k = 10
+            }
+            reduce = std.num.max(reduce, k)
+        } else if q.expr(t.e) is .Func(f) && q.calls[f.to_u64()].f is .Like | .Glob {
+            l.out -= like_length(q, f) * 2
+        }
+    }
+    l.out = std.num.min(l.out, rows - reduce)
+}
+
+priv fn is_equality(q: Ast, e: u32) -> bool {
+    match q.expr(e) {
+        .Cmp { op: .Eq | .Is, a, b, .. } => q.expr(skip_collate(q, a)) is .Col { .. } || q.expr(skip_collate(q, b)) is .Col { .. }
+        _ => false
+    }
+}
+
+priv fn equality_right(q: Ast, e: u32) -> Option<i64> {
+    let .Cmp { a, b, .. } = q.expr(e) else { return .None }
+    let r = if q.expr(skip_collate(q, a)) is .Col { .. } { b } else { a }
+    literal_int(q, r)
+}
+
+/// ワイルドカード以外の文字数の見積もり
+priv fn like_length(q: Ast, f: u32) -> i64 {
+    let c = q.calls[f.to_u64()]
+    let .Lit(l) = q.expr(c.args[0]) else { return 0 }
+    let .Text(z) = q.lits[l.to_u64()] else { return 0 }
+    let n: i64 = 0
+    let i: u64 = 0
+    while i < z.len() && z[i] != 0 {
+        if c.f is .Like {
+            if z[i] != '%' && z[i] != '_' {
+                n += 1
+            }
+        } else if z[i] == '[' && i + 1 < z.len() {
+            i += 2
+            while i < z.len() && z[i] != ']' {
+                i += 1
+            }
+            n += 1
+        } else if z[i] != '*' && z[i] != '?' {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn helps_order(q: Ast, w: Where, s: Src, ix: u32) -> bool {
+    for o in w.order {
+        let e = skip_collate(q, o.e)
+        if q.expr(e) is .Col { cur, col, .. } {
+            if cur == s.cur {
+                if col == ROWID_COL {
+                    return true
+                }
+                if ix != NONE {
+                    let x = s.indexes[ix.to_u64()]
+                    for j in 0..x.keys {
+                        if x.cols[j] == col {
+                            return true
+                        }
+                    }
+                }
+            }
+        } else if ix != NONE {
+            let x = s.indexes[ix.to_u64()]
+            for j in 0..x.keys {
+                if x.cols[j] == NONE && q.same(e, x.exprs[j]) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn key_not_null(q: Ast, s: Src, x: IndexInfo, j: u64) -> bool {
+    let col = x.cols[j]
+    if col == ROWID_COL {
+        return true
+    }
+    if col == NONE || s.table == NONE {
+        return false
+    }
+    q.tables[s.table.to_u64()].cols[col.to_u64()].not_null
+}
+
+/// 索引の先頭から使える条件を足していく (whereLoopAddBtreeIndex)
+priv fn extend_index(q: Ast, mut w: Where, mut l: Loop, ix: u32, in_mul: i64) {
+    let s = l.tab.to_u64()
+    let me = 1u64 << s
+    let j = l.neq
+    let saved = l.clone()
+    let mask = if (l.flags & F_BTM) != 0 { OP_LT | OP_LE } else { 255 }
+    let rows = if ix == NONE { w.srcs[s].rows } else { w.srcs[s].indexes[ix.to_u64()].est[0] }
+    let depth = log_depth(rows)
+    l.setup = 0
+    let n = w.terms.len()
+    let width = if ix == NONE { 1 } else { w.srcs[s].indexes[ix.to_u64()].cols.len() }
+    let keys = if ix == NONE { 1 } else { w.srcs[s].indexes[ix.to_u64()].keys }
+    if j >= width {
+        return
+    }
+    for i in 0..n {
+        let t = w.terms[i]
+        if !term_fits(q, w, t, l.tab, ix, j, mask) || (t.right_mask & me) != 0 || !join_allows(t, w.srcs[s], l.tab) {
+            continue
+        }
+        if t.like && (t.ops & OP_LT) != 0 {
+            continue
+        }
+        if (t.ops & OP_NULL) != 0 && (ix == NONE || key_not_null(q, w.srcs[s], w.srcs[s].indexes[ix.to_u64()], j)) {
+            continue
+        }
+        l = saved.clone()
+        l.setup = 0
+        l.terms.push(i.to_u32())
+        l.prereq = (saved.prereq | t.right_mask) & ~me
+        let n_in: i64 = 0
+        if (t.ops & OP_IN) != 0 {
+            n_in = if t.list == NONE { 46 } else { log_est(q.lists[t.list.to_u64()].len()) }
+            l.flags = l.flags | F_IN
+            if ix != NONE && w.srcs[s].indexes[ix.to_u64()].measured && depth >= 10 {
+                // 絞り込みの弱い IN は、索引で引かずに読みながら確かめる。
+                let m = w.srcs[s].indexes[ix.to_u64()].est[j]
+                if m + log_depth(n_in) + 10 - (n_in + depth) < 0 && in_mul >= 2 {
+                    continue
+                }
+            }
+        } else if (t.ops & (OP_EQ | OP_IS)) != 0 {
+            l.flags = l.flags | F_EQ
+            let col = if ix == NONE { ROWID_COL } else { w.srcs[s].indexes[ix.to_u64()].cols[j] }
+            if col == ROWID_COL {
+                l.flags = l.flags | F_ONEROW
+            } else if col != NONE && in_mul == 0 && j + 1 == keys {
+                let x = w.srcs[s].indexes[ix.to_u64()]
+                if x.solid || (x.keys == 1 && x.unique && (t.ops & OP_EQ) != 0) {
+                    l.flags = l.flags | F_ONEROW
+                }
+            }
+        } else if (t.ops & OP_NULL) != 0 {
+            l.flags = l.flags | F_NULL
+        } else if (t.ops & (OP_GT | OP_GE)) != 0 {
+            l.flags = l.flags | F_RANGE | F_BTM
+            if t.like {
+                l.flags = l.flags | F_TOP
+                l.terms.push(i.to_u32() + 1)
+            }
+        } else {
+            l.flags = l.flags | F_RANGE | F_TOP
+        }
+        if (l.flags & F_RANGE) != 0 {
+            let both = (l.flags & F_BTM) != 0 && (l.flags & F_TOP) != 0
+            let count = if both { 2 } else { 1 }
+            let est = l.out
+            let bounds = l.terms.len()
+            let all_plain = true
+            for b in bounds - count..bounds {
+                let u = w.terms[l.terms[b].to_u64()]
+                est += if u.truth <= 0 { u.truth } else { -20 }
+                all_plain = all_plain && u.truth > 0
+            }
+            if both && all_plain {
+                est -= 20
+            }
+            let out = l.out - count.to_i64()
+            est = std.num.max(est, 10)
+            l.out = std.num.min(out, est)
+        } else {
+            l.neq += 1
+            if t.truth <= 0 && (ix == NONE || w.srcs[s].indexes[ix.to_u64()].cols[j] != NONE) {
+                l.out += t.truth - n_in
+            } else {
+                let est: Vec<i64> = if ix == NONE { [w.srcs[s].rows, 0] } else { w.srcs[s].indexes[ix.to_u64()].est.clone() }
+                l.out += est[l.neq] - est[l.neq - 1]
+                if (t.ops & OP_NULL) != 0 {
+                    l.out += 10
+                }
+            }
+        }
+        let cost = if ix == NONE { l.out + 16 } else { l.out + 1 + 15 * w.srcs[s].indexes[ix.to_u64()].size / w.srcs[s].size }
+        cost = log_add(depth, cost)
+        l.run = cost
+        if (l.flags & (F_ONLY | F_IPK)) == 0 {
+            l.run = log_add(l.run, l.out + 16)
+        }
+        let unadjusted = l.out
+        l.run += in_mul + n_in
+        l.out += in_mul + n_in
+        adjust_output(q, w, mut l, rows)
+        insert_loop(mut w, l)
+        l.out = if (l.flags & F_RANGE) != 0 { saved.out } else { unadjusted }
+        if (l.flags & F_TOP) == 0 && l.neq < width && (l.neq < keys || ix == NONE || !w.srcs[s].indexes[ix.to_u64()].primary) {
+            extend_index(q, mut w, mut l, ix, in_mul + n_in)
+        }
+    }
+    l = move saved
+}
+
+/// 一つの表について経路の候補を並べる (whereLoopAddBtree)
+priv fn add_loops(q: Ast, mut w: Where, tab: u32, prereq: u64) {
+    let s = tab.to_u64()
+    let me = 1u64 << s
+    let blank = Loop { tab, prereq, flags: 0, setup: 0, run: 0, out: 0, neq: 0, index: NONE, terms: [], sort: 0 }
+    let rows = w.srcs[s].rows
+    let src_auto = !w.unmatched && !w.srcs[s].indexed_by && !w.srcs[s].not_indexed && !w.srcs[s].correlated && !w.srcs[s].recursive && !(w.srcs[s].join is .Right | .Full)
+    if src_auto {
+        for i in 0..w.terms.len() {
+            let t = w.terms[i]
+            if !drives_index(q, w, t, tab) || (t.right_mask & me) != 0 {
+                continue
+            }
+            let l = blank.clone()
+            l.neq = 1
+            l.terms = [i.to_u32()]
+            l.setup = std.num.max(log_depth(rows) + rows + (if w.srcs[s].sub { -25 } else { 28 }), 0)
+            l.out = 43
+            l.run = log_add(log_depth(rows), 43)
+            l.flags = F_AUTO
+            l.prereq = prereq | t.right_mask
+            insert_loop(mut w, l)
+        }
+    }
+    let number: u32 = 1
+    if !w.srcs[s].indexed_by && !w.srcs[s].without_rowid {
+        let l = blank.clone()
+        l.flags = F_IPK
+        l.out = rows
+        l.sort = if helps_order(q, w, w.srcs[s], NONE) { number } else { 0 }
+        l.run = rows + 16
+        adjust_output(q, w, mut l, rows)
+        insert_loop(mut w, l)
+        let e = Loop { flags: F_IPK, out: rows, sort: l.sort, ..blank.clone() }
+        extend_index(q, mut w, mut e, NONE, 0)
+    }
+    for i in 0..w.srcs[s].indexes.len() {
+        number += 1
+        let ix = i.to_u32()
+        if !w.srcs[s].indexes[i].usable || (w.srcs[s].not_indexed && !w.srcs[s].indexes[i].primary) {
+            continue
+        }
+        let x = w.srcs[s].indexes[i].clone()
+        let helps = helps_order(q, w, w.srcs[s], ix)
+        let l = blank.clone()
+        l.index = ix
+        l.out = x.est[0]
+        // WITHOUT ROWID の表の UPDATE / DELETE は、索引だけで足りても表の行を読む。
+        l.flags = F_INDEXED | (if x.cover && (x.primary || !w.onepass || !w.srcs[s].without_rowid) { F_ONLY } else { 0 })
+        if helps || w.srcs[s].without_rowid || x.partial || w.srcs[s].indexed_by || (x.cover && x.size < w.srcs[s].size && !w.onepass) {
+            l.sort = if helps { number } else { 0 }
+            l.run = x.est[0] + 1 + 15 * x.size / w.srcs[s].size
+            if !x.cover {
+                let lookup = x.est[0] + 16
+                for t in w.terms {
+                    if !covered(q, w.srcs[s], x, t.e) {
+                        break
+                    }
+                    lookup += if t.truth <= 0 { t.truth } else if (t.ops & (OP_EQ | OP_IS)) != 0 { -20 } else { -1 }
+                }
+                l.run = log_add(l.run, lookup)
+            }
+            adjust_output(q, w, mut l, x.est[0])
+            insert_loop(mut w, l)
+            l.out = x.est[0]
+        }
+        let e = Loop { index: ix, flags: l.flags, out: x.est[0], sort: l.sort, ..blank.clone() }
+        extend_index(q, mut w, mut e, ix, 0)
+    }
+}
+
+priv fn drives_index(q: Ast, w: Where, t: Term, tab: u32) -> bool {
+    if t.tab != tab || (t.ops & (OP_EQ | OP_IS)) == 0 || t.col == ROWID_COL || t.col == EXPR_COL {
+        return false
+    }
+    let s = w.srcs[tab.to_u64()]
+    // 既存の索引の先頭にある列や、索引に統計があり絞り込みの弱い列には、自動索引を作らない。
+    for x in s.indexes {
+        for j in 0..x.keys {
+            if x.cols[j] == t.col {
+                if j == 0 || (x.measured && x.est[j + 1] > 20) {
+                    return false
+                }
+                break
+            }
+        }
+    }
+    join_allows(t, s, tab) && index_affinity_ok(t.aff, column_affinity(q, s, t.col))
+}
+
+/// 式の中のこの表の列が、すべて索引に含まれるか
+priv fn covered(q: Ast, s: Src, x: IndexInfo, e: u32) -> bool {
+    let used = ColSet.new()
+    column_use(q, s.cur, e, mut used)
+    used.within(x.cols)
+}
+
+/// 式が参照する列の集合。64 列目以降も区別する。
+pub struct ColSet {
+    low: u64
+    high: Vec<u32>
+    /// どの列を読むか分からない式がある。
+    all: bool
+}
+
+pub fn ColSet.new() -> ColSet {
+    ColSet { low: 0, high: [], all: false }
+}
+
+pub fn ColSet.add(mut s: ColSet, col: u32) {
+    if col < 64 {
+        s.low = s.low | (1u64 << col.to_u64())
+    } else if !s.high.contains(col) {
+        s.high.push(col)
+    }
+}
+
+pub fn ColSet.has(s: ColSet, col: u32) -> bool {
+    s.all || (if col < 64 { (s.low & (1u64 << col.to_u64())) != 0 } else { s.high.contains(col) })
+}
+
+/// すべての列が cols に含まれるか
+pub fn ColSet.within(s: ColSet, cols: Vec<u32>) -> bool {
+    if s.all {
+        return false
+    }
+    for col in 0..64u64 {
+        if (s.low & (1u64 << col)) != 0 && !cols.contains(col.to_u32()) {
+            return false
+        }
+    }
+    for col in s.high {
+        if !cols.contains(col) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn column_use(q: Ast, cur: u32, e: u32, mut used: ColSet) {
+    if e == NONE {
+        return
+    }
+    match q.expr(e) {
+        .Col { cur: c, col, .. } => {
+            if c == cur && col != ROWID_COL {
+                used.add(col)
+            }
+        }
+        .Store { a, .. } | .Strict { a, .. } | .Un { a, .. } | .Truth { a, .. } | .IsNull { a, .. } | .Cast { a, .. } | .Collate { a, .. } => column_use(q, cur, a, mut used)
+        .Bin { a, b, .. } | .Cmp { a, b, .. } | .CmpRow { a, b, .. } | .Merge { a, b } => {
+            column_use(q, cur, a, mut used)
+            column_use(q, cur, b, mut used)
+        }
+        .InList { a, list, .. } | .Between { a, list, .. } => {
+            column_use(q, cur, a, mut used)
+            for i in q.lists[list.to_u64()] {
+                column_use(q, cur, i, mut used)
+            }
+        }
+        .Case { base, list, last, .. } => {
+            column_use(q, cur, base, mut used)
+            column_use(q, cur, last, mut used)
+            for i in q.lists[list.to_u64()] {
+                column_use(q, cur, i, mut used)
+            }
+        }
+        .Func(f) => {
+            for i in q.calls[f.to_u64()].args {
+                column_use(q, cur, i, mut used)
+            }
+        }
+        .Lit(_) | .Param(_) => {}
+        _ => { used.all = true }
+    }
+}
+
+// ---- 並び順の充足 ----
+
+/// 経路の並びが ORDER BY を満たす項の数。まだ決まらなければ -1。
+priv fn order_satisfied(q: Ast, w: Where, loops: [u32], last: u32, owner: [u32], mut rev: u64) -> i64 {
+    let n = w.order.len()
+    if n > 62 {
+        return 0
+    }
+    let distinct = true
+    let done = (1u64 << n) - 1
+    let sat: u64 = 0
+    let distinct_mask: u64 = 0
+    let ready: u64 = 0
+    let relaxed = w.group || w.distinct_by
+    for i in 0..loops.len() + 1 {
+        if !distinct || sat == done {
+            break
+        }
+        let l = w.loops[(if i < loops.len() { loops[i] } else { last }).to_u64()]
+        let s = w.srcs[l.tab.to_u64()]
+        if (l.flags & F_VIRTUAL) != 0 {
+            distinct = false
+            break
+        }
+        for k in 0..n {
+            if (sat & (1u64 << k)) != 0 {
+                continue
+            }
+            let .Col { cur, col, aff, .. } = q.expr(skip_collate(q, w.order[k].e)) else { continue }
+            if cur != s.cur {
+                continue
+            }
+            for t in w.terms {
+                if t.tab != l.tab || t.col != col || (t.ops & (OP_EQ | OP_IS | OP_NULL)) == 0 || (t.right_mask & ~ready) != 0 {
+                    continue
+                }
+                if (t.ops & OP_NULL) == 0 && col != ROWID_COL {
+                    if t.coll != w.order[k].coll {
+                        break
+                    }
+                    let right = if t.right == NONE { 0 } else { q.affinity(t.right) }
+                    if right > AFF_BLOB && right != aff {
+                        break
+                    }
+                }
+                sat = sat | (1u64 << k)
+                break
+            }
+        }
+        if (l.flags & F_ONEROW) == 0 {
+            let width: u64 = 1
+            let keys: u64 = 1
+            if (l.flags & F_IPK) != 0 {
+                if s.sub {
+                    // 実体化した行には rowid の順序がない。
+                    width = 1
+                }
+            } else if l.index == NONE {
+                return 0
+            } else {
+                let x = s.indexes[l.index.to_u64()]
+                keys = x.keys
+                width = x.cols.len()
+                distinct = x.unique
+            }
+            let set = false
+            let back = false
+            let whole = false
+            for j in 0..width {
+                let once = true
+                if j < l.neq {
+                    let t = w.terms[l.terms[j].to_u64()]
+                    if (t.ops & (OP_EQ | OP_IS | OP_NULL)) != 0 {
+                        if (t.ops & (OP_IS | OP_NULL)) != 0 {
+                            distinct = false
+                        }
+                        continue
+                    }
+                }
+                let col = ROWID_COL
+                let desc = false
+                if l.index != NONE {
+                    col = s.indexes[l.index.to_u64()].cols[j]
+                    desc = s.indexes[l.index.to_u64()].descs[j]
+                }
+                if distinct {
+                    if col == NONE || (col != ROWID_COL && j >= l.neq && !key_not_null(q, s, s.indexes[l.index.to_u64()], j)) {
+                        distinct = false
+                    }
+                }
+                let hit: u64 = NOTHING
+                for k in 0..n {
+                    if !once {
+                        break
+                    }
+                    if (sat & (1u64 << k)) != 0 {
+                        continue
+                    }
+                    if !relaxed {
+                        once = false
+                    }
+                    let e = skip_collate(q, w.order[k].e)
+                    if col == NONE {
+                        if !q.same(e, s.indexes[l.index.to_u64()].exprs[j]) {
+                            continue
+                        }
+                    } else if !(q.expr(e) is .Col { cur: c, col: x, .. } && c == s.cur && x == col) {
+                        continue
+                    }
+                    if col != ROWID_COL && w.order[k].coll != s.indexes[l.index.to_u64()].colls[j] {
+                        continue
+                    }
+                    hit = k
+                    break
+                }
+                let match_ = hit != NOTHING
+                if match_ && !w.group {
+                    if set {
+                        if (back != desc) != w.order[hit].desc {
+                            match_ = false
+                        }
+                    } else {
+                        back = desc != w.order[hit].desc
+                        if back {
+                            rev = rev | (1u64 << i)
+                        }
+                        set = true
+                    }
+                }
+                if match_ && w.order[hit].big && j != l.neq {
+                    match_ = false
+                }
+                if match_ {
+                    if col == ROWID_COL {
+                        whole = true
+                    }
+                    sat = sat | (1u64 << hit)
+                } else {
+                    if j < keys {
+                        distinct = false
+                    }
+                    break
+                }
+            }
+            if whole {
+                distinct = true
+            }
+        }
+        ready = ready | (1u64 << l.tab.to_u64())
+        if distinct {
+            distinct_mask = distinct_mask | (1u64 << l.tab.to_u64())
+            for k in 0..n {
+                if (sat & (1u64 << k)) != 0 {
+                    continue
+                }
+                let m: u64 = 0
+                add_mask(q, owner, w.order[k].e, mut m)
+                if m == 0 && !is_constant(q, w.order[k].e) {
+                    continue
+                }
+                if (m & ~distinct_mask) == 0 {
+                    sat = sat | (1u64 << k)
+                }
+            }
+        }
+    }
+    if sat == done {
+        return n.to_i64()
+    }
+    if !distinct {
+        let k = n - 1
+        while k > 0 {
+            let m = (1u64 << k) - 1
+            if (sat & m) == m {
+                return k.to_i64()
+            }
+            k -= 1
+        }
+        return 0
+    }
+    -1
+}
+
+priv const NOTHING: u64 = 0xffffffffffffffff
+
+/// 行に依存せず、評価のたびに変わらない式か
+priv fn is_constant(q: Ast, e: u32) -> bool {
+    match q.expr(e) {
+        .Lit(_) | .Param(_) => true
+        .Un { a, .. } | .Cast { a, .. } | .Collate { a, .. } | .IsNull { a, .. } | .Truth { a, .. } => is_constant(q, a)
+        .Bin { a, b, .. } | .Cmp { a, b, .. } => is_constant(q, a) && is_constant(q, b)
+        _ => false
+    }
+}
+
+priv fn sorting_cost(w: Where, rows: i64, sorted: i64) -> i64 {
+    let n = w.order.len().to_i64()
+    let cost = rows + log_est((w.width + 59) / 30)
+    if sorted > 0 {
+        cost += log_est(((n - sorted) * 100 / n).to_u64()) - 66
+    }
+    let count = rows
+    if w.limit >= 0 {
+        cost += 10
+        if sorted != 0 {
+            cost += 6
+        }
+        count = std.num.min(count, w.limit)
+    } else if w.distinct && count > 10 {
+        count -= 10
+    }
+    cost + log_depth(count)
+}
+
+/// 表の結合順と経路を決める (wherePathSolver)
+priv fn solve(q: Ast, w: Where, owner: [u32], outer_rows: i64, estimate: i64) -> Option<Path> {
+    let n = w.srcs.len()
+    let most: u64 = if n <= 1 { 1 } else if n == 2 { 5 } else { 12 }
+    let terms = if estimate == 0 { 0 } else { w.order.len().to_i64() }
+    let from: Vec<Path> = [Path { mask: 0, rev: 0, rows: std.num.min(outer_rows, 48), cost: 0, unsort: 0, ordered: if terms > 0 { -1 } else { 0 }, loops: [] }]
+    for level in 0..n {
+        let to: Vec<Path> = []
+        for p in from {
+            for li in 0..w.loops.len() {
+                let l = w.loops[li]
+                let me = 1u64 << l.tab.to_u64()
+                if (l.prereq & ~p.mask) != 0 || (p.mask & me) != 0 || ((l.flags & F_AUTO) != 0 && p.rows < 3) {
+                    continue
+                }
+                let unsort = l.run + p.rows
+                if l.setup != 0 {
+                    unsort = log_add(l.setup, unsort)
+                }
+                unsort = log_add(unsort, p.unsort)
+                let out = p.rows + l.out
+                let mask = p.mask | me
+                let ordered = p.ordered
+                let rev = p.rev
+                if ordered < 0 {
+                    rev = 0
+                    ordered = order_satisfied(q, w, p.loops, li.to_u32(), owner, mut rev)
+                }
+                let cost = unsort
+                if ordered >= 0 && ordered < terms {
+                    cost = log_add(unsort, sorting_cost(w, estimate, ordered)) + 3
+                } else {
+                    unsort -= 2
+                }
+                let at = to.len()
+                for j in 0..to.len() {
+                    if to[j].mask == mask && ((to[j].ordered < 0) == (ordered < 0) || level + 1 == n) {
+                        at = j
+                        break
+                    }
+                }
+                if at == to.len() {
+                    if to.len() >= most {
+                        // いちばん高い経路を追い出す。
+                        let worst: u64 = 0
+                        for j in 1..to.len() {
+                            if to[j].cost > to[worst].cost || (to[j].cost == to[worst].cost && to[j].unsort > to[worst].unsort) {
+                                worst = j
+                            }
+                        }
+                        if cost > to[worst].cost || (cost == to[worst].cost && unsort >= to[worst].unsort) {
+                            continue
+                        }
+                        at = worst
+                    }
+                } else {
+                    let t = to[at]
+                    if t.cost < cost || (t.cost == cost && (t.rows < out || (t.rows == out && (t.unsort < unsort || (t.unsort == unsort && no_better(w, l, w.loops[t.loops[level].to_u64()])))))) {
+                        continue
+                    }
+                }
+                let loops = p.loops.clone()
+                loops.push(li.to_u32())
+                let made = Path { mask, rev, rows: out, cost, unsort, ordered, loops: move loops }
+                if at == to.len() {
+                    to.push(move made)
+                } else {
+                    to[at] = move made
+                }
+            }
+        }
+        from = move to
+    }
+    if from.is_empty() {
+        return .None
+    }
+    let best: u64 = 0
+    for i in 1..from.len() {
+        if from[i].cost < from[best].cost {
+            best = i
+        }
+    }
+    .Some(from[best].clone())
+}
+
+/// 索引の幅が狭いほうを優先する。
+priv fn no_better(w: Where, cand: Loop, base: Loop) -> bool {
+    if (cand.flags & F_INDEXED) == 0 || (base.flags & F_INDEXED) == 0 || cand.index == NONE || base.index == NONE {
+        return true
+    }
+    w.srcs[cand.tab.to_u64()].indexes[cand.index.to_u64()].size >= w.srcs[base.tab.to_u64()].indexes[base.index.to_u64()].size
+}
+
+priv fn uses_generated(q: Ast, table: u32, cur: u32, used: ColSet) -> bool {
+    let t = q.tables[table.to_u64()]
+    for i in 0..t.cols.len() {
+        if !t.cols[i].generated.is_empty() && used.has(i.to_u32()) {
+            return true
+        }
+    }
+    for e in q.exprs {
+        if e is .Store { cur: c, .. } && c == cur {
+            return true
+        }
+    }
+    false
+}
+
+/// 結果に一意索引の全列が含まれ、DISTINCT が要らないか (isDistinctRedundant)
+priv fn distinct_redundant(q: Ast, w: Where, k: u64) -> bool {
+    if w.srcs.len() != 1 || w.srcs[0].table == NONE {
+        return false
+    }
+    let s = w.srcs[0]
+    let cols = q.cores[k].cols
+    for x in cols {
+        if q.expr(skip_likely(q, skip_collate(q, x.e))) is .Col { cur, col, .. } && cur == s.cur && col == ROWID_COL {
+            return true
+        }
+    }
+    let t = q.tables[s.table.to_u64()]
+    for i in 0..s.indexes.len() {
+        let x = s.indexes[i]
+        if !x.unique || x.partial {
+            continue
+        }
+        let all = true
+        for j in 0..x.keys {
+            let fixed = false
+            for m in w.terms {
+                fixed = fixed || (term_fits(q, w, m, 0, i.to_u32(), j, OP_EQ) && m.right_mask == 0)
+            }
+            if fixed {
+                continue
+            }
+            let shown = false
+            for r in cols {
+                if q.expr(skip_likely(q, skip_collate(q, r.e))) is .Col { cur, col, .. } && cur == s.cur && col == x.cols[j] {
+                    shown = shown || (q.collation(r.e) ?? COLL_BINARY) == x.colls[j]
+                }
+            }
+            if !shown || !(x.cols[j] < t.cols.len().to_u32() && key_not_null(q, s, x, j)) {
+                all = false
+                break
+            }
+        }
+        if all {
+            return true
+        }
+    }
+    false
+}
+
+/// 1 表だけで一意に決まる場合の近道 (whereShortCut)
+priv fn shortcut(q: Ast, w: Where) -> Option<Loop> {
+    let s = w.srcs[0]
+    if s.virtual || s.indexed_by || s.not_indexed {
+        return .None
+    }
+    let blank = Loop { tab: 0, prereq: 0, flags: 0, setup: 0, run: 33, out: 1, neq: 1, index: NONE, terms: [], sort: 0 }
+    if !s.without_rowid {
+        for i in 0..w.terms.len() {
+            if term_fits(q, w, w.terms[i], 0, NONE, 0, OP_EQ | OP_IS) && w.terms[i].right_mask == 0 && join_allows(w.terms[i], s, 0) {
+                return .Some(Loop { flags: F_IPK | F_EQ | F_ONEROW, terms: [i.to_u32()], ..blank })
+            }
+        }
+    }
+    for k in 0..s.indexes.len() {
+        let x = s.indexes[k]
+        if !x.unique || x.partial {
+            continue
+        }
+        let picked: Vec<u32> = []
+        for j in 0..x.keys {
+            for i in 0..w.terms.len() {
+                if term_fits(q, w, w.terms[i], 0, k.to_u32(), j, if x.solid { OP_EQ | OP_IS } else { OP_EQ }) && w.terms[i].right_mask == 0 && join_allows(w.terms[i], s, 0) {
+                    picked.push(i.to_u32())
+                    break
+                }
+            }
+            if picked.len() <= j {
+                break
+            }
+        }
+        if picked.len() == x.keys {
+            return .Some(Loop { flags: F_INDEXED | F_EQ | F_ONEROW | (if x.cover { F_ONLY } else { 0 }), index: k.to_u32(), neq: x.keys, terms: move picked, run: 39, ..blank })
+        }
+    }
+    .None
+}
+
+// ---- 索引の情報 ----
+
+/// 部分索引の条件 want が、条件 have から導けるか
+priv fn implies(q: Ast, have: u32, want: u32) -> bool {
+    if q.same(have, want) {
+        return true
+    }
+    if q.expr(want) is .Bin { op: .Or, a, b } {
+        return implies(q, have, a) || implies(q, have, b)
+    }
+    if q.expr(want) is .IsNull { a, neg: true } {
+        return implies_not_null(q, have, a, false)
+    }
+    false
+}
+
+/// p が真なら x は NULL でないか
+priv fn implies_not_null(q: Ast, p: u32, x: u32, seen: bool) -> bool {
+    if q.same(p, x) {
+        return !(q.expr(x) is .Lit(_))
+    }
+    match q.expr(p) {
+        .InList { a, neg, .. } | .InSel { a, neg, .. } => !(seen && neg) && !neg && implies_not_null(q, a, x, true)
+        .Cmp { op, a, b, .. } => match op {
+            .Is | .IsNot => false
+            _ => implies_not_null(q, a, x, true) || implies_not_null(q, b, x, true)
+        }
+        .Bin { op, a, b } => match op {
+            .And => !seen && (implies_not_null(q, a, x, seen) || implies_not_null(q, b, x, seen))
+            .Or | .Arrow | .Arrow2 => false
+            _ => implies_not_null(q, a, x, true) || implies_not_null(q, b, x, true)
+        }
+        .Un { a, .. } | .Collate { a, .. } => implies_not_null(q, a, x, true)
+        .Truth { a, neg, .. } => !seen && !neg && implies_not_null(q, a, x, true)
+        _ => false
+    }
+}
+
+/// 表の行数の見積もり。一部の索引にしか統計がなければ、小さすぎる値は使わない。
+priv fn row_estimate(t: Table) -> i64 {
+    for ix in t.indexes {
+        if ix.est.is_empty() {
+            return std.num.max(t.est, 99)
+        }
+    }
+    t.est
+}
+
+pub fn Comp.index_infos(mut c: Comp, db: Db, cur: u32, table: u32, used: ColSet) -> Vec<IndexInfo> fails { Error } {
+    let t = table.to_u64()
+    let out: Vec<IndexInfo> = []
+    let n = c.q.tables[t].indexes.len()
+    let order: Vec<u64> = []
+    // 新しい索引から順に調べる。REPLACE の制約の索引は最後に回る。
+    for i in 0..n {
+        let k = n - 1 - i
+        if !(c.q.tables[t].indexes[k].conflict is .Replace) {
+            order.push(k)
+        }
+    }
+    for i in 0..n {
+        let k = n - 1 - i
+        if c.q.tables[t].indexes[k].conflict is .Replace {
+            order.push(k)
+        }
+    }
+    let rows = row_estimate(c.q.tables[t])
+    for k in order {
+        let ix = c.q.tables[t].indexes[k].clone()
+        let without = c.q.tables[t].without_rowid
+        let primary = without && ix.origin is .Primary
+        let x = IndexInfo {
+            id: k.to_u32(), cols: [], colls: [], descs: [], exprs: [], keys: ix.keys.len(), est: [], unique: ix.unique, solid: ix.unique, partial: !ix.where_.is_empty(), usable: true,
+            size: 0, primary, cover: true, measured: false,
+        }
+        let size: i64 = 0
+        for key in ix.keys {
+            x.cols.push(if key.col == c.q.tables[t].ipk && key.col != NONE { ROWID_COL } else { key.col })
+            x.colls.push(key.coll)
+            x.descs.push(key.desc)
+            if key.col == NONE {
+                let e = c.parse_expr(key.text)?
+                c.resolve_on_row(db, e, cur, table, "index expressions")?
+                x.exprs.push(e)
+                x.solid = false
+                size += 1
+            } else {
+                x.exprs.push(NONE)
+                if key.col != ROWID_COL {
+                    let col = c.q.tables[t].cols[key.col.to_u64()]
+                    if !col.not_null && c.q.tables[t].ipk != key.col {
+                        x.solid = false
+                    }
+                    size += column_size(col.decl)
+                } else {
+                    size += 1
+                }
+            }
+        }
+        for key in ix.rest {
+            if primary {
+                break
+            }
+            x.cols.push(key.col)
+            x.colls.push(key.coll)
+            x.descs.push(false)
+            x.exprs.push(NONE)
+            size += if key.col == ROWID_COL { 1 } else { column_size(c.q.tables[t].cols[key.col.to_u64()].decl) }
+        }
+        if primary {
+            for j in 0..c.q.tables[t].cols.len() {
+                if !x.cols.contains(j.to_u32()) && c.q.tables[t].cols[j].gen_kind != 1 {
+                    size += column_size(c.q.tables[t].cols[j].decl)
+                }
+            }
+        }
+        x.size = log_est((size * 4).to_u64())
+        let defaults: [i64; 5] = [33, 32, 30, 28, 26]
+        x.est.push(if x.partial { rows - 10 } else { rows })
+        for j in 0..x.keys {
+            x.est.push(if j < 5 { defaults[j] } else { 23 })
+        }
+        if ix.unique {
+            x.est[x.keys] = 0
+        }
+        for j in 0..ix.est.len() {
+            x.est[j] = ix.est[j]
+        }
+        x.measured = !ix.est.is_empty()
+        if ix.entry >= 0 {
+            x.size = ix.entry
+        }
+        while x.est.len() < x.cols.len() + 1 {
+            x.est.push(0)
+        }
+        if !primary {
+            x.cover = used.within(x.cols)
+            // 計算済みの仮想生成列は索引から直接は読まない。
+            for j in 0..ix.keys.len() {
+                if x.cols[j] < 0xfffffff0 && c.q.tables[t].cols[x.cols[j].to_u64()].gen_kind == 1 && c.q.tables[t].cols[x.cols[j].to_u64()].decl == "\u{1}" {
+                    x.cover = false
+                }
+            }
+        }
+        out.push(move x)
+    }
+    out
+}
+
+/// 仮想生成列の索引は、計算式と同じ形の条件で引ける。
+priv fn table_width(t: Table) -> i64 {
+    let n: i64 = if t.ipk == NONE || t.without_rowid { 1 } else { 0 }
+    for c in t.cols {
+        n += column_size(c.decl)
+    }
+    std.num.max(log_est((n * 4).to_u64()), 1)
+}
+
+// ---- 計画の作成 ----
+
+/// 文全体の問い合わせの計画を立てる。
+pub fn Comp.plan_all(mut c: Comp, db: Db) fails { Error } {
+    c.flatten_all()?
+    let i: u64 = 0
+    while i < c.q.selects.len() {
+        if c.q.selects[i].resolved {
+            let rows = if c.q.selects[i].correlated { 48 } else { 0 }
+            c.plan_select(db, i.to_u32(), rows)?
+        }
+        i += 1
+    }
+}
+
+/// 問い合わせの行数の見積もりを返す。
+pub fn Comp.plan_select(mut c: Comp, db: Db, sel: u32, outer_rows: i64) -> i64 fails { Error } {
+    let s = sel.to_u64()
+    let cores = c.q.selects[s].cores.clone()
+    let total: i64 = 0
+    let limit: i64 = -1
+    if c.q.selects[s].limit != NONE && literal_int(c.q, c.q.selects[s].limit) is .Some(v) && v >= 0 {
+        limit = log_est(v.to_u64())
+    }
+    for i in 0..cores.len() {
+        let k = cores[i].to_u64()
+        if !c.q.cores[k].plan.ready {
+            c.plan_core(db, sel, cores[i], cores.len() > 1, limit, outer_rows)?
+        }
+        total = if i == 0 { c.q.cores[k].plan.rows } else { log_add(total, c.q.cores[k].plan.rows) }
+    }
+    if limit >= 0 { std.num.min(total, limit) } else { total }
+}
+
+/// 表値関数を 1 回呼ぶ手間と、返す行数の見積もり (pragmaVtabBestIndex, jsonEachBestIndex)
+priv fn virtual_cost(f: Source, given: u64) -> (i64, i64) {
+    if !(f.virtual is .Pragma) {
+        return if given > 0 { (0, 46) } else { (3280, 46) }
+    }
+    if given > 0 { (43, 43) } else if f.cols.any(|c| c.hidden) { (310, 310) } else { (0, 46) }
+}
+
+/// 表値関数の引数を、隠し列への等値条件として並べる (sqlite3WhereTabFuncArgs)。
+pub fn Comp.argument_terms(mut c: Comp, mut w: Where, owner: [u32], k: u64) {
+    for i in 0..w.srcs.len() {
+        let f = c.q.cores[k].from[i]
+        let first = hidden_start(f)
+        let cur = f.cur
+        let args = f.args.clone()
+        for j in 0..args.len() {
+            let hidden = c.q.add(.Col { cur, col: (first + j).to_u32(), aff: AFF_NUMERIC, coll: 0 })
+            let value = c.q.add(.Un { op: .Plus, a: args[j] })
+            let same = c.q.add(.Cmp { op: .Eq, a: hidden, b: value, aff: AFF_NUMERIC, coll: 0 })
+            let outer = w.srcs[i].join is .Left | .Right | .Full
+            c.add_term(mut w, owner, same, if outer { i.to_u32() } else { NONE }, if outer { NONE } else { i.to_u32() })
+        }
+    }
+}
+
+priv fn hidden_start(f: Source) -> u64 {
+    let at: u64 = 0
+    while at < f.cols.len() && !f.cols[at].hidden {
+        at += 1
+    }
+    at
+}
+
+/// 引数にする条件を選ぶ順番。同じ列に条件が複数あれば、後のものを引数にする。
+/// 本家は元の条件の後ろへ、分解して作った条件を末尾の条件の分から足していく。
+priv fn call_order(terms: [Term]) -> Vec<u32> {
+    let out: Vec<u32> = [i.to_u32() for i in 0..terms.len() if !terms[i].virtual]
+    let base = out.len()
+    for k in 0..base {
+        let parent = out[base - 1 - k]
+        for i in 0..terms.len() {
+            // OR の両側から取り出した条件は、もとの OR の番号を from に持つ。
+            if terms[i].virtual && (terms[i].parent == parent || (terms[i].parent == NONE && terms[i].from == parent)) {
+                out.push(i.to_u32())
+            }
+        }
+    }
+    out
+}
+
+/// 条件の並び。order は call_order の順番。
+priv struct Terms { list: Vec<Term>, order: Vec<u32> }
+
+priv fn ordered_terms(list: [Term]) -> Terms {
+    Terms { list: list.to_vec(), order: call_order(list) }
+}
+
+/// OR の条件 1 つ分の後ろに、外側の条件をつなげる。
+priv fn join_terms(inner: [Term], outer: Terms) -> Terms {
+    let all = ordered_terms(inner)
+    let n = inner.len().to_u32()
+    for t in outer.list {
+        all.list.push(Term { parent: if t.parent == NONE { NONE } else { t.parent + n }, from: if t.from == NONE { NONE } else { t.from + n }, ..t })
+    }
+    for i in outer.order {
+        all.order.push(i + n)
+    }
+    all
+}
+
+/// 表値関数の呼び方の候補を並べる (whereLoopAddVirtual)。
+/// 隠し列に条件が複数あれば、どれを引数にするかで先に読む表が変わる。
+priv fn virtual_calls(q: Ast, w: Where, f: Source, terms: Terms, tab: u32, prereq: u64) -> Vec<Invoke> {
+    let s = tab.to_u64()
+    let first = hidden_start(f)
+    // 先に読めない表
+    let closed: u64 = 0
+    for j in s + 1..w.srcs.len() {
+        if w.srcs[j].join is .Left | .Right | .Full | .Cross {
+            closed = closed | (1u64 << j)
+        }
+    }
+    let outer = w.srcs[s].join is .Left | .Right | .Full
+    let usable: Vec<u32> = []
+    for i in terms.order {
+        let t = terms.list[i.to_u64()]
+        if t.tab != tab || t.ops == 0 || t.col >= ROWID_COL || t.col.to_u64() < first || t.own || (t.right_mask & closed) != 0 {
+            continue
+        }
+        if (outer && t.outer != tab) || (w.srcs[s].before_right && t.outer != tab && t.inner_on != tab) {
+            continue
+        }
+        usable.push(i)
+    }
+    let out: Vec<Invoke> = []
+    let (best, many) = add_call(q, f, terms, usable, prereq, std.u64.MAX, false, mut out)
+    if best == prereq && !many {
+        return out
+    }
+    let free = false
+    let single = false
+    let plain = prereq
+    if many {
+        plain = add_call(q, f, terms, usable, prereq, std.u64.MAX, true, mut out).0
+        free = plain == prereq
+        single = free
+    }
+    let masks: Vec<u64> = []
+    for i in usable {
+        let m = terms.list[i.to_u64()].right_mask | prereq
+        if m != prereq && m != best && m != plain && !masks.contains(m) {
+            masks.push(m)
+        }
+    }
+    masks.sort()
+    for m in masks {
+        let (need, several) = add_call(q, f, terms, usable, prereq, m, false, mut out)
+        if need == prereq {
+            free = true
+            single = single || !several
+        }
+    }
+    if !free {
+        single = !add_call(q, f, terms, usable, prereq, prereq, false, mut out).1 || single
+    }
+    if !single {
+        let _ = add_call(q, f, terms, usable, prereq, prereq, true, mut out)
+    }
+    out
+}
+
+/// 表 ready だけを読んだ後の呼び方を 1 つ加える。戻り値は必要な表の集合と、IN の値ごとに呼ぶか。
+priv fn add_call(q: Ast, f: Source, terms: Terms, usable: [u32], prereq: u64, ready: u64, no_in: bool, mut out: Vec<Invoke>) -> (u64, bool) {
+    let first = hidden_start(f)
+    let picked: Vec<u32> = std.Vec.filled(f.cols.len() - first, NONE)
+    let missing: Vec<bool> = std.Vec.filled(picked.len(), false)
+    for i in usable {
+        let t = terms.list[i.to_u64()]
+        let slot = t.col.to_u64() - first
+        let equal = (t.ops & (OP_EQ | OP_IN)) != 0
+        if (t.right_mask & ~ready) != 0 || (no_in && (t.ops & OP_IN) != 0) {
+            if f.virtual is .Pragma && equal {
+                return (prereq, false)
+            }
+            missing[slot] = !(f.virtual is .Pragma)
+        } else if equal {
+            picked[slot] = i
+        }
+    }
+    for slot in 0..picked.len() {
+        if picked[slot] == NONE && missing[slot] {
+            return (prereq, false)
+        }
+    }
+    let call = Invoke { args: [], terms: [], need: prereq, run: 0, out: 0 }
+    let many = false
+    for i in picked {
+        // 前の引数がなければ、後ろの引数も渡さない。
+        if i == NONE {
+            break
+        }
+        let t = terms.list[i.to_u64()]
+        let p = probe_of(q, t)
+        if p.how == '=' && q.expr(p.e) is .Un { op: .Plus, a } {
+            p.e = a
+        }
+        if t.field != NONE {
+            // 行値の一部だけでは、元の条件を満たすとは限らない。
+            p.how = 't'
+            p.e = t.field
+        } else {
+            call.terms.push(if t.virtual && t.parent != NONE { t.parent } else { i })
+        }
+        call.args.push(p)
+        call.need = call.need | t.right_mask
+        many = many || (t.ops & OP_IN) != 0
+    }
+    let (run, rows) = virtual_cost(f, call.args.len())
+    call.run = run
+    call.out = rows
+    let need = call.need
+    out.push(move call)
+    (need, many)
+}
+
+/// 表値関数を読む候補を加える。OR の条件ごとに引数を変えて呼ぶ候補も加える (whereLoopAddOr)。
+priv fn add_calls(q: Ast, mut w: Where, k: u64, tab: u32, prereq: u64) {
+    let f = q.cores[k].from[tab.to_u64()]
+    // 等値の推移で作った条件 (base より後) は、索引を引くためのもので引数にはしない。
+    let terms = ordered_terms(w.terms[0..w.base])
+    let calls = virtual_calls(q, w, f, terms, tab, prereq)
+    if !(w.srcs[tab.to_u64()].join is .Right | .Full) {
+        for i in 0..w.splits.len() {
+            let outer = terms.list[w.splits[i].term.to_u64()].outer
+            if outer == NONE || outer == tab {
+                for (need, run, rows) in split_costs(q, w, f, w.splits[i], terms, tab, prereq) {
+                    calls.push(Invoke { args: [], terms: [], need, run, out: rows, split: i.to_u32() })
+                }
+            }
+        }
+    }
+    for call in calls {
+        let l = Loop { tab, prereq: call.need, flags: F_VIRTUAL, setup: 0, run: call.run, out: call.out, neq: 0, index: NONE, terms: [], sort: 0, call: w.calls.len().to_u32() }
+        w.calls.push(call.clone())
+        insert_loop(mut w, l)
+    }
+}
+
+/// OR の条件ごとに関数を呼ぶ手間。どれかの条件で引数がそろわなければ空。
+priv fn split_costs(q: Ast, w: Where, f: Source, split: Split, outer: Terms, tab: u32, prereq: u64) -> Vec<(u64, i64, i64)> {
+    let sum: Vec<(u64, i64, i64)> = []
+    for i in 0..split.choices.len() {
+        let c = split.choices[i]
+        let terms = join_terms(c.terms, outer)
+        let costs: Vec<(u64, i64, i64)> = []
+        for call in virtual_calls(q, w, f, terms, tab, prereq) {
+            if call.args.len() > 0 {
+                add_cost(mut costs, call.need, call.run, call.out)
+            }
+        }
+        for s in c.splits {
+            for (need, run, rows) in split_costs(q, w, f, s, terms, tab, prereq) {
+                add_cost(mut costs, need, run, rows)
+            }
+        }
+        if costs.is_empty() {
+            return []
+        }
+        if i == 0 {
+            sum = move costs
+            continue
+        }
+        let before = std.mem.replace(mut sum, [])
+        for a in before {
+            for b in costs {
+                add_cost(mut sum, a.0 | b.0, log_add(a.1, b.1), log_add(a.2, b.2))
+            }
+        }
+    }
+    [(need, run + 1, rows) for (need, run, rows) in sum]
+}
+
+/// 手間の候補を 3 つまで残す (whereOrInsert)。
+priv fn add_cost(mut set: Vec<(u64, i64, i64)>, need: u64, run: i64, rows: i64) {
+    let at = set.len()
+    for i in 0..set.len() {
+        if run <= set[i].1 && has_all(set[i].0, need) {
+            at = i
+            break
+        }
+        if set[i].1 <= run && has_all(need, set[i].0) {
+            return
+        }
+    }
+    if at == set.len() {
+        if set.len() < 3 {
+            set.push((need, run, rows))
+            return
+        }
+        at = 0
+        for i in 1..set.len() {
+            if set[i].1 < set[at].1 {
+                at = i
+            }
+        }
+        if set[at].1 <= run {
+            return
+        }
+    }
+    set[at] = (need, run, std.num.min(rows, set[at].2))
+}
+
+/// OR の条件を分解する (exprAnalyzeOrTerm)。同じ列への等値比較だけなら IN として扱うので除く。
+pub fn Comp.split_terms(mut c: Comp, w: Where, owner: [u32], terms: [Term]) -> Vec<Split> {
+    let out: Vec<Split> = []
+    for i in 0..terms.len() {
+        let t = terms[i]
+        let x = skip_likely(c.q, t.e)
+        if t.virtual || !(c.q.expr(x) is .Bin { op: .Or, .. }) || terms.any(|u| u.virtual && u.parent == i.to_u32()) {
+            continue
+        }
+        let parts: Vec<u32> = []
+        split_or(c.q, x, mut parts)
+        let choices: Vec<Choice> = []
+        let common = std.u64.MAX
+        for p in parts {
+            let some = Where { terms: [], loops: [], calls: [], splits: [], ..w.clone() }
+            let list: Vec<u32> = []
+            split_and(c.q, p, mut list)
+            for e in list {
+                c.add_term(mut some, owner, e, t.outer, t.inner_on)
+            }
+            let mine: u64 = 0
+            for u in some.terms {
+                let tab = if u.ops != 0 { u.tab } else { auxiliary(c.q, w, owner, u.e) }
+                if tab != NONE {
+                    mine = mine | (1u64 << tab.to_u64())
+                }
+            }
+            common = common & mine
+            let splits = c.split_terms(w, owner, some.terms)
+            choices.push(Choice { terms: some.terms.clone(), splits: move splits })
+        }
+        if common != 0 {
+            out.push(Split { term: i.to_u32(), choices: move choices })
+        }
+    }
+    out
+}
+
+/// 副問い合わせを含むか
+priv fn has_select(q: Ast, e: u32) -> bool {
+    let found: Vec<(u32, u8)> = []
+    sub_selects(q, e, mut found)
+    found.len() > 0
+}
+
+/// 表を ready まで読んだときの、OR の条件ごとの読み方。どの条件もここで調べ終わるなら true も返す。
+priv fn split_ways(q: Ast, w: Where, f: Source, split: Split, outer: Terms, tab: u32, ready: u64) -> (Vec<Alt>, bool) {
+    let here = ready | (1u64 << tab.to_u64())
+    // 外側の条件のうち、この表で初めて調べられるものは OR の条件と一緒に調べる。
+    let shared: Vec<Term> = []
+    let left = w.srcs[tab.to_u64()].join is .Left
+    for i in 0..outer.list.len() {
+        let t = outer.list[i]
+        let related = outer.list.any(|u| u.virtual && u.parent == i.to_u32())
+        if t.virtual || i.to_u32() == split.term || (t.ops == 0 && !related) || (t.all & ~here) != 0 || (t.all & ~ready) == 0 {
+            continue
+        }
+        if (left && t.outer != tab) || has_select(q, t.e) {
+            continue
+        }
+        let at = shared.len().to_u32()
+        shared.push(t)
+        for u in outer.list {
+            if u.virtual && u.parent == i.to_u32() {
+                shared.push(Term { parent: at, ..u })
+            }
+        }
+    }
+    let common = ordered_terms(shared)
+    let out: Vec<Alt> = []
+    let tested = true
+    for c in split.choices {
+        let terms = join_terms(c.terms, common)
+        let best = std.i64.MAX
+        let alt = Alt { args: [], conds: [], alts: [] }
+        let given: Vec<u32> = []
+        for call in virtual_calls(q, w, f, terms, tab, ready) {
+            if call.need == ready && call.run < best {
+                best = call.run
+                alt.args = call.args.clone()
+                given = call.terms.clone()
+            }
+        }
+        for s in c.splits {
+            for (need, run, _) in split_costs(q, w, f, s, terms, tab, ready) {
+                if need == ready && run < best {
+                    best = run
+                    let (alts, done) = split_ways(q, w, f, s, terms, tab, ready)
+                    alt.args = []
+                    alt.alts = move alts
+                    given = if done { [s.term] } else { [] }
+                }
+            }
+        }
+        for i in 0..terms.list.len() {
+            let t = terms.list[i]
+            if t.virtual || given.contains(i.to_u32()) {
+                continue
+            }
+            if (t.all & ~here) != 0 {
+                tested = false
+            } else {
+                alt.conds.push(t.e)
+            }
+        }
+        out.push(move alt)
+    }
+    (out, tested)
+}
+
+/// UPDATE や DELETE も同じ仕組みで行を探す。
+pub fn Comp.plan_core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool, limit: i64, outer_rows: i64) fails { Error } {
+    let k = core.to_u64()
+    c.q.cores[k].plan.ready = true
+    c.like_sensitive = db.like_sensitive
+    let count = c.q.cores[k].from.len()
+    if count == 0 {
+        if c.q.cores[k].where_ != NONE {
+            c.q.cores[k].plan.first = [c.q.cores[k].where_]
+        }
+        if c.q.cores[k].values.len() > 1 {
+            c.q.cores[k].plan.rows = log_est(c.q.cores[k].values.len())
+        }
+        return
+    }
+    let w = Where { terms: [], base: 0, srcs: [], loops: [], order: [], group: false, distinct_by: false, distinct: false, limit: -1, width: c.q.cores[k].cols.len(), sorts_rows: false, onepass: c.q.cores[k].onepass, unmatched: c.q.cores[k].unmatched, calls: [], splits: [] }
+    let owner: Vec<u32> = std.Vec.filled(c.q.cursors.to_u64(), NONE)
+    let used: Vec<ColSet> = [ColSet.new() for _ in 0..c.q.cursors]
+    for e in c.q.exprs {
+        if e is .Col { cur, col, .. } && col != ROWID_COL {
+            used[cur.to_u64()].add(col)
+        }
+    }
+    for f in c.q.cores[k].from {
+        if f.table != NONE && uses_generated(c.q, f.table, f.cur, used[f.cur.to_u64()]) {
+            // 本家は生成列を 1 つでも読むと、表の全列を読むとみなす。
+            for col in 0..c.q.tables[f.table.to_u64()].cols.len() {
+                used[f.cur.to_u64()].add(col.to_u32())
+            }
+        }
+    }
+    for i in 0..count {
+        let join = c.q.cores[k].from[i].join
+        let sub = c.q.cores[k].from[i].sel
+        let recursive = c.q.cores[k].from[i].recursive
+        let rows: i64 = 200
+        if sub != NONE && !recursive {
+            rows = c.plan_select(db, sub, 0)?
+        }
+        let cur = c.q.cores[k].from[i].cur
+        let table = c.q.cores[k].from[i].table
+        owner[cur.to_u64()] = i.to_u32()
+        let s = Src {
+            cur, table, join, before_right: false, rows, used: used[cur.to_u64()].clone(), indexes: [], size: 1, sub: sub != NONE, correlated: sub != NONE && !c.q.cores[k].from[i].fixed && !recursive,
+            recursive, virtual: !(c.q.cores[k].from[i].virtual is .None), indexed_by: !c.q.cores[k].from[i].index.is_empty(),
+            not_indexed: c.q.cores[k].from[i].not_indexed, without_rowid: false, ipk: NONE,
+        }
+        if table != NONE {
+            s.rows = row_estimate(c.q.tables[table.to_u64()])
+            s.indexes = c.index_infos(db, cur, table, s.used)?
+            s.size = table_width(c.q.tables[table.to_u64()])
+            s.without_rowid = c.q.tables[table.to_u64()].without_rowid
+            s.ipk = c.q.tables[table.to_u64()].ipk
+        } else {
+            for col in c.q.cores[k].from[i].cols {
+                s.size += 1
+            }
+            s.size = std.num.max(log_est((s.size * 4).to_u64()), 1)
+        }
+        w.srcs.push(move s)
+    }
+    mark_before_right(mut w)
+    c.strengthen_joins(mut w, k)
+    let right = false
+    let last_right: u64 = 0
+    for i in 0..count {
+        if w.srcs[i].join is .Right | .Full {
+            right = true
+            last_right = i
+        }
+    }
+    // 条件を集める。WHERE、結合の ON の順に並べる。
+    let parts: Vec<(u32, u32, u32)> = []
+    if c.q.cores[k].where_ != NONE {
+        let items: Vec<u32> = []
+        split_and(c.q, c.q.cores[k].where_, mut items)
+        for e in items {
+            parts.push((e, NONE, NONE))
+        }
+    }
+    for i in 0..count {
+        let on = c.q.cores[k].from[i].on
+        if on == NONE {
+            continue
+        }
+        let items: Vec<u32> = []
+        split_and(c.q, on, mut items)
+        let outer = if w.srcs[i].join is .Left | .Right | .Full { i.to_u32() } else { NONE }
+        for e in items {
+            parts.push((e, outer, if outer == NONE { i.to_u32() } else { NONE }))
+        }
+    }
+    for p in parts {
+        c.add_term(mut w, owner, p.0, p.1, p.2)
+    }
+    c.argument_terms(mut w, owner, k)
+    w.base = w.terms.len()
+    if w.srcs.any(|s| s.virtual) {
+        w.splits = c.split_terms(w, owner, w.terms)
+    }
+    add_transitive(c.q, mut w)
+    for i in 0..count {
+        for j in 0..w.srcs[i].indexes.len() {
+            if w.srcs[i].indexes[j].partial {
+                let id = w.srcs[i].indexes[j].id.to_u64()
+                let text = c.q.tables[w.srcs[i].table.to_u64()].indexes[id].where_.clone()
+                let e = c.parse_expr(text)?
+                c.resolve_on_row(db, e, w.srcs[i].cur, w.srcs[i].table, "partial index WHERE clauses")?
+                w.srcs[i].indexes[j].usable = partial_usable(c.q, w, i, e)
+            }
+        }
+        if w.srcs[i].indexed_by {
+            let name = c.q.cores[k].from[i].index.clone()
+            let kept: Vec<IndexInfo> = []
+            for x in w.srcs[i].indexes {
+                if same_name(c.q.tables[w.srcs[i].table.to_u64()].indexes[x.id.to_u64()].name, name) {
+                    if !x.usable {
+                        fail sql_error("no query solution")
+                    }
+                    kept.push(x.clone())
+                }
+            }
+            w.srcs[i].indexes = move kept
+        }
+    }
+    c.wanted_order(mut w, sel, k, compound)
+    if limit >= 0 && !compound {
+        w.limit = limit
+    }
+    let found: Option<Path> = .None
+    if count == 1 && shortcut(c.q, w) is .Some(l) {
+        w.loops.push(move l)
+        found = .Some(Path { mask: 1, rev: 0, rows: 1, cost: 0, unsort: 0, ordered: w.order.len().to_i64(), loops: [0] })
+    } else {
+        let prereq: u64 = 0
+        let prior: u64 = 0
+        let past = false
+        let sticky = false
+        for i in 0..count {
+            let j = w.srcs[i].join
+            let bound = w.srcs[i].before_right || j is .Cross
+            if past || j is .Left | .Right | .Full | .Cross || bound {
+                if bound {
+                    sticky = true
+                }
+                prereq = prereq | prior
+                past = j is .Right | .Full
+            } else if !sticky {
+                prereq = 0
+            }
+            if w.srcs[i].virtual {
+                add_calls(c.q, mut w, k, i.to_u32(), prereq)
+            } else {
+                add_loops(c.q, mut w, i.to_u32(), prereq)
+            }
+            prior = prior | (1u64 << i)
+        }
+        found = solve(c.q, w, owner, outer_rows, 0)
+        if w.order.len() > 0 && found is .Some(p) {
+            interstage(mut w, p)
+            found = solve(c.q, w, owner, outer_rows, if p.rows < 0 { 1 } else { p.rows + 1 })
+        }
+    }
+    let .Some(path) = found else { fail sql_error("no query solution") }
+    c.build_plan(mut w, k, path, owner, right, last_right)
+    c.q.cores[k].plan.unique = w.distinct && distinct_redundant(c.q, w, k)
+    if right {
+        c.plan_unmatched(db, w, k)?
+    }
+    if w.distinct {
+        c.q.cores[k].plan.rows -= 30
+    }
+}
+
+/// 相手のなかった右側の行を読む経路を、その表だけの問い合わせとして選ぶ (sqlite3WhereRightJoinLoop)。
+pub fn Comp.plan_unmatched(mut c: Comp, db: Db, w: Where, k: u64) fails { Error } {
+    let all: u64 = 0
+    for d in 0..c.q.cores[k].plan.levels.len() {
+        let at = c.q.cores[k].plan.levels[d].src.to_u64()
+        all = all | (1u64 << at)
+        if !(w.srcs[at].join is .Right | .Full) {
+            continue
+        }
+        let level = Level {
+            src: at.to_u32(), cur: w.srcs[at].cur, kind: if w.srcs[at].table == NONE { 'q' } else { 's' }, index: NONE, covering: false, map: [], eq: [], auto_cols: [],
+            lo: .None, hi: .None, reverse: false, join: w.srcs[at].join, on: [], where_: [],
+        }
+        let extra: Vec<u32> = []
+        if w.srcs[at].table != NONE || w.srcs[at].virtual {
+            let where_ = NONE
+            for t in w.terms {
+                if w.srcs[at].before_right || t.virtual {
+                    break
+                }
+                if (t.all & ~all) != 0 || t.outer != NONE || t.inner_on != NONE {
+                    continue
+                }
+                where_ = if where_ == NONE { t.e } else { c.q.add(.Bin { op: .And, a: where_, b: t.e }) }
+            }
+            let f = c.q.cores[k].from[at].clone()
+            f.join = .Comma
+            f.on = NONE
+            f.using = []
+            let sel = c.make_select([move f], where_, [])
+            let core = c.q.selects[sel.to_u64()].cores[0]
+            c.q.selects[sel.to_u64()].resolved = false
+            c.q.cores[core.to_u64()].unmatched = true
+            c.plan_core(db, NONE, core, false, -1, 0)?
+            level = c.q.cores[core.to_u64()].plan.levels[0].clone()
+            level.src = at.to_u32()
+            level.join = w.srcs[at].join
+            level.on = []
+            // 渡せなかった引数の条件は、この読み直しだけにある。
+            for e in level.where_ {
+                if !w.terms.any(|t| t.e == e) {
+                    extra.push(e)
+                }
+            }
+        }
+        level.unmatched = true
+        level.where_ = c.q.cores[k].plan.levels[d].where_.clone()
+        for e in extra {
+            level.where_.push(e)
+        }
+        c.q.cores[k].plan.rights.push((d, move level))
+    }
+}
+
+/// 最初の経路で選ばれた一意な引き方より悪い全件走査を除く。
+priv fn interstage(mut w: Where, p: Path) {
+    for li in p.loops {
+        let l = w.loops[li.to_u64()].clone()
+        if (l.flags & F_VIRTUAL) != 0 {
+            break
+        }
+        if (l.flags & (F_EQ | F_NULL | F_IN)) == 0 {
+            break
+        }
+        for x in mut w.loops {
+            if x.tab == l.tab && (x.flags & (F_CONSTRAINT | F_AUTO)) == 0 {
+                x.prereq = std.u64.MAX
+            }
+        }
+    }
+}
+
+/// WHERE や内部結合の ON が NULL の行を必ず落とすなら、外部結合を弱い結合に直す。
+pub fn Comp.strengthen_joins(mut c: Comp, mut w: Where, k: u64) {
+    for i in 0..w.srcs.len() {
+        let left = w.srcs[i].join is .Left | .Full
+        let before = w.srcs[i].before_right
+        if !left && !before {
+            continue
+        }
+        if !drops_null_row(c.q, c.q.cores[k], w.srcs[i].cur, !before) {
+            continue
+        }
+        if left {
+            w.srcs[i].join = if w.srcs[i].join is .Full { .Right } else { .Inner }
+        }
+        if before {
+            for j in i + 1..w.srcs.len() {
+                match w.srcs[j].join {
+                    .Full => { w.srcs[j].join = .Left }
+                    .Right => { w.srcs[j].join = .Inner }
+                    _ => {}
+                }
+            }
+            mark_before_right(mut w)
+        }
+    }
+    for i in 0..w.srcs.len() {
+        c.q.cores[k].from[i].join = w.srcs[i].join
+    }
+}
+
+/// 後ろに RIGHT / FULL JOIN がある表に印を付ける。
+priv fn mark_before_right(mut w: Where) {
+    let later = false
+    let i = w.srcs.len()
+    while i > 0 {
+        i -= 1
+        w.srcs[i].before_right = later
+        later = later || w.srcs[i].join is .Right | .Full
+    }
+}
+
+/// cur の列がすべて NULL の行で、条件のどれかが必ず真にならないか (sqlite3ExprImpliesNonNullRow)
+/// ons なら、内部結合の ON も WHERE に続く条件とみなす。
+priv fn drops_null_row(q: Ast, k: Core, cur: u32, ons: bool) -> bool {
+    let first = true
+    if k.where_ != NONE {
+        first = false
+        if drops_null(q, k.from, k.where_, cur, false) {
+            return true
+        }
+    }
+    for f in k.from {
+        if ons && f.on != NONE && !(f.join is .Left | .Right | .Full) {
+            if drops_null(q, k.from, f.on, cur, !first) {
+                return true
+            }
+            first = false
+        }
+    }
+    false
+}
+
+/// 本家は x IS NOT NULL を、AND の左側にあるときだけ手がかりにする。right は e が AND の右側か。
+priv fn drops_null(q: Ast, from: [Source], e: u32, cur: u32, right: bool) -> bool {
+    let x = skip_collate(q, e)
+    if !right && q.expr(x) is .IsNull { a, neg: true } {
+        return rejects_null(q, from, a, cur)
+    }
+    while !q.ranges.contains(x) && q.expr(x) is .Bin { op: .And, a, b } {
+        if drops_null(q, from, a, cur, false) {
+            return true
+        }
+        x = b
+    }
+    rejects_null(q, from, x, cur)
+}
+
+priv fn rejects_null(q: Ast, from: [Source], e: u32, cur: u32) -> bool {
+    match q.expr(e) {
+        .Col { cur: c, .. } | .Store { cur: c, .. } => c == cur
+        .Cmp { op, a, b, .. } => !(op is .Is | .IsNot) && !virtual_column(q, from, a) && !virtual_column(q, from, b) && (rejects_null(q, from, a, cur) || rejects_null(q, from, b, cur))
+        .Bin { op, a, b } => match op {
+            .And if q.ranges.contains(e) => {
+                let .Cmp { a: x, b: lo, .. } = q.expr(a) else { return false }
+                let .Cmp { b: hi, .. } = q.expr(b) else { return false }
+                rejects_null(q, from, x, cur) || (rejects_null(q, from, lo, cur) && rejects_null(q, from, hi, cur))
+            }
+            .And | .Or => rejects_null(q, from, a, cur) && rejects_null(q, from, b, cur)
+            .Arrow | .Arrow2 => false
+            _ => rejects_null(q, from, a, cur) || rejects_null(q, from, b, cur)
+        }
+        .Un { a, .. } | .Collate { a, .. } | .Cast { a, .. } => rejects_null(q, from, a, cur)
+        .InList { a, list, .. } => q.lists[list.to_u64()].len() > 0 && rejects_null(q, from, a, cur)
+        _ => false
+    }
+}
+
+/// 仮想表の列か。仮想表は x=NULL の条件も受け取れるので、NULL を落とすとは言えない。
+priv fn virtual_column(q: Ast, from: [Source], e: u32) -> bool {
+    if q.expr(e) is .Col { cur, .. } {
+        for s in from {
+            if s.cur == cur {
+                return !(s.virtual is .None)
+            }
+        }
+    }
+    false
+}
+
+priv fn partial_usable(q: Ast, w: Where, i: u64, want: u32) -> bool {
+    if w.srcs[i].before_right {
+        return false
+    }
+    let wants: Vec<u32> = []
+    split_and(q, want, mut wants)
+    for x in wants {
+        let ok = false
+        for t in w.terms {
+            if t.outer != NONE && t.outer.to_u64() != i {
+                continue
+            }
+            if w.srcs[i].join is .Left | .Right | .Full && t.outer == NONE {
+                continue
+            }
+            if !(t.virtual && t.parent != NONE && t.e == w.terms[t.parent.to_u64()].e) && implies(q, t.e, x) {
+                ok = true
+                break
+            }
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// ORDER BY / GROUP BY / DISTINCT のうち、経路の並びで満たしたいもの
+pub fn Comp.wanted_order(c: Comp, mut w: Where, sel: u32, k: u64, compound: bool) {
+    let core = c.q.cores[k]
+    if core.group.len() > 0 {
+        w.group = true
+        for e in core.group {
+            w.order.push(SortKey { e, desc: false, coll: c.q.collation(e) ?? COLL_BINARY, big: false })
+        }
+        return
+    }
+    if core.aggregate {
+        // min(x) / max(x) だけなら、索引の端の 1 行で決まる。
+        if core.aggs.len() == 1 {
+            let a = c.q.calls[core.aggs[0].to_u64()]
+            if a.args.len() == 1 && a.filter == NONE && a.agg is .Min | .Max {
+                w.order.push(SortKey { e: a.args[0], desc: a.agg is .Max, coll: a.coll, big: false })
+            }
+        }
+        return
+    }
+    if core.wins.len() > 0 {
+        return
+    }
+    if compound {
+        // 併合のために、各項が先に並んでいると都合がよい。
+        let s = c.q.selects[sel.to_u64()]
+        let count = if s.recursive_from > 0 { s.recursive_from.to_u64() } else { s.cores.len() }
+        let first = false
+        for i in 0..count {
+            first = first || s.cores[i] == k.to_u32()
+        }
+        if first && !(union_first(c.q, sel) && s.limit != NONE && literal_int(c.q, s.limit) is .Some(1)) {
+            if merge_keys(c.q, sel, count) is .Some(keys) {
+                for i in 0..keys.cols.len() {
+                    let o = keys.order[i]
+                    w.order.push(SortKey { e: core.cols[keys.cols[i].to_u64()].e, desc: o.desc, coll: o.coll, big: (o.nulls == 1 && o.desc) || (o.nulls == 2 && !o.desc) })
+                }
+                w.distinct = core.distinct
+                return
+            }
+        }
+    }
+    let order = if compound || sel == NONE { [] } else { c.q.selects[sel.to_u64()].order.clone() }
+    if order.len() > 0 {
+        for i in 0..order.len() {
+            let o = order[i]
+            let at = c.q.selects[sel.to_u64()].order_cols[i]
+            let big = (o.nulls == 1 && o.desc) || (o.nulls == 2 && !o.desc)
+            w.order.push(SortKey { e: if at == NONE { o.e } else { core.cols[at.to_u64()].e }, desc: o.desc, coll: o.coll, big })
+        }
+        w.distinct = core.distinct
+        return
+    }
+    if core.distinct && distinct_redundant(c.q, w, k) {
+        w.distinct = true
+        return
+    }
+    if core.distinct {
+        w.distinct = true
+        w.distinct_by = true
+        for i in 0..core.cols.len() {
+            w.order.push(SortKey { e: core.cols[i].e, desc: false, coll: core.colls[i], big: false })
+        }
+    }
+}
+
+priv fn probe_of(q: Ast, t: Term) -> Probe {
+    let how: u8 = if (t.ops & OP_EQ) != 0 {
+        '='
+    } else if (t.ops & OP_IS) != 0 {
+        'i'
+    } else if (t.ops & OP_NULL) != 0 {
+        'n'
+    } else if (t.ops & OP_IN) != 0 {
+        if t.list == NONE { 's' } else { 'l' }
+    } else { 'x' }
+    let e = if how == 's' { q.expr(skip_likely(q, t.e)) is .InSel { .. } } else { false }
+    Probe { how, e: t.right, list: if how == 's' { t.right } else { t.list }, aff: t.aff, coll: t.coll, open: (t.ops & (OP_LT | OP_GT)) != 0 && !e, like: t.like }
+}
+
+pub fn Comp.build_plan(mut c: Comp, mut w: Where, k: u64, path: Path, owner: [u32], right: bool, last_right: u64) {
+    let plan = Plan.empty()
+    plan.ready = true
+    plan.rows = std.num.max(path.rows, 0)
+    plan.outer = right
+    let place: Vec<u64> = std.Vec.filled(w.srcs.len(), 0u64)
+    let big = false
+    let given: Vec<bool> = std.Vec.filled(w.terms.len(), false)
+    let ready: u64 = 0
+    for i in 0..path.loops.len() {
+        let l = w.loops[path.loops[i].to_u64()]
+        let s = w.srcs[l.tab.to_u64()]
+        place[l.tab.to_u64()] = i
+        let v = Level {
+            src: l.tab, cur: s.cur, kind: 's', index: NONE, covering: false, map: [], eq: [], auto_cols: [], lo: .None, hi: .None,
+            // DISTINCT のための並びは、向きを問わない。
+            reverse: !w.distinct_by && (path.rev & (1u64 << i)) != 0, join: s.join, on: [], where_: [],
+        }
+        if s.table == NONE {
+            v.kind = 'q'
+        }
+        if (l.flags & F_AUTO) != 0 {
+            v.kind = 'a'
+            let seen = ColSet.new()
+            for t in w.terms {
+                if drives_index(c.q, w, t, l.tab) && (t.right_mask & ~l.prereq) == 0 && t.col < 0xfffffff0 {
+                    if !seen.has(t.col) {
+                        seen.add(t.col)
+                        v.eq.push(probe_of(c.q, t))
+                        v.auto_cols.push(t.col)
+                    }
+                }
+            }
+            let width = if s.table == NONE { c.q.cores[k].from[l.tab.to_u64()].cols.len() } else { c.q.tables[s.table.to_u64()].cols.len() }
+            for col in 0..width {
+                if s.used.has(col.to_u32()) && !seen.has(col.to_u32()) {
+                    v.auto_cols.push(col.to_u32())
+                }
+            }
+        } else if (l.flags & F_VIRTUAL) != 0 {
+            let call = w.calls[l.call.to_u64()]
+            v.args = call.args.clone()
+            for t in call.terms {
+                given[t.to_u64()] = true
+            }
+            if call.split != NONE {
+                let split = w.splits[call.split.to_u64()]
+                let (alts, tested) = split_ways(c.q, w, c.q.cores[k].from[l.tab.to_u64()], split, ordered_terms(w.terms[0..w.base]), l.tab, ready)
+                v.alts = move alts
+                given[split.term.to_u64()] = tested
+            }
+        } else {
+            if l.index != NONE {
+                let x = s.indexes[l.index.to_u64()]
+                v.kind = 'i'
+                v.index = x.id
+                v.covering = (l.flags & F_ONLY) != 0
+                if v.covering {
+                    v.map = index_map(c.q, s, x)
+                }
+            } else if l.terms.len() > 0 && s.table != NONE {
+                v.kind = 'r'
+            }
+            if s.table != NONE {
+                for j in 0..l.terms.len() {
+                    let t = w.terms[l.terms[j].to_u64()]
+                    if j < l.neq {
+                        v.eq.push(probe_of(c.q, t))
+                    } else if (t.ops & (OP_GT | OP_GE)) != 0 {
+                        v.lo = .Some(probe_of(c.q, t))
+                    } else {
+                        v.hi = .Some(probe_of(c.q, t))
+                    }
+                }
+            }
+        }
+        plan.levels.push(move v)
+        ready = ready | (1u64 << l.tab.to_u64())
+    }
+    // 元の条件を、使える最初の段へ割り当てる。
+    for i in 0..w.terms.len() {
+        let t = w.terms[i]
+        if t.virtual || given[i] {
+            continue
+        }
+        let at: u64 = 0
+        for j in 0..place.len() {
+            if (t.all & (1u64 << j)) != 0 {
+                at = std.num.max(at, place[j])
+            }
+        }
+        // 引数が後で読む表を参照するときは、その表を読んでから WHERE と同じように調べる。
+        if t.outer != NONE && at <= place[t.outer.to_u64()] {
+            plan.levels[place[t.outer.to_u64()]].on.push(t.e)
+            continue
+        }
+        if t.inner_on != NONE && w.srcs[t.inner_on.to_u64()].before_right {
+            plan.levels[place[t.inner_on.to_u64()]].on.push(t.e)
+            continue
+        }
+        if t.all == 0 {
+            if t.inner_on == NONE || !right {
+                plan.first.push(t.e)
+                continue
+            }
+        }
+        if right {
+            at = std.num.max(at, last_right)
+        }
+        plan.levels[at].where_.push(t.e)
+    }
+    for i in 0..w.order.len() {
+        if w.order[i].big {
+            big = true
+        }
+    }
+    plan.ordered = w.order.len() > 0 && path.ordered == w.order.len().to_i64() && !big && !right
+    if plan.ordered && c.q.cores[k].aggregate && !w.group && w.srcs.len() == 1 {
+        plan.extreme = if w.order[0].desc { 2 } else { 1 }
+    }
+    c.q.cores[k].plan = move plan
+}
+
+/// 表の列番号から索引の記録の位置へ
+priv fn index_map(q: Ast, s: Src, x: IndexInfo) -> Vec<u32> {
+    let t = q.tables[s.table.to_u64()]
+    let out: Vec<u32> = std.Vec.filled(t.cols.len() + 1, NONE)
+    if x.primary {
+        for i in 0..t.cols.len() {
+            out[i] = t.place[i]
+        }
+        return out
+    }
+    for j in 0..x.cols.len() {
+        if x.cols[j] == ROWID_COL {
+            out[t.cols.len()] = j.to_u32()
+        } else if x.cols[j] != NONE && out[x.cols[j].to_u64()] == NONE {
+            out[x.cols[j].to_u64()] = j.to_u32()
+        }
+    }
+    out
+}

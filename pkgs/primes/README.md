@@ -1,0 +1,23 @@
+# primes
+
+Primality tests for 64-bit integers (never wrong), factorization, and detection of perfect powers.
+
+A port of the Rust crate [`primal-check`](https://crates.io/crates/primal-check) 0.3.4. Written for [Blood](https://blood-lang.org/) 0.0.22.
+
+```sh
+blood pkg add github:mizchi/blood-playground@primes-v0.1.0 --path pkgs/primes
+```
+
+```blood
+primes.is_prime(18446744073709551557) // => true
+primes.factor(360) // => [(2, 3), (3, 2), (5, 1)]
+primes.prime_power(1 << 63) // => .Some((2, 63))
+```
+
+## Differences from the crate
+
+Factorization (Pollard's rho) is not in the crate and was added.
+
+## Licence
+
+MIT. The copyright notice of the original is in [LICENSE](LICENSE).

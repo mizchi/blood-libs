@@ -1,0 +1,57 @@
+namespace winnow
+
+priv fn list(mut i: Input) -> Vec<u64> fails { Miss } {
+    literal(mut i, "[")?
+    let out = separated(mut i, 0, { mut i => try uint(mut i) }, { mut i => try literal(mut i, ",") })?
+    opt(mut i) { mut i => try literal(mut i, ",") }?
+    literal(mut i, "]")?
+    out
+}
+
+// 計算をその場で行う四則演算。
+priv fn sum(mut i: Input) -> i64 fails { Miss } {
+    fold_left(mut i, { mut i => try product(mut i) }, { mut i => try one_of(mut i, "+ or -", { c => c == '+' || c == '-' }) },
+        { a, op, b => if op == '+' { a + b } else { a - b } })?
+}
+priv fn product(mut i: Input) -> i64 fails { Miss } {
+    fold_left(mut i, { mut i => try atom(mut i) }, { mut i => try literal(mut i, "*") }, { a, _op, b => a * b })?
+}
+priv fn atom(mut i: Input) -> i64 fails { Miss } {
+    alt(mut i, 2) { mut i, k => try {
+        if k == 0 { uint(mut i)?.to_i64() } else {
+            literal(mut i, "(")?
+            let x = cut(mut i) { mut i => try sum(mut i) }?
+            cut(mut i) { mut i => try literal(mut i, ")") }?
+            x
+        }
+    } }?
+}
+
+test "winnow builds parsers from functions" {
+    assert parse("[1,22,333]", { mut i => try list(mut i) })? == [1, 22, 333]
+    assert parse("[1,]", { mut i => try list(mut i) })? == [1]
+    assert parse("[]", { mut i => try list(mut i) })? == []
+    assert parse("1-2*(3-4)-5", { mut i => try sum(mut i) })? == -2
+}
+
+test "winnow points at the failure" {
+    let src = "1+\n(2*"
+    let got = try parse(src, { mut i => try sum(mut i) })
+    assert got is .Err(_)
+    if got is .Err(e) { assert e.at == 1 && e.describe(src) == "line 1, column 2: expected end of input" }
+    let src = "7*(2-x)"
+    let got = try parse(src, { mut i => try sum(mut i) })
+    if got is .Err(e) { assert e.cut && e.describe(src) == "line 1, column 5: expected `)`" } else { assert false }
+}
+
+test "winnow reads text pieces" {
+    let i = Input { src: "key: 値 = 18446744073709551616" }
+    assert take_until(mut i, ":")? == "key"
+    literal(mut i, ":")?
+    space(mut i)
+    assert taken(mut i, { mut i => try one_of(mut i, "a letter", { c => std.text.is_alphabetic(c) }) })? == "値"
+    space(mut i)
+    assert peek(mut i, { mut i => try literal(mut i, "= ") })? == () && i.rest().starts_with("= ")
+    literal(mut i, "= ")?
+    assert (try uint(mut i)) is .Err(_)
+}

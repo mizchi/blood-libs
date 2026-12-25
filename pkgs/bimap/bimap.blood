@@ -1,0 +1,71 @@
+/// A map that looks up in both directions: every left value has one right value, and the other way round.
+namespace bimap
+
+pub struct BiMap<L, R> { priv rights: Map<L, R>, priv lefts: Map<R, L> }
+
+/// The pairs that made room for an inserted one.
+@derive(Eq)
+pub enum Replaced<L, R> {
+    Nothing
+    /// The same pair was there already.
+    Same
+    /// The left value had another partner.
+    Left { right: R }
+    Right { left: L }
+    /// Both had other partners: two pairs are gone.
+    Both { right: R, left: L }
+}
+
+pub fn BiMap.new<L, R>() -> BiMap<L, R> { BiMap { rights: Map.new(), lefts: Map.new() } }
+
+pub fn BiMap.len<L, R>(m: BiMap<L, R>) -> u64 { m.rights.len() }
+pub fn BiMap.is_empty<L, R>(m: BiMap<L, R>) -> bool { m.rights.is_empty() }
+pub fn BiMap.clear<L, R>(mut m: BiMap<L, R>) { m.rights.clear(); m.lefts.clear() }
+
+pub fn BiMap.right_of<L: Eq + Hash, R>(m: BiMap<L, R>, left: L) -> Option<view R> from { m } { m.rights.get_view(left) }
+pub fn BiMap.left_of<L, R: Eq + Hash>(m: BiMap<L, R>, right: R) -> Option<view L> from { m } { m.lefts.get_view(right) }
+
+/// Adds the pair, removing those that hold either value.
+pub fn BiMap.insert<L: Eq + Hash + Clone, R: Eq + Hash + Clone>(mut m: BiMap<L, R>, left: L, right: R) -> Replaced<L, R> {
+    let old_right = m.rights.replace(left.clone(), right.clone())
+    if old_right is .Some(r) && r == right { return .Same }
+    let old_left = m.lefts.replace(right.clone(), left.clone())
+    if old_right is .Some(r) { let _ = m.lefts.remove(r) }
+    if old_left is .Some(l) { let _ = m.rights.remove(l) }
+    match (move old_right, move old_left) {
+        (.None, .None) => .Nothing
+        (.Some(right), .None) => .Left { right }
+        (.None, .Some(left)) => .Right { left }
+        (.Some(right), .Some(left)) => .Both { right, left }
+    }
+}
+
+/// Adds the pair only when both values are new. Tells whether it did.
+pub fn BiMap.insert_new<L: Eq + Hash + Clone, R: Eq + Hash + Clone>(mut m: BiMap<L, R>, left: L, right: R) -> bool {
+    if m.rights.contains(left) || m.lefts.contains(right) { return false }
+    m.rights.insert(left.clone(), right.clone())
+    m.lefts.insert(right.clone(), left.clone())
+    true
+}
+
+/// Removes the pair and returns its right value.
+pub fn BiMap.remove_left<L: Eq + Hash, R: Eq + Hash>(mut m: BiMap<L, R>, left: L) -> Option<R> {
+    let .Some(right) = m.rights.remove(left) else { return .None }
+    let _ = m.lefts.remove(right)
+    .Some(right)
+}
+
+pub fn BiMap.remove_right<L: Eq + Hash, R: Eq + Hash>(mut m: BiMap<L, R>, right: R) -> Option<L> {
+    let .Some(left) = m.lefts.remove(right) else { return .None }
+    let _ = m.rights.remove(left)
+    .Some(left)
+}
+
+/// Drops the pairs for which `keep` is false.
+pub fn BiMap.retain<L: Eq + Hash, R: Eq + Hash>(mut m: BiMap<L, R>, keep: |L, R| -> bool) {
+    m.rights.retain { l, r => keep(l, r) }
+    m.lefts.retain { _r, l => m.rights.contains(l) }
+}
+
+/// Visits every pair, in no particular order.
+pub fn BiMap.for_each<L, R>(m: BiMap<L, R>, f: |L, R| -> () fails E) fails E { m.rights.for_each { l, r => f(l, r)? } }

@@ -1,11 +1,11 @@
-//! crates/*_data.blood を作る。`just crates-tables` で、固定した版の crate の表から書き直す。
+//! pkgs/*/*_data.blood を作る。`just crates-tables` で、固定した版の crate の表から書き直す。
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use unicode_normalization::char as norm;
 
 const DIGITS: &[u8; 64] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+-";
 
-/// crates/packed.blood の unpack の逆。
+/// pkgs/packed/packed.blood の unpack の逆。
 fn pack(xs: &[u64]) -> String {
     fn token(out: &mut String, mut n: u64) {
         while n >= 32 {
@@ -41,7 +41,7 @@ impl File {
         let n = xs.len();
         let f = name.to_lowercase();
         let cast = if ty == "u64" { String::new() } else { format!(".to_{ty}()") };
-        write!(self.0, "\npriv const {name}: [{ty}; {n}] = make_{f}()\npriv fn make_{f}() -> [{ty}; {n}] {{\n    let out: [{ty}; {n}] = [0; {n}]\n    playground.packed.unpack({name}_TEXT) {{ i, x => out[i] = x{cast} }}\n    out\n}}\npriv const {name}_TEXT: str = \"{}\"\n", pack(xs)).unwrap();
+        write!(self.0, "\npriv const {name}: [{ty}; {n}] = make_{f}()\npriv fn make_{f}() -> [{ty}; {n}] {{\n    let out: [{ty}; {n}] = [0; {n}]\n    packed.unpack({name}_TEXT) {{ i, x => out[i] = x{cast} }}\n    out\n}}\npriv const {name}_TEXT: str = \"{}\"\n", pack(xs)).unwrap();
     }
     /// 128 項目ずつの塊に分け、同じ塊を共有する 2 段表。
     fn trie(&mut self, name: &str, ty: &str, xs: &[u64]) {
@@ -63,7 +63,7 @@ impl File {
         write!(self.0, "\npriv const {name}: str = \"{}\"\npriv const {name}_STARTS: [u32; {n}] = make_{f}_starts()\npriv fn make_{f}_starts() -> [u32; {n}] {{\n    let out: [u32; {n}] = [0; {n}]\n    let k: u64 = 1\n    let bytes: [u8] = {name}\n    for i in 0..bytes.len() {{ if bytes[i] == '\\t' {{ out[k] = i.to_u32() + 1; k += 1 }} }}\n    out\n}}\n", literal(&text)).unwrap();
     }
     fn save(self, name: &str) {
-        let path = format!("{}/../../crates/{name}_data.blood", env!("CARGO_MANIFEST_DIR"));
+        let path = format!("{}/../../pkgs/{name}/{name}_data.blood", env!("CARGO_MANIFEST_DIR"));
         std::fs::write(&path, &self.0).unwrap();
         println!("{name}: {} bytes", self.0.len());
     }
@@ -120,7 +120,7 @@ fn normalization() {
             if v != 0 { value.insert(c, v); }
         }
     }
-    let mut f = File::new("playground.normalization", "unicode-normalization");
+    let mut f = File::new("normalization", "unicode-normalization");
     f.trie("CHARS", "u16", &per_char(|c| value.get(&c).copied().unwrap_or(0)));
     f.table("FORMS", "u32", &forms);
     f.table("PAIRS", "u64", &pairs);
@@ -146,7 +146,7 @@ fn ranges(krate: &str, table: &str) -> Vec<(usize, usize, String)> {
     }).collect()
 }
 
-/// 種別の番号は crates/segmentation.blood の定数と対にする。0 は Any。
+/// 種別の番号は pkgs/segmentation/segmentation.blood の定数と対にする。0 は Any。
 const WORD: [&str; 19] = ["Any", "CR", "LF", "Newline", "Extend", "Format", "ZWJ", "ALetter", "Hebrew_Letter", "Numeric",
     "Katakana", "ExtendNumLet", "MidLetter", "MidNum", "MidNumLet", "Single_Quote", "Double_Quote", "Regional_Indicator", "WSegSpace"];
 const SENTENCE: [&str; 15] = ["Any", "CR", "LF", "Sep", "Extend", "Format", "Sp", "Lower", "Upper", "OLetter", "Numeric",
@@ -163,7 +163,7 @@ fn segmentation() {
     mark("word_cat_table", &|kind| number(&WORD, kind));
     mark("emoji_cat_table", &|kind| u64::from(kind == "Extended_Pictographic") << 5);
     mark("sentence_cat_table", &|kind| number(&SENTENCE, kind) << 8);
-    let mut f = File::new("playground.segmentation", "unicode-segmentation");
+    let mut f = File::new("segmentation", "unicode-segmentation");
     f.trie("KINDS", "u16", &per_char(|c| xs[c as usize]));
     f.save("segmentation");
 }
@@ -173,7 +173,7 @@ fn segmentation() {
 fn bidi() {
     use unicode_bidi::{BidiClass::*, BidiDataSource, HardcodedBidiData};
     const CLASSES: [unicode_bidi::BidiClass; 23] = [L, R, AL, EN, ES, ET, AN, CS, NSM, BN, B, S, WS, ON, LRE, LRO, RLE, RLO, PDF, LRI, RLI, FSI, PDI];
-    let mut f = File::new("playground.bidi", "unicode-bidi");
+    let mut f = File::new("bidi", "unicode-bidi");
     f.trie("CLASSES", "u8", &per_char(|c| CLASSES.iter().position(|k| *k == unicode_bidi::bidi_class(c)).unwrap() as u64));
     let brackets: Vec<u64> = ('\0'..=char::MAX).filter_map(|c| {
         let found = HardcodedBidiData.bidi_matched_opening_bracket(c)?;
@@ -189,7 +189,7 @@ fn caseless() {
         let folded: Vec<u64> = caseless::default_case_fold_str(&c.to_string()).chars().map(u64::from).collect();
         (folded.len() > 1).then_some((c as u64, folded))
     }).collect();
-    let mut f = File::new("playground.caseless", "caseless");
+    let mut f = File::new("caseless", "caseless");
     f.table("KEYS", "u32", &full.iter().map(|x| x.0).collect::<Vec<_>>());
     f.table("FOLDED", "u64", &full.iter().map(|x| x.1.iter().rev().fold(0, |n, c| n << 21 | c)).collect::<Vec<_>>());
     f.save("caseless");
@@ -201,7 +201,7 @@ fn security() {
     const TYPES: [IdentifierType; 12] = [
         Not_Character, Deprecated, Default_Ignorable, Not_NFKC, Not_XID, Exclusion, Obsolete, Technical, Uncommon_Use, Limited_Use, Inclusion, Recommended,
     ];
-    let mut f = File::new("playground.security", "unicode-security");
+    let mut f = File::new("security", "unicode-security");
     f.trie("KINDS", "u8", &per_char(|c| {
         let kind = c.identifier_type().map_or(0, |t| TYPES.iter().position(|x| *x == t).unwrap() as u64 + 1);
         assert_eq!(c.identifier_allowed(), kind > 10);
@@ -233,7 +233,7 @@ fn linebreak() {
     let category = CodePointMapData::<GeneralCategory>::new();
     let width = CodePointMapData::<EastAsianWidth>::new();
     let pictures = CodePointSetData::new::<ExtendedPictographic>();
-    let mut f = File::new("playground.linebreak", "icu_properties");
+    let mut f = File::new("linebreak", "icu_properties");
     f.trie("CLASSES", "u16", &per_char(|c| {
         let kind = category.get(c);
         let name = match names.get(breaks.get(c)).unwrap() {
@@ -258,7 +258,7 @@ fn linebreak() {
 
 fn crc() {
     let source = std::fs::read_to_string(source_of("crc-catalog").with_file_name("algorithm.rs")).unwrap();
-    let mut f = File::new("playground.crc", "crc-catalog");
+    let mut f = File::new("crc", "crc-catalog");
     f.0 += "\n/// The algorithm registered under a RevEng catalogue name.\npub fn catalogue(name: str) -> Option<Algorithm> {\n    match name {\n";
     for entry in source.split("/// # [`").skip(1) {
         let name = entry.split('`').next().unwrap();
@@ -292,7 +292,7 @@ fn encoded(encoding: &'static encoding_rs::Encoding) -> Vec<u64> {
 
 fn encodings() {
     use encoding_rs::*;
-    let mut f = File::new("playground.encoding", "encoding_rs");
+    let mut f = File::new("encoding", "encoding_rs");
 
     // 索引 jis0208。外字の領域は計算で出せるので空けておく。
     let sjis = |r: u64, c: u64| vec![(if r < 0x1f { 0x81 } else { 0xc1 } + r) as u8, (if c < 0x3f { 0x40 } else { 0x41 } + c) as u8];
@@ -367,7 +367,7 @@ fn ucd() {
     scripts.dedup();
     let id = |s: Script| scripts.iter().position(|x| *x == s).unwrap() as u64;
     let (mut lists, mut seen) = (vec![0u64], HashMap::new());
-    let mut f = File::new("playground.ucd", "unicode-properties・unicode-ident・unicode-script");
+    let mut f = File::new("ucd", "unicode-properties・unicode-ident・unicode-script");
     let mut chars = per_char(|c| {
         let mut set: Vec<u64> = c.script_extension().iter().map(id).collect();
         set.sort();
@@ -418,7 +418,7 @@ fn stringprep() {
         };
         flags.iter().enumerate().fold(fold << 9, |x, (i, &on)| x | u64::from(on) << i)
     });
-    let mut f = File::new("playground.stringprep", "stringprep");
+    let mut f = File::new("stringprep", "stringprep");
     f.trie("CHARS", "u32", &chars);
     f.table("FOLDS", "u32", &folds);
     f.save("stringprep");
@@ -429,7 +429,7 @@ fn html() {
     let mut names: Vec<(&str, u32, u32)> = html5ever::data::NAMED_ENTITIES.entries().filter(|(_, c)| c.0 != 0).map(|(name, &(a, b))| (*name, a, b)).collect();
     names.sort();
     let list: Vec<String> = names.iter().map(|(name, a, b)| if *b == 0 { format!("{name}={a:x}") } else { format!("{name}={a:x}+{b:x}") }).collect();
-    let mut f = File::new("playground.html", "html5ever");
+    let mut f = File::new("html", "html5ever");
     writeln!(f.0, "\npriv const ENTITIES: Map<str, str> = entities(\"{}\")", list.join(" ")).unwrap();
     println!("  {} names", names.len());
     f.save("html");
@@ -438,7 +438,7 @@ fn html() {
 fn deunicode() {
     let mut words: Vec<&str> = vec![];
     let mut ids = HashMap::new();
-    let mut f = File::new("playground.deunicode", "deunicode");
+    let mut f = File::new("deunicode", "deunicode");
     let table = per_char(|c| {
         // ハングルは字母から組み立てる。
         if ('\u{ac00}'..='\u{d7a3}').contains(&c) { return 0 }
@@ -461,7 +461,7 @@ fn num_format() {
             None => rows.push((signs, grouping, format!(" {name} "))),
         }
     }
-    let mut f = File::new("playground.num_format", "num-format");
+    let mut f = File::new("num_format", "num-format");
     write!(f.0, "\npriv const LOCALES: [(str, str, str, u8, str); {}] = [\n", rows.len()).unwrap();
     for (signs, grouping, names) in &rows {
         let signs: Vec<String> = signs.iter().map(|s| format!("\"{}\"", s.escape_default())).collect();
@@ -473,7 +473,7 @@ fn num_format() {
 
 fn spdx() {
     use spdx::identifiers::{EXCEPTIONS, LICENSES};
-    let mut f = File::new("playground.spdx", "spdx");
+    let mut f = File::new("spdx", "spdx");
     let mut licenses: Vec<_> = LICENSES.iter().collect();
     licenses.sort_by_key(|l| l.name.to_ascii_lowercase());
     write!(f.0, "\n// 大文字と小文字を区別しない順。旗は下から FSF, OSI, 廃止, コピーレフト, GNU。\npriv const LICENSES: [(str, str, u8); {}] = [\n", licenses.len()).unwrap();
@@ -500,7 +500,7 @@ fn terminfo() {
         acs_hline OTGH acs_vline OTGV acs_plus OTGC memory_lock meml memory_unlock memu box_chars_1 box1";
     let mut short: HashMap<String, String> = old.split_whitespace().map(String::from).collect::<Vec<_>>().chunks(2).map(|p| (p[0].clone(), p[1].clone())).collect();
     short.extend(words("TERMINFO").chunks(2).map(|p| (p[0].clone(), p[1].clone())));
-    let mut f = File::new("playground.terminfo", "terminfo");
+    let mut f = File::new("terminfo", "terminfo");
     for (name, from) in [("FLAGS", "BOOLEAN"), ("NUMBERS", "NUMBER"), ("STRINGS", "STRING")] {
         let names: Vec<String> = words(from).iter().map(|w| short.get(w).cloned().unwrap_or_else(|| w.replace("key_f", "kf"))).collect();
         write!(f.0, "\npriv const {name}: [str; {}] = [\n", names.len()).unwrap();

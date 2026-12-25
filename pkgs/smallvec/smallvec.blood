@@ -1,0 +1,186 @@
+/// Vectors that keep their first elements in place: `ArrayVec` never allocates, `SmallVec` moves to
+/// the heap when it outgrows its array. The array type is the capacity: `SmallVec<u64, [u64; 8]>`.
+namespace smallvec
+
+/// The arrays that can back a vector. Blood has no const generics, so each length is listed.
+pub trait Slots<T> {
+    fn empty() -> Self
+    fn width() -> u64
+    fn slots(s: Self) -> [T] from { s }
+    // T が借用を含むと、書き込む op は「引数に借用が残る」と拒まれる。書ける slice を貸す形にする。
+    fn edit(mut s: Self, f: |mut [T]| -> ())
+}
+
+// 空きの枠にも値が要るので Default を求める(tinyvec と同じ)。
+impl<T: std.Default> Slots<T> for [T; 2] {
+    fn empty() -> Self { [zero<T>(), zero<T>()] }
+    fn width() -> u64 { 2 }
+    fn slots(s: Self) -> [T] { s[0..2] }
+    fn edit(mut s: Self, f: |mut [T]| -> ()) { f(mut s) }
+}
+impl<T: std.Default> Slots<T> for [T; 4] {
+    fn empty() -> Self { [zero<T>(), zero<T>(), zero<T>(), zero<T>()] }
+    fn width() -> u64 { 4 }
+    fn slots(s: Self) -> [T] { s[0..4] }
+    fn edit(mut s: Self, f: |mut [T]| -> ()) { f(mut s) }
+}
+impl<T: std.Default> Slots<T> for [T; 8] {
+    fn empty() -> Self { [
+        zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>()
+    ] }
+    fn width() -> u64 { 8 }
+    fn slots(s: Self) -> [T] { s[0..8] }
+    fn edit(mut s: Self, f: |mut [T]| -> ()) { f(mut s) }
+}
+impl<T: std.Default> Slots<T> for [T; 16] {
+    fn empty() -> Self { [
+        zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(),
+        zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>()
+    ] }
+    fn width() -> u64 { 16 }
+    fn slots(s: Self) -> [T] { s[0..16] }
+    fn edit(mut s: Self, f: |mut [T]| -> ()) { f(mut s) }
+}
+impl<T: std.Default> Slots<T> for [T; 32] {
+    fn empty() -> Self { [
+        zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(),
+        zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(),
+        zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(),
+        zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>(), zero<T>()
+    ] }
+    fn width() -> u64 { 32 }
+    fn slots(s: Self) -> [T] { s[0..32] }
+    fn edit(mut s: Self, f: |mut [T]| -> ()) { f(mut s) }
+}
+
+priv fn zero<T: std.Default>() -> T { std.Default.default<T>() }
+
+@derive(Copy)
+pub struct Full {}
+
+pub struct ArrayVec<T, A> { priv slots: A, priv len: u64 }
+
+pub fn ArrayVec.new<T: std.Default + std.Storable, A: Slots<T>>() -> ArrayVec<T, A> { ArrayVec { slots: Slots.empty<A>(), len: 0 } }
+pub fn ArrayVec.len<T: std.Default + std.Storable, A: Slots<T>>(v: ArrayVec<T, A>) -> u64 { v.len }
+pub fn ArrayVec.cap<T: std.Default + std.Storable, A: Slots<T>>(_v: ArrayVec<T, A>) -> u64 { Slots.width<A>() }
+pub fn ArrayVec.is_empty<T: std.Default + std.Storable, A: Slots<T>>(v: ArrayVec<T, A>) -> bool { v.len == 0 }
+pub fn ArrayVec.is_full<T: std.Default + std.Storable, A: Slots<T>>(v: ArrayVec<T, A>) -> bool { v.len == Slots.width<A>() }
+pub fn ArrayVec.view_of<T: std.Default + std.Storable, A: Slots<T>>(v: ArrayVec<T, A>) -> [T] from { v } { v.slots.slots()[0..v.len] }
+
+/// Lends the elements for changes in place, such as sorting.
+pub fn ArrayVec.edit<T: std.Default + std.Storable, A: Slots<T>>(mut v: ArrayVec<T, A>, f: |mut [T]| -> ()) {
+    let n = v.len
+    v.slots.edit() { (mut s: [T]) -> () => f(mut s[0..n]) }
+}
+
+pub fn ArrayVec.push<T: std.Default + std.Storable, A: Slots<T>>(mut v: ArrayVec<T, A>, move x: T) fails { Full } {
+    if v.is_full() { fail Full {} }
+    let at = v.len
+    v.slots.edit() { (mut s: [T]) -> () => std.mem.swap(mut s[at], mut x) }
+    v.len += 1
+}
+
+pub fn ArrayVec.pop<T: std.Default + std.Storable, A: Slots<T>>(mut v: ArrayVec<T, A>) -> Option<T> {
+    if v.len == 0 { return .None }
+    .Some(v.remove(v.len - 1))
+}
+
+/// Inserts before element `i`, or at the end when `i` is the length.
+pub fn ArrayVec.insert<T: std.Default + std.Storable, A: Slots<T>>(mut v: ArrayVec<T, A>, i: u64, move x: T) fails { Full } requires i <= v.len {
+    v.push(move x)?
+    v.edit() { (mut s: [T]) -> () =>
+        let at = s.len() - 1
+        while at > i { s.swap(at - 1, at); at -= 1 }
+    }
+}
+
+pub fn ArrayVec.remove<T: std.Default + std.Storable, A: Slots<T>>(mut v: ArrayVec<T, A>, i: u64) -> T requires i < v.len {
+    let out = zero<T>()
+    v.edit() { (mut s: [T]) -> () =>
+        for at in i+1..s.len() { s.swap(at - 1, at) }
+        std.mem.swap(mut s[s.len()-1], mut out)
+    }
+    v.len -= 1
+    out
+}
+
+pub fn ArrayVec.truncate<T: std.Default + std.Storable, A: Slots<T>>(mut v: ArrayVec<T, A>, len: u64) {
+    if len >= v.len { return }
+    // 残した枠が持つメモリをここで放す。
+    v.edit() { (mut s: [T]) -> () => for i in len..s.len() { s[i] = zero<T>() } }
+    v.len = len
+}
+
+pub fn ArrayVec.clear<T: std.Default + std.Storable, A: Slots<T>>(mut v: ArrayVec<T, A>) { v.truncate(0) }
+
+impl<T: std.Default + std.Storable + Eq, A: Slots<T>> Eq for ArrayVec<T, A> {
+    fn eq(a: Self, b: Self) -> bool { a.view_of() == b.view_of() }
+}
+
+// heap が空でない間は全要素が heap にある。空になれば配列へ戻り、確保済みの領域は次のために残す。
+pub struct SmallVec<T, A> { priv inline: ArrayVec<T, A>, priv heap: Vec<T> }
+
+pub fn SmallVec.new<T: std.Default + std.Storable, A: Slots<T>>() -> SmallVec<T, A> { SmallVec { inline: ArrayVec.new(), heap: [] } }
+
+pub fn SmallVec.from_slice<T: std.Default + std.Storable + Clone, A: Slots<T>>(xs: [T]) -> SmallVec<T, A> {
+    let v: SmallVec<T, A> = SmallVec.new()
+    v.extend(xs)
+    v
+}
+
+/// Whether the elements are on the heap.
+pub fn SmallVec.spilled<T: std.Default + std.Storable, A: Slots<T>>(v: SmallVec<T, A>) -> bool { !v.heap.is_empty() }
+pub fn SmallVec.len<T: std.Default + std.Storable, A: Slots<T>>(v: SmallVec<T, A>) -> u64 { if v.spilled() { v.heap.len() } else { v.inline.len } }
+pub fn SmallVec.is_empty<T: std.Default + std.Storable, A: Slots<T>>(v: SmallVec<T, A>) -> bool { v.len() == 0 }
+pub fn SmallVec.view_of<T: std.Default + std.Storable, A: Slots<T>>(v: SmallVec<T, A>) -> [T] from { v } {
+    if v.spilled() { v.heap.view_of() } else { v.inline.view_of() }
+}
+
+/// Lends the elements for changes in place, such as sorting.
+pub fn SmallVec.edit<T: std.Default + std.Storable, A: Slots<T>>(mut v: SmallVec<T, A>, f: |mut [T]| -> ()) {
+    if v.spilled() { f(mut v.heap.view_of_mut()) } else { v.inline.edit(f) }
+}
+
+@cold
+priv fn spill<T: std.Default + std.Storable, A: Slots<T>>(mut v: SmallVec<T, A>, more: u64) {
+    let heap = std.mem.take(mut v.heap)
+    heap.reserve(std.num.max(v.inline.len + more, v.inline.len * 2))
+    v.inline.edit() { (mut s: [T]) -> () => for x in mut s { heap.push(std.mem.take(mut x)) } }
+    v.inline.len = 0
+    v.heap = heap
+}
+
+pub fn SmallVec.push<T: std.Default + std.Storable, A: Slots<T>>(mut v: SmallVec<T, A>, move x: T) {
+    v.insert(v.len(), move x)
+}
+
+/// Inserts before element `i`, or at the end when `i` is the length.
+pub fn SmallVec.insert<T: std.Default + std.Storable, A: Slots<T>>(mut v: SmallVec<T, A>, i: u64, move x: T) requires i <= v.len() {
+    if !v.spilled() && v.inline.is_full() { spill(mut v, 1) }
+    // 失敗しうるのは満杯か範囲外で、どちらもここまでで除かれている。
+    let done = if v.spilled() { (try v.heap.insert(i, move x)) is .Ok(_) } else { (try v.inline.insert(i, move x)) is .Ok(_) }
+    assert done
+}
+
+pub fn SmallVec.extend<T: std.Default + std.Storable + Clone, A: Slots<T>>(mut v: SmallVec<T, A>, xs: [T]) {
+    if !v.spilled() && v.inline.len + xs.len() > Slots.width<A>() { spill(mut v, xs.len()) }
+    for x in xs { v.push(x.clone()) }
+}
+
+pub fn SmallVec.pop<T: std.Default + std.Storable, A: Slots<T>>(mut v: SmallVec<T, A>) -> Option<T> {
+    if v.spilled() { v.heap.try_pop() } else { v.inline.pop() }
+}
+
+pub fn SmallVec.remove<T: std.Default + std.Storable, A: Slots<T>>(mut v: SmallVec<T, A>, i: u64) -> T requires i < v.len() {
+    if v.spilled() { v.heap.remove(i) ?? zero<T>() } else { v.inline.remove(i) }
+}
+
+pub fn SmallVec.truncate<T: std.Default + std.Storable, A: Slots<T>>(mut v: SmallVec<T, A>, len: u64) {
+    if v.spilled() { v.heap.truncate(len) } else { v.inline.truncate(len) }
+}
+
+pub fn SmallVec.clear<T: std.Default + std.Storable, A: Slots<T>>(mut v: SmallVec<T, A>) { v.truncate(0) }
+
+impl<T: std.Default + std.Storable + Eq, A: Slots<T>> Eq for SmallVec<T, A> {
+    fn eq(a: Self, b: Self) -> bool { a.view_of() == b.view_of() }
+}

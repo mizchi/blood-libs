@@ -1,0 +1,540 @@
+// 2D・3D の剛体エンジンが共有する部品。8 物体分の読み書き、接触の束、接触済みの組の集合。
+namespace rigid
+
+@inline(always) priv fn splat(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) priv fn row(r: [f32], k: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(r, k * 8) }
+@inline(always) priv fn put(mut r: [f32], k: u64, v: simd<f32, 8>) { std.simd.f32x8.store_slice(v, mut r, k * 8) }
+@inline(always) priv fn fma(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(a, b, c) }
+// c - a * b
+@inline(always) priv fn fnma(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(std.simd.f32x8.neg(a), b, c) }
+@inline(always) priv fn max(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.max(a, b) }
+@inline(always) priv fn min(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.min(a, b) }
+@inline(always) priv fn pick(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, a, b) }
+// 角度の余弦と正弦。1 周の範囲に戻し、1/8 の角の級数から倍角を 3 回とる。どんな大きさの角度でも使える。
+priv fn turn_of(angle: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let safe = max(min(angle, splat(1.0e6)), splat(-1.0e6))
+    let whole = std.simd.i32x8.to_f32(std.simd.f32x8.to_i32(safe * splat(0.15915494)))
+    let t = fnma(whole, splat(6.2831855), safe) * splat(0.125)
+    let sq = t * t
+    let s = t * fma(sq, fma(sq, splat(0.008333333), splat(-0.16666667)), splat(1.0))
+    let c = fma(sq, fma(sq, fma(sq, splat(-0.0013888889), splat(0.041666667)), splat(-0.5)), splat(1.0))
+    for _ in 0..3 {
+        let twice = splat(2.0) * s * c
+        c = fnma(splat(2.0) * s, s, splat(1.0))
+        s = twice
+    }
+    (c, s)
+}
+@inline(always) priv fn abs(a: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.abs(a) }
+@inline(always) priv fn sqrt(a: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.sqrt(a) }
+@inline(always) priv fn sign(a: simd<f32, 8>) -> simd<f32, 8> { pick(a < splat(0.0), splat(-1.0), splat(1.0)) }
+
+// 物体 1 つの 4 要素。
+@inline(always) priv fn quad(a: f32, b: f32, c: f32, d: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([a, b, c, d]) }
+
+// 8 物体分を要素ごとの 4 本に並べ替えたもの。
+@derive(Copy)
+priv struct Lanes {
+    x: simd<f32, 8>
+    y: simd<f32, 8>
+    z: simd<f32, 8>
+    w: simd<f32, 8>
+}
+
+@inline(always)
+priv fn join(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([a.lane(0), a.lane(1), a.lane(2), a.lane(3), b.lane(0), b.lane(1), b.lane(2), b.lane(3)])
+}
+@inline(always) priv fn lower(v: simd<f32, 8>) -> simd<f32, 4> { quad(v.lane(0), v.lane(1), v.lane(2), v.lane(3)) }
+@inline(always) priv fn upper(v: simd<f32, 8>) -> simd<f32, 4> { quad(v.lane(4), v.lane(5), v.lane(6), v.lane(7)) }
+
+// 物体ごとの 4 要素と、要素ごとの 8 レーンとの並べ替え。f32x8.from_array で書くと、LLVM が要素 1 つずつに分解して
+// 命令数が 3 倍になる。バイト列として並べ替えれば分解されず、2 本からの並べ替えが 1 命令になる。
+// 表は 16 バイトごとの番号で、255 の場所は 0 になる。A と B の結果を足し合わせて 1 本にする。
+priv const LOW_A: simd<u8, 32> = std.simd.u8x32.from_array([
+    0, 1, 2, 3, 255, 255, 255, 255, 4, 5, 6, 7, 255, 255, 255, 255
+    0, 1, 2, 3, 255, 255, 255, 255, 4, 5, 6, 7, 255, 255, 255, 255
+])
+priv const LOW_B: simd<u8, 32> = std.simd.u8x32.from_array([
+    255, 255, 255, 255, 0, 1, 2, 3, 255, 255, 255, 255, 4, 5, 6, 7
+    255, 255, 255, 255, 0, 1, 2, 3, 255, 255, 255, 255, 4, 5, 6, 7
+])
+priv const HIGH_A: simd<u8, 32> = std.simd.u8x32.from_array([
+    8, 9, 10, 11, 255, 255, 255, 255, 12, 13, 14, 15, 255, 255, 255, 255
+    8, 9, 10, 11, 255, 255, 255, 255, 12, 13, 14, 15, 255, 255, 255, 255
+])
+priv const HIGH_B: simd<u8, 32> = std.simd.u8x32.from_array([
+    255, 255, 255, 255, 8, 9, 10, 11, 255, 255, 255, 255, 12, 13, 14, 15
+    255, 255, 255, 255, 8, 9, 10, 11, 255, 255, 255, 255, 12, 13, 14, 15
+])
+priv const FRONT_A: simd<u8, 32> = std.simd.u8x32.from_array([
+    0, 1, 2, 3, 4, 5, 6, 7, 255, 255, 255, 255, 255, 255, 255, 255
+    0, 1, 2, 3, 4, 5, 6, 7, 255, 255, 255, 255, 255, 255, 255, 255
+])
+priv const FRONT_B: simd<u8, 32> = std.simd.u8x32.from_array([
+    255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 3, 4, 5, 6, 7
+    255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 3, 4, 5, 6, 7
+])
+priv const BACK_A: simd<u8, 32> = std.simd.u8x32.from_array([
+    8, 9, 10, 11, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255
+    8, 9, 10, 11, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255
+])
+priv const BACK_B: simd<u8, 32> = std.simd.u8x32.from_array([
+    255, 255, 255, 255, 255, 255, 255, 255, 8, 9, 10, 11, 12, 13, 14, 15
+    255, 255, 255, 255, 255, 255, 255, 255, 8, 9, 10, 11, 12, 13, 14, 15
+])
+priv const NO_BYTES: [u8; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+@inline(always)
+priv fn mix(a: simd<u8, 32>, by_a: simd<u8, 32>, b: simd<u8, 32>, by_b: simd<u8, 32>) -> simd<u8, 32> { std.simd.u8x32.swizzle(a, by_a) | std.simd.u8x32.swizzle(b, by_b) }
+@inline(always) priv fn bytes(v: simd<f32, 8>) -> simd<u8, 32> {
+    let b = NO_BYTES
+    std.simd.f32x8.store(v, mut b, 0)
+    std.simd.u8x32.load(b, 0)
+}
+@inline(always) priv fn floats(v: simd<u8, 32>) -> simd<f32, 8> {
+    let b = NO_BYTES
+    std.simd.u8x32.store(v, mut b, 0)
+    std.simd.f32x8.load(b, 0)
+}
+
+// 先に下 4 物体と上 4 物体をつなぎ、8 レーンのまま転置する。
+// つなぐ処理も、2 物体分を書き戻す処理も、関数に分けずここと呼び出し側に直接書く。
+// Blood は 1 つのパッケージを複数のオブジェクトに分けて訳すことがあり、別のオブジェクトへ回った関数は
+// @inline(always) でも呼び出しのまま残る。最も内側の繰り返しで起きると 2D が 1.5 倍以上遅くなった (--lto thin なら起きない)。
+@inline(always)
+priv fn weave(
+    a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>, e: simd<f32, 4>, f: simd<f32, 4>, g: simd<f32, 4>, h: simd<f32, 4>
+) -> Lanes {
+    let t = NO_BYTES
+    std.simd.f32x4.store(a, mut t, 0)
+    std.simd.f32x4.store(e, mut t, 16)
+    let ae = std.simd.u8x32.load(t, 0)
+    std.simd.f32x4.store(b, mut t, 0)
+    std.simd.f32x4.store(f, mut t, 16)
+    let bf = std.simd.u8x32.load(t, 0)
+    std.simd.f32x4.store(c, mut t, 0)
+    std.simd.f32x4.store(g, mut t, 16)
+    let cg = std.simd.u8x32.load(t, 0)
+    std.simd.f32x4.store(d, mut t, 0)
+    std.simd.f32x4.store(h, mut t, 16)
+    let dh = std.simd.u8x32.load(t, 0)
+    let ab = mix(ae, LOW_A, bf, LOW_B)
+    let cd = mix(cg, LOW_A, dh, LOW_B)
+    let ef = mix(ae, HIGH_A, bf, HIGH_B)
+    let gh = mix(cg, HIGH_A, dh, HIGH_B)
+    Lanes {
+        x: floats(mix(ab, FRONT_A, cd, FRONT_B)), y: floats(mix(ab, BACK_A, cd, BACK_B))
+        z: floats(mix(ef, FRONT_A, gh, FRONT_B)), w: floats(mix(ef, BACK_A, gh, BACK_B))
+    }
+}
+// weave の逆。物体 (0, 4), (1, 5), (2, 6), (3, 7) の 4 要素ずつを返す。
+@inline(always)
+priv fn unweave(v: Lanes) -> [simd<f32, 8>; 4] {
+    let x = bytes(v.x)
+    let y = bytes(v.y)
+    let z = bytes(v.z)
+    let w = bytes(v.w)
+    let ab = mix(x, LOW_A, y, LOW_B)
+    let cd = mix(z, LOW_A, w, LOW_B)
+    let ef = mix(x, HIGH_A, y, HIGH_B)
+    let gh = mix(z, HIGH_A, w, HIGH_B)
+    [floats(mix(ab, FRONT_A, cd, FRONT_B)), floats(mix(ab, BACK_A, cd, BACK_B)), floats(mix(ef, FRONT_A, gh, FRONT_B)), floats(mix(ef, BACK_A, gh, BACK_B))]
+}
+// 束の片側 8 物体の番号。読みと書きで同じ値を使い回し、範囲検査を 1 度で済ませる。
+@inline(always)
+priv fn eight(ids: [u32], at: u64) -> [u64; 8] {
+    [
+        ids[at].to_u64(), ids[at + 1].to_u64(), ids[at + 2].to_u64(), ids[at + 3].to_u64()
+        ids[at + 4].to_u64(), ids[at + 5].to_u64(), ids[at + 6].to_u64(), ids[at + 7].to_u64()
+    ]
+}
+@inline(always)
+priv fn gather(t: [simd<f32, 4>], i: [u64; 8]) -> Lanes { weave(t[i[0]], t[i[1]], t[i[2]], t[i[3]], t[i[4]], t[i[5]], t[i[6]], t[i[7]]) }
+// 連続する 8 物体分を読む。
+@inline(always)
+priv fn load_run(t: [simd<f32, 4>], at: u64) -> Lanes { weave(t[at], t[at + 1], t[at + 2], t[at + 3], t[at + 4], t[at + 5], t[at + 6], t[at + 7]) }
+
+@inline(always)
+priv fn scatter(v: Lanes, mut t: [simd<f32, 4>], i: [u64; 8]) {
+    let r = unweave(v)
+    for k in 0..4u64 {
+        t[i[k]] = lower(r[k])
+        t[i[k + 4]] = upper(r[k])
+    }
+}
+// 4 要素目を読まない版。物体ごとに変わらない値 (質量の逆数) を接触の側に持てば、速度の読み書きが軽くなる。
+@inline(always)
+priv fn gather3(t: [simd<f32, 4>], i: [u64; 8]) -> V3 {
+    let v = gather(t, i)
+    V3 { x: v.x, y: v.y, z: v.z }
+}
+@inline(always)
+priv fn scatter3(v: V3, w: simd<f32, 8>, mut t: [simd<f32, 4>], i: [u64; 8]) { scatter(Lanes { x: v.x, y: v.y, z: v.z, w }, mut t, i) }
+@inline(always)
+priv fn store_run(v: Lanes, mut t: [simd<f32, 4>], at: u64) {
+    let r = unweave(v)
+    for k in 0..4u64 {
+        t[at + k] = lower(r[k])
+        t[at + k + 4] = upper(r[k])
+    }
+}
+
+// 3D は 1 物体を 4 要素 2 本で持つ。p が前半 (位置や並進)、q が後半 (向きや回転)。
+// 8 要素 1 本にすると、上半分を取り出すたびに並べ替えの命令が要る。
+@derive(Copy)
+pub struct Duo {
+    priv p: simd<f32, 4>
+    priv q: simd<f32, 4>
+}
+priv const BLANK: Duo = Duo { p: std.simd.f32x4.splat(0.0), q: std.simd.f32x4.splat(0.0) }
+@inline(always) priv fn eights(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32) -> Duo { Duo { p: quad(a, b, c, d), q: quad(e, f, g, h) } }
+@inline(always)
+pub fn Duo.lane(d: Duo, k: u64) -> f32 { if k < 4 { d.p.lane(k) } else { d.q.lane(k - 4) } }
+@inline(always) priv fn duo_add(a: Duo, b: Duo) -> Duo { Duo { p: a.p + b.p, q: a.q + b.q } }
+@inline(always) priv fn duo_sub(a: Duo, b: Duo) -> Duo { Duo { p: a.p - b.p, q: a.q - b.q } }
+
+// 8 物体分の Duo。
+@derive(Copy)
+priv struct Twin {
+    p: Lanes
+    q: Lanes
+}
+@inline(always)
+priv fn gather_twin(t: [Duo], i: [u64; 8]) -> Twin {
+    let a = t[i[0]]
+    let b = t[i[1]]
+    let c = t[i[2]]
+    let d = t[i[3]]
+    let e = t[i[4]]
+    let f = t[i[5]]
+    let g = t[i[6]]
+    let h = t[i[7]]
+    Twin { p: weave(a.p, b.p, c.p, d.p, e.p, f.p, g.p, h.p), q: weave(a.q, b.q, c.q, d.q, e.q, f.q, g.q, h.q) }
+}
+@inline(always) priv fn run(at: u64) -> [u64; 8] { [at, at + 1, at + 2, at + 3, at + 4, at + 5, at + 6, at + 7] }
+@inline(always)
+priv fn scatter_twin(v: Twin, mut t: [Duo], i: [u64; 8]) {
+    let p = unweave(v.p)
+    let q = unweave(v.q)
+    for k in 0..4u64 {
+        t[i[k]] = Duo { p: lower(p[k]), q: lower(q[k]) }
+        t[i[k + 4]] = Duo { p: upper(p[k]), q: upper(q[k]) }
+    }
+}
+
+// 8 本の 3 次元ベクトル。
+@derive(Copy)
+priv struct V3 {
+    x: simd<f32, 8>
+    y: simd<f32, 8>
+    z: simd<f32, 8>
+}
+@inline(always) priv fn v3(x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8>) -> V3 { V3 { x, y, z } }
+@inline(always) priv fn head(a: Lanes) -> V3 { V3 { x: a.x, y: a.y, z: a.z } }
+@inline(always) priv fn sub3(a: V3, b: V3) -> V3 { V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline(always) priv fn mul3(a: V3, b: V3) -> V3 { V3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+@inline(always) priv fn scale3(k: simd<f32, 8>, a: V3) -> V3 { V3 { x: k * a.x, y: k * a.y, z: k * a.z } }
+// k * a + b
+@inline(always) priv fn axpy(k: simd<f32, 8>, a: V3, b: V3) -> V3 { V3 { x: fma(k, a.x, b.x), y: fma(k, a.y, b.y), z: fma(k, a.z, b.z) } }
+@inline(always) priv fn abs3(a: V3) -> V3 { V3 { x: abs(a.x), y: abs(a.y), z: abs(a.z) } }
+@inline(always) priv fn dot(a: V3, b: V3) -> simd<f32, 8> { fma(a.x, b.x, fma(a.y, b.y, a.z * b.z)) }
+@inline(always)
+priv fn cross(a: V3, b: V3) -> V3 {
+    V3 { x: fnma(a.z, b.y, a.y * b.z), y: fnma(a.x, b.z, a.z * b.x), z: fnma(a.y, b.x, a.x * b.y) }
+}
+@inline(always) priv fn pick3(m: simd<bool, 8>, a: V3, b: V3) -> V3 { V3 { x: pick(m, a.x, b.x), y: pick(m, a.y, b.y), z: pick(m, a.z, b.z) } }
+@inline(always) priv fn row3(r: [f32], k: u64) -> V3 { V3 { x: row(r, k), y: row(r, k + 1), z: row(r, k + 2) } }
+@inline(always)
+priv fn put3(mut r: [f32], k: u64, v: V3) {
+    put(mut r, k, v.x)
+    put(mut r, k + 1, v.y)
+    put(mut r, k + 2, v.z)
+}
+
+// 接触のばね。めり込みを 1 substep で消そうとせず、指定した周波数と減衰で戻す。
+@derive(Copy)
+priv struct Soft {
+    bias: f32
+    scale: f32
+}
+priv fn soften(hertz: f32, damping: f32, h: f32) -> Soft {
+    let omega = 6.2831853 * hertz
+    let a1 = 2.0 * damping + h * omega
+    let a2 = h * omega * a1
+    let scale = a2 / (1.0 + a2)
+    Soft { bias: scale * omega / a1, scale }
+}
+
+// 動く物体どうしの色、固定物との色、どれにも入らない接触を 1 個ずつ束にする色。
+priv const MOVING_COLORS: u64 = 40
+priv const FIXED_COLORS: u64 = 16
+priv const SPILL: u64 = MOVING_COLORS + FIXED_COLORS
+// 余白だけが重なっている組の待ち行列。解かないので色の制約はない。
+priv const WAITING: u64 = SPILL + 1
+priv const LISTS: u64 = SPILL + 2
+
+// 1 色分の接触。同じ色の中では、動く物体は 1 度しか現れない。
+priv struct Color {
+    // 1 束 = stride / 8 行 × 8 レーン。行の意味は 2D と 3D がそれぞれ決める。
+    rows: Vec<f32>
+    stride: u64
+    // 跳ね返りだけが使う行。普段の求解で読まずに済むよう分けておく。
+    extra: Vec<f32>
+    extra_stride: u64
+    // 1 束 = 物体 A の番号 8 個 + 物体 B の番号 8 個。空きレーンは 0 番の番兵を指す。
+    ids: Vec<u32>
+    // 束に 1 点でも接触点があるか。
+    live: Vec<u8>
+    // 起きている物体を含むか。休んでいる物体だけの束は判定も求解も飛ばす。
+    busy: Vec<u8>
+    // この step で解く束の番号。
+    todo: Vec<u32>
+    count: u64
+    // 起きている物体に触れる接触を前から stir 個に集め、休んでいるものを後ろに置く。spill では使わない。
+    stir: u64
+    // 色が足りない接触の置き場。物体が重なるので 1 束に 1 個しか入れない。
+    spill: bool
+}
+
+// 色の一覧を sets 組つくる。
+priv fn color_list(rows: u64, extra: u64, waiting: u64, sets: u64) -> Vec<Color> {
+    let out: Vec<Color> = []
+    for i in 0..LISTS * sets {
+        let waits = i % LISTS == WAITING
+        out.push(Color { rows: [], stride: if waits { waiting * 8 } else { rows * 8 }, extra: [], extra_stride: if waits { 0 } else { extra * 8 }, ids: [], live: [], busy: [], todo: [], count: 0, stir: 0, spill: i % LISTS == SPILL })
+    }
+    out
+}
+
+// 両方の物体がまだ使っていない色を選ぶ。
+priv fn choose_color(a_used: u64, b_used: u64, a_moves: bool, b_moves: bool) -> u64 {
+    if a_moves && b_moves {
+        return std.num.min(((((a_used | b_used) ^ std.u64.MAX) & ((1u64 << MOVING_COLORS) - 1)) | (1u64 << SPILL)).trailing_zeros(), SPILL)
+    }
+    let free = ((if a_moves { a_used } else { b_used }) ^ std.u64.MAX) & (((1u64 << FIXED_COLORS) - 1) << MOVING_COLORS)
+    (free | (1u64 << SPILL)).trailing_zeros()
+}
+
+// 接触の行き先が変わる出来事。リスト番号・レーン番号・種類を 1 語に詰め、番号順に並ぶようにする。
+// LEAVE = 余白ごと離れたので組を外す。CHANGE = 待ち行列と色の間を移す。
+priv const LEAVE: u64 = 0
+priv const CHANGE: u64 = 1
+@inline(always) priv fn event(list: u64, at: u64, what: u64) -> u64 { (list << 40) | (at << 1) | what }
+
+// 空きレーンを 1 つ確保し、その番号を返す。中身はすべて 0。前半の末尾を空けるため、休んでいる接触を末尾へ動かすことがある。
+priv fn open_lane(mut c: Color, a: u32, b: u32) -> u64 {
+    let at = if c.spill { c.live.len() * 8 } else { c.count }
+    if at % 8 == 0 {
+        for _ in 0..c.stride { c.rows.push(0.0) }
+        for _ in 0..c.extra_stride { c.extra.push(0.0) }
+        for _ in 0..16 { c.ids.push(0) }
+        c.live.push(0)
+        c.busy.push(0)
+    }
+    if !c.spill {
+        if c.stir < at { shift_lane(mut c, c.stir, at) }
+        at = c.stir
+        c.stir += 1
+    }
+    c.busy[at / 8] = 1
+    c.ids[at / 8 * 16 + at % 8] = a
+    c.ids[at / 8 * 16 + at % 8 + 8] = b
+    c.count += 1
+    at
+}
+
+// 接触を外し、前半の末尾と全体の末尾の接触で穴を埋める。後者が入った場所を返す。
+priv fn close_lane(mut c: Color, at: u64) -> u64 {
+    c.count -= 1
+    let hole = at
+    if at < c.stir {
+        c.stir -= 1
+        hole = c.stir
+        shift_lane(mut c, hole, at)
+    }
+    let last = if c.spill { (c.live.len() - 1) * 8 } else { c.count }
+    shift_lane(mut c, last, hole)
+    if last % 8 == 0 {
+        c.rows.truncate(last / 8 * c.stride)
+        c.extra.truncate(last / 8 * c.extra_stride)
+        c.ids.truncate(last / 8 * 16)
+        c.live.truncate(last / 8)
+        c.busy.truncate(last / 8)
+    }
+    hole
+}
+
+// 接触を前半 (on) か後半へ移す。入れ替わりに at へ来る接触があるので、移した先も返す。
+priv fn sort_lane(mut c: Color, at: u64, on: bool) -> u64 {
+    if on == (at < c.stir) { return at }
+    if !on { c.stir -= 1 }
+    let to = c.stir
+    if on { c.stir += 1 }
+    if at == to { return at }
+    swap_rows(mut c.rows.view_of_mut(), c.stride, at, to)
+    swap_rows(mut c.extra.view_of_mut(), c.extra_stride, at, to)
+    for side in [0u64, 8u64] {
+        let x = at / 8 * 16 + at % 8 + side
+        let y = to / 8 * 16 + to % 8 + side
+        let id = c.ids[x]
+        c.ids[x] = c.ids[y]
+        c.ids[y] = id
+    }
+    let live = c.live[at / 8] | c.live[to / 8]
+    c.live[at / 8] = live
+    c.live[to / 8] = live
+    to
+}
+
+// 起きている物体を含む束と、それが触る物体の塊に印を付ける。
+priv fn mark_busy(mut c: Color, awake: [u8], mut hot: [u8], touch: bool) {
+    for i in 0..c.busy.len() {
+        let ids = c.ids[i * 16..i * 16 + 16]
+        let any: u8 = 0
+        for k in 0..16u64 { any = any | awake[ids[k].to_u64()] }
+        c.busy[i] = any
+        if any != 0 && touch { for k in 0..16u64 { hot[ids[k].to_u64() / 8] = 1 } }
+    }
+}
+priv fn list_todo(mut c: Color) {
+    c.todo.truncate(0)
+    for i in 0..c.live.len() { if c.live[i] & c.busy[i] != 0 { c.todo.push(i.to_u32()) } }
+}
+// 並べ替え済みの色なら、前半の束に印を付けるだけでよい。
+priv fn mark_front(mut c: Color, mut hot: [u8], touch: bool) {
+    let last = (c.stir + 7) / 8
+    for i in 0..c.busy.len() { c.busy[i] = if i < last { 1 } else { 0 } }
+    if !touch { return }
+    for i in 0..last { for k in 0..16u64 { hot[c.ids[i * 16 + k].to_u64() / 8] = 1 } }
+}
+// 待っている組を並べ替える。休んだ物体があれば前半を、起きた物体があれば後半を調べる。
+priv fn sort_waiting(mut c: Color, awake: [u8], slept: bool, woke: bool) {
+    if woke {
+        let old = c.stir
+        for i in old / 8..c.live.len() {
+            let on = awake_lanes(c.ids[i * 16..i * 16 + 16], awake)
+            while on != 0 {
+                let at = i * 8 + on.trailing_zeros()
+                on = on & (on - 1)
+                if at >= c.stir { let _ = sort_lane(mut c, at, true) }
+            }
+        }
+    }
+    if slept {
+        let i = (c.stir + 7) / 8
+        while i > 0 {
+            i -= 1
+            let off = awake_lanes(c.ids[i * 16..i * 16 + 16], awake) ^ 255
+            // 後ろから外せば、入れ替わりに来るのは調べ終えた組だけになる。
+            while off != 0 {
+                let lane = 63 - off.leading_zeros()
+                off = off ^ (1u64 << lane)
+                if i * 8 + lane < c.stir { let _ = sort_lane(mut c, i * 8 + lane, false) }
+            }
+        }
+    }
+}
+// 起きている物体を含むレーンのビット集合。
+@inline(always)
+priv fn awake_lanes(ids: [u32], awake: [u8]) -> u64 {
+    let on: u64 = 0
+    for k in 0..8u64 { on = on | (std.num.min(awake[ids[k].to_u64()] | awake[ids[k + 8].to_u64()], 1).to_u64() << k) }
+    on
+}
+
+// from の接触を to へ移し、from を空ける。同じ場所なら空けるだけ。
+priv fn shift_lane(mut c: Color, from: u64, to: u64) {
+    move_rows(mut c.rows.view_of_mut(), c.stride, from, to)
+    move_rows(mut c.extra.view_of_mut(), c.extra_stride, from, to)
+    for side in [0u64, 8u64] {
+        let x = from / 8 * 16 + from % 8 + side
+        c.ids[to / 8 * 16 + to % 8 + side] = c.ids[x]
+        c.ids[x] = 0
+    }
+    if c.live[from / 8] != 0 { c.live[to / 8] = 1 }
+}
+priv fn move_rows(mut rows: [f32], stride: u64, from: u64, to: u64) {
+    for k in 0..stride / 8 {
+        let x = from / 8 * stride + from % 8 + k * 8
+        rows[to / 8 * stride + to % 8 + k * 8] = rows[x]
+        rows[x] = 0.0
+    }
+}
+priv fn swap_rows(mut rows: [f32], stride: u64, a: u64, b: u64) {
+    for k in 0..stride / 8 {
+        let x = a / 8 * stride + a % 8 + k * 8
+        let y = b / 8 * stride + b % 8 + k * 8
+        let v = rows[x]
+        rows[x] = rows[y]
+        rows[y] = v
+    }
+}
+
+// 物体の組の集合。開番地法で、0 を空きとする。
+priv struct Pairs {
+    slots: Vec<u64>
+    len: u64
+}
+@inline(always) priv fn same_pair(a: u32, b: u32, c: u32, d: u32) -> bool { (a == c && b == d) || (a == d && b == c) }
+@inline(always) priv fn pair_key(a: u32, b: u32) -> u64 { if a < b { (a.to_u64() << 32) | b.to_u64() } else { (b.to_u64() << 32) | a.to_u64() } }
+@overflow(wrap) @inline(always) priv fn home(key: u64, mask: u64) -> u64 { ((key * 0x9e3779b97f4a7c15) >> 32) & mask }
+
+priv fn has_pair(p: Pairs, key: u64) -> bool {
+    if p.len == 0 { return false }
+    let mask = p.slots.len() - 1
+    let i = home(key, mask)
+    while p.slots[i] != 0 {
+        if p.slots[i] == key { return true }
+        i = (i + 1) & mask
+    }
+    false
+}
+
+// 新しく入ったときだけ true。
+priv fn insert_pair(mut p: Pairs, key: u64) -> bool {
+    if p.len * 2 >= p.slots.len() {
+        let old = std.Vec.filled<u64>(std.num.max(p.slots.len() * 2, 1024), 0)
+        std.mem.swap(mut old, mut p.slots)
+        let mask = p.slots.len() - 1
+        for k in old {
+            if k == 0 { continue }
+            let i = home(k, mask)
+            while p.slots[i] != 0 { i = (i + 1) & mask }
+            p.slots[i] = k
+        }
+    }
+    let mask = p.slots.len() - 1
+    let i = home(key, mask)
+    while p.slots[i] != 0 {
+        if p.slots[i] == key { return false }
+        i = (i + 1) & mask
+    }
+    p.slots[i] = key
+    p.len += 1
+    true
+}
+
+@overflow(wrap)
+priv fn remove_pair(mut p: Pairs, key: u64) {
+    if p.len == 0 { return }
+    let mask = p.slots.len() - 1
+    let i = home(key, mask)
+    while p.slots[i] != key {
+        if p.slots[i] == 0 { return }
+        i = (i + 1) & mask
+    }
+    p.len -= 1
+    // 後ろの要素を詰め、探索の途中に空きを作らない。
+    let j = i
+    loop () {
+        j = (j + 1) & mask
+        let k = p.slots[j]
+        if k == 0 { break }
+        if ((j - home(k, mask)) & mask) >= ((j - i) & mask) {
+            p.slots[i] = k
+            i = j
+        }
+        continue()
+    }
+    p.slots[i] = 0
+}

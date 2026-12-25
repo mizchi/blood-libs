@@ -40,7 +40,7 @@ def original(tmp, repo, name):
 
 def ripple(tmp):
     expected = original(tmp, "ripple", "ripple")
-    actual = subprocess.check_output(["blood", "run", "playground.ripple.demo.main"], cwd=ROOT)
+    actual = subprocess.check_output(["blood", "run", "playground.ripple.main"], cwd=ROOT)
     if actual != expected:
         raise AssertionError((actual, expected))
     print("ripple: MoonBit matches 7 results and query execution counts")

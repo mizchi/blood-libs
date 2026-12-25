@@ -1,0 +1,321 @@
+/// Arrays of up to six dimensions, with views that slice, reorder and broadcast without copying.
+namespace ndarray
+
+/// An array that owns its elements, the last axis varying fastest.
+pub struct Array<T> { priv data: Vec<T>, priv sizes: [u64; 6], priv axes: u64 }
+
+/// A window onto an array: any step along each axis, backwards or zero included.
+@derive(Copy)
+pub struct View<T> { priv data: [T], priv start: i64, priv sizes: [u64; 6], priv steps: [i64; 6], priv axes: u64 }
+
+/// The shapes do not fit each other.
+pub struct Mismatch { left: Vec<u64>, right: Vec<u64> }
+
+priv fn volume(shape: [u64]) -> u64 {
+    let n: u64 = 1
+    for s in shape { n *= s }
+    n
+}
+
+priv fn sized(shape: [u64]) -> [u64; 6] {
+    let out: [u64; 6] = [1; 6]
+    for i in 0..std.num.min(shape.len(), 6) { out[i] = shape[i] }
+    out
+}
+
+/// Takes the elements in order, the last axis varying fastest.
+pub fn Array.new<T>(shape: [u64], move data: Vec<T>) -> Array<T> fails { Mismatch } requires shape.len <= 6 {
+    if volume(shape) != data.len() { fail Mismatch { left: shape.to_vec(), right: [data.len()] } }
+    Array { data: move data, sizes: sized(shape), axes: shape.len() }
+}
+
+pub fn Array.filled<T: std.Clone>(shape: [u64], value: T) -> Array<T> requires shape.len <= 6 {
+    Array { data: [value.clone() for _ in 0..volume(shape)], sizes: sized(shape), axes: shape.len() }
+}
+
+/// Calls `f` with each index in turn.
+pub fn Array.from_fn<T>(shape: [u64], f: [u64] -> T from {}) -> Array<T> requires shape.len <= 6 {
+    let data: Vec<T> = []
+    let at: [u64; 6] = [0; 6]
+    for _ in 0..volume(shape) {
+        data.push(f(at[0..shape.len()]))
+        let k = shape.len()
+        while k > 0 {
+            k -= 1
+            at[k] += 1
+            if at[k] < shape[k] { break }
+            at[k] = 0
+        }
+    }
+    Array { data: move data, sizes: sized(shape), axes: shape.len() }
+}
+
+pub fn Array.shape<T>(a: Array<T>) -> [u64] from { a } { a.sizes[0..a.axes] }
+/// The elements in order.
+pub fn Array.elements<T>(a: Array<T>) -> [T] from { a } { a.data }
+pub fn Array.into_vec<T>(move a: Array<T>) -> Vec<T> { a.data }
+
+pub fn Array.view<T>(a: Array<T>) -> View<T> from { a } {
+    let steps: [i64; 6] = [0; 6]
+    let step: i64 = 1
+    for i in 0..a.axes {
+        let k = a.axes - 1 - i
+        steps[k] = step
+        step *= a.sizes[k].to_i64()
+    }
+    View { data: a.data, start: 0, sizes: a.sizes, steps, axes: a.axes }
+}
+
+pub fn Array.at<T>(a: Array<T>, index: [u64]) -> view T from { a } requires within(a.sizes, a.axes, index) { a.data[a.view().offset(index).to_u64()] }
+
+pub fn Array.set<T>(mut a: Array<T>, index: [u64], move value: T) requires within(a.sizes, a.axes, index) {
+    let i = a.view().offset(index).to_u64()
+    a.data[i] = move value
+}
+
+/// The same elements under another shape.
+pub fn Array.reshape<T>(move a: Array<T>, shape: [u64]) -> Array<T> fails { Mismatch } requires shape.len <= 6 { Array.new(shape, a.data)? }
+
+pub fn View.shape<T>(v: View<T>) -> [u64] from { v } { v.sizes[0..v.axes] }
+pub fn View.len<T>(v: View<T>) -> u64 { volume(v.sizes[0..v.axes]) }
+
+// 添字の数が軸の数と同じで、どれも大きさより小さい。
+priv fn within(sizes: [u64; 6], axes: u64, index: [u64]) -> bool {
+    if index.len() != axes { return false }
+    for k in 0..axes { if index[k] >= sizes[k] { return false } }
+    true
+}
+
+priv fn View.offset<T>(v: View<T>, index: [u64]) -> i64 {
+    let at = v.start
+    for k in 0..v.axes { at += index[k].to_i64() * v.steps[k] }
+    at
+}
+
+pub fn View.at<T>(v: View<T>, index: [u64]) -> view T from { v } requires within(v.sizes, v.axes, index) { v.data[v.offset(index).to_u64()] }
+
+/// Keeps `from..to` of one axis, every `step`-th element from `from`.
+pub fn View.slice<T>(v: View<T>, axis: u64, from: u64, to: u64, step: u64) -> View<T> from { v } requires axis < v.axes && from <= to && to <= v.sizes[axis] && step > 0 {
+    let out = v
+    out.start += from.to_i64() * v.steps[axis]
+    out.sizes[axis] = (to - from + step - 1) / step
+    out.steps[axis] = v.steps[axis] * step.to_i64()
+    out
+}
+
+/// One slice across an axis, which goes away.
+pub fn View.pick<T>(v: View<T>, axis: u64, index: u64) -> View<T> from { v } requires axis < v.axes && index < v.sizes[axis] {
+    let out = v.without(axis)
+    out.start += index.to_i64() * v.steps[axis]
+    out
+}
+
+priv fn View.without<T>(v: View<T>, axis: u64) -> View<T> from { v } {
+    let out = v
+    for k in axis..v.axes - 1 {
+        out.sizes[k] = v.sizes[k + 1]
+        out.steps[k] = v.steps[k + 1]
+    }
+    out.sizes[v.axes - 1] = 1
+    out.axes = v.axes - 1
+    out
+}
+
+/// Reverses an axis.
+pub fn View.flip<T>(v: View<T>, axis: u64) -> View<T> from { v } requires axis < v.axes {
+    let out = v
+    if v.sizes[axis] > 0 { out.start += (v.sizes[axis] - 1).to_i64() * v.steps[axis] }
+    out.steps[axis] = 0 - v.steps[axis]
+    out
+}
+
+/// Reverses the order of the axes.
+pub fn View.transpose<T>(v: View<T>) -> View<T> from { v } {
+    let out = v
+    for k in 0..v.axes {
+        out.sizes[k] = v.sizes[v.axes - 1 - k]
+        out.steps[k] = v.steps[v.axes - 1 - k]
+    }
+    out
+}
+
+/// Exchanges two axes.
+pub fn View.swap_axes<T>(v: View<T>, a: u64, b: u64) -> View<T> from { v } requires a < v.axes && b < v.axes {
+    let out = v
+    out.sizes[a] = v.sizes[b]
+    out.steps[a] = v.steps[b]
+    out.sizes[b] = v.sizes[a]
+    out.steps[b] = v.steps[a]
+    out
+}
+
+/// Adds an axis of size 1 in front of axis `axis`.
+pub fn View.insert_axis<T>(v: View<T>, axis: u64) -> View<T> from { v } requires axis <= v.axes && v.axes < 6 {
+    let out = v
+    for i in axis..v.axes {
+        let k = v.axes - 1 - (i - axis)
+        out.sizes[k + 1] = v.sizes[k]
+        out.steps[k + 1] = v.steps[k]
+    }
+    out.sizes[axis] = 1
+    out.steps[axis] = 0
+    out.axes = v.axes + 1
+    out
+}
+
+/// Repeats axes of size 1, and adds axes in front, until the shape is `shape`.
+pub fn View.broadcast<T>(v: View<T>, shape: [u64]) -> View<T> from { v } fails { Mismatch } requires shape.len <= 6 {
+    if shape.len() < v.axes { fail Mismatch { left: v.shape().to_vec(), right: shape.to_vec() } }
+    let out = v
+    let extra = shape.len() - v.axes
+    for k in 0..shape.len() {
+        out.sizes[k] = shape[k]
+        out.steps[k] = 0
+        if k < extra { continue }
+        if v.sizes[k - extra] == shape[k] {
+            out.steps[k] = v.steps[k - extra]
+        } else if v.sizes[k - extra] != 1 {
+            fail Mismatch { left: v.shape().to_vec(), right: shape.to_vec() }
+        }
+    }
+    out.axes = shape.len()
+    out
+}
+
+/// Calls `f` with each element in order.
+pub fn View.each<T>(v: View<T>, f: T -> ()) { v.places { i => f(v.data[i]) } }
+
+priv fn View.places<T>(v: View<T>, f: u64 -> ()) {
+    if v.len() == 0 { return }
+    if v.axes == 0 { f(v.start.to_u64()); return }
+    let at: [u64; 6] = [0; 6]
+    let row = v.start
+    let last = v.axes - 1
+    loop {
+        // いちばん内側の軸は、添字の繰り上がりを見ずに回す。
+        let i = row
+        for _ in 0..v.sizes[last] {
+            f(i.to_u64())
+            i += v.steps[last]
+        }
+        let k = last
+        loop {
+            if k == 0 { return }
+            k -= 1
+            at[k] += 1
+            row += v.steps[k]
+            if at[k] < v.sizes[k] { break }
+            row -= v.steps[k] * v.sizes[k].to_i64()
+            at[k] = 0
+        }
+    }
+}
+
+// クロージャの中では要素を複製できないので、位置を先に並べる。
+priv fn View.order<T>(v: View<T>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    v.places { i => out.push(i) }
+    out
+}
+
+pub fn View.map<T, U>(v: View<T>, f: T -> U from {}) -> Array<U> {
+    let data: Vec<U> = []
+    v.each { x => data.push(f(x)) }
+    Array { data: move data, sizes: v.sizes, axes: v.axes }
+}
+
+/// Copies the elements into an array of their own.
+pub fn View.to_array<T: std.Clone>(v: View<T>) -> Array<T> {
+    let data: Vec<T> = []
+    for i in v.order() { data.push(v.data[i].clone()) }
+    Array { data: move data, sizes: v.sizes, axes: v.axes }
+}
+
+/// Combines two arrays element by element, repeating axes of size 1 to match the other.
+pub fn zip<A, B, C>(a: View<A>, b: View<B>, f: (A, B) -> C from {}) -> Array<C> fails { Mismatch } {
+    let shape = common(a.shape(), b.shape())?
+    let left = a.broadcast(shape)?
+    let right = b.broadcast(shape)?
+    Array.from_fn(shape) { at => f(left.at(at), right.at(at)) }
+}
+
+/// The shape two arrays broadcast to.
+pub fn common(a: [u64], b: [u64]) -> Vec<u64> fails { Mismatch } {
+    let n = std.num.max(a.len(), b.len())
+    let out: Vec<u64> = []
+    for k in 0..n {
+        let x = if k + a.len() < n { 1 } else { a[k + a.len() - n] }
+        let y = if k + b.len() < n { 1 } else { b[k + b.len() - n] }
+        if x != y && x != 1 && y != 1 { fail Mismatch { left: a.to_vec(), right: b.to_vec() } }
+        out.push(if x == 1 { y } else { x })
+    }
+    out
+}
+
+/// Folds one axis away, as in a sum over rows.
+pub fn View.fold_axis<T, U: std.Clone>(v: View<T>, axis: u64, start: U, f: (U, T) -> U from {}) -> Array<U> requires axis < v.axes {
+    let rest = v.without(axis)
+    Array.from_fn(rest.shape()) { at =>
+        let acc = start.clone()
+        let i = rest.offset(at)
+        for _ in 0..v.sizes[axis] {
+            acc = f(acc, v.data[i.to_u64()])
+            i += v.steps[axis]
+        }
+        acc
+    }
+}
+
+/// Puts `b` after `a` along an axis; the other axes must agree.
+pub fn join<T: std.Clone>(axis: u64, a: View<T>, b: View<T>) -> Array<T> fails { Mismatch } requires axis < a.axes {
+    let sizes = a.sizes
+    let fits = a.axes == b.axes
+    for k in 0..a.axes { if k != axis && b.sizes[k] != sizes[k] { fits = false } }
+    if !fits { fail Mismatch { left: a.shape().to_vec(), right: b.shape().to_vec() } }
+    sizes[axis] += b.sizes[axis]
+    let data: Vec<T> = []
+    for i in 0..volume(sizes[0..axis]) {
+        for j in a.block(axis, i) { data.push(a.data[j].clone()) }
+        for j in b.block(axis, i) { data.push(b.data[j].clone()) }
+    }
+    Array { data: move data, sizes, axes: a.axes }
+}
+
+// axis より手前の軸の組のうち i 番目を選んだときの、残りの軸の要素の位置。
+priv fn View.block<T>(v: View<T>, axis: u64, i: u64) -> Vec<u64> {
+    let part = v
+    let rest = i
+    for k in 0..axis {
+        let last = axis - 1 - k
+        part.start += (rest % v.sizes[last]).to_i64() * v.steps[last]
+        part.sizes[last] = 1
+        rest /= v.sizes[last]
+    }
+    part.order()
+}
+
+/// The matrix product; a vector on either side counts as a row or a column, and its axis goes away.
+pub fn dot(a: View<f64>, b: View<f64>) -> Array<f64> fails { Mismatch } requires a.axes >= 1 && a.axes <= 2 && b.axes >= 1 && b.axes <= 2 {
+    let left = if a.axes == 1 { a.insert_axis(0) } else { a }
+    let right = if b.axes == 1 { b.insert_axis(1) } else { b }
+    let n = left.sizes[1]
+    if n != right.sizes[0] { fail Mismatch { left: a.shape().to_vec(), right: b.shape().to_vec() } }
+    let data: Vec<f64> = []
+    for i in 0..left.sizes[0] {
+        for j in 0..right.sizes[1] {
+            let x = left.start + i.to_i64() * left.steps[0]
+            let y = right.start + j.to_i64() * right.steps[1]
+            let sum: f64 = 0.0
+            for _ in 0..n {
+                sum += left.data[x.to_u64()] * right.data[y.to_u64()]
+                x += left.steps[1]
+                y += right.steps[0]
+            }
+            data.push(sum)
+        }
+    }
+    let shape: Vec<u64> = []
+    if a.axes == 2 { shape.push(left.sizes[0]) }
+    if b.axes == 2 { shape.push(right.sizes[1]) }
+    Array.new(shape, move data)?
+}

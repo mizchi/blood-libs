@@ -1,0 +1,345 @@
+namespace wasm
+
+// コンポーネントの境界に置く関数を、Wasm の命令列として組み立てる。
+//
+// 入力の関数と同じ翻訳器を通すので、速い段でも最適化する段でも、境界のためだけの仕組みは要らない。
+// できた関数は 1 つのモジュールにまとめ、すべてのメモリ・関数・グローバルをインポートした形にする。
+// 番号はプログラム全体のものをそのまま使い、関数だけは、先頭の HELPER_SLOTS 個を実行環境の C の関数にあてる。
+
+/// 正準 ABI の境界で使う、C で書いた関数。sig は sig_key と同じ書き方で、body は引数 a0, a1, ... を使う本体。
+priv struct Helper { name: str, sig: str, body: str }
+
+priv const HELPER_SLOTS: u64 = 128
+
+/// 名前と型と本体の並び。どの部品を使うかは、名前で引いたときに決まる。
+priv const SYNC_HELPERS: [(str, str, str); 20] = [
+    ("trap_align", "_", "trap(T_ALIGN);"), ("trap_pointer", "_", "trap(T_POINTER);"), ("trap_canon", "_", "trap(T_CANON);"),
+    ("trap_leave", "_", "trap(T_LEAVE);"),
+    // インスタンス, リソースの型, 中身
+    ("handle_add", "iii_i", "return handle_put(COMP(a0),a1,a2,0);"),
+    ("handle_borrow", "iiij_i", "return handle_borrow(COMP(a0),a1,a2,(u32*)a3);"),
+    // インスタンス, リソースの型, ハンドル
+    ("handle_take", "iii_i", "return handle_take(COMP(a0),a1,a2);"),
+    ("handle_rep", "iii_i", "return handle_get(COMP(a0),a1,a2)->rep;"),
+    // 上位は、借りていたものなら 1。
+    ("handle_drop", "iii_j", "Handle h=handle_remove(COMP(a0),a1,a2);if(h.scope)--*h.scope;return h.rep|(u64)(h.scope!=0)<<32;"),
+    // 貸した記録の並び, インスタンス, ハンドル
+    ("lent_push", "jii_j", "Lent*l=(Lent*)a0;lent_push(&l,COMP(a1),a2);return(u64)l;"),
+    ("lent_return", "j_", "Lent*l=(Lent*)a0;lent_return(&l);"),
+    ("scope_new", "_j", "return(u64)scope_new();"),
+    ("scope_end", "j_", "scope_end((u32*)a0);"),
+    // 条件をまとめた値, 先頭, 長さ, realloc
+    ("move_string", "jiir_j", "return move_text(MEMORY_AT((u16)a0),MEMORY_SIZE((u16)a0),MEMORY_AT((u16)(a0>>16)),MEMORY_SIZE((u16)(a0>>16)),(u32)(a0>>32),a1,a2,a3);"),
+    ("host_reset", "_", "host_used=16;"),
+    ("host_realloc", "iiii_i", "return host_realloc(a0,a1,a2,a3);"),
+    ("object_drop", "i_", "object_drop(a0);"),
+    ("say", "j_", "say(a0);"), ("missing", "_", "missing();"),
+    ("finish", "i_", "exit(a0?1:0);"),
+]
+
+priv const ASYNC_HELPERS: [(str, str, str); 32] = [
+    ("sync_enter", "i_", "sync_enter(COMP(a0));"), ("sync_leave", "_", "sync_leave();"),
+    ("timer_start", "ij_i", "return timer_start(COMP(a0),a1);"), ("timer_wait", "j_", "timer_wait(a0);"),
+    ("async_main", "_", "root.sync=0;"), ("async_finish", "_", "async_finish();"),
+    // Task の中身。
+    ("task_lent", "jj_", "((Task*)a0)->sub->lent=(Lent*)a1;"),
+    ("task_scope", "j_j", "return(u64)&((Task*)a0)->borrows;"),
+    ("task_check", "j_", "if(unlikely(((Task*)a0)->borrows))trap(T_BORROWED);"),
+    ("task_value", "jj_", "((Task*)a0)->sub->value=a1;"),
+    ("task_done", "j_", "task_resolve((Task*)a0,RETURNED);"),
+    ("word", "ji_j", "return((const u64*)a0)[a1];"),
+    // ここから先は、組み込み関数の本体。最初の引数はインスタンス。
+    ("backpressure", "ii_", "backpressure(COMP(a0),(int)a1);"), ("task_cancel", "i_", "task_cancel(COMP(a0));"),
+    ("context_get", "i_i", "return(u32)self->storage[a0];"), ("context_set", "ii_", "self->storage[a0]=a1;"),
+    ("thread_yield", "_i", "thread_wait(W_YIELD,0);return 0;"),
+    ("subtask_cancel", "iii_i", "return subtask_cancel(COMP(a0),a2,(int)a1);"), ("subtask_drop", "ii_", "subtask_drop(COMP(a0),a1);"),
+    ("set_new", "i_i", "return set_new(COMP(a0));"), ("set_drop", "ii_", "set_drop(COMP(a0),a1);"),
+    ("set_wait", "iiii_i", "return set_wait(COMP(a0),MEMORY_AT(a1),MEMORY_SIZE(a1),a2,a3);"),
+    ("set_poll", "iiii_i", "return set_poll(COMP(a0),MEMORY_AT(a1),MEMORY_SIZE(a1),a2,a3);"),
+    ("waitable_join", "iii_", "waitable_join(COMP(a0),a1,a2);"),
+    // インスタンス, 要素の種類, future か
+    ("end_new", "iii_j", "return end_new(COMP(a0),PAYLOAD(a1),(int)a2);"),
+    // インスタンス, 要素の種類, 端の種類
+    ("end_take", "iiii_i", "return end_take(COMP(a0),a2,PAYLOAD(a1),a3);"),
+    ("end_give", "iiii_i", "return end_give(COMP(a0),a2,PAYLOAD(a1),a3);"),
+    ("end_close", "iiii_", "end_close(COMP(a0),a2,PAYLOAD(a1),a3);"),
+    // さらに、待たないか。
+    ("end_cancel", "iiiii_i", "return end_cancel(COMP(a0),a2,PAYLOAD(a1),a4,(int)a3);"),
+    ("end_forward", "iiiii_", "end_forward(COMP(a0),(int)a2,PAYLOAD(a1),a3,a4);"),
+    // メモリを使わないものと使うもの。3 番目は、端の種類と、待たないかと、読み書きする側の番号とメモリをまとめた値。
+    ("end_copy_none", "iijiii_i", "return end_copy(COMP(a0),a2&15,PAYLOAD(a1),a3,(Buffer){0,a4,a5,0,(u16)(a2>>16)},~0ull,(int)(a2>>4&1));"),
+    ("end_copy", "iijiii_i", "return end_copy(COMP(a0),a2&15,PAYLOAD(a1),a3,(Buffer){MEMORY_AT(a2>>32),a4,a5,0,(u16)(a2>>16)},*MEMORY_SIZE(a2>>32),(int)(a2>>4&1));"),
+]
+
+priv fn packed_arguments(first: u64, n: u64) -> str {
+    let s = ""
+    for i in 0..n { s.push("a${first + i},") }
+    "(u64[]){${s}0}"
+}
+
+/// 使える関数の一覧。待ち合わせを使わないなら、そのための関数は含めない。
+priv fn helper_table(concurrent: bool) -> Vec<Helper> {
+    let out: Vec<Helper> = []
+    for (name, sig, body) in SYNC_HELPERS { out.push(Helper { name: name.clone(), sig: sig.clone(), body: body.clone() }) }
+    if !concurrent { return out }
+    for (name, sig, body) in ASYNC_HELPERS { out.push(Helper { name: name.clone(), sig: sig.clone(), body: body.clone() }) }
+    // 値の個数ごとに分けたもの。前に置くのは、順に (インスタンス, 呼び出し先)、(呼び出し先)、(インスタンス, 結果の型, 置き方)。
+    let letters = ""
+    for n in 0..18 {
+        if n <= MAX_FLAT_ASYNC + 1 { out.push(Helper { name: "call_async$n", sig: "ii${letters}_i", body: "return call_async(COMP(a0),CODE(a1),${packed_arguments(2, n)},$n);" }) }
+        out.push(Helper { name: "call_sync$n", sig: "i${letters}_j", body: "return call_sync(CODE(a0),${packed_arguments(1, n)},$n);" })
+        if n <= MAX_FLAT { out.push(Helper { name: "task_return$n", sig: "iii${letters}_", body: "task_return(COMP(a0),a1,a2,${packed_arguments(3, n)});" }) }
+        letters.push("j")
+    }
+    out
+}
+
+priv fn split_sig(sig: str) -> (Vec<u8>, Vec<u8>) {
+    let at = std.text.find(sig, "_") ?? sig.len
+    (from_letters(sig[0..at]), from_letters(sig[at + 1..]))
+}
+
+/// できあがった関数 1 つ。id はプログラム全体の番号で、from から end までが本体。
+@derive(Copy)
+priv struct Piece { id: u64, from: u64, end: u64 }
+
+/// 組み立てた関数を集める場所。
+priv struct Pieces {
+    code: std.bytes.Bytes = std.bytes.Bytes.new()
+    list: Vec<Piece> = []
+    helpers: Vec<Helper> = helper_table(true)
+    // 名前から helpers の番号を引く。
+    names: Map<str, u64> = Map.new()
+    used: Vec<bool> = Vec.filled<bool>(HELPER_SLOTS, false)
+    // 境界の関数を通っている間、そのインスタンスから外へ出られないことを示すグローバル。0 番はホスト。
+    locks: Vec<u64> = []
+}
+
+/// 組み立て中の関数。引数に続けてローカルを足していく。
+priv struct Fuse {
+    code: std.bytes.Bytes = std.bytes.Bytes.new()
+    params: u64 = 0
+    locals: Vec<u8> = []
+    from: Side = Side {}
+    to: Side = Side {}
+    // 受け手に渡した borrow を数える場所と、送り手が貸した記録。どちらも i64 のローカル。
+    scope: Option<u32> = .None
+    lent: Option<u32> = .None
+    used: Vec<u64> = []
+}
+
+// ---- 命令 ----
+
+priv fn put_uleb(mut out: std.bytes.Bytes, n: u64) {
+    let rest = n
+    while rest >= 128 {
+        out.push_byte((rest & 127 | 128).to_u8())
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+priv fn put_sleb(mut out: std.bytes.Bytes, n: i64) {
+    let rest = n
+    loop {
+        let low = (rest.to_u64() & 127).to_u8()
+        rest = rest >> 7
+        if rest == 0 && low & 64 == 0 || rest == -1 && low & 64 != 0 {
+            out.push_byte(low)
+            return
+        }
+        out.push_byte(low | 128)
+    }
+}
+
+priv fn op(mut f: Fuse, code: u8) { f.code.push_byte(code) }
+
+priv fn op_with(mut f: Fuse, code: u8, n: u64) {
+    f.code.push_byte(code)
+    put_uleb(mut f.code, n)
+}
+
+priv fn local(mut f: Fuse, t: u8) -> u32 {
+    f.locals.push(t)
+    (f.params + f.locals.len() - 1).to_u32()
+}
+
+priv fn get(mut f: Fuse, i: u32) { op_with(mut f, 0x20, i.to_u64()) }
+priv fn set(mut f: Fuse, i: u32) { op_with(mut f, 0x21, i.to_u64()) }
+priv fn tee(mut f: Fuse, i: u32) { op_with(mut f, 0x22, i.to_u64()) }
+
+priv fn const32(mut f: Fuse, n: u64) {
+    op(mut f, 0x41)
+    put_sleb(mut f.code, if n & 0x80000000 != 0 { (n | 0xffffffff00000000).to_i64() } else { n.to_i64() })
+}
+
+priv fn const64(mut f: Fuse, n: u64) {
+    op(mut f, 0x42)
+    put_sleb(mut f.code, n.to_i64())
+}
+
+/// 条件が成り立つときだけ通る部分を始める。終わりは op(0x0b)。
+priv fn when(mut f: Fuse) {
+    op(mut f, 0x04)
+    op(mut f, 0x40)
+}
+
+priv fn call_id(mut f: Fuse, id: u64) { op_with(mut f, 0x10, HELPER_SLOTS + id) }
+
+priv fn refer(mut f: Fuse, id: Option<u64>) {
+    if id is .Some(i) { op_with(mut f, 0xd2, HELPER_SLOTS + i) } else {
+        op(mut f, 0xd0)
+        op(mut f, FUNCREF)
+    }
+}
+
+/// 名前の付いた C の関数を呼ぶ。引数はすでに積んである。
+priv fn help(mut f: Fuse, k: Linker, name: str) {
+    // 名前を書き間違えれば、seal が範囲外の番号で止まる。
+    let i = k.pieces.names.lookup(name) ?? HELPER_SLOTS - 1
+    f.used.push(i)
+    op_with(mut f, 0x10, i)
+}
+
+/// 条件が成り立てば停止する。
+priv fn trap_when(mut f: Fuse, k: Linker, name: str) {
+    when(mut f)
+    help(mut f, k, name)
+    op(mut f, 0x0b)
+}
+
+/// 使う型の並びを変えずに、共用のレジスタの値を取り出す変換と、その逆。
+priv fn recast(mut f: Fuse, have: u8, want: u8) {
+    match (have, want) {
+        (0x7f, 0x7d) => op(mut f, 0xbe)
+        (0x7e, 0x7d) => {
+            op(mut f, 0xa7)
+            op(mut f, 0xbe)
+        }
+        (0x7e, 0x7c) => op(mut f, 0xbf)
+        (0x7e, 0x7f) => op(mut f, 0xa7)
+        (0x7d, 0x7f) => op(mut f, 0xbc)
+        (0x7d, 0x7e) => {
+            op(mut f, 0xbc)
+            op(mut f, 0xad)
+        }
+        (0x7c, 0x7e) => op(mut f, 0xbd)
+        (0x7f, 0x7e) => op(mut f, 0xad)
+        _ => ()
+    }
+}
+
+/// 境界の関数を通っている間の印を付け外しする。
+priv fn lock(mut f: Fuse, k: Linker, owner: u64, on: bool) {
+    const32(mut f, if on { 1 } else { 0 })
+    op_with(mut f, 0x24, k.pieces.locks[owner])
+}
+
+/// 印の付いているインスタンスからの呼び出しなら停止する。
+priv fn gate(mut f: Fuse, k: Linker, owner: u64) {
+    if owner == 0 { return }
+    op_with(mut f, 0x23, k.pieces.locks[owner])
+    trap_when(mut f, k, "trap_leave")
+}
+
+/// ほかのインスタンスへ、呼び出し側のスタックのまま入る。
+priv fn enter_instance(mut f: Fuse, k: Linker, owner: u64) {
+    if owner == 0 || !k.concurrent { return }
+    const32(mut f, owner)
+    help(mut f, k, "sync_enter")
+}
+priv fn leave_instance(mut f: Fuse, k: Linker, owner: u64) { if owner != 0 && k.concurrent { help(mut f, k, "sync_leave") } }
+
+// ---- 関数の出し入れ ----
+
+/// 本体を後で付ける関数の番号を取る。
+priv fn declare(mut l: Layout, params: Vec<u8>, results: Vec<u8>) -> u64 {
+    let sig = intern(mut l, FuncType { params: params.clone(), results: results.clone() })
+    l.funcs.push(FuncDef { sig, origin: .Wasm { instance: 0, index: 0 } })
+    l.funcs.len() - 1
+}
+
+/// 組み立て終わった本体を id に付ける。
+priv fn finish_piece(mut k: Linker, id: u64, mut f: Fuse) {
+    op(mut f, 0x0b)
+    for i in f.used { k.pieces.used[i] = true }
+    let from = k.pieces.code.len()
+    // 同じ型が続くところをまとめる。
+    let runs: Vec<(u64, u8)> = []
+    for t in f.locals {
+        if runs.len() > 0 && runs[runs.len() - 1].1 == t { runs[runs.len() - 1].0 += 1 } else { runs.push((1, t)) }
+    }
+    put_uleb(mut k.pieces.code, runs.len())
+    for (n, t) in runs {
+        put_uleb(mut k.pieces.code, n)
+        k.pieces.code.push_byte(t)
+    }
+    k.pieces.code.push_bytes(f.code.view_of())
+    k.pieces.list.push(Piece { id, from, end: k.pieces.code.len() })
+}
+
+/// 決まった値に続けて自分の引数を渡し、C の関数を呼ぶだけの関数を作る。C の側が i64 を求める引数は、ビット列のまま広げる。
+priv fn forward(mut k: Linker, owner: u64, name: str, fixed_values: Vec<u64>, params: Vec<u8>, results: Vec<u8>) -> u64 {
+    let f = Fuse { params: params.len() }
+    gate(mut f, k, owner)
+    let sig = k.pieces.helpers[k.pieces.names.lookup(name) ?? 0].sig
+    let (want, _) = split_sig(sig)
+    for i in 0..fixed_values.len() { if want[i] == I64 { const64(mut f, fixed_values[i]) } else { const32(mut f, fixed_values[i]) } }
+    for i in 0..params.len() {
+        get(mut f, i.to_u32())
+        recast(mut f, params[i], want[fixed_values.len() + i])
+    }
+    help(mut f, k, name)
+    let id = declare(mut k.p.layout, params, results)
+    finish_piece(mut k, id, mut f)
+    id
+}
+
+/// 組み立てた関数を、すべてをインポートする 1 つのモジュールにまとめて、プログラムに加える。
+priv fn seal(mut k: Linker) fails { Error } {
+    adapt(mut k)?
+    let funcs: Vec<u64> = []
+    for i in 0..HELPER_SLOTS {
+        funcs.push(if k.pieces.used[i] {
+            let h = k.pieces.helpers[i]
+            let (params, results) = split_sig(h.sig)
+            let body = h.body.clone()
+            host(mut k.p.layout, params, results, body).id
+        } else { 0 })
+    }
+    let l = Layout {}
+    std.mem.swap(mut l, mut k.p.layout)
+    let m = Module { file: k.p.files.len(), types: l.sigs.clone() }
+    for id in 0..l.funcs.len() { funcs.push(id) }
+    let instance = l.instances.len()
+    m.imported_funcs = funcs.len()
+    for p in k.pieces.list {
+        l.funcs[p.id].origin = .Wasm { instance, index: funcs.len() }
+        funcs.push(p.id)
+        m.codes.push(Code { start: p.from, end: p.end })
+    }
+    for i in 0..funcs.len() {
+        m.funcs.push(l.funcs[funcs[i]].sig.to_u32())
+        m.declared.insert(i.to_u32(), true)
+    }
+    let inst = Instance { module: k.p.modules.len(), funcs }
+    m.imported_memories = l.memories.len()
+    for i in 0..l.memories.len() {
+        m.memories.push(l.memories[i].limits)
+        inst.memories.push(i)
+    }
+    m.imported_globals = l.globals.len()
+    for i in 0..l.globals.len() {
+        m.globals.push(Global { type_of: l.globals[i].type_of, init: [] })
+        inst.globals.push(i)
+    }
+    l.instances.push(inst)
+    std.mem.swap(mut l, mut k.p.layout)
+    k.p.modules.push(m)
+    let code = std.bytes.Bytes.new()
+    std.mem.swap(mut code, mut k.pieces.code)
+    k.p.files.push(code.into_vec())
+    k.p.paths.push("")
+    k.p.joints = .Some(instance)
+    k.p.owners = k.owners
+}

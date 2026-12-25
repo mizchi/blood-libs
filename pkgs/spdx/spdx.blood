@@ -1,0 +1,290 @@
+/// SPDX license expressions such as `MIT OR (Apache-2.0 WITH LLVM-exception AND BSD-3-Clause)`: reads and decides them, and knows the listed licenses.
+namespace spdx
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Empty
+    /// Neither a listed license or exception, nor a `LicenseRef-` or `AdditionRef-`.
+    Unknown { at: u64 }
+    /// A word or sign that cannot stand here, or something missing at the end.
+    Unexpected { at: u64 }
+    Unclosed { at: u64 }
+    /// An id that is no longer to be used, such as `GPL-2.0`.
+    Deprecated { at: u64 }
+    /// A `+` after a space or a GNU license, which spells it `-or-later`.
+    Plus { at: u64 }
+}
+
+/// A license an expression asks for. `id` may also be `LicenseRef-x` or `DocumentRef-x:LicenseRef-y`.
+@derive(Eq)
+pub struct Term {
+    id: str
+    /// Later versions will do as well, `+`.
+    later: bool
+    /// What follows `WITH`.
+    addition: Option<str>
+}
+
+impl std.Show for Term {
+    fn show(t: Self, mut out: str) {
+        out.push(t.id)
+        if t.later { out.push("+") }
+        if t.addition is .Some(a) { out.push(" WITH ${a}") }
+    }
+}
+
+// 後置の並び。Term は terms を先頭から順に 1 つずつ使う。
+@derive(Copy, Eq)
+priv enum Step { Term, And, Or }
+
+pub struct Expression {
+    /// The licenses named, from left to right.
+    terms: Vec<Term>
+    priv steps: Vec<Step>
+}
+
+@derive(Copy, Eq)
+priv enum Waiting { And, Or, Open { at: u64 } }
+
+/// A license of the SPDX list. Capital and small letters are the same in ids.
+pub struct License { id: str, name: str, fsf_libre: bool, osi_approved: bool, deprecated: bool, copyleft: bool, gnu: bool }
+
+pub fn license(id: str) -> Option<License> {
+    let i = search(id, LICENSES.len()) { i => LICENSES[i].0 } ?? return .None
+    let (id, name, flags) = LICENSES[i]
+    .Some(License {
+        id: id.clone(), name: name.clone(), fsf_libre: flags & 1 != 0, osi_approved: flags & 2 != 0,
+        deprecated: flags & 4 != 0, copyleft: flags & 8 != 0, gnu: flags & 16 != 0,
+    })
+}
+
+priv fn search(id: str, count: u64, name: |u64| -> str) -> Option<u64> {
+    let wanted = std.text.ascii_lower_str(id)
+    let (low, high) = (0u64, count)
+    while low < high {
+        let mid = (low + high) / 2
+        let here = std.text.ascii_lower_str(name(mid))
+        if here == wanted { return .Some(mid) }
+        if here < wanted { low = mid + 1 } else { high = mid }
+    }
+    .None
+}
+
+priv fn is_name(c: u8) -> bool { std.text.is_ascii_digit(c) || (c | 32) >= 'a' && (c | 32) <= 'z' || c == '-' || c == '.' }
+
+// `DocumentRef-x:` を前に置ける、利用者が決めた名前か。
+priv fn is_reference(word: str, prefix: str) -> bool {
+    let colon = std.text.find_byte_in(word, 0, word.len(), ':')
+    let from: u64 = 0
+    if colon < word.len() {
+        if !word.starts_with("DocumentRef-") || colon == 12 { return false }
+        from = colon + 1
+    }
+    let rest = word[from..word.len()]
+    rest.starts_with(prefix) && rest.len() > prefix.len() && std.text.find_byte_in(rest, 0, rest.len(), ':') == rest.len()
+}
+
+// よく見かける、一覧にない書き方。長いものを先に置く。
+priv const LOOSE: [(str, str); 25] = [
+    ("agplv3", "AGPL-3.0-only"), ("agpl", "AGPL-3.0-only"), ("apache 2.0", "Apache-2.0"), ("apache-2", "Apache-2.0"), ("apache2", "Apache-2.0"),
+    ("apache", "Apache-2.0"), ("asl2.0", "Apache-2.0"), ("bsd 2-clause", "BSD-2-Clause"), ("bsd-2clause", "BSD-2-Clause"), ("bsd3", "BSD-3-Clause"),
+    ("bsd", "BSD-2-Clause"), ("cc0", "CC0-1.0"), ("gnu gpl v2", "GPL-2.0-only"), ("gnu gpl v3", "GPL-3.0-only"), ("gpl v2", "GPL-2.0-only"),
+    ("gpl v3", "GPL-3.0-only"), ("gpl2", "GPL-2.0-only"), ("gpl3", "GPL-3.0-only"), ("gplv2", "GPL-2.0-only"), ("gplv3", "GPL-3.0-only"),
+    ("gpl", "GPL-2.0-only"), ("lgpl", "LGPL-2.0-only"), ("mpl2", "MPL-2.0"), ("mpl", "MPL-2.0"), ("simplified bsd license", "BSD-2-Clause"),
+]
+
+priv fn loose(s: str, at: u64) -> Option<(str, u64)> {
+    for (name, id) in LOOSE {
+        let end = at + name.len()
+        if end <= s.len() && s.is_char_boundary(end) && std.text.eq_ignore_ascii_case(s[at..end], name) {
+            if end == s.len() || !is_name(byte(s, end)) { return .Some((id.clone(), end)) }
+        }
+    }
+    .None
+}
+
+priv enum Token { And, Or, With, Open, Close, Plus, License(str), Reference(str), Addition(str) }
+
+// 空白を飛ばした後の at から 1 語を読み、at をその後ろへ進める。
+priv fn token(s: str, mut at: u64, lax: bool) -> Token fails { Error } {
+    let start = at
+    at += 1
+    match byte(s, start) {
+        '(' => return .Open
+        ')' => return .Close
+        '+' => return .Plus
+        '/' => if lax { return .Or }
+        _ => {}
+    }
+    at = start
+    while at < s.len() && (is_name(byte(s, at)) || byte(s, at) == ':') { at += 1 }
+    let word = s[start..at]
+    match word {
+        "AND" | "and" => return .And
+        "OR" | "or" => return .Or
+        "WITH" | "with" => return .With
+        _ => {}
+    }
+    if license(word) is .Some(l) { return .License(l.id) }
+    if search(word, EXCEPTIONS.len(), { i => EXCEPTIONS[i] }) is .Some(i) { return .Addition(EXCEPTIONS[i].clone()) }
+    if is_reference(word, "LicenseRef-") { return .Reference(word.clone()) }
+    if is_reference(word, "AdditionRef-") { return .Addition(word.clone()) }
+    if !lax { fail .Unknown { at: start } }
+    let (id, end) = loose(s, start) ?? fail .Unknown { at: start }
+    at = end
+    .License(id)
+}
+
+// 直前に読んだもの。Operator は式の初めと開き括弧の後も含む。
+@derive(Copy, Eq)
+priv enum Before { Operator, License, Reference, With, Whole }
+
+priv fn byte(s: str, at: u64) -> u8 { let d: [u8] = s; d[at] }
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c >= 9 && c <= 13 }
+
+/// `AND` binds tighter than `OR`. With `lax`, also takes what package metadata tends to say: `/` for `OR`, names such as `Apache 2.0` or `GPLv3`,
+/// and ids no longer in use, of which GNU ones come out as `-only` or `-or-later`.
+pub fn parse(s: str, lax: bool = false) -> Expression fails { Error } {
+    let terms: Vec<Term> = []
+    let steps: Vec<Step> = []
+    let waiting: Vec<Waiting> = []
+    let before: Before = .Operator
+    let at: u64 = 0
+    loop {
+        let spaced = at < s.len() && is_space(byte(s, at))
+        while at < s.len() && is_space(byte(s, at)) { at += 1 }
+        if at == s.len() { break }
+        let start = at
+        let next = token(s, mut at, lax)?
+        let fits = match next {
+            .License(_) | .Reference(_) | .Open => before == .Operator
+            .Addition(_) => before == .With
+            .Plus => spaced || before == .License
+            .With => before == .License || before == .Reference
+            _ => before != .Operator && before != .With
+        }
+        if !fits { fail .Unexpected { at: start } }
+        before = match next {
+            .License(id) => { terms.push(listed(id, lax, start)?); steps.push(.Term); .License }
+            .Reference(id) => { terms.push(Term { id: id.clone(), later: false, addition: .None }); steps.push(.Term); .Reference }
+            .Open => { waiting.push(.Open { at: start }); .Operator }
+            .Addition(id) => { terms[terms.len() - 1].addition = .Some(id.clone()); .Whole }
+            .Plus => {
+                if spaced { fail .Plus { at: start } }
+                add_later(mut terms[terms.len() - 1], lax, start)?
+                .Reference
+            }
+            .With => .With
+            .Close => { if !close(mut steps, mut waiting) { fail .Unexpected { at: start } }; .Whole }
+            .And => { waiting.push(.And); .Operator }
+            .Or => { settle_and(mut steps, mut waiting); waiting.push(.Or); .Operator }
+        }
+    }
+    if terms.is_empty() && waiting.is_empty() { fail .Empty }
+    if before == .Operator || before == .With { fail .Unexpected { at } }
+    while waiting.try_pop() is .Some(w) {
+        match w { .And => steps.push(.And), .Or => steps.push(.Or), .Open { at } => fail .Unclosed { at } }
+    }
+    Expression { terms, steps }
+}
+
+priv fn settle_and(mut steps: Vec<Step>, mut waiting: Vec<Waiting>) {
+    while !waiting.is_empty() && waiting[waiting.len() - 1] == .And { waiting.truncate(waiting.len() - 1); steps.push(.And) }
+}
+
+// 対応する開き括弧があったか。
+priv fn close(mut steps: Vec<Step>, mut waiting: Vec<Waiting>) -> bool {
+    while waiting.try_pop() is .Some(w) {
+        match w { .And => steps.push(.And), .Or => steps.push(.Or), .Open { .. } => return true }
+    }
+    false
+}
+
+priv fn listed(id: str, lax: bool, at: u64) -> Term fails { Error } {
+    let l = license(id) ?? fail .Unknown { at }
+    if l.deprecated && !lax { fail .Deprecated { at } }
+    let only = "${id}-only"
+    Term { id: if lax && l.gnu && license(only) is .Some(_) { only } else { l.id }, later: false, addition: .None }
+}
+
+priv fn add_later(mut t: Term, lax: bool, at: u64) fails { Error } {
+    let l = license(t.id) ?? return
+    if !l.gnu { t.later = true; return }
+    if !lax || !t.id.ends_with("-only") { fail .Plus { at } }
+    t.id = "${t.id[0..t.id.len() - 5]}-or-later"
+}
+
+/// A single license, with an exception or without: one a project is ready to accept.
+pub fn term(s: str) -> Term fails { Error } {
+    let e = parse(s)?
+    if e.terms.len() > 1 { fail .Unexpected { at: 0 } }
+    e.terms[0].clone()
+}
+
+/// Whether accepting this license meets what an expression asks for: the same license, or a later version where `+` allows it.
+pub fn Term.satisfies(accepted: Term, asked: Term) -> bool {
+    if accepted.addition != asked.addition { return false }
+    if accepted.id == asked.id { return true }
+    if !asked.later { return false }
+    // LPPL だけは、版に文字が付く。
+    if accepted.id.starts_with("LPPL-") && asked.id.starts_with("LPPL-") { return accepted.id > asked.id }
+    let have = accepted.id.split("-")
+    let want = asked.id.split("-")
+    if have.len() != want.len() { return false }
+    for i in 0..have.len() {
+        if have[i] != want[i] && !(is_version(have[i]) && is_version(want[i]) && have[i] > want[i]) { return false }
+    }
+    true
+}
+
+priv fn is_version(s: str) -> bool {
+    let d: [u8] = s
+    for c in d { if c != '.' && !std.text.is_ascii_digit(c) { return false } }
+    true
+}
+
+/// Whether accepting these licenses is enough to use what the expression covers.
+pub fn Expression.allows(e: Expression, accepted: [Term]) -> bool {
+    let stack: Vec<bool> = []
+    let n: u64 = 0
+    for step in e.steps {
+        match step {
+            .Term => {
+                let met = false
+                for a in accepted { if a.satisfies(e.terms[n]) { met = true } }
+                stack.push(met)
+                n += 1
+            }
+            .And => { let y = stack.pop() ?? false; let x = stack.pop() ?? false; stack.push(x && y) }
+            .Or => { let y = stack.pop() ?? false; let x = stack.pop() ?? false; stack.push(x || y) }
+        }
+    }
+    stack.pop() ?? false
+}
+
+/// With only the parentheses it needs.
+impl std.Show for Expression {
+    fn show(e: Self, mut out: str) {
+        // 項ごとの、前に置く演算子と、開く括弧、閉じる括弧の数。長い式でも文字列を組み直さずに済む。
+        let marks: Vec<(str, u64, u64)> = [("", 0, 0) for _ in 0..e.terms.len()]
+        let stack: Vec<(u64, u64, bool)> = []
+        let n: u64 = 0
+        for step in e.steps {
+            if step == .Term { stack.push((n, n, false)); n += 1; continue }
+            let is_or = step == .Or
+            let (right, last, right_or) = stack.pop() ?? break
+            let (first, left, left_or) = stack.pop() ?? break
+            if left_or && !is_or { marks[first].1 += 1; marks[left].2 += 1 }
+            if right_or && !is_or { marks[right].1 += 1; marks[last].2 += 1 }
+            marks[right].0 = if is_or { " OR " } else { " AND " }
+            stack.push((first, last, is_or))
+        }
+        for i in 0..e.terms.len() {
+            out.push(marks[i].0)
+            for _ in 0..marks[i].1 { out.push("(") }
+            out.push("${e.terms[i]}")
+            for _ in 0..marks[i].2 { out.push(")") }
+        }
+    }
+}

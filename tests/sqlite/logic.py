@@ -4,7 +4,7 @@
     python3 tests/sqlite/logic.py [--bin 実行ファイル] [--jobs 4] [-k ファイル名の一部]
 
 初回は GitHub から約 116 MB を取得し、dist/sqllogictest に展開する (約 1.2 GB)。
-判定は sqlite/logic.blood がファイルごとにプロセス内で行う。
+判定は cli/sqlite_logic.blood がファイルごとにプロセス内で行う。
 """
 import argparse
 import os

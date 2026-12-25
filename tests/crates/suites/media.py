@@ -96,8 +96,8 @@ def cvss():
 
 
 def _spdx_names(kind):
-    """crates/spdx_data.blood に書き出した、本物の一覧。"""
-    text = (Path(__file__).parents[3] / "crates/spdx_data.blood").read_text()
+    """pkgs/spdx/spdx_data.blood に書き出した、本物の一覧。"""
+    text = (Path(__file__).parents[3] / "pkgs/spdx/spdx_data.blood").read_text()
     if kind == "exceptions":
         return re.findall(r'^    "(.+)",$', text, re.M)
     return re.findall(r'^    \("([^"]+)"', text, re.M)
@@ -302,7 +302,7 @@ def maxminddb():
 
 
 def terminfo():
-    text = (Path(__file__).parents[3] / "crates/terminfo_data.blood").read_text()
+    text = (Path(__file__).parents[3] / "pkgs/terminfo/terminfo_data.blood").read_text()
     names = [re.findall(r'"(.+?)"', part) for part in text.split("priv const")[1:]]
     # 本物は、termcap から来た短い名前を知らない。
     known = [[n for n in part if not re.match("OT|meml|memu|box1", n)] for part in names]
@@ -643,7 +643,7 @@ def zopfli():
 
 def _fax_codes(name):
     """移植が持っている符号の表。正しいかどうかは、本物が読めるかどうかでわかる。"""
-    source = (Path(__file__).parents[3] / "crates/fax.blood").read_text()
+    source = (Path(__file__).parents[3] / "pkgs/fax/fax.blood").read_text()
     return " ".join(re.findall(r'"([01 ]+)"', source.split(f"const {name}:")[1].split("]\n")[0])).split()
 
 

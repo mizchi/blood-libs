@@ -1,0 +1,45 @@
+namespace strsim
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() < 1e-3 }
+
+test "strsim counts edits by character" {
+    assert hamming("hamming", "hammers") == .Some(3)
+    assert hamming("ham", "hamming") is .None
+    assert hamming("日本", "日ペ") == .Some(1)
+    assert levenshtein("kitten", "sitting") == 3
+    assert levenshtein("", "abc") == 3 && levenshtein("abc", "") == 3 && levenshtein("abc", "abc") == 0
+    assert levenshtein("ö東", "o東") == 1
+    // "ca" → "abc" は OSA だと 3、部分文字列を再編集できる距離だと 2。
+    assert osa_distance("ca", "abc") == 3
+    assert damerau_levenshtein("ca", "abc") == 2
+    assert osa_distance("ab", "ba") == 1
+    assert osa_distance("", "") == 0 && osa_distance("ab", "") == 2 && osa_distance("", "ab") == 2
+}
+
+test "strsim similarities stay between 0 and 1" {
+    assert near(normalized_levenshtein("kitten", "sitting"), 0.571)
+    assert normalized_levenshtein("", "") == 1.0 && normalized_levenshtein("", "x") == 0.0
+    assert near(normalized_damerau_levenshtein("levenshtein", "löwenbräu"), 0.272)
+    assert near(jaro("Friedrich Nietzsche", "Jean-Paul Sartre"), 0.392)
+    assert near(jaro("martha", "marhta"), 0.944)
+    assert jaro("", "") == 1.0 && jaro("", "a") == 0.0 && jaro("a", "a") == 1.0 && jaro("a", "b") == 0.0
+    assert near(jaro_winkler("cheeseburger", "cheese fries"), 0.866)
+    assert near(jaro_winkler("martha", "marhta"), 0.961)
+    assert near(sorensen_dice("feris", "ferris"), 0.888)
+    assert sorensen_dice("a b", "ab") == 1.0 && sorensen_dice("a", "b") == 0.0
+    // 非 ASCII でも 1 文字を 1 として数える。
+    assert sorensen_dice("東京都", "東京") == 2.0 / 3.0
+}
+
+test "strsim distances are symmetric and ordered" (seed: u64, mut t: std.Tape) {
+    let word = ""
+    let other = ""
+    for _ in 0..t.pick(9) { word.push(std.text.from_scalar('a' + t.pick(3).to_u32())) }
+    for _ in 0..t.pick(9) { other.push(std.text.from_scalar('a' + t.pick(3).to_u32())) }
+    let lev = levenshtein(word, other)
+    let osa = osa_distance(word, other)
+    let dam = damerau_levenshtein(word, other)
+    assert dam <= osa && osa <= lev
+    assert lev == levenshtein(other, word) && osa == osa_distance(other, word)
+    if hamming(word, other) is .Some(h) { assert lev <= h }
+}

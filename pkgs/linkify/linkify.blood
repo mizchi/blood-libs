@@ -1,0 +1,246 @@
+/// Finds web and mail addresses in plain text, and leaves out the punctuation around them.
+namespace linkify
+
+@derive(Copy, Eq)
+pub enum Kind { Url, Email }
+
+/// `text[start..end]` is the address.
+@derive(Copy, Eq)
+pub struct Link { start: u64, end: u64, kind: Kind }
+
+@derive(Copy)
+pub struct Options {
+    urls: bool = true
+    emails: bool = true
+    /// Without it, `example.org/path` is a link too.
+    needs_scheme: bool = true
+    /// Without it, `root@localhost` is an address too.
+    needs_dot: bool = true
+    /// Allows letters outside ASCII in hosts and paths.
+    unicode: bool = true
+}
+
+/// The links from left to right; they do not overlap.
+pub fn links(text: str, options: Options = Options {}) -> Vec<Link> {
+    let out: Vec<Link> = []
+    let bytes: [u8] = text
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let found: Option<Link> = match bytes[at] {
+            ':' if options.urls => url(text, from, at, options)
+            '.' if options.urls && !options.needs_scheme => bare(text, from, at, options)
+            '@' if options.emails => email(text, from, at, options)
+            _ => .None
+        }
+        at += 1
+        if found is .Some(l) { out.push(l); from = l.end; at = l.end }
+    }
+    out
+}
+
+priv fn url(s: str, from: u64, at: u64, o: Options) -> Option<Link> {
+    if !std.text.matches_at(s, at, "://") || at + 3 == s.len() { return .None }
+    let bytes: [u8] = s
+    let first = at
+    let digit = at
+    let i = at
+    while i > from && (std.text.is_ascii_alnum(bytes[i - 1]) || is_one_of(bytes[i - 1], "+-.")) {
+        i -= 1
+        if std.text.is_ascii_alpha(bytes[i]) { first = i } else if std.text.is_ascii_digit(bytes[i]) { digit = i }
+    }
+    // 3http は、語の途中から始まる見かけの方式。
+    if first == at || digit + 1 == first || (i > from && bytes[i - 1] == '@') { return .None }
+    let known = std.text.ascii_lower_str(s[first..at].clone()) is ("https" | "http" | "ftp" | "ssh")
+    let host = authority(s, at + 3, Want { userinfo: true, host: known, port: true, unicode: o.unicode })?
+    let end = path_end(s, host.end, quote(bytes, from, i), o.unicode)
+    if end == at + 3 { .None } else { .Some(Link { start: first, end, kind: .Url }) }
+}
+
+priv fn bare(s: str, from: u64, at: u64, o: Options) -> Option<Link> {
+    let bytes: [u8] = s
+    let start = at
+    while start > from {
+        let i = previous(s, start)
+        let c = std.text.decode_char(s, i).c
+        if !(is_ascii_alnum(c) || c == '-' || (o.unicode && is_wide(c))) { break }
+        start = i
+    }
+    if start == at || bytes[at - 1] == '-' || bytes[start] == '-' || (start > from && is_one_of(bytes[start - 1], "/@.")) { return .None }
+    let host = authority(s, start, Want { userinfo: false, host: true, port: true, unicode: o.unicode })?
+    if !host.dotted { return .None }
+    .Some(Link { start, end: path_end(s, host.end, quote(bytes, from, start), o.unicode), kind: .Url })
+}
+
+priv fn email(s: str, from: u64, sign: u64, o: Options) -> Option<Link> {
+    let start = sign
+    let i = sign
+    while i > from {
+        let at = previous(s, i)
+        let c = std.text.decode_char(s, at).c
+        if c == '@' { return .None }
+        // 点は、文字に挟まれたものだけ。
+        if c == '.' && i == start && i < sign { i = at; continue }
+        if !(is_ascii_alnum(c) || is_wide(c) || (c < 128 && is_one_of(c.to_u8(), "!#$$%&'*+-/=?^_`{|}~"))) { break }
+        i = at
+        start = at
+    }
+    if start == sign { return .None }
+    let host = authority(s, sign + 1, Want { userinfo: false, host: true, port: false, unicode: true })?
+    if host.end == sign + 1 || (o.needs_dot && !host.dotted) { return .None }
+    .Some(Link { start, end: host.end, kind: .Email })
+}
+
+// end の手前の文字の始まり。
+priv fn previous(s: str, end: u64) -> u64 {
+    let at = end - 1
+    while at > 0 && !s.is_char_boundary(at) { at -= 1 }
+    at
+}
+
+priv fn is_ascii_alnum(c: u32) -> bool { c < 128 && std.text.is_ascii_alnum(c.to_u8()) }
+
+// 空白と制御文字を除く、ASCII の外の文字。
+priv fn is_wide(c: std.text.Char) -> bool { c > 0xa0 && !std.text.is_whitespace(c) }
+
+priv fn is_one_of(b: u8, set: str) -> bool { std.bytes.find_byte(set, 0, set.len(), b) < set.len() }
+
+priv fn quote(bytes: [u8], from: u64, start: u64) -> u8 { if start > from && is_one_of(bytes[start - 1], "'\"") { bytes[start - 1] } else { 0 } }
+
+@derive(Copy)
+priv struct Want { userinfo: bool, host: bool, port: bool, unicode: bool }
+@derive(Copy)
+priv struct Host { end: u64, dotted: bool }
+
+// ホスト名を必ず求めるのは、よく知られた方式とメールだけ。他の方式では、区切りの文字まで何でも通す。
+priv fn authority(s: str, start: u64, want: Want) -> Option<Host> {
+    let none = s.len()
+    let userinfo = want.userinfo
+    // 最後のラベルの手前の点。次のラベルが始まるまでは pending に置く。
+    let pending = none
+    let dot = none
+    let dots: u64 = 0
+    let after_letter = false
+    let label = false
+    let numeric = true
+    let valid = true
+    let ended = false
+    let end = start
+    let at = start
+    while at < s.len() && !(want.host && !userinfo && !valid) {
+        let c = std.text.decode_char(s, at)
+        let next = at + c.len
+        let last = false
+        if c.c >= 128 && !(want.unicode && is_wide(c.c)) { break }
+        if c.c >= 128 || is_ascii_alnum(c.c) {
+            let digit = c.c <= '9'
+            after_letter = true
+            label = true
+            if digit { if dot != pending { dots += 1 } } else { numeric = false }
+            dot = pending
+            if ended { valid = false }
+            last = !want.host || !ended
+        } else if c.c == '-' {
+            if !label { valid = false }
+            after_letter = false
+            numeric = false
+            last = !want.host
+        } else if c.c == '.' {
+            if !after_letter { ended = true }
+            after_letter = false
+            label = false
+            pending = at
+        } else if c.c == '_' || c.c == '~' {
+            valid = false
+        } else if is_one_of(c.c.to_u8(), "!$$&'()*+,;=") {
+            ended = true
+            if !userinfo && want.host { break }
+        } else if c.c == ':' {
+            if !userinfo && !want.port { break }
+            pending = dot
+        } else if c.c == '@' {
+            if !userinfo { return .None }
+            // ここまでは利用者名だったので、ホスト名を読み直す。
+            userinfo = false
+            pending = none
+            dot = none
+            after_letter = false
+            label = false
+            numeric = true
+            valid = true
+            ended = false
+        } else if c.c == '[' && valid && !ended {
+            let close = ipv6_end(s, next)
+            if close == next { break }
+            numeric = false
+            pending = none
+            end = close
+            at = close
+            continue
+        } else {
+            if c.c == '/' && !want.host { end = at }
+            break
+        }
+        if last { end = next }
+        at = next
+    }
+    let found = Host { end, dotted: dot != none }
+    if !want.host { return .Some(found) }
+    if !valid || (numeric && dots != 3) { return .None }
+    // v1.1 や abc.d のようなものを外す。
+    if !numeric && dot != none && !is_top_level(s, dot + 1) { return .None }
+    .Some(found)
+}
+
+priv fn is_top_level(s: str, from: u64) -> bool {
+    let at = from
+    for _ in 0u64..2 {
+        if at == s.len() { return false }
+        let c = std.text.decode_char(s, at)
+        if !(is_wide(c.c) || (c.c < 128 && std.text.is_ascii_alpha(c.c.to_u8()))) { return false }
+        at += c.len
+    }
+    true
+}
+
+// `]` の次の位置。IPv6 の番地でなければ from のまま。
+priv fn ipv6_end(s: str, from: u64) -> u64 {
+    let bytes: [u8] = s
+    let zone = false
+    for i in from..s.len() {
+        let b = bytes[i]
+        if b == ']' && i > from { return i + 1 }
+        if b == '%' && !zone { zone = true } else if !(std.text.is_ascii_hexdigit(b) || b == ':' || b == '.' || (zone && std.text.is_ascii_alpha(b))) { return from }
+    }
+    from
+}
+
+// 文の一部らしい句読点と、対になる開きのない括弧の手前で止まる。
+priv fn path_end(s: str, start: u64, quote: u8, unicode: bool) -> u64 {
+    let end = start
+    if start == s.len() || !is_one_of(s.byte(start), "/?#") { return end }
+    let open: [u64; 3] = [0; 3]
+    let quoted = false
+    let previous = true
+    let at = start
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        let ascii = c.c < 128
+        let b: u8 = if ascii { c.c.to_u8() } else { 0 }
+        if c.c <= ' ' || c.c == 127 || (!ascii && !is_wide(c.c)) || (ascii && is_one_of(b, "|\"<>`")) { break }
+        let last = true
+        let opening = std.bytes.find_byte(b"([{", 0, 3, b)
+        let closing = std.bytes.find_byte(b")]}", 0, 3, b)
+        if opening < 3 { open[opening] += 1; last = false }
+        else if closing < 3 { if open[closing] == 0 { break }; open[closing] -= 1 }
+        else if ascii && is_one_of(b, "?!.,:;*") { last = false }
+        else if b == '/' { last = previous }
+        else if ascii && b == quote { break }
+        else if b == '\'' { quoted = !quoted; last = !quoted }
+        else if !ascii { last = unicode }
+        at += c.len
+        if last { end = at }
+        previous = ascii || unicode
+    }
+    end
+}

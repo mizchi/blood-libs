@@ -1,0 +1,57 @@
+namespace wasm
+
+// 速い段の実行ファイルを、台の写しから組み立てる。リンカーは起動しない。
+//
+// 扱うのは自分で Clang に作らせたファイルだけなので、出てくるはずのない形はすべて Unsupported にし、
+// 呼ぶ側が普通のコンパイルに切り替える。
+
+priv fn u16_at(data: [u8], at: u64) -> u64 fails { Error } {
+    if at + 2 > data.len { fail .Unsupported("truncated ELF file") }
+    data[at].to_u64() | data[at + 1].to_u64() << 8
+}
+
+priv fn u32_at(data: [u8], at: u64) -> u64 fails { Error } {
+    if at + 4 > data.len { fail .Unsupported("truncated ELF file") }
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+priv fn u64_at(data: [u8], at: u64) -> u64 fails { Error } {
+    if at > data.len || at + 8 > data.len { fail .Unsupported("truncated ELF file") }
+    std.bytes.load_u64_le(data, at)
+}
+
+/// 0 で終わる名前。
+priv fn name_at(data: [u8], from: u64) -> str {
+    let end = from
+    while end < data.len && data[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(data[from..end])
+}
+
+/// 台の末尾に区画を足せるように、ヘッダを書き換え、記号表を落とす。同じ番地に空けておいた区画が、足したものを指す。
+/// places は番地と長さで、返すのはファイルの中の位置。
+priv fn attach(mut base: std.bytes.Bytes, places: [(u64, u64)]) -> Vec<u64> fails { Error } {
+    let headers = u64_at(base.view_of(), 32)?
+    let count = u16_at(base.view_of(), 56)?
+    let end: u64 = 0
+    for i in 0..count { end = std.num.max(end, u64_at(base.view_of(), headers + i * 56 + 8)? + u64_at(base.view_of(), headers + i * 56 + 32)?) }
+    if end > base.len() || end < 64 || headers + count * 56 > end { fail .Unsupported("truncated ELF file") }
+    base.truncate(end)
+    base.put_u64_le(40, 0)
+    base.put_u32_le(60, 0)
+    let out: Vec<u64> = []
+    for (place, len) in places {
+        for i in 0..count {
+            let h = headers + i * 56
+            if u32_at(base.view_of(), h)? != 1 || u64_at(base.view_of(), h + 16)? != place { continue }
+            let at = (end + 4095) & 0xfffffffffffff000
+            base.put_u64_le(h + 8, at)
+            base.put_u64_le(h + 32, len)
+            base.put_u64_le(h + 40, len)
+            out.push(at)
+            end = at + len
+            break
+        }
+    }
+    if out.len() != places.len { fail .Unsupported("unexpected layout of the base executable") }
+    out
+}

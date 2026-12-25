@@ -1,0 +1,19 @@
+# des
+
+DES and 3DES.
+
+A port of the Rust crate [`des`](https://crates.io/crates/des) 0.9.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
+
+```sh
+blood pkg add github:mizchi/blood-playground@des-v0.1.0 --path pkgs/des
+```
+
+```blood
+let key = des.TripleDes.new(b"0123456789abcdefghijklmn")?
+let sealed = cipher.cbc_encrypt<des.TripleDes>(key, [0u8; 8], b"old data")?
+cipher.cbc_decrypt<des.TripleDes>(key, [0u8; 8], sealed)? // => b"old data"
+```
+
+## Licence
+
+MIT. The copyright notices of the original are in [LICENSE](LICENSE).

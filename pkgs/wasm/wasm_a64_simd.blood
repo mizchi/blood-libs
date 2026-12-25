@@ -1,0 +1,584 @@
+namespace wasm
+
+// SIMD 命令ごとの AArch64 コード。ほとんどは命令 1 つになる。C の関数は呼ばない。
+
+priv fn v_binary(mut f: Fast, op: u64, flip: bool) {
+    let b = loaded(mut f, taken_entry(mut f))
+    let a = loaded(mut f, taken_entry(mut f))
+    let (ra, rb) = (reg_of(f, a), reg_of(f, b))
+    let d = a64_target_of(mut f, true, a, b)
+    if flip { op3(mut f, op, d, rb, ra) } else { op3(mut f, op, d, ra, rb) }
+    result(mut f, V128, d, a, b)
+}
+
+/// 比べてから、すべてのビットを反転する。
+priv fn v_differs(mut f: Fast, op: u64) {
+    v_binary_raw(mut f, op)
+    a64_unary(mut f, 0x6e205800, V128)
+}
+
+priv fn v_binary_raw(mut f: Fast, op: u64) {
+    // 続きがあるので、結果をローカルへ直接は置かない。
+    let hint = f.hint
+    f.hint = NOREG
+    v_binary(mut f, op, false)
+    f.hint = hint
+}
+
+/// v31 で作った結果を、元のレジスタを空けてから置く。
+priv fn v_done(mut f: Fast, a: Entry, b: Entry) {
+    let d = a64_target_of(mut f, true, a, b)
+    move_reg(mut f, d, V31)
+    result(mut f, V128, d, a, b)
+}
+
+/// どれかのレーンが 0 でなければ 1。sum は、すでに v31 で調べ終えた印。
+priv fn v_reduce(mut f: Fast, from: u64, cc: u64) {
+    op3(mut f, 0x6ea0a400, V31, from, from)
+    op2(mut f, 0x9e660000, X17, V31)
+    op2(mut f, SF | 0x7100001f, XZR, X17)
+    a64_push_condition(mut f, cc)
+}
+
+priv fn v_shift(mut f: Fast, op: u64) {
+    let size = (op - 107) / 32
+    let bits = 8u64 << size
+    let kind = (op - 107) % 32
+    let n = taken_entry(mut f)
+    let a = loaded(mut f, taken_entry(mut f))
+    let ra = reg_of(f, a)
+    if n.kind == K_CONST {
+        let k = n.bits & (bits - 1)
+        if k == 0 {
+            f.stack.push(a)
+            return
+        }
+        let d = target(mut f, true, a, NONE)
+        // 右へは、幅の 2 倍から量を引いた形で書く。
+        op2(mut f, if kind == 0 { 0x4f005400 | (bits + k) << 16 } else { (if kind == 1 { 0x4f000400u64 } else { 0x6f000400 }) | (bits * 2 - k) << 16 }, d, ra)
+        result(mut f, V128, d, a, NONE)
+        return
+    }
+    n = loaded(mut f, n)
+    // 量はレーンごとに渡す。右へずらす命令はないので、負の量で左へずらす。
+    word(mut f, 0x12000000 | (3 + size - 1) << 10 | reg_of(f, n) << 5 | X17)
+    free_entry(mut f, n)
+    if kind != 0 { op3(mut f, 0x4b000000, X17, XZR, X17) }
+    op2(mut f, 0x4e000c00 | (1 << size) << 16, V31, X17)
+    let d = target(mut f, true, a, NONE)
+    op3(mut f, (if kind == 1 { 0x4e204400u64 } else { 0x6e204400 }) | size << 22, d, ra, V31)
+    result(mut f, V128, d, a, NONE)
+}
+
+/// 各レーンの符号を集めて整数にする。
+priv fn v_bitmask(mut f: Fast, op: u64) {
+    let a = loaded(mut f, taken_entry(mut f))
+    let ra = reg_of(f, a)
+    let d = target(mut f, false, NONE, NONE)
+    if op == 196 {
+        op2(mut f, 0x4e183c00, X17, ra)
+        op2(mut f, 0x9e660000, d, ra)
+        a64_shift_by(mut f, 1, 2, X17, X17, 63)
+        a64_shift_by(mut f, 1, 2, d, d, 63)
+        op3(mut f, 0x0b000000 | 1 << 10, d, d, X17)
+        result(mut f, I32, d, a, NONE)
+        return
+    }
+    let size = (op - 100) / 32
+    let bits = 8u64 << size
+    let (lo, hi): (u64, u64) = match size {
+        0 => (0x8040201008040201, 0x8040201008040201)
+        1 => (0x0008000400020001, 0x0080004000200010)
+        _ => (0x0000000200000001, 0x0000000800000004)
+    }
+    // 符号をレーン全体に広げ、レーンごとに違う 1 ビットだけを残して足し合わせる。
+    a64_vector(mut f, V30, lo, hi)
+    op2(mut f, 0x4f000400 | (bits + 1) << 16, V31, ra)
+    op3(mut f, 0x4e201c00, V31, V31, V30)
+    if size == 0 {
+        op3(mut f, 0x6e004000, V30, V31, V31)
+        op3(mut f, 0x4e003800, V31, V31, V30)
+        op2(mut f, 0x4e71b800, V31, V31)
+    } else { op2(mut f, 0x4e31b800 | size << 22, V31, V31) }
+    op2(mut f, 0x1e260000, d, V31)
+    result(mut f, I32, d, a, NONE)
+}
+
+/// 2 つの元を読む 2 命令で v31 を作る。low と high は、下半分と上半分を扱う命令。
+priv fn v_halves(mut f: Fast, low: u64, high: u64) {
+    let b = loaded(mut f, taken_entry(mut f))
+    let a = loaded(mut f, taken_entry(mut f))
+    op2(mut f, low, V31, reg_of(f, a))
+    op2(mut f, high, V31, reg_of(f, b))
+    v_done(mut f, a, b)
+}
+
+/// 隣どうしの積の和。long と long2 は下半分と上半分の積、join は隣どうしの和。
+priv fn v_dot(mut f: Fast, long: u64, join: u64) {
+    let b = loaded(mut f, taken_entry(mut f))
+    let a = loaded(mut f, taken_entry(mut f))
+    let (ra, rb) = (reg_of(f, a), reg_of(f, b))
+    op3(mut f, long, V31, ra, rb)
+    op3(mut f, long | 0x40000000, V30, ra, rb)
+    let d = a64_target_of(mut f, true, a, b)
+    op3(mut f, join, d, V31, V30)
+    result(mut f, V128, d, a, b)
+}
+
+priv fn v_multiply64(mut f: Fast) {
+    let b = loaded(mut f, taken_entry(mut f))
+    let a = loaded(mut f, taken_entry(mut f))
+    let (ra, rb) = (reg_of(f, a), reg_of(f, b))
+    let t = alloc(mut f, false)
+    let u = alloc(mut f, false)
+    let d = a64_target_of(mut f, true, a, b)
+    op2(mut f, 0x9e660000, X16, ra)
+    op2(mut f, 0x9e660000, X17, rb)
+    op2(mut f, 0x4e183c00, t, ra)
+    op2(mut f, 0x4e183c00, u, rb)
+    op3(mut f, 0x9b007c00, X16, X16, X17)
+    op3(mut f, 0x9b007c00, X17, t, u)
+    f.used = f.used & ~(1u64 << t | 1u64 << u)
+    op2(mut f, 0x9e670000, d, X16)
+    op2(mut f, 0x4e181c00, d, X17)
+    result(mut f, V128, d, a, b)
+}
+
+/// 遅いほうを選ぶ条件で a と b を選ぶ。pmin は b < a なら b、pmax は a < b なら b。
+priv fn v_pseudo(mut f: Fast, compare: u64, smaller: bool) {
+    let b = loaded(mut f, taken_entry(mut f))
+    let a = loaded(mut f, taken_entry(mut f))
+    let (ra, rb) = (reg_of(f, a), reg_of(f, b))
+    if smaller { op3(mut f, compare, V31, ra, rb) } else { op3(mut f, compare, V31, rb, ra) }
+    op3(mut f, 0x6e601c00, V31, rb, ra)
+    v_done(mut f, a, b)
+}
+
+/// 3 つ目の値を v31 に写し、そこへ重ねて計算する。
+priv fn v_accumulate(mut f: Fast, op: u64) {
+    let c = taken_entry(mut f)
+    let b = loaded(mut f, taken_entry(mut f))
+    let a = loaded(mut f, taken_entry(mut f))
+    put_in(mut f, V31, c)
+    op3(mut f, op, V31, reg_of(f, a), reg_of(f, b))
+    free_entry(mut f, c)
+    v_done(mut f, a, b)
+}
+
+/// 任意の並べ替え。よくある並びには専用の命令を使う。
+priv fn v_shuffle(mut f: Fast, lanes: [u8]) {
+    let b = taken_entry(mut f)
+    let a = taken_entry(mut f)
+    let same = a.kind == K_LOCAL && b.kind == K_LOCAL && a.bits == b.bits
+    let from_a = false
+    let from_b = false
+    for i in 0..16 { if lanes[i] < 16 || same { from_a = true } else { from_b = true } }
+    let single = !(from_a && from_b)
+    if single {
+        let other = if from_a { b } else { a }
+        free_entry(mut f, other)
+        if !from_a { a = b }
+        b = NONE
+    }
+    a = loaded(mut f, a)
+    if !single { b = loaded(mut f, b) }
+    let ra = reg_of(f, a)
+    let rb = if single { ra } else { reg_of(f, b) }
+    let m: Vec<u64> = []
+    for i in 0..16 { m.push(if single { lanes[i].to_u64() & 15 } else { lanes[i].to_u64() }) }
+    if shuffle_code(m, single) is .Some(found) {
+        let (op, turned) = found
+        let d = a64_target_of(mut f, true, a, b)
+        let (x, y) = if turned { (rb, ra) } else { (ra, rb) }
+        if op & 0x1f200c00 == 0x0e200800 || op & 0xffe0fc00 == 0x4e000400 { op2(mut f, op, d, x) } else { op3(mut f, op, d, x, y) }
+        result(mut f, V128, d, a, b)
+        return
+    }
+    let half: Vec<u64> = [0, 0]
+    for i in 0..16 { half[i / 8] |= m[i] << (i % 8 * 8) }
+    let (lo, hi) = (half[0], half[1])
+    if single {
+        a64_vector(mut f, V31, lo, hi)
+        let d = a64_target_of(mut f, true, a, b)
+        op3(mut f, 0x4e000000, d, ra, V31)
+        result(mut f, V128, d, a, b)
+        return
+    }
+    // 2 つから選ぶ命令は、番号の続いたレジスタを読む。
+    move_reg(mut f, V30, ra)
+    move_reg(mut f, V31, rb)
+    let d = a64_target_of(mut f, true, a, b)
+    a64_vector(mut f, d, lo, hi)
+    op3(mut f, 0x4e002000, d, V30, d)
+    result(mut f, V128, d, a, b)
+}
+
+/// 1 命令で書ける並びを探す。2 つ目の値が true なら、2 つの元を入れ替えて渡す。
+priv fn shuffle_code(m: Vec<u64>, single: bool) -> Option<(u64, bool)> {
+    let wrap: u64 = if single { 15 } else { 31 }
+    let first = m[0]
+    // つないだ 32 バイトから、続いた 16 バイトを取り出す。
+    let straight = true
+    for i in 0..16 { if m[i] != (first + i) & wrap { straight = false } }
+    if straight { return .Some((0x6e000000 | (first & 15) << 11, first >= 16)) }
+    for size in 0..4u64 {
+        let bytes = 1u64 << size
+        let lanes = 16 / bytes
+        // レーンの番号に直す。レーンの途中で切れていれば、もっと細かい幅でしか書けない。
+        let n: Vec<u64> = []
+        let whole = true
+        for k in 0..lanes {
+            let x = m[k * bytes]
+            for i in 0..bytes { if x & (bytes - 1) != 0 || m[k * bytes + i] != x + i { whole = false } }
+            n.push(x / bytes)
+        }
+        if !whole { continue }
+        let copy = true
+        for k in 1..lanes { if n[k] != n[0] { copy = false } }
+        if copy && n[0] < lanes { return .Some((0x4e000400 | (n[0] * 2 + 1) << (16 + size), false)) }
+        for turned in [false, true] {
+            if single && turned { continue }
+            let other = if single { 0 } else { lanes }
+            let flip = if turned { lanes } else { 0 }
+            for (op, low) in [(0x4e003800u64, 0u64), (0x4e007800, 1), (0x4e001800, 2), (0x4e005800, 3), (0x4e002800, 4), (0x4e006800, 5)] {
+                let good = true
+                for k in 0..lanes {
+                    let odd = low & 1
+                    let want = match low / 2 {
+                        0 => k / 2 + odd * lanes / 2 + if k & 1 == 1 { other } else { 0 }
+                        1 => k % (lanes / 2) * 2 + odd + if k >= lanes / 2 { other } else { 0 }
+                        _ => k / 2 * 2 + odd + if k & 1 == 1 { other } else { 0 }
+                    }
+                    if n[k] != want ^ flip { good = false }
+                }
+                if good { return .Some((op | size << 22, turned)) }
+            }
+        }
+        if single && size < 3 {
+            // 8、4、2 バイトの中で逆順にする。
+            for (op, group) in [(0x4e200800u64, 8u64), (0x6e200800, 4), (0x4e201800, 2)] {
+                let count = group / bytes
+                if count < 2 { continue }
+                let good = true
+                for k in 0..lanes { if n[k] != k ^ (count - 1) { good = false } }
+                if good { return .Some((op | size << 22, false)) }
+            }
+        }
+    }
+    .None
+}
+
+/// レーンの番号と幅を、命令の中の 1 つの値にまとめる。
+@inline(always)
+priv fn lane_bits(size: u64, i: u64) -> u64 { (i * 2 + 1) << (16 + size) }
+
+/// レーンを読み書きする命令の、レーンの幅（2 の何乗か）。
+priv fn lane_size(op: u64) -> u64 {
+    match op {
+        21 | 22 | 23 => 0
+        24 | 25 | 26 => 1
+        27 | 28 | 31 | 32 => 2
+        _ => 3
+    }
+}
+
+priv fn v_extract(mut f: Fast, op: u64, i: u64) {
+    let a = loaded(mut f, taken_entry(mut f))
+    let (_, _, t) = lane_type(op)
+    let size = lane_size(op)
+    let d = target(mut f, is_fp(t), a, NONE)
+    let code: u64 = match op {
+        31 | 33 => 0x5e000400
+        21 | 24 => 0x0e002c00
+        29 => 0x4e003c00
+        _ => 0x0e003c00
+    }
+    op2(mut f, code | lane_bits(size, i), d, reg_of(f, a))
+    result(mut f, t, d, a, NONE)
+}
+
+priv fn v_replace(mut f: Fast, op: u64, i: u64) {
+    let y = loaded(mut f, taken_entry(mut f))
+    let v = loaded(mut f, taken_entry(mut f))
+    let size = lane_size(op)
+    let (rv, ry) = (reg_of(f, v), reg_of(f, y))
+    let d = target(mut f, true, v, y)
+    move_reg(mut f, d, rv)
+    op2(mut f, (if ry >= FP { 0x6e000400u64 } else { 0x4e001c00 }) | lane_bits(size, i), d, ry)
+    result(mut f, V128, d, v, y)
+}
+
+priv fn v_splat(mut f: Fast, op: u64) {
+    let size: u64 = match op {
+        15 => 0
+        16 => 1
+        17 | 19 => 2
+        _ => 3
+    }
+    a64_unary(mut f, (if op >= 19 { 0x4e000400u64 } else { 0x4e000c00 }) | lane_bits(size, 0), V128)
+}
+
+/// 半分を倍の幅へ広げる。
+priv fn v_widen(size: u64, high: bool, unsigned: bool) -> u64 {
+    0x0f00a400 | (8 << size) << 16 | (if high { 0x40000000u64 } else { 0 }) | if unsigned { 0x20000000 } else { 0 }
+}
+
+priv fn v_memory(mut f: Fast, m: Module, inst: Instance, mut r: Reader, op: u64) fails { Error } {
+    let a = memarg(m, inst, mut r, 4)?
+    if op >= 84 && op <= 91 {
+        let i = u8_of(mut r)?.to_u64()
+        look(mut f, r)
+        let size = op - 84 & 3
+        let v = loaded(mut f, taken_entry(mut f))
+        let base = a64_base(mut f)
+        // レーンの番号は、上から Q、S、大きさの 2 ビットに分けて入れる。
+        let k = i << size
+        let place = (k >> 3) << 30 | (k >> 2 & 1) << 12 | (k & 3) << 10 | match size {
+            0 => 0u64
+            1 => 0x4000
+            2 => 0x8000
+            _ => 0x8400
+        }
+        let d = if op < 88 { target(mut f, true, v, NONE) } else { reg_of(f, v) }
+        move_reg(mut f, d, reg_of(f, v))
+        let at = a64_address(mut f, a, base, 0)
+        let n = a64_flat(mut f, at)
+        op2(mut f, (if op < 88 { 0x0d400000u64 } else { 0x0d000000 }) | place, d, n)
+        if op < 88 { result(mut f, V128, d, v, base) } else {
+            free_entry(mut f, v)
+            free_entry(mut f, base)
+        }
+        return
+    }
+    look(mut f, r)
+    if op == 11 {
+        let v = loaded(mut f, taken_entry(mut f))
+        let base = a64_base(mut f)
+        let at = a64_address(mut f, a, base, 4)
+        a64_mem(mut f, STR_Q, reg_of(f, v), at)
+        free_entry(mut f, v)
+        free_entry(mut f, base)
+        return
+    }
+    let base = a64_base(mut f)
+    let d = target(mut f, true, NONE, NONE)
+    if op >= 7 && op <= 10 {
+        let at = a64_address(mut f, a, base, 0)
+        let n = a64_flat(mut f, at)
+        op2(mut f, 0x4d40c000 | (op - 7) << 10, d, n)
+    } else {
+        let at = a64_address(mut f, a, base, if op == 0 { 4 } else if op == 92 { 2 } else { 3 })
+        a64_mem(mut f, if op == 0 { LDR_Q } else if op == 92 { LDR_S } else { LDR_D }, d, at)
+        if op >= 1 && op <= 6 { op2(mut f, v_widen((op - 1) / 2, false, op & 1 == 0), d, d) }
+    }
+    result(mut f, V128, d, base, NONE)
+}
+
+priv fn a64_simd(mut f: Fast, m: Module, inst: Instance, mut r: Reader) fails { Error } {
+    let op = leb32(mut r)?.to_u64()
+    match op {
+        n if n <= 11 || n >= 84 && n <= 93 => {
+            v_memory(mut f, m, inst, mut r, op)?
+            return
+        }
+        12 => {
+            let lo = fixed(mut r, 8)?
+            let hi = fixed(mut r, 8)?
+            let at = vector_at(mut f, lo, hi)
+            push_const(mut f, V128, at)
+            return
+        }
+        13 => {
+            let at = take(mut r, 16)?
+            look(mut f, r)
+            v_shuffle(mut f, r.data[at..at + 16])
+            return
+        }
+        n if n >= 21 && n <= 34 => {
+            let i = u8_of(mut r)?.to_u64()
+            look(mut f, r)
+            match op {
+                21 | 22 | 24 | 25 | 27 | 29 | 31 | 33 => v_extract(mut f, op, i)
+                _ => v_replace(mut f, op, i)
+            }
+            return
+        }
+        _ => ()
+    }
+    look(mut f, r)
+    match op {
+        n if n >= 15 && n <= 20 => v_splat(mut f, op)
+        n if n >= 35 && n <= 64 => v_compare(mut f, (op - 35) / 10, (op - 35) % 10)
+        214 | 215 => v_compare(mut f, 3, op - 214)
+        216 => v_compare(mut f, 3, 2)
+        217 => v_compare(mut f, 3, 4)
+        218 => v_compare(mut f, 3, 6)
+        219 => v_compare(mut f, 3, 8)
+        n if n >= 65 && n <= 76 => {
+            let wide: u64 = if op < 71 { 0 } else { DOUBLE }
+            match (op - 65) % 6 {
+                0 => v_binary(mut f, 0x4e20e400 | wide, false)
+                1 => v_differs(mut f, 0x4e20e400 | wide)
+                2 => v_binary(mut f, 0x6ea0e400 | wide, true)
+                3 => v_binary(mut f, 0x6ea0e400 | wide, false)
+                4 => v_binary(mut f, 0x6e20e400 | wide, true)
+                _ => v_binary(mut f, 0x6e20e400 | wide, false)
+            }
+        }
+        82 | 265 | 266 | 267 | 268 => {
+            // 選ぶ側の印を結果で上書きする命令を使う。
+            let c = taken_entry(mut f)
+            let b = loaded(mut f, taken_entry(mut f))
+            let a = loaded(mut f, taken_entry(mut f))
+            put_in(mut f, V31, c)
+            op3(mut f, 0x6e601c00, V31, reg_of(f, a), reg_of(f, b))
+            free_entry(mut f, c)
+            v_done(mut f, a, b)
+        }
+        83 => {
+            let a = loaded(mut f, taken_entry(mut f))
+            let ra = reg_of(f, a)
+            free_entry(mut f, a)
+            v_reduce(mut f, ra, A_NE)
+        }
+        99 | 131 | 163 | 195 => {
+            // 0 のレーンに印を付け、印が 1 つもないことを見る。
+            let a = loaded(mut f, taken_entry(mut f))
+            op2(mut f, 0x4e209800 | (op - 99) / 32 << 22, V31, reg_of(f, a))
+            free_entry(mut f, a)
+            v_reduce(mut f, V31, A_EQ)
+        }
+        100 | 132 | 164 | 196 => v_bitmask(mut f, op)
+        n if n >= 107 && n <= 109 || n >= 139 && n <= 141 || n >= 171 && n <= 173 || n >= 203 && n <= 205 => v_shift(mut f, op)
+        n if n >= 156 && n <= 159 || n >= 188 && n <= 191 || n >= 220 && n <= 223 => {
+            let size = if op < 160 { 0u64 } else if op < 192 { 1 } else { 2 }
+            v_binary(mut f, 0x0e20c000 | size << 22 | (op & 1) << 30 | (op >> 1 & 1) << 29, false)
+        }
+        n if n >= 135 && n <= 138 || n >= 167 && n <= 170 || n >= 199 && n <= 202 => {
+            // 135、167、199 から順に low_s、high_s、low_u、high_u。
+            let k = op + 1 & 3
+            a64_unary(mut f, v_widen(if op < 160 { 0 } else if op < 192 { 1 } else { 2 }, k & 1 == 1, k >= 2), V128)
+        }
+        101 => v_halves(mut f, 0x0e214800, 0x4e214800)
+        102 => v_halves(mut f, 0x2e212800, 0x6e212800)
+        133 => v_halves(mut f, 0x0e614800, 0x4e614800)
+        134 => v_halves(mut f, 0x2e612800, 0x6e612800)
+        186 => v_dot(mut f, 0x0e60c000, 0x4ea0bc00)
+        274 => v_dot(mut f, 0x0e20c000, 0x4e60bc00)
+        275 => v_accumulate(mut f, 0x4e809400)
+        213 => v_multiply64(mut f)
+        234 => v_pseudo(mut f, 0x6ea0e400, true)
+        235 => v_pseudo(mut f, 0x6ea0e400, false)
+        246 => v_pseudo(mut f, 0x6ee0e400, true)
+        247 => v_pseudo(mut f, 0x6ee0e400, false)
+        252 | 259 => v_pair(mut f, 0x4ee1b800, 0x0ea14800)
+        253 | 260 => v_pair(mut f, 0x6ee1b800, 0x2ea14800)
+        254 => v_pair(mut f, v_widen(2, false, false), 0x4e61d800)
+        255 => v_pair(mut f, v_widen(2, false, true), 0x6e61d800)
+        261 => v_accumulate(mut f, 0x4e20cc00)
+        262 => v_accumulate(mut f, 0x4ea0cc00)
+        263 => v_accumulate(mut f, 0x4e60cc00)
+        264 => v_accumulate(mut f, 0x4ee0cc00)
+        _ => {
+            let (args, _, _) = simd_type(op)
+            if args == 1 { a64_unary(mut f, v_unary_code(op), V128) } else { v_binary(mut f, v_binary_code(op), false) }
+        }
+    }
+}
+
+/// 続けて 2 命令を通す。
+priv fn v_pair(mut f: Fast, first: u64, second: u64) {
+    let hint = f.hint
+    f.hint = NOREG
+    a64_unary(mut f, first, V128)
+    f.hint = hint
+    a64_unary(mut f, second, V128)
+}
+
+/// eq、ne、lt_s、lt_u、gt_s、gt_u、le_s、le_u、ge_s、ge_u の順。
+priv fn v_compare(mut f: Fast, size: u64, kind: u64) {
+    let wide = size << 22
+    match kind {
+        0 => v_binary(mut f, 0x6e208c00 | wide, false)
+        1 => v_differs(mut f, 0x6e208c00 | wide)
+        2 => v_binary(mut f, 0x4e203400 | wide, true)
+        3 => v_binary(mut f, 0x6e203400 | wide, true)
+        4 => v_binary(mut f, 0x4e203400 | wide, false)
+        5 => v_binary(mut f, 0x6e203400 | wide, false)
+        6 => v_binary(mut f, 0x4e203c00 | wide, true)
+        7 => v_binary(mut f, 0x6e203c00 | wide, true)
+        8 => v_binary(mut f, 0x4e203c00 | wide, false)
+        _ => v_binary(mut f, 0x6e203c00 | wide, false)
+    }
+}
+
+/// 整数の命令は、レーンの幅ごとに 32 ずつ離れて並んでいる。
+priv fn v_unary_code(op: u64) -> u64 {
+    match op {
+        77 => 0x6e205800
+        94 => 0x0e616800
+        95 => 0x0e617800
+        96 | 128 | 160 | 192 => 0x4e20b800 | (op - 96) / 32 << 22
+        97 | 129 | 161 | 193 => 0x6e20b800 | (op - 97) / 32 << 22
+        98 => 0x4e205800
+        103 => 0x4ea18800
+        104 => 0x4e219800
+        105 => 0x4ea19800
+        106 => 0x4e218800
+        116 => 0x4ee18800
+        117 => 0x4e619800
+        122 => 0x4ee19800
+        148 => 0x4e618800
+        124 => 0x4e202800
+        125 => 0x6e202800
+        126 => 0x4e602800
+        127 => 0x6e602800
+        224 => 0x4ea0f800
+        225 => 0x6ea0f800
+        227 => 0x6ea1f800
+        236 => 0x4ee0f800
+        237 => 0x6ee0f800
+        239 => 0x6ee1f800
+        248 | 257 => 0x4ea1b800
+        249 | 258 => 0x6ea1b800
+        250 => 0x4e21d800
+        _ => 0x6e21d800
+    }
+}
+
+priv fn v_binary_code(op: u64) -> u64 {
+    match op {
+        14 | 256 => 0x4e000000
+        78 => 0x4e201c00
+        79 => 0x4e601c00
+        80 => 0x4ea01c00
+        81 => 0x6e201c00
+        130 | 273 => 0x6e60b400
+        228 => 0x4e20d400
+        229 => 0x4ea0d400
+        230 => 0x6e20dc00
+        231 => 0x6e20fc00
+        232 | 269 => 0x4ea0f400
+        233 | 270 => 0x4e20f400
+        240 => 0x4e60d400
+        241 => 0x4ee0d400
+        242 => 0x6e60dc00
+        243 => 0x6e60fc00
+        244 | 271 => 0x4ee0f400
+        245 | 272 => 0x4e60f400
+        _ => (op - 96) / 32 << 22 | match (op - 96) % 32 {
+            14 => 0x4e208400u64
+            15 => 0x4e200c00
+            16 => 0x6e200c00
+            17 => 0x6e208400
+            18 => 0x4e202c00
+            19 => 0x6e202c00
+            21 => 0x4e209c00
+            22 => 0x4e206c00
+            23 => 0x6e206c00
+            24 => 0x4e206400
+            25 => 0x6e206400
+            _ => 0x6e201400
+        }
+    }
+}

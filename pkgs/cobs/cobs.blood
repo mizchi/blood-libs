@@ -1,0 +1,40 @@
+/// Consistent Overhead Byte Stuffing: rewrites a packet without zero bytes, so that a zero can mark
+/// where packets end on a serial line.
+namespace cobs
+
+/// Appends the encoded packet, without the closing zero.
+pub fn encode_into(data: [u8], mut out: Vec<u8>) {
+    // 各区間の先頭に「次の 0 までの距離」を置く。長さは後で分かるので、場所だけ先に取る。
+    let head = out.len()
+    out.push(1)
+    for i in 0..data.len() {
+        if data[i] == 0 { head = out.len(); out.push(1); continue }
+        out.push(data[i])
+        out[head] += 1
+        if out[head] == 255 && i + 1 < data.len() { head = out.len(); out.push(1) }
+    }
+}
+
+pub fn encode(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len() + data.len() / 254 + 1)
+    encode_into(data, mut out)
+    out
+}
+
+/// Decodes one packet, given without its closing zero.
+pub fn decode(data: [u8]) -> Vec<u8> fails { std.Malformed } {
+    if data.is_empty() { fail std.Malformed { at: 0 } }  // 空のパケットでも 1 バイトになる
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    let at: u64 = 0
+    while at < data.len() {
+        let n = data[at].to_u64()
+        if n == 0 || at + n > data.len() { fail std.Malformed { at } }
+        for i in at+1..at+n {
+            if data[i] == 0 { fail std.Malformed { at: i } }
+            out.push(data[i])
+        }
+        at += n
+        if n < 255 && at < data.len() { out.push(0) }
+    }
+    out
+}

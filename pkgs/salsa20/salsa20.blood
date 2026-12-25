@@ -1,0 +1,110 @@
+/// Salsa20 and NaCl's secret box (XSalsa20 and Poly1305), as libsodium's `crypto_secretbox` writes it.
+namespace salsa20
+
+@derive(Copy)
+pub enum Error {
+    /// The key does not have 32 bytes, or the nonce not the bytes its cipher takes.
+    Length
+    /// Wrong key, or changed data.
+    Mismatch
+}
+
+@overflow(wrap)
+priv fn turn(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    x[b] ^= (x[a] + x[d]).rotate_left(7)
+    x[c] ^= (x[b] + x[a]).rotate_left(9)
+    x[d] ^= (x[c] + x[b]).rotate_left(13)
+    x[a] ^= (x[d] + x[c]).rotate_left(18)
+}
+
+priv fn start(key: [u8], input: [u8; 16]) -> [u32; 16] {
+    let x: [u32; 16] = [0; 16]
+    x[0] = 0x61707865
+    x[5] = 0x3320646e
+    x[10] = 0x79622d32
+    x[15] = 0x6b206574
+    for i in 0..4 {
+        x[1 + i] = std.bytes.load_u32_le(key, 4 * i)
+        x[11 + i] = std.bytes.load_u32_le(key, 16 + 4 * i)
+        x[6 + i] = std.bytes.load_u32_le(input, 4 * i)
+    }
+    x
+}
+
+priv fn rounds(mut x: [u32; 16]) {
+    for _ in 0..10 {
+        for i in 0..4 { turn(mut x, 5 * i, (5 * i + 4) % 16, (5 * i + 8) % 16, (5 * i + 12) % 16) }
+        for i in 0..4 { let row = 4 * i; turn(mut x, 5 * i, row + (i + 1) % 4, row + (i + 2) % 4, row + (i + 3) % 4) }
+    }
+}
+
+/// Mixes the Salsa20 key stream into `data`; the same call decrypts. The nonce has 8 bytes, and nothing notices changes.
+pub fn salsa20(key: [u8], nonce: [u8], data: [u8]) -> Vec<u8> fails { Error } {
+    if key.len() != 32 || nonce.len() != 8 { fail .Length }
+    mixed(key, nonce, data)
+}
+
+/// The same with a nonce of 24 bytes, long enough to pick at random.
+pub fn xsalsa20(key: [u8], nonce: [u8], data: [u8]) -> Vec<u8> fails { Error } {
+    if key.len() != 32 || nonce.len() != 24 { fail .Length }
+    mixed(subkey(key, nonce), nonce[16..24], data)
+}
+
+// HSalsa20: 段の結果から入力を足さずに 8 語を取り出し、新しい鍵とする。
+priv fn subkey(key: [u8], nonce: [u8]) -> Vec<u8> {
+    let input: [u8; 16] = [0; 16]
+    for i in 0..16 { input[i] = nonce[i] }
+    let x = start(key, input)
+    rounds(mut x)
+    let out: Vec<u8> = []
+    for i in [0u64, 5, 10, 15, 6, 7, 8, 9] { out.push_u32_le(x[i]) }
+    out
+}
+
+@overflow(wrap)
+priv fn mixed(key: [u8], nonce: [u8], data: [u8]) -> Vec<u8> {
+    let input: [u8; 16] = [0; 16]
+    for i in 0..8 { input[i] = nonce[i] }
+    let out: Vec<u8> = []
+    for at in 0..(data.len() + 63) / 64 {
+        std.bytes.store_u64_le_slice(mut input, 8, at)
+        let first = start(key, input)
+        let x = first
+        rounds(mut x)
+        for i in 64 * at..std.num.min(64 * at + 64, data.len()) {
+            let word = x[i % 64 / 4] + first[i % 64 / 4]
+            out.push(data[i] ^ (word >> (8 * (i % 4)).to_u32() & 255).to_u8())
+        }
+    }
+    out
+}
+
+/// Encrypts and signs under a 32-byte key and a 24-byte nonce that must never repeat. The 16-byte tag comes first.
+pub fn seal(key: [u8], nonce: [u8], data: [u8]) -> Vec<u8> fails { Error } {
+    let padded: Vec<u8> = [0 for _ in 0..32]
+    for b in data { padded.push(b) }
+    let out = xsalsa20(key, nonce, padded)?
+    let tag = signed(out)
+    for i in 0..16 { out[16 + i] = tag[i] }
+    out[16..out.len()].to_vec()
+}
+
+pub fn open(key: [u8], nonce: [u8], sealed: [u8]) -> Vec<u8> fails { Error } {
+    if sealed.len() < 16 { fail .Mismatch }
+    let padded: Vec<u8> = [0 for _ in 0..32]
+    let block = xsalsa20(key, nonce, padded)?
+    for b in sealed[16..sealed.len()] { block.push(b) }
+    if !std.crypto.ct_eq(signed(block), sealed[0..16]) { fail .Mismatch }
+    for i in 0..32 { block[i] = 0 }
+    let out = xsalsa20(key, nonce, block)?
+    out[32..out.len()].to_vec()
+}
+
+// 鍵ストリームの最初の 32 バイトが、この伝言だけに使う Poly1305 の鍵になる。
+priv fn signed(block: [u8]) -> [u8; 16] {
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = block[i] }
+    let tag: [u8; 16] = [0; 16]
+    std.crypto.poly1305_mac(key, block[32..block.len()], mut tag)
+    tag
+}

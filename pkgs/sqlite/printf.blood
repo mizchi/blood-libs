@@ -1,0 +1,540 @@
+namespace sqlite
+
+// printf() / format() の書式化。src/printf.c の sqlite3_str_vappendf に対応する。
+
+priv const WIDTH_LIMIT: i64 = 100000000
+
+@derive(Copy)
+priv struct Args { at: u64 }
+
+priv fn next_int(args: [Value], mut a: Args) -> i64 {
+    a.at += 1
+    if a.at <= args.len() { value_int(args[a.at - 1]) } else { 0 }
+}
+
+priv fn next_real(args: [Value], mut a: Args) -> f64 {
+    a.at += 1
+    if a.at <= args.len() { value_real(args[a.at - 1]) } else { 0.0 }
+}
+
+/// C 文字列として読むため、NUL より後ろは捨てる。
+priv fn next_text(args: [Value], mut a: Args) -> Option<Vec<u8>> {
+    a.at += 1
+    if a.at > args.len() || args[a.at - 1].is_null() {
+        return .None
+    }
+    let t = value_text(args[a.at - 1])
+    .Some(c_text(t).to_vec())
+}
+
+@derive(Copy)
+priv struct Spec {
+    left: bool
+    sign: u8
+    alt: bool
+    bang: bool
+    zero: bool
+    comma: bool
+    width: i64
+    precision: i64
+}
+
+priv fn push_repeat(mut out: Vec<u8>, c: u8, n: i64) {
+    for i in 0..std.num.max(n, 0) {
+        out.push(c)
+    }
+}
+
+priv fn pad(mut out: Vec<u8>, body: [u8], width: i64, left: bool) {
+    let fill = width - body.len().to_i64()
+    if !left {
+        push_repeat(mut out, ' ', fill)
+    }
+    out.push_bytes(body)
+    if left {
+        push_repeat(mut out, ' ', fill)
+    }
+}
+
+/// "*" や数字で与えた幅を、C の int と同じ範囲に収める。
+priv fn as_c_int(v: i64) -> i64 {
+    let low = v.to_u64() & 0xffffffff
+    if low >= 0x80000000 { low.to_i64() - 0x100000000 } else { low.to_i64() }
+}
+
+/// The SQL function `format`: the first value is the pattern, and the rest fill it in.
+pub fn format(args: [Value]) -> Value fails { Error } { format_value(args)? }
+
+priv fn format_value(args: [Value]) -> Value fails { Error } {
+    if args.is_empty() || args[0].is_null() {
+        return .Null
+    }
+    let whole = value_text(args[0])
+    let f = c_text(whole)
+    let out: Vec<u8> = []
+    let a = Args { at: 1 }
+    let i: u64 = 0
+    while i < f.len() {
+        if f[i] != '%' {
+            out.push(f[i])
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= f.len() {
+            out.push('%')
+            break
+        }
+        let s = Spec { left: false, sign: 0, alt: false, bang: false, zero: false, comma: false, width: 0, precision: -1 }
+        parse_spec(f, mut i, mut s, args, mut a)
+        let c = at_or_zero(f, i)
+        i += 1
+        if !format_one(mut out, c, s, args, mut a) {
+            break
+        }
+        if out.len() > 1000000000 {
+            fail Error { code: TOOBIG, message: "string or blob too big" }
+        }
+    }
+    .Text(move out)
+}
+
+@overflow(wrap)
+priv fn parse_spec(f: [u8], mut i: u64, mut s: Spec, args: [Value], mut a: Args) {
+    loop {
+        let c = at_or_zero(f, i)
+        match c {
+            '-' => { s.left = true }
+            '+' | ' ' => { s.sign = c }
+            '#' => { s.alt = true }
+            '!' => { s.bang = true }
+            '0' => { s.zero = true }
+            ',' => { s.comma = true }
+            'l' => {
+                i += 1
+                if at_or_zero(f, i) == 'l' {
+                    i += 1
+                }
+                break
+            }
+            '*' => {
+                let w = as_c_int(next_int(args, mut a))
+                if w < 0 {
+                    s.left = true
+                    w = if w >= -2147483647 { -w } else { 0 }
+                }
+                s.width = std.num.min(w, WIDTH_LIMIT)
+                i += 1
+                if at_or_zero(f, i) != '.' && at_or_zero(f, i) != 'l' {
+                    break
+                }
+                continue
+            }
+            '.' => {
+                i += 1
+                if at_or_zero(f, i) == '*' {
+                    let p = as_c_int(next_int(args, mut a))
+                    if p < 0 {
+                        p = if p >= -2147483647 { -p } else { -1 }
+                    }
+                    s.precision = p
+                    i += 1
+                } else {
+                    let p: u32 = 0
+                    while is_digit(at_or_zero(f, i)) {
+                        p = p * 10 + (f[i] - '0').to_u32()
+                        i += 1
+                    }
+                    s.precision = (p & 0x7fffffff).to_i64()
+                }
+                s.precision = std.num.min(s.precision, WIDTH_LIMIT)
+                if at_or_zero(f, i) == 'l' {
+                    continue
+                }
+                break
+            }
+            _ => {
+                if c < '1' || c > '9' {
+                    break
+                }
+                let w: u32 = 0
+                while is_digit(at_or_zero(f, i)) {
+                    w = w * 10 + (f[i] - '0').to_u32()
+                    i += 1
+                }
+                s.width = std.num.min((w & 0x7fffffff).to_i64(), WIDTH_LIMIT)
+                if at_or_zero(f, i) != '.' && at_or_zero(f, i) != 'l' {
+                    break
+                }
+                continue
+            }
+        }
+        i += 1
+        continue()
+    }
+}
+
+/// 一つの変換を書く。未知の変換なら偽を返し、書式化はそこで終わる。
+priv fn format_one(mut out: Vec<u8>, c: u8, s: Spec, args: [Value], mut a: Args) -> bool {
+    match c {
+        'd' | 'i' | 'u' | 'r' | 'o' | 'x' | 'X' | 'p' => format_int(mut out, c, s, next_int(args, mut a))
+        'f' | 'e' | 'E' | 'g' | 'G' => format_real(mut out, c, s, next_real(args, mut a))
+        '%' => pad(mut out, b"%", s.width, s.left)
+        'n' => {}
+        'c' => {
+            let t = next_text(args, mut a) ?? []
+            let one: Vec<u8> = []
+            if t.is_empty() {
+                // 引数がない、または空なら NUL 1 文字になる。
+                one.push(0)
+            } else {
+                one.push(t[0])
+                if (t[0] & 0xc0) == 0xc0 {
+                    let k: u64 = 1
+                    while one.len() < 4 && (at_or_zero(t, k) & 0xc0) == 0x80 {
+                        one.push(t[k])
+                        k += 1
+                    }
+                }
+            }
+            let width = s.width
+            if s.precision > 1 {
+                width -= s.precision - 1
+                if width > 1 && !s.left {
+                    push_repeat(mut out, ' ', width - 1)
+                    width = 0
+                }
+                for k in 1..s.precision {
+                    out.push_bytes(one)
+                }
+            }
+            if width > 0 {
+                width += one.len().to_i64() - 1
+            }
+            pad(mut out, one, width, s.left)
+        }
+        's' | 'z' => {
+            let t = next_text(args, mut a) ?? []
+            let n = t.len()
+            if s.precision >= 0 {
+                n = if s.bang { char_offset(t, s.precision.to_u64()) } else { std.num.min(n, s.precision.to_u64()) }
+            }
+            let width = s.width
+            if s.bang && width > 0 {
+                width += (n - char_count(t[0..n])).to_i64()
+            }
+            pad(mut out, t[0..n], width, s.left)
+        }
+        'j' | 'J' => {
+            let t = next_text(args, mut a)
+            let body: Vec<u8> = []
+            match t {
+                .None => if c == 'J' { body.push_bytes(b"null") }
+                .Some(z) => {
+                    let n = z.len()
+                    if s.precision >= 0 {
+                        n = if s.bang { char_offset(z, s.precision.to_u64()) } else { std.num.min(n, s.precision.to_u64()) }
+                    }
+                    if c == 'J' {
+                        body.push('"')
+                    }
+                    push_json_text(mut body, z[0..n])
+                    if c == 'J' {
+                        body.push('"')
+                    }
+                }
+            }
+            let width = s.width
+            if s.bang && width > 0 {
+                width += (body.len() - char_count(body)).to_i64()
+            }
+            pad(mut out, body, width, s.left)
+        }
+        'q' | 'Q' | 'w' => {
+            let t = next_text(args, mut a)
+            let body: Vec<u8> = []
+            let null = t is .None
+            let z: Vec<u8> = t ?? (if c == 'Q' { b"NULL".to_vec() } else { b"(NULL)".to_vec() })
+            let n = z.len()
+            if s.precision >= 0 {
+                n = if s.bang { char_offset(z, s.precision.to_u64()) } else { std.num.min(n, s.precision.to_u64()) }
+            }
+            push_escaped(mut body, z[0..n], c, s.alt, !null && c == 'Q')
+            let width = s.width
+            if s.bang && width > 0 {
+                width += (body.len() - char_count(body)).to_i64()
+            }
+            pad(mut out, body, width, s.left)
+        }
+        _ => { return false }
+    }
+    true
+}
+
+/// %q %Q %w の引用。control 文字は # 指定で unistr() の形にする。
+priv fn push_escaped(mut out: Vec<u8>, z: [u8], kind: u8, alt: bool, quote: bool) {
+    let q: u8 = if kind == 'w' { '"' } else { '\'' }
+    let control = false
+    for ch in z {
+        if ch <= 0x1f {
+            control = true
+        }
+    }
+    let escape = alt && kind != 'w' && (control || kind == 'q')
+    let unistr = escape && quote
+    if unistr {
+        out.push_bytes(b"unistr('")
+    } else if quote {
+        out.push('\'')
+    }
+    for ch in z {
+        if ch == q {
+            out.push(q)
+            out.push(q)
+        } else if escape && ch == '\\' {
+            out.push_bytes(b"\\\\")
+        } else if escape && ch <= 0x1f {
+            out.push_bytes(b"\\u00")
+            out.push(hex_digit(ch >> 4, false))
+            out.push(hex_digit(ch & 15, false))
+        } else {
+            out.push(ch)
+        }
+    }
+    if quote {
+        out.push('\'')
+    }
+    if unistr {
+        out.push(')')
+    }
+}
+
+priv fn hex_digit(x: u8, upper: bool) -> u8 {
+    if x < 10 { '0' + x } else if upper { 'A' + x - 10 } else { 'a' + x - 10 }
+}
+
+/// JSON 文字列の中身として書く。
+priv fn push_json_text(mut out: Vec<u8>, z: [u8]) {
+    for ch in z {
+        if ch == '"' || ch == '\\' {
+            out.push('\\')
+            out.push(ch)
+        } else if ch <= 0x1f {
+            match ch {
+                8 => out.push_bytes(b"\\b")
+                9 => out.push_bytes(b"\\t")
+                10 => out.push_bytes(b"\\n")
+                12 => out.push_bytes(b"\\f")
+                13 => out.push_bytes(b"\\r")
+                _ => {
+                    out.push_bytes(b"\\u00")
+                    out.push(hex_digit(ch >> 4, false))
+                    out.push(hex_digit(ch & 15, false))
+                }
+            }
+        } else {
+            out.push(ch)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn format_int(mut out: Vec<u8>, c: u8, s: Spec, v: i64) {
+    let signed = c == 'd' || c == 'i' || c == 'r'
+    let prefix: u8 = 0
+    let u = v.to_u64()
+    if signed {
+        prefix = s.sign
+        if v < 0 {
+            u = 0 - u
+            prefix = '-'
+        }
+    }
+    let base: u64 = if c == 'o' { 8 } else if c == 'x' || c == 'X' || c == 'p' { 16 } else { 10 }
+    let alt = s.alt && u != 0
+    let width = s.width
+    let precision = s.precision
+    if s.zero {
+        if alt {
+            width -= if base == 16 { 2 } else if base == 8 { 1 } else { 0 }
+        }
+        let room = width - (if prefix != 0 { 1 } else { 0 })
+        if precision < room {
+            precision = room
+        }
+    }
+    let digits: Vec<u8> = []
+    let rest = u
+    loop {
+        digits.push(hex_digit((rest % base).to_u8(), c != 'x'))
+        rest = rest / base
+        if rest == 0 {
+            break
+        }
+        continue()
+    }
+    let tail: str = ""
+    if c == 'r' {
+        let x = u % 10
+        tail = if x >= 4 || (u / 10) % 10 == 1 { "th" } else if x == 0 { "th" } else if x == 1 { "st" } else if x == 2 { "nd" } else { "rd" }
+    }
+    let count = digits.len().to_i64() + tail.len().to_i64()
+    while count < precision {
+        digits.push('0')
+        count += 1
+    }
+    let body: Vec<u8> = []
+    if prefix != 0 {
+        body.push(prefix)
+    }
+    if alt && base == 8 {
+        body.push('0')
+    }
+    if alt && base == 16 {
+        body.push('0')
+        body.push(if c == 'X' { 'X' } else { 'x' })
+    }
+    let n = digits.len()
+    for k in 0..n {
+        body.push(digits[n - 1 - k])
+        let left = n - 1 - k
+        if s.comma && base == 10 && c != 'r' && left > 0 && left % 3 == 0 {
+            body.push(',')
+        }
+    }
+    body.push_bytes(std.bytes.of_str(tail))
+    pad(mut out, body, s.width, s.left)
+}
+
+@overflow(wrap)
+priv fn format_real(mut out: Vec<u8>, kind: u8, s: Spec, value: f64) {
+    let precision = if s.precision < 0 { 6 } else { s.precision }
+    let c = lower_byte(kind)
+    let round = if c == 'f' { -precision } else if c == 'g' { std.num.max(precision, 1) } else { precision + 1 }
+    if c == 'g' && precision == 0 {
+        precision = 1
+    }
+    let d = decode_real(value, round, if s.bang { 20 } else { 16 })
+    if d.special == 2 {
+        if s.zero {
+            pad(mut out, b"null", s.width, s.left)
+        } else {
+            pad(mut out, b"NaN", s.width, s.left)
+        }
+        return
+    }
+    if d.special == 1 {
+        if s.zero {
+            d.digits = b"9"
+            d.point = 1000
+        } else {
+            let body: Vec<u8> = []
+            if d.negative {
+                body.push('-')
+            } else if s.sign != 0 {
+                body.push(s.sign)
+            }
+            body.push_bytes(b"Inf")
+            pad(mut out, body, s.width, s.left)
+            return
+        }
+    }
+    let n = d.digits.len().to_i64()
+    let prefix = s.sign
+    if d.negative {
+        // "%#f" で 0 に丸まる負数は符号を出さない。
+        prefix = if s.alt && s.sign == 0 && c == 'f' && d.point <= round { 0 } else { '-' }
+    }
+    let exp = d.point - 1
+    let strip = s.bang
+    let scientific = c == 'e'
+    if c == 'g' {
+        precision -= 1
+        strip = !s.alt
+        if exp < -4 || exp > precision {
+            scientific = true
+        } else {
+            precision -= exp
+        }
+    }
+    let e2 = if scientific { 0 } else { exp }
+    let body: Vec<u8> = []
+    if prefix != 0 {
+        body.push(prefix)
+    }
+    let dot = precision > 0 || s.alt || s.bang
+    let j: i64 = 0
+    if e2 < 0 {
+        body.push('0')
+    } else {
+        while e2 >= 0 {
+            body.push(if j < n { d.digits[j.to_u64()] } else { '0' })
+            j += 1
+            if s.comma && e2 % 3 == 0 && e2 > 1 {
+                body.push(',')
+            }
+            e2 -= 1
+        }
+        j = std.num.min(j, n)
+    }
+    if dot {
+        body.push('.')
+    }
+    if e2 < -1 && precision > 0 {
+        let zeros = std.num.min(-1 - e2, precision)
+        push_repeat(mut body, '0', zeros)
+        precision -= zeros
+    }
+    if precision > 0 {
+        let more = std.num.min(n - j, precision)
+        for k in 0..std.num.max(more, 0) {
+            body.push(d.digits[(j + k).to_u64()])
+        }
+        if more > 0 {
+            precision -= more
+        }
+        if precision > 0 && !strip {
+            push_repeat(mut body, '0', precision)
+        }
+    }
+    if strip && dot {
+        while body[body.len() - 1] == '0' {
+            body.truncate(body.len() - 1)
+        }
+        if body[body.len() - 1] == '.' {
+            if s.bang {
+                body.push('0')
+            } else {
+                body.truncate(body.len() - 1)
+            }
+        }
+    }
+    if scientific {
+        body.push(if kind == 'E' || kind == 'G' { 'E' } else { 'e' })
+        let x = exp
+        if x < 0 {
+            body.push('-')
+            x = -x
+        } else {
+            body.push('+')
+        }
+        if x >= 100 {
+            body.push('0' + (x / 100).to_u8())
+            x = x % 100
+        }
+        body.push('0' + (x / 10).to_u8())
+        body.push('0' + (x % 10).to_u8())
+    }
+    let fill = s.width - body.len().to_i64()
+    if fill > 0 && s.zero && !s.left {
+        let from: u64 = 0
+        if prefix != 0 {
+            out.push(prefix)
+            from = 1
+        }
+        push_repeat(mut out, '0', fill)
+        out.push_bytes(body[from..body.len()])
+        return
+    }
+    pad(mut out, body, s.width, s.left)
+}

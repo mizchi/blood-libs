@@ -1,0 +1,116 @@
+/// Base58: the text form of keys and hashes in Bitcoin, IPFS, Solana and others.
+namespace bs58
+
+@derive(Copy, Eq)
+pub enum Alphabet { Bitcoin, Ripple, Flickr }
+
+@derive(Copy)
+pub enum Error {
+    /// `at` is the byte offset of a character outside the alphabet.
+    Invalid { at: u64 }
+    /// Shorter than the four checksum bytes.
+    Short
+    Checksum
+}
+
+priv fn digits(a: Alphabet) -> str {
+    match a {
+        .Bitcoin => "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        .Ripple => "rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz"
+        .Flickr => "123456789abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ"
+    }
+}
+
+// x = x * scale + add を、下の桁が先の並びに対して計算する。桁は base 未満。
+priv fn grow(mut limbs: Vec<u64>, scale: u64, base: u64, add: u64) {
+    let carry = add
+    for limb in mut limbs {
+        carry += limb * scale
+        limb = carry % base
+        carry /= base
+    }
+    while carry > 0 { limbs.push(carry % base); carry /= base }
+}
+
+pub fn encode(data: [u8], alphabet: Alphabet = .Bitcoin) -> str {
+    let set = digits(alphabet)
+    let zeros: u64 = 0
+    while zeros < data.len() && data[zeros] == 0 { zeros += 1 }
+    // 58^5 を 1 桁とし、入力は 4 バイトずつ足す。積は 2^62 に収まる。
+    let limbs: Vec<u64> = []
+    let at = zeros
+    while at < data.len() {
+        let n = std.num.min(4, data.len() - at)
+        let word: u64 = 0
+        for i in at..at+n { word = word << 8 | data[i].to_u64() }
+        grow(mut limbs, 1u64 << (8 * n), 656356768, word)
+        at += n
+    }
+    let backward: Vec<u8> = []
+    for i in 0..limbs.len() {
+        let x = limbs[i]
+        for _ in 0..5 {
+            if i + 1 == limbs.len() && x == 0 { break }
+            backward.push(set.byte(x % 58))
+            x /= 58
+        }
+    }
+    for _ in 0..zeros { backward.push(set.byte(0)) }
+    let out = ""
+    for i in 0..backward.len() { out.push_byte(backward[backward.len()-1-i] & 127) }
+    out
+}
+
+pub fn decode(s: str, alphabet: Alphabet = .Bitcoin) -> Vec<u8> fails { Error } {
+    let set = digits(alphabet)
+    let values: [u8; 256] = [255; 256]
+    for i in 0..58 { values[set.byte(i).to_u64()] = i.to_u8() }
+    let text: [u8] = s
+    let zeros: u64 = 0
+    while zeros < text.len() && text[zeros] == set.byte(0) { zeros += 1 }
+    let limbs: Vec<u64> = []
+    let at = zeros
+    while at < text.len() {
+        let n = std.num.min(5, text.len() - at)
+        let word: u64 = 0
+        let scale: u64 = 1
+        for i in at..at+n {
+            let v = values[text[i].to_u64()]
+            if v == 255 { fail .Invalid { at: i } }
+            word = word * 58 + v.to_u64()
+            scale *= 58
+        }
+        grow(mut limbs, scale, 1 << 32, word)
+        at += n
+    }
+    let out: Vec<u8> = Vec.filled(zeros, 0)
+    for i in 0..limbs.len() {
+        let x = limbs[limbs.len()-1-i]
+        for shift in [24u64, 16, 8, 0] {
+            if out.len() == zeros && x >> shift == 0 { continue }
+            out.push((x >> shift & 255).to_u8())
+        }
+    }
+    out
+}
+
+priv fn check_bytes(data: [u8]) -> [u8; 4] {
+    let h = std.crypto.sha256(std.crypto.sha256(data))
+    [h[0], h[1], h[2], h[3]]
+}
+
+/// Base58Check: appends four bytes of a double SHA-256. A version byte is the caller's to prepend.
+pub fn encode_check(data: [u8], alphabet: Alphabet = .Bitcoin) -> str {
+    let all = data.to_vec()
+    for b in check_bytes(data) { all.push(b) }
+    encode(all, alphabet)
+}
+
+pub fn decode_check(s: str, alphabet: Alphabet = .Bitcoin) -> Vec<u8> fails { Error } {
+    let all = decode(s, alphabet)?
+    if all.len() < 4 { fail .Short }
+    let n = all.len() - 4
+    if check_bytes(all[..n]) != all[n..] { fail .Checksum }
+    all.truncate(n)
+    all
+}

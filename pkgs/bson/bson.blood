@@ -1,0 +1,309 @@
+/// BSON, the binary documents of MongoDB, with every type including the ones that are out of use.
+namespace bson
+
+pub enum Value {
+    Double { value: f64 }
+    Str { value: str }
+    Document { value: Document }
+    List { items: Vec<Value> }
+    /// `subtype` is 0 for plain bytes, 4 for a UUID and 5 for an MD5.
+    Binary { subtype: u8, data: Vec<u8> }
+    Undefined
+    ObjectId { id: [u8; 12] }
+    Bool { value: bool }
+    /// Milliseconds since 1970 in UTC.
+    DateTime { millis: i64 }
+    Null
+    Regex { pattern: str, options: str }
+    DbPointer { collection: str, id: [u8; 12] }
+    Code { code: str }
+    Symbol { value: str }
+    CodeWithScope { code: str, scope: Document }
+    Int32 { value: i32 }
+    /// The clock of the replication log: seconds since 1970, and a counter within the second.
+    Timestamp { seconds: u32, count: u32 }
+    Int64 { value: i64 }
+    /// IEEE 754 decimal128 in its binary integer form, little-endian.
+    Decimal128 { bytes: [u8; 16] }
+    MinKey
+    MaxKey
+}
+
+pub struct Document { entries: Vec<(str, Value)> }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The data stops before the value at `at` does.
+    End { at: u64 }
+    /// A length that does not fit with what is there.
+    Length { at: u64 }
+    /// An unknown type of value.
+    Type { at: u64 }
+    /// A `bool` other than 0 and 1.
+    Bool { at: u64 }
+    /// Text that is not UTF-8.
+    Text { at: u64 }
+    /// Over 128 documents inside one another.
+    TooDeep { at: u64 }
+    /// A key or a regular expression to write has a zero byte in it.
+    Zero
+    /// Over 2 GB to write.
+    TooBig
+}
+
+/// The value of the first entry with this key.
+pub fn Document.get(doc: Document, key: str) -> Option<view Value> {
+    for i in 0..doc.entries.len() { if doc.entries[i].0 == key { return .Some(doc.entries[i].1) } }
+    .None
+}
+
+/// Reads one document that takes up all of `data`.
+pub fn decode(data: [u8]) -> Document fails { Error } {
+    let r = Reader { data, at: 0, end: data.len() }
+    let doc = r.document(0)?
+    if r.at != data.len() { fail .Length { at: 0 } }
+    doc
+}
+
+// 入れ子の文書を読む間は、end をその終わりまで狭める。
+priv struct Reader { data: [u8], at: u64, end: u64 }
+
+priv fn Reader.take(mut r: Reader, n: u64) -> u64 fails { Error } {
+    let from = r.at
+    if n > r.end - from { fail .End { at: from } }
+    r.at += n
+    from
+}
+
+priv fn Reader.u32(mut r: Reader) -> u32 fails { Error } { let at = r.take(4)?; std.bytes.load_u32_le(r.data, at) }
+priv fn Reader.u64(mut r: Reader) -> u64 fails { Error } { let at = r.take(8)?; std.bytes.load_u64_le(r.data, at) }
+
+priv fn Reader.id(mut r: Reader) -> [u8; 12] fails { Error } {
+    let at = r.take(12)?
+    let out = [0u8; 12]
+    for i in 0..12 { out[i] = r.data[at + i] }
+    out
+}
+
+/// Text up to a zero byte.
+priv fn Reader.name(mut r: Reader) -> str fails { Error } {
+    let from = r.at
+    let end = std.bytes.find_byte(r.data, from, r.end, 0)
+    if end == r.end { fail .End { at: from } }
+    r.at = end + 1
+    utf8(r.data, from, end)?
+}
+
+/// Text with its length, and a zero byte after it.
+priv fn Reader.str(mut r: Reader) -> str fails { Error } {
+    let from = r.at
+    let n = r.u32()?.to_u64()
+    if n == 0 { fail .Length { at: from } }
+    let at = r.take(n)?
+    if r.data[r.at - 1] != 0 { fail .Length { at: from } }
+    utf8(r.data, at, r.at - 1)?
+}
+
+priv fn utf8(data: [u8], from: u64, end: u64) -> str fails { Error } {
+    std.text.from_utf8(data[from..end].to_vec()) catch { std.Malformed { .. } => fail Error.Text { at: from } }
+}
+
+priv fn Reader.document(mut r: Reader, depth: u64) -> Document fails { Error } {
+    let end = r.open(depth)?
+    let entries: Vec<(str, Value)> = []
+    while r.entry(depth)? is .Some(e) { entries.push(e) }
+    r.end = end
+    Document { entries }
+}
+
+/// Reads the length of a document and narrows `r.end` to it; gives back the old one.
+priv fn Reader.open(mut r: Reader, depth: u64) -> u64 fails { Error } {
+    let from = r.at
+    let end = r.end
+    if depth > 128 { fail .TooDeep { at: from } }
+    let size = r.u32()?.to_u64()
+    if size < 5 { fail .Length { at: from } }
+    if size > end - from { fail .End { at: from } }
+    r.end = from + size
+    end
+}
+
+/// The next entry of a document, or `.None` after its closing zero byte.
+priv fn Reader.entry(mut r: Reader, depth: u64) -> Option<(str, Value)> fails { Error } {
+    let at = r.take(1)?
+    let kind = r.data[at]
+    if kind == 0 && r.at == r.end { return .None }
+    let key = r.name()?
+    .Some((key, r.value(kind, at, depth + 1)?))
+}
+
+priv fn Reader.value(mut r: Reader, kind: u8, tag: u64, depth: u64) -> Value fails { Error } {
+    let from = r.at
+    match kind {
+        0x01 => .Double { value: std.f64.from_bits(r.u64()?) }
+        0x02 => .Str { value: r.str()? }
+        0x03 => .Document { value: r.document(depth)? }
+        0x04 => {
+            let end = r.open(depth)?
+            let items: Vec<Value> = []
+            while r.entry(depth)? is .Some((_, v)) { items.push(v) }
+            r.end = end
+            .List { items }
+        }
+        0x05 => {
+            let n = r.u32()?.to_u64()
+            let head = r.take(1)?
+            let at = r.take(n)?
+            let subtype = r.data[head]
+            // 古い形式(2)だけは、中にもう一度長さがある。
+            if subtype == 2 {
+                if n < 4 || std.bytes.load_u32_le(r.data, at).to_u64() != n - 4 { fail .Length { at: from } }
+                at += 4
+            }
+            .Binary { subtype, data: r.data[at..r.at].to_vec() }
+        }
+        0x06 => .Undefined
+        0x07 => .ObjectId { id: r.id()? }
+        0x08 => {
+            let at = r.take(1)?
+            if r.data[at] > 1 { fail .Bool { at } }
+            .Bool { value: r.data[at] == 1 }
+        }
+        0x09 => .DateTime { millis: r.u64()?.to_i64() }
+        0x0a => .Null
+        0x0b => { let pattern = r.name()?; .Regex { pattern, options: r.name()? } }
+        0x0c => { let collection = r.str()?; .DbPointer { collection, id: r.id()? } }
+        0x0d => .Code { code: r.str()? }
+        0x0e => .Symbol { value: r.str()? }
+        0x0f => {
+            let size = r.u32()?.to_u64()
+            if size > r.end - from { fail .End { at: from } }
+            let code = r.str()?
+            let scope = r.document(depth)?
+            if r.at != from + size { fail .Length { at: from } }
+            .CodeWithScope { code, scope }
+        }
+        0x10 => .Int32 { value: r.u32()?.to_i32() }
+        0x11 => { let count = r.u32()?; .Timestamp { seconds: r.u32()?, count } }
+        0x12 => .Int64 { value: r.u64()?.to_i64() }
+        0x13 => {
+            let at = r.take(16)?
+            let bytes = [0u8; 16]
+            for i in 0..16 { bytes[i] = r.data[at + i] }
+            .Decimal128 { bytes }
+        }
+        0xff => .MinKey
+        0x7f => .MaxKey
+        _ => fail .Type { at: tag }
+    }
+}
+
+pub fn encode(doc: Document) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    write_document(mut out, doc)?
+    out
+}
+
+priv fn write_size(mut out: Vec<u8>, at: u64) fails { Error } {
+    let size = out.len() - at
+    if size > 0x7fffffff { fail .TooBig }
+    out.put_u32_le(at, size.to_u32())
+}
+
+priv fn write_str(mut out: Vec<u8>, s: str) fails { Error } {
+    if s.len() >= 0x7fffffff { fail .TooBig }
+    out.push_u32_le(s.len().to_u32() + 1)
+    for b in std.bytes.of_str(s) { out.push(b) }
+    out.push(0)
+}
+
+priv fn write_name(mut out: Vec<u8>, s: str) fails { Error } {
+    for b in std.bytes.of_str(s) { if b == 0 { fail .Zero }; out.push(b) }
+    out.push(0)
+}
+
+priv fn write_document(mut out: Vec<u8>, doc: Document) fails { Error } {
+    let from = out.len()
+    out.push_u32_le(0)
+    for e in doc.entries { write_entry(mut out, e.0, e.1)? }
+    out.push(0)
+    write_size(mut out, from)?
+}
+
+priv fn write_entry(mut out: Vec<u8>, key: str, v: Value) fails { Error } {
+    out.push(kind_of(v))
+    write_name(mut out, key)?
+    match v {
+        .Double { value } => out.push_u64_le(value.to_bits())
+        .Str { value } | .Code { code: value } | .Symbol { value } => write_str(mut out, value)?
+        .Document { value } => write_document(mut out, value)?
+        .List { items } => {
+            let from = out.len()
+            out.push_u32_le(0)
+            for i in 0..items.len() { write_entry(mut out, "$i", items[i])? }
+            out.push(0)
+            write_size(mut out, from)?
+        }
+        .Binary { subtype, data } => {
+            if data.len() > 0x7ffffff0 { fail .TooBig }
+            let n = data.len().to_u32()
+            out.push_u32_le(if subtype == 2 { n + 4 } else { n })
+            out.push(subtype)
+            if subtype == 2 { out.push_u32_le(n) }
+            out.append_copy(data)
+        }
+        .ObjectId { id } => for b in id { out.push(b) }
+        .Bool { value } => out.push(if value { 1 } else { 0 })
+        .DateTime { millis: value } | .Int64 { value } => out.push_u64_le(value.to_u64())
+        .Regex { pattern, options } => {
+            write_name(mut out, pattern)?
+            // 規格は、文字の順に並べて書くように決めている。
+            let marks: Vec<std.text.Char> = [c for c in options.chars()]
+            marks.sort_by_key(|c| -> u32 { c })
+            let sorted: str = ""
+            for c in marks { sorted.push_char(c) }
+            write_name(mut out, sorted)?
+        }
+        .DbPointer { collection, id } => {
+            write_str(mut out, collection)?
+            for b in id { out.push(b) }
+        }
+        .CodeWithScope { code, scope } => {
+            let from = out.len()
+            out.push_u32_le(0)
+            write_str(mut out, code)?
+            write_document(mut out, scope)?
+            write_size(mut out, from)?
+        }
+        .Int32 { value } => out.push_u32_le(value.to_u32())
+        .Timestamp { seconds, count } => { out.push_u32_le(count); out.push_u32_le(seconds) }
+        .Decimal128 { bytes } => for b in bytes { out.push(b) }
+        .Undefined | .Null | .MinKey | .MaxKey => {}
+    }
+}
+
+priv fn kind_of(v: Value) -> u8 {
+    match v {
+        .Double { .. } => 0x01
+        .Str { .. } => 0x02
+        .Document { .. } => 0x03
+        .List { .. } => 0x04
+        .Binary { .. } => 0x05
+        .Undefined => 0x06
+        .ObjectId { .. } => 0x07
+        .Bool { .. } => 0x08
+        .DateTime { .. } => 0x09
+        .Null => 0x0a
+        .Regex { .. } => 0x0b
+        .DbPointer { .. } => 0x0c
+        .Code { .. } => 0x0d
+        .Symbol { .. } => 0x0e
+        .CodeWithScope { .. } => 0x0f
+        .Int32 { .. } => 0x10
+        .Timestamp { .. } => 0x11
+        .Int64 { .. } => 0x12
+        .Decimal128 { .. } => 0x13
+        .MinKey => 0xff
+        .MaxKey => 0x7f
+    }
+}

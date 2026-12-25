@@ -1,0 +1,350 @@
+/// The `CFF ` table of OpenType fonts: outlines as Type 2 charstrings.
+namespace cff
+
+/// The table does not follow the format.
+@derive(Copy, Eq, Show)
+pub enum Error { Malformed }
+
+/// Where things are in the table. The functions need the bytes of the table too.
+pub struct Table {
+    glyphs: u64
+    priv chars: Index
+    priv global: Index
+    // フォントの部分ごとの、内輪の手続き。ふつうは 1 つだけ。
+    priv local: Vec<Index>
+    // グリフがどの部分のものかの表の位置。部分に分かれていなければ 0。
+    priv select: u64
+    priv charset: u64
+}
+
+/// The offsets of `count` pieces of data, each in `width` bytes from `at` on.
+@derive(Copy)
+priv struct Index { count: u64 = 0, width: u64 = 1, at: u64 = 0 }
+
+priv fn number(d: [u8], at: u64, bytes: u64) -> u64 fails { Error } {
+    if at + bytes > d.len { fail .Malformed }
+    let n = 0u64
+    for k in at..at + bytes { n = n << 8 | d[k].to_u64() }
+    n
+}
+
+// 目次と、その次の位置。
+priv fn index(d: [u8], at: u64) -> (Index, u64) fails { Error } {
+    let count = number(d, at, 2)?
+    if count == 0 { return (Index {}, at + 2) }
+    let x = Index { count, width: number(d, at + 2, 1)?, at: at + 3 }
+    if x.width == 0 || x.width > 4 { fail .Malformed }
+    let end = x.offset(d, count)?
+    if end > d.len { fail .Malformed }
+    (x, end)
+}
+
+priv fn Index.offset(x: Index, d: [u8], i: u64) -> u64 fails { Error } {
+    x.at + (x.count + 1) * x.width - 1 + number(d, x.at + i * x.width, x.width)?
+}
+
+priv fn Index.get(x: Index, d: [u8], i: u64) -> [u8] fails { Error } {
+    if i >= x.count { fail .Malformed }
+    let (start, end) = (x.offset(d, i)?, x.offset(d, i + 1)?)
+    if start > end || end > d.len { fail .Malformed }
+    d[start..end]
+}
+
+// 演算子ごとの引数。2 バイトの演算子は 1200 を足した番号にする。
+priv fn dict(d: [u8]) -> Map<u64, Vec<i64>> fails { Error } {
+    let out: Map<u64, Vec<i64>> = Map.new()
+    let args: Vec<i64> = []
+    let i = 0u64
+    while i < d.len {
+        let b = d[i].to_u64()
+        i += 1
+        if b == 28 { args.push(std.bytes.load_i16_be(take(d, i, 2)?, 0).to_i64()); i += 2 }
+        else if b == 29 { args.push(std.bytes.load_i32_be(take(d, i, 4)?, 0).to_i64()); i += 4 }
+        else if b == 30 {
+            // 小数を使う項目は、どれもここでは使わない。
+            loop {
+                let pair = number(d, i, 1)?
+                i += 1
+                if pair & 15 == 15 || pair >> 4 == 15 { break }
+            }
+            args.push(0)
+        }
+        else if b >= 32 && b < 255 { let (n, next) = short(d, i, b)?; args.push(n); i = next }
+        else {
+            let key = b
+            if b == 12 { key = 1200 + number(d, i, 1)?; i += 1 }
+            out.insert(key, args)
+            args = []
+        }
+    }
+    out
+}
+
+priv fn take(d: [u8], at: u64, count: u64) -> [u8] fails { Error } {
+    if at + count > d.len { fail .Malformed }
+    d[at..at + count]
+}
+
+// 1 か 2 バイトの整数。b は、読み終えた最初のバイト。
+priv fn short(d: [u8], at: u64, b: u64) -> (i64, u64) fails { Error } {
+    if b < 247 { return (b.to_i64() - 139, at) }
+    let low = number(d, at, 1)?.to_i64()
+    if b < 251 { return ((b.to_i64() - 247) * 256 + low + 108, at + 1) }
+    ((251 - b.to_i64()) * 256 - low - 108, at + 1)
+}
+
+priv fn place(d: Map<u64, Vec<i64>>, key: u64) -> u64 fails { Error } {
+    let args = d.lookup(key) ?? return 0
+    if args.len() != 1 || args[0] < 0 { fail .Malformed }
+    args[0].to_u64()
+}
+
+/// Reads the table's own directory.
+pub fn read(d: [u8]) -> Table fails { Error } {
+    if number(d, 0, 1)? != 1 { fail .Malformed }
+    let (_, tops_at) = index(d, number(d, 2, 1)?)?
+    let (tops, strings_at) = index(d, tops_at)?
+    let (_, global_at) = index(d, strings_at)?
+    let (global, _) = index(d, global_at)?
+    let top = dict(tops.get(d, 0)?)?
+    let chars_at = place(top, 17)?
+    if chars_at == 0 { fail .Malformed }
+    let (chars, _) = index(d, chars_at)?
+    let t = Table { glyphs: chars.count, chars, global, local: [], select: place(top, 1237)?, charset: place(top, 15)? }
+    if top.lookup(1236) is .Some(_) {
+        if t.select == 0 { fail .Malformed }
+        let (parts, _) = index(d, place(top, 1236)?)?
+        // 部分の番号は 1 バイト。
+        if parts.count > 256 { fail .Malformed }
+        for i in 0..parts.count { t.local.push(subroutines(d, dict(parts.get(d, i)?)?)?) }
+    } else {
+        t.select = 0
+        t.local.push(subroutines(d, top)?)
+    }
+    t
+}
+
+priv fn subroutines(d: [u8], owner: Map<u64, Vec<i64>>) -> Index fails { Error } {
+    let args = owner.lookup(18) ?? return Index {}
+    if args.len() != 2 || args[0] < 0 || args[1] < 0 { fail .Malformed }
+    let at = place(dict(take(d, args[1].to_u64(), args[0].to_u64())?)?, 19)?
+    if at == 0 { return Index {} }
+    let (out, _) = index(d, args[1].to_u64() + at)?
+    out
+}
+
+priv fn Table.part(t: Table, d: [u8], glyph: u64) -> Index fails { Error } {
+    let part = 0u64
+    if t.select > 0 && number(d, t.select, 1)? == 0 { part = number(d, t.select + 1 + glyph, 1)? }
+    else if t.select > 0 {
+        if d[t.select] != 3 { fail .Malformed }
+        let count = number(d, t.select + 1, 2)?
+        let i = 0u64
+        while i < count && number(d, t.select + 6 + 3 * i, 2)? <= glyph { i += 1 }
+        if i == count { fail .Malformed }
+        part = number(d, t.select + 5 + 3 * i, 1)?
+    }
+    if part >= t.local.len() { fail .Malformed }
+    t.local[part]
+}
+
+/// The outline of a glyph. Empty for a space.
+pub fn Table.outline(t: Table, d: [u8], glyph: u64) -> Vec<outline.Segment> fails { Error } {
+    let r = Run { local: t.part(d, glyph)?, stack: [], x: 0.0, y: 0.0, open: false, width: false, stems: 0, done: false, steps: 0, out: [] }
+    r.run(t, d, t.chars.get(d, glyph)?, 0)?
+    if !r.done { fail .Malformed }
+    r.out
+}
+
+priv struct Run {
+    local: Index
+    stack: Vec<f32>
+    x: f32
+    y: f32
+    open: bool
+    // 最初に積まれる幅を、もう取り除いたか。
+    width: bool
+    stems: u64
+    done: bool
+    steps: u64
+    out: Vec<outline.Segment>
+}
+
+const DEEPEST: u64 = 10
+// 手続きが手続きを何度も呼ぶ形で、短いデータから際限なく長い線を作れてしまう。
+const LONGEST: u64 = 1_000_000
+
+priv fn Run.run(mut r: Run, t: Table, d: [u8], code: [u8], depth: u64) fails { Error } {
+    let i = 0u64
+    while i < code.len && !r.done {
+        r.steps += 1
+        if r.steps > LONGEST { fail .Malformed }
+        let op = code[i].to_u64()
+        i += 1
+        if op == 28 { r.push(std.bytes.load_i16_be(take(code, i, 2)?, 0).to_f32())?; i += 2; continue }
+        if op == 255 { r.push(std.bytes.load_i32_be(take(code, i, 4)?, 0).to_f32() / 65536.0)?; i += 4; continue }
+        if op >= 32 { let (n, next) = short(code, i, op)?; r.push(n.to_f32())?; i = next; continue }
+        match op {
+            1 | 3 | 18 | 23 => r.hints()
+            19 | 20 => { r.hints(); i += (r.stems + 7) / 8 }
+            10 | 29 => {
+                let x = if op == 10 { r.local } else { t.global }
+                let bias: i64 = if x.count < 1240 { 107 } else if x.count < 33900 { 1131 } else { 32768 }
+                let k = (r.stack.try_pop() ?? fail .Malformed).to_i64() + bias
+                if k < 0 || depth == DEEPEST { fail .Malformed }
+                r.run(t, d, x.get(d, k.to_u64())?, depth + 1)?
+            }
+            11 => return
+            14 => {
+                let n = r.stack.len()
+                if n == 4 || n == 5 && !r.width {
+                    // 基の字と、ずらして重ねる印の、標準の符号。
+                    if depth == DEEPEST { fail .Malformed }
+                    let s = std.mem.take(mut r.stack)
+                    r.width = true
+                    r.stems = 0
+                    r.run(t, d, t.chars.get(d, t.standard(d, s[n - 2])?)?, depth + 1)?
+                    if !r.done { fail .Malformed }
+                    r.done = false
+                    r.stems = 0
+                    r.stack = []
+                    r.x = s[n - 4]
+                    r.y = s[n - 3]
+                    r.run(t, d, t.chars.get(d, t.standard(d, s[n - 1])?)?, depth + 1)?
+                }
+                r.close()
+                r.done = true
+            }
+            4 | 21 | 22 => {
+                let s = r.args(if op == 21 { 2 } else { 1 })?
+                r.close()
+                if op == 22 { r.x += s[0] } else if op == 4 { r.y += s[0] } else { r.x += s[0]; r.y += s[1] }
+                r.open = true
+                r.out.push(.Move { x: r.x, y: r.y })
+            }
+            5 | 6 | 7 | 8 | 24 | 25 | 26 | 27 | 30 | 31 | 12 => {
+                if !r.open { fail .Malformed }
+                let s = std.mem.take(mut r.stack)
+                match op {
+                    5 => r.lines(s)?
+                    6 | 7 => {
+                        if s.is_empty() { fail .Malformed }
+                        for k in 0..s.len() { if (k % 2 == 0) == (op == 6) { r.line(s[k], 0.0) } else { r.line(0.0, s[k]) } }
+                    }
+                    8 => r.curves(s)?
+                    24 => { if s.len() < 8 { fail .Malformed }; r.curves(s[0..s.len() - 2])?; r.lines(s[s.len() - 2..])? }
+                    25 => { if s.len() < 8 { fail .Malformed }; r.lines(s[0..s.len() - 6])?; r.curves(s[s.len() - 6..])? }
+                    26 | 27 => {
+                        let odd = s.len() % 2
+                        if s.len() % 4 != odd { fail .Malformed }
+                        for k in 0..s.len() / 4 {
+                            let c = s[4 * k + odd..4 * k + odd + 4]
+                            let aside: f32 = if k == 0 && odd == 1 { s[0] } else { 0.0 }
+                            if op == 26 { r.curve(aside, c[0], c[1], c[2], 0.0, c[3]) } else { r.curve(c[0], aside, c[1], c[2], c[3], 0.0) }
+                        }
+                    }
+                    30 | 31 => {
+                        let count = s.len() / 4
+                        if count == 0 || s.len() % 4 > 1 { fail .Malformed }
+                        for k in 0..count {
+                            let c = s[4 * k..4 * k + 4]
+                            let last: f32 = if k + 1 == count && s.len() % 4 == 1 { s[4 * count] } else { 0.0 }
+                            let level = (k % 2 == 0) == (op == 31)
+                            if level { r.curve(c[0], 0.0, c[1], c[2], last, c[3]) } else { r.curve(0.0, c[0], c[1], c[2], c[3], last) }
+                        }
+                    }
+                    _ => { r.flex(number(code, i, 1)?, s)?; i += 1 }
+                }
+            }
+            _ => fail .Malformed
+        }
+    }
+}
+
+priv fn Run.push(mut r: Run, n: f32) fails { Error } {
+    if r.stack.len() == 48 { fail .Malformed }
+    r.stack.push(n)
+}
+
+priv fn Run.hints(mut r: Run) {
+    if r.stack.len() % 2 == 1 { r.width = true }
+    r.stems += r.stack.len() / 2
+    r.stack = []
+}
+
+// 移動の引数。その前に幅があってもよい。
+priv fn Run.args(mut r: Run, count: u64) -> Vec<f32> fails { Error } {
+    let s = std.mem.take(mut r.stack)
+    if s.len() == count + 1 { r.width = true; return s[1..].to_vec() }
+    if s.len() != count { fail .Malformed }
+    s
+}
+
+priv fn Run.close(mut r: Run) {
+    if r.open { r.out.push(.Close) }
+    r.open = false
+}
+
+priv fn Run.line(mut r: Run, dx: f32, dy: f32) {
+    r.x += dx
+    r.y += dy
+    r.out.push(.Line { x: r.x, y: r.y })
+}
+
+priv fn Run.lines(mut r: Run, s: [f32]) fails { Error } {
+    if s.len % 2 != 0 { fail .Malformed }
+    for k in 0..s.len / 2 { r.line(s[2 * k], s[2 * k + 1]) }
+}
+
+priv fn Run.curve(mut r: Run, dx1: f32, dy1: f32, dx2: f32, dy2: f32, dx: f32, dy: f32) {
+    let (x1, y1) = (r.x + dx1, r.y + dy1)
+    let (x2, y2) = (x1 + dx2, y1 + dy2)
+    r.x = x2 + dx
+    r.y = y2 + dy
+    r.out.push(.Curve { x1, y1, x2, y2, x: r.x, y: r.y })
+}
+
+priv fn Run.curves(mut r: Run, s: [f32]) fails { Error } {
+    if s.len % 6 != 0 { fail .Malformed }
+    for k in 0..s.len / 6 { r.curve(s[6 * k], s[6 * k + 1], s[6 * k + 2], s[6 * k + 3], s[6 * k + 4], s[6 * k + 5]) }
+}
+
+// なめらかなくぼみ。省かれた引数は、始めの高さに戻る分。
+priv fn Run.flex(mut r: Run, op: u64, s: [f32]) fails { Error } {
+    let counts: [u64; 4] = [7, 13, 9, 11]
+    if op < 34 || op > 37 || s.len != counts[op - 34] { fail .Malformed }
+    let (x, y) = (r.x, r.y)
+    match op {
+        34 => { r.curve(s[0], 0.0, s[1], s[2], s[3], 0.0); r.curve(s[4], 0.0, s[5], 0.0 - s[2], s[6], 0.0) }
+        35 => { r.curves(s[0..12])? }
+        36 => { r.curve(s[0], s[1], s[2], s[3], s[4], 0.0); r.curve(s[5], 0.0, s[6], s[7], s[8], y - (r.y + s[7])) }
+        _ => {
+            r.curves(s[0..6])?
+            let (dx, dy) = (r.x + s[6] + s[8] - x, r.y + s[7] + s[9] - y)
+            if dx.abs() > dy.abs() { r.curve(s[6], s[7], s[8], s[9], s[10], 0.0 - dy) } else { r.curve(s[6], s[7], s[8], s[9], 0.0 - dx, s[10]) }
+        }
+    }
+}
+
+// 標準の符号の、始めと終わりと、始めの名前の番号。
+const STANDARD: [(u64, u64, u64); 14] = [
+    (32, 126, 1), (161, 175, 96), (177, 180, 111), (182, 189, 115), (191, 191, 123), (193, 200, 124), (202, 203, 132),
+    (205, 208, 134), (225, 225, 138), (227, 227, 139), (232, 235, 140), (241, 241, 144), (245, 245, 145), (248, 251, 146),
+]
+
+priv fn Table.standard(t: Table, d: [u8], code: f32) -> u64 fails { Error } {
+    let name = 0u64
+    for (first, last, id) in STANDARD { if code >= first.to_f32() && code <= last.to_f32() { name = code.to_u64() - first + id } }
+    if name == 0 || t.charset == 0 { return name }
+    let format = number(d, t.charset, 1)?
+    if format > 2 { fail .Malformed }
+    let (at, glyph) = (t.charset + 1, 1u64)
+    while glyph < t.glyphs {
+        let first = number(d, at, 2)?
+        let more = if format == 0 { 0 } else { number(d, at + 2, format)? }
+        if name >= first && name <= first + more { return glyph + name - first }
+        glyph += more + 1
+        at += 2 + format
+    }
+    fail .Malformed
+}

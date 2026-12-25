@@ -1,4 +1,4 @@
-//! crates/oracle.blood と同じ入力を本物の crate で処理し、同じ書式で書き出す。
+//! tests/crates/oracle.blood と同じ入力を本物の crate で処理し、同じ書式で書き出す。
 mod crypto;
 mod css;
 mod data;

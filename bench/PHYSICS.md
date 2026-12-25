@@ -1,6 +1,6 @@
 # Measuring the physics engines
 
-[How to use them, and how they are designed](../PHYSICS.md)
+[How to use them, and how they are designed](../pkgs/rigid/README.md)
 
 ```sh
 just physics-bench                     # only the Blood versions (about 15 seconds)

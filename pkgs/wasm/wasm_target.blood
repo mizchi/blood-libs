@@ -1,0 +1,251 @@
+namespace wasm
+
+// 機械語を直接書き出す段で、対象の CPU ごとに違うもの。
+//
+// 値の追跡、レジスタの割り当て、制御の合流は wasm_fast.blood が受け持ち、どの CPU でも同じになる。
+// 命令を出すときだけ、ここを通って CPU ごとの関数へ分かれる。
+// レジスタの番号は、0 から 31 が汎用、32 から 63 が浮動小数点とベクトル。
+
+/// 浮動小数点のレジスタの、最初の番号。
+priv const FP: u64 = 32
+priv const NOREG: u64 = 255
+
+/// base + index * 2^scale + disp。base と index がなければ絶対番地になる。
+@derive(Copy)
+priv struct Mem { base: u64 = 255, index: u64 = 255, scale: u64 = 0, disp: u64 = 0 }
+
+/// 置き場所とレジスタの決まり。
+pub struct Target {
+    arm: bool
+    // 状態、定数、最初の表、2 番目以降の表、最初のメモリの番地。
+    state: u64
+    pool: u64
+    table: u64
+    tables: u64
+    memory: u64
+    // コードの先頭の番地。実行するまで決まらないなら 0 で、番地の代わりに先頭からの位置を使う。
+    code: u64
+    // スタックポインタの番号。
+    sp: u64
+    // 割り当ての対象にせず、命令 1 つの中だけで使うもの。
+    scratch: u64
+    scratch_fp: u64
+    // 関数参照から呼ぶとき、引数をそろえる間だけ行き先を置く。引数には使われないもの。
+    callee: u64
+    arguments: Vec<u64>
+    // ローカルに割り当てる順。kept は呼び出しで壊れず、lost は壊れる。
+    // kept_fp は下位 64 ビットだけが残るので、v128 には使わない。
+    kept: Vec<u64>
+    kept_fp: Vec<u64>
+    lost: Vec<u64>
+    lost_fp: Vec<u64>
+    // 作業用に必ず残すものと、作業用になりうるもの全体。
+    always: u64
+    temps: u64
+}
+
+@inline(always)
+priv fn is_fp(t: u8) -> bool { t >= V128 && t <= F32 }
+
+@inline(always)
+priv fn absolute(at: u64) -> Mem { Mem { disp: at } }
+
+/// 呼び出しで壊れるレジスタか。
+priv fn is_lost(t: Target, r: u64) -> bool { (if r >= FP { t.lost_fp } else { t.lost }).contains(r) }
+
+// ---- 飛び先 ----
+
+priv fn jump_to(mut f: Fast, l: u64) { if f.target.arm { a64_jump(mut f, l) } else { x64_jump(mut f, l) } }
+
+/// 条件が成り立てば l へ飛ぶ。
+priv fn branch(mut f: Fast, cc: u64, l: u64) { if f.target.arm { a64_branch(mut f, cc, l) } else { x64_branch(mut f, cc, l) } }
+
+/// 条件が成り立てば停止する。
+priv fn trap_if(mut f: Fast, cc: u64, kind: u64) { if f.target.arm { a64_trap_if(mut f, cc, kind) } else { x64_trap_if(mut f, cc, kind) } }
+
+priv fn trap_now(mut f: Fast, kind: u64) { if f.target.arm { a64_trap(mut f, kind) } else { x64_trap(mut f, kind) } }
+
+/// targets の n 番目へ飛ぶ。scratch にある番号が最後の番号以上なら、最後へ飛ぶ。
+priv fn jump_table(mut f: Fast, targets: Vec<u64>) { if f.target.arm { a64_jump_table(mut f, targets) } else { x64_jump_table(mut f, targets) } }
+
+/// 仮に書いておいた飛び先を埋める。
+priv fn patch(mut f: Fast, at: u64, to: u64) {
+    if f.target.arm { a64_patch(mut f, at, to) } else { f.code.put_u32_le(at, relative(at, to)) }
+}
+
+/// 関数の終わりに、まとめて置くものを書く。
+priv fn finish_code(mut f: Fast) {
+    for i in 0..f.colds.len() { if f.target.arm { a64_cold(mut f, f.colds[i]) } else { x64_cold(mut f, f.colds[i]) } }
+    if f.target.arm { a64_tail(mut f) }
+    for i in 0..f.fixes.len() { patch(mut f, f.fixes[i].at, f.labels[f.fixes[i].to]) }
+    for x in f.switches {
+        let to = f.labels[x.to]
+        if f.target.arm { f.code.put_u32_le(x.at, relative(x.base - 4, to)) } else { f.pool.put_u64_le(x.at, f.target.code + to) }
+    }
+}
+
+priv fn align_code(mut f: Fast) {
+    while f.code.len() & 15 != 0 { if f.target.arm { f.code.push_u32_le(0) } else { f.code.push_byte(0xcc) } }
+}
+
+// ---- 値の移動 ----
+
+priv fn move_reg(mut f: Fast, to: u64, from: u64) {
+    if to == from { return }
+    if f.target.arm { a64_move(mut f, to, from) } else if to >= FP { fmov(mut f.code, to, from) } else { mov(mut f.code, to, from) }
+}
+
+priv fn swap_regs(mut f: Fast, a: u64, b: u64) {
+    if a < FP && !f.target.arm {
+        rr(mut f.code, 1, 0x87, a, b)
+        return
+    }
+    let s = if a >= FP { f.target.scratch_fp } else { f.target.scratch }
+    move_reg(mut f, s, a)
+    move_reg(mut f, a, b)
+    move_reg(mut f, b, s)
+}
+
+/// 定数を載せる。フラグは変えない。v128 では、bits は定数の置いてある番地。
+priv fn put_const(mut f: Fast, r: u64, t: u8, bits: u64) {
+    if f.target.arm { a64_const(mut f, r, t, bits) } else { x64_const(mut f, r, t, bits) }
+}
+
+/// メモリから読む。汎用レジスタは 64 ビットで読む。
+priv fn read_from(mut f: Fast, r: u64, m: Mem, t: u8) {
+    if f.target.arm { a64_read(mut f, r, m, t) } else if is_fp(t) { fload(mut f.code, t, r, m) } else { rmem(mut f.code, 1, 0x8b, r, m) }
+}
+
+/// メモリへ書く。汎用レジスタは常に 64 ビットで書く。i32 を i64 として読み直しても上位が 0 になる。
+priv fn write_to(mut f: Fast, m: Mem, t: u8, r: u64) {
+    if f.target.arm { a64_write(mut f, m, t, r) } else if is_fp(t) { fstore(mut f.code, t, m, r) } else { rmem(mut f.code, 1, 0x89, r, m) }
+}
+
+/// 整数の定数を直接書けるなら書く。
+priv fn write_const(mut f: Fast, m: Mem, e: Entry) -> bool {
+    if f.target.arm { return a64_write_const(mut f, m, e) }
+    if is_fp(e.t) || e.bits >= 0x80000000 { return false }
+    rmem(mut f.code, 1, 0xc7, 0, m)
+    imm32(mut f.code, e.bits)
+    true
+}
+
+/// 状態の領域の 8 バイトを 0 にする。
+priv fn clear_cell(mut f: Fast, at: u64) { let _ = write_const(mut f, absolute(at), Entry { kind: K_CONST, t: I64 }) }
+
+/// r が 0 でないときに成り立つ条件。
+priv fn test_reg(mut f: Fast, r: u64) -> u64 {
+    if f.target.arm { return a64_test(mut f, r) }
+    rr(mut f.code, 0, 0x85, r, r)
+    CC_NE
+}
+
+// ---- 呼び出し ----
+
+/// 関数 id を呼ぶ。last なら、戻らずに飛ぶ。
+priv fn call_direct(mut f: Fast, id: u64, last: bool) {
+    let host = f.plan.hosts[id]
+    if host != 0 {
+        call_cell(mut f, host, last)
+        return
+    }
+    if f.target.arm { a64_call(mut f, last) } else { f.code.push_byte(if last { 0xe9 } else { 0xe8 }) }
+    f.calls.push(Fix { at: if f.target.arm { f.code.len() - 4 } else { f.code.len() }, to: id })
+    if !f.target.arm { f.code.push_u32_le(0) }
+}
+
+/// 状態の領域にあるポインタの先を呼ぶ。
+priv fn call_cell(mut f: Fast, cell: u64, last: bool) {
+    if f.target.arm { a64_call_through(mut f, absolute(cell), last) } else { rmem(mut f.code, 0, 0xff, if last { 4 } else { 2 }, absolute(cell)) }
+}
+
+/// target.callee に載せた関数参照を呼ぶ。
+priv fn call_reference(mut f: Fast, last: bool) {
+    let m = Mem { base: f.target.callee }
+    if f.target.arm { a64_call_through(mut f, m, last) } else { rmem(mut f.code, 0, 0xff, if last { 4 } else { 2 }, m) }
+}
+
+/// 表の要素を scratch に載せ、シグネチャを確かめる。空の要素は 0 番地の近くを読むので、保護違反から見分ける。
+priv fn load_callee(mut f: Fast, table: u64, sig: u64) {
+    let index = loaded(mut f, taken_entry(mut f))
+    let i = reg_of(f, index)
+    check_slot(mut f, table, i, 3)
+    table_slot(mut f, table, i, false, f.target.scratch)
+    free_entry(mut f, index)
+    if f.target.arm { a64_check_signature(mut f, sig) } else { x64_check_signature(mut f, sig) }
+}
+
+/// 番号が表の大きさ以上なら停止する。
+priv fn check_slot(mut f: Fast, table: u64, i: u64, kind: u64) {
+    let cell = absolute(f.plan.table_sizes[table])
+    if f.target.arm { a64_check_index(mut f, cell, i, kind) } else {
+        rmem(mut f.code, 0, 0x3b, i, cell)
+        x64_trap_if(mut f, CC_AE, kind)
+    }
+}
+
+/// 表の i 番目の要素を読み書きする。
+priv fn table_slot(mut f: Fast, table: u64, i: u64, write: bool, r: u64) {
+    let base = f.plan.tables[table]
+    if f.target.arm { a64_table_slot(mut f, base, i, write, r) } else { x64_table_slot(mut f, base, i, if write { 0x89 } else { 0x8b }, r) }
+}
+
+// ---- 関数の出入り ----
+
+/// フレームの底に置く、退避したレジスタの分。x86-64 では push で積むので、フレームには含めない。
+priv fn saved_space(f: Fast, calls: bool) -> u64 { if f.target.arm { a64_saved_space(f, calls) } else { 0 } }
+
+priv fn frame_size(f: Fast, at: u64, calls: bool) -> u64 {
+    if f.target.arm { return (at + 15) / 16 * 16 }
+    // 呼び出しの時点で 16 バイトに整列させる。戻り番地と退避したレジスタの分を数える。
+    let pushed = 8 + f.saved.len() * 8
+    if at == 0 && !calls { 0 } else { (at + pushed + 15) / 16 * 16 - pushed }
+}
+
+priv fn enter_frame(mut f: Fast) { if f.target.arm { a64_enter(mut f) } else { x64_enter(mut f) } }
+priv fn leave_frame(mut f: Fast) { if f.target.arm { a64_leave(mut f) } else { x64_leave(mut f) } }
+
+priv fn epilogue(mut f: Fast) {
+    leave_frame(mut f)
+    if f.target.arm { a64_return(mut f) } else { f.code.push_byte(0xc3) }
+}
+
+/// 引数でないローカルを 0 にする。最初に必ず書かれるものは省く。
+priv fn clear_locals(mut f: Fast, facts: Facts, params: u64) {
+    let cleared = false
+    for i in params..f.homes.len() {
+        let h = f.homes[i]
+        if h.t == 0 || facts.defined[i] { continue }
+        if h.reg != NOREG {
+            if h.reg < FP && !f.target.arm { rr(mut f.code, 0, 0x33, h.reg, h.reg) } else { put_const(mut f, h.reg, if h.reg >= FP { F64 } else { I64 }, 0) }
+            continue
+        }
+        if f.target.arm && h.t != V128 {
+            let _ = write_const(mut f, home_at(f, h), Entry { kind: K_CONST, t: I64 })
+            continue
+        }
+        if !cleared { put_const(mut f, f.target.scratch_fp, F64, 0) }
+        cleared = true
+        write_to(mut f, home_at(f, h), if h.t == V128 { V128 } else { F64 }, f.target.scratch_fp)
+    }
+}
+
+// ---- 命令 ----
+
+priv fn fast_numeric(mut f: Fast, op: u8) { if f.target.arm { a64_numeric(mut f, op) } else { x64_numeric(mut f, op) } }
+priv fn fast_load(mut f: Fast, op: u8, a: Access) { if f.target.arm { a64_load(mut f, op, a) } else { x64_load(mut f, op, a) } }
+priv fn fast_store(mut f: Fast, op: u8, a: Access) { if f.target.arm { a64_store(mut f, op, a) } else { x64_store(mut f, op, a) } }
+priv fn fast_select(mut f: Fast) { if f.target.arm { a64_select(mut f) } else { x64_select(mut f) } }
+priv fn fast_saturate(mut f: Fast, k: u64) { if f.target.arm { a64_saturate(mut f, k) } else { x64_saturate(mut f, k) } }
+priv fn fast_wide(mut f: Fast, op: u64) { if f.target.arm { a64_wide(mut f, op) } else { x64_wide(mut f, op) } }
+
+/// レジスタの中身を 16 ビット右へずらす。バイト数をページ数に直す。
+priv fn bytes_to_pages(mut f: Fast, r: u64) {
+    if f.target.arm { a64_shift_right(mut f, r, 16) } else {
+        rr(mut f.code, 1, 0xc1, 5, r)
+        imm8(mut f.code, 16)
+    }
+}
+
+/// i32 を状態の領域から読む。上位 32 ビットは 0 になる。
+priv fn read_narrow(mut f: Fast, r: u64, m: Mem) { if f.target.arm { a64_read_narrow(mut f, r, m) } else { rmem(mut f.code, 0, 0x8b, r, m) } }

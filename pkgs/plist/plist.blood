@@ -1,0 +1,534 @@
+/// Property lists, the settings files of Apple's systems, in XML and in the binary form `bplist00`.
+namespace plist
+
+pub enum Value {
+    Bool { value: bool }
+    /// From -2^63 to 2^64 - 1.
+    Int { negative: bool, size: u64 }
+    Real { value: f64 }
+    Str { value: str }
+    Data { bytes: Vec<u8> }
+    /// Seconds after 2001-01-01T00:00:00Z.
+    Date { at: f64 }
+    /// A reference inside the archives of `NSKeyedArchiver`. XML has no way to write it.
+    Uid { id: u64 }
+    List { items: Vec<Value> }
+    /// The last of several values under one key counts.
+    Dict { entries: Map<str, Value> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    End
+    /// Not XML, or an element, text or binary object that does not belong there.
+    Unexpected { at: u64 }
+    /// A number, date, data or text that cannot be read.
+    Content { at: u64 }
+    /// A binary reference to outside the objects.
+    Reference { at: u64 }
+    /// Over 128 lists and dictionaries inside one another, as in a binary list that holds itself.
+    TooDeep
+    /// A binary file that repeats its objects until they are far larger than the file.
+    TooLarge
+    /// A `Uid`, a character or a year that XML cannot hold.
+    NotInXml
+}
+
+priv const MAX_DEPTH: u64 = 128
+// 値ひとつがメモリーを使うおよそのバイト数。
+priv const OBJECT: u64 = 64
+priv const MAGIC: [u8; 8] = b"bplist00"
+
+pub fn int(value: i64) -> Value { .Int { negative: value < 0, size: if value < 0 { (-(value + 1)).to_u64() + 1 } else { value.to_u64() } } }
+
+/// Reads either form.
+pub fn parse(data: [u8]) -> Value fails { Error } {
+    if data.starts_with(MAGIC) { parse_binary(data)? } else { parse_xml(data)? }
+}
+
+priv fn parse_xml(data: [u8]) -> Value fails { Error } {
+    let s = xml.Scanner.with_options(xml.Options { max_token_bytes: data.len() + 1 })
+    s.push(data)
+    s.finish()
+    let first = next_tag(mut s)?
+    let wrapped = first.kind is .StartTag && first.named(s.buffer(), "plist")
+    let value = read_value(mut s, if wrapped { next_tag(mut s)? } else { first }, 0)?
+    if wrapped { expect_end(mut s, "plist")? }
+    if next_token(mut s)? is .Some(t) { fail .Unexpected { at: t.start } }
+    value
+}
+
+// 文字は、空白だけなら飛ばす。
+priv fn next_token(mut s: xml.Scanner) -> Option<xml.Token> fails { Error } {
+    loop {
+        match read_token(mut s)? {
+            .None => return .None
+            .Some(t) => match t.kind {
+                .Comment | .Pi => {}
+                .Declaration => if !t.named(s.buffer(), "DOCTYPE") { fail .Unexpected { at: t.start } }
+                .Text => for b in t.content(s.buffer()) { if !std.text.is_ascii_space(b) { fail .Unexpected { at: t.start } } }
+                .StartTag | .EndTag | .EmptyTag | .Cdata => return .Some(t)
+            }
+        }
+    }
+}
+
+priv fn read_token(mut s: xml.Scanner) -> Option<xml.Token> fails { Error } {
+    let step = s.next() catch {
+        xml.Error.Truncated { .. } => fail Error.End
+        xml.Error.Malformed { at, .. } => fail Error.Unexpected { at }
+        xml.Error.TooManyAttributes { at, .. } | xml.Error.TooLarge { at, .. } | xml.Error.WrongState { at } => fail Error.Unexpected { at }
+    }
+    match step {
+        .Token { token } => .Some(token)
+        .NeedMore | .Eof => .None
+    }
+}
+
+priv fn next_tag(mut s: xml.Scanner) -> xml.Token fails { Error } {
+    let t = next_token(mut s)? ?? fail .End
+    if t.kind is .Cdata { fail .Unexpected { at: t.start } }
+    t
+}
+
+priv fn expect_end(mut s: xml.Scanner, name: str) fails { Error } {
+    let t = next_tag(mut s)?
+    if !(t.kind is .EndTag) || !t.named(s.buffer(), name) { fail .Unexpected { at: t.start } }
+}
+
+priv fn read_value(mut s: xml.Scanner, t: xml.Token, depth: u64) -> Value fails { Error } {
+    if depth > MAX_DEPTH { fail .TooDeep }
+    if t.kind is .EndTag { fail .Unexpected { at: t.start } }
+    let name = std.text.from_utf8_lossy(t.local(s.buffer()))
+    match name {
+        "array" => {
+            let items: Vec<Value> = []
+            if t.kind is .StartTag {
+                loop {
+                    let next = next_tag(mut s)?
+                    if ends(next, s.buffer(), name)? { break }
+                    items.push(read_value(mut s, next, depth + 1)?)
+                }
+            }
+            .List { items }
+        }
+        "dict" => {
+            let entries: Map<str, Value> = Map.new()
+            if t.kind is .StartTag {
+                loop {
+                    let next = next_tag(mut s)?
+                    if ends(next, s.buffer(), name)? { break }
+                    if !next.named(s.buffer(), "key") { fail .Unexpected { at: next.start } }
+                    let key = read_text(mut s, next, "key")?
+                    let value = next_tag(mut s)?
+                    entries.insert(key, read_value(mut s, value, depth + 1)?)
+                }
+            }
+            .Dict { entries }
+        }
+        "true" | "false" => {
+            if t.kind is .StartTag { expect_end(mut s, name)? }
+            .Bool { value: name == "true" }
+        }
+        "string" => .Str { value: read_text(mut s, t, name)? }
+        "integer" => parse_int(read_text(mut s, t, name)?) ?? fail .Content { at: t.start }
+        "real" => .Real { value: std.num.parse_f64(read_text(mut s, t, name)?) ?? fail .Content { at: t.start } }
+        "date" => .Date { at: parse_date(read_text(mut s, t, name)?) ?? fail .Content { at: t.start } }
+        "data" => {
+            let text: [u8] = read_text(mut s, t, name)?
+            let packed: Vec<u8> = [b for b in text if !std.text.is_ascii_space(b)]
+            .Data { bytes: std.enc.base64_decode_vec(packed, .Standard) ?? fail .Content { at: t.start } }
+        }
+        _ => fail .Unexpected { at: t.start }
+    }
+}
+
+priv fn ends(t: xml.Token, b: [u8], name: str) -> bool fails { Error } {
+    if !(t.kind is .EndTag) { return false }
+    if !t.named(b, name) { fail .Unexpected { at: t.start } }
+    true
+}
+
+priv fn read_text(mut s: xml.Scanner, start: xml.Token, name: str) -> str fails { Error } {
+    let out: str = ""
+    if start.kind is .EmptyTag { return out }
+    loop {
+        let t = read_token(mut s)? ?? fail .End
+        let content = std.text.from_utf8_lossy(t.content(s.buffer())).replace("\r\n", "\n").replace("\r", "\n")
+        match t.kind {
+            .Cdata => out.push(content)
+            .Text => {
+                let from: u64 = 0
+                loop {
+                    let hit = std.bytes.find_byte(content, from, content.len(), '&')
+                    out.push(content[from..hit])
+                    if hit == content.len() { break }
+                    from = std.num.min(std.bytes.find_byte(content, hit, content.len(), ';') + 1, content.len())
+                    let entity = content[hit..from]
+                    let read = xml.decode(entity)
+                    if read == entity || std.bytes.find_byte(entity, 1, entity.len(), '&') < entity.len() { fail .Content { at: t.start } }
+                    out.push(read)
+                }
+            }
+            .Comment | .Pi => {}
+            _ => {
+                if ends(t, s.buffer(), name)? { return out }
+                fail .Unexpected { at: t.start }
+            }
+        }
+    }
+}
+
+priv fn parse_int(text: str) -> Option<Value> {
+    if text.starts_with("0x") { return .Some(.Int { negative: false, size: read_hex(text[2..]) ?? return .None }) }
+    let negative = text.starts_with("-")
+    let size = std.num.parse_u64(if negative || text.starts_with("+") { text[1..] } else { text }) ?? return .None
+    if negative && size > 1 << 63 { .None } else { .Some(.Int { negative: negative && size > 0, size }) }
+}
+
+priv fn read_hex(digits: [u8]) -> Option<u64> {
+    if digits.is_empty() { return .None }
+    let out: u64 = 0
+    for c in digits {
+        if out >> 60 > 0 { return .None }
+        out = out << 4 | std.enc.hex_nibble(c)?.to_u64()
+    }
+    .Some(out)
+}
+
+// 暦は 400 年でひと回りするので、std.time が扱える 1700 年からの 400 年に移して読み書きする。
+priv const CYCLE: i64 = 146097 * 86400
+// 0 年の始めと 10000 年の始め。
+priv const FIRST: f64 = -63145526400.0
+priv const LAST: f64 = 252423993600.0
+priv const YEAR_1700: i64 = -8520336000
+priv const YEAR_2001: i64 = 978307200
+
+priv fn parse_date(text: str) -> Option<f64> {
+    if text.len() < 20 || !std.text.is_ascii(text) { return .None }
+    let year = std.num.parse_u64(text[0..4]) ?? return .None
+    let near = (year + 300) % 400 + 1700
+    let t = std.time.parse_rfc3339("$near${text[4..]}") ?? return .None
+    let since = t.ns.div_floor(1_000_000_000) - YEAR_2001 + (year.to_i64() - near.to_i64()) / 400 * CYCLE
+    .Some(since.to_f64() + t.ns.rem_floor(1_000_000_000).to_f64() / 1e9)
+}
+
+priv fn write_date(at: f64) -> str fails { Error } {
+    if !(at >= FIRST && at < LAST) { fail .NotInXml }
+    let whole = at.floor()
+    let since = whole.to_i64() + YEAR_2001 - YEAR_1700
+    let nano = ((at - whole) * 1e9).round().to_i64()
+    let text = std.time.format_rfc3339(std.time.Timestamp { ns: (since.rem_floor(CYCLE) + YEAR_1700) * 1_000_000_000 + nano })
+    let year = (std.num.parse_i64(text[0..4]) ?? 0) + since.div_floor(CYCLE) * 400
+    "${"0".repeat(4 - "$year".len())}$year${text[4..]}"
+}
+
+// 32 バイトの末尾から読んだ、オブジェクトの位置の表。end は表と末尾の手前で、オブジェクトはそこまでに収まる。
+@derive(Copy)
+priv struct Table { at: u64, width: u64, ref_width: u64, count: u64, end: u64 }
+
+priv fn parse_binary(b: [u8]) -> Value fails { Error } {
+    if b.len() < 40 { fail .End }
+    let end = b.len() - 32
+    let t = Table { at: read_be(b, end + 24, 8), width: b[end + 6].to_u64(), ref_width: b[end + 7].to_u64(), count: read_be(b, end + 8, 8), end }
+    if !is_width(t.width) || !is_width(t.ref_width) { fail .Unexpected { at: end + 6 } }
+    if t.at > end || t.count > (end - t.at) / t.width { fail .Reference { at: end + 8 } }
+    // 同じ値を何度も指すのはふつうなので、展開した大きさには余裕を持たせる。
+    let budget = (b.len() + (1 << 20)) * OBJECT
+    read_object(b, t, read_be(b, end + 16, 8), end + 16, 0, mut budget)?
+}
+
+priv fn is_width(n: u64) -> bool { n > 0 && n < 5 || n == 8 }
+
+priv fn read_be(b: [u8], at: u64, width: u64) -> u64 {
+    let out: u64 = 0
+    for x in b[at..at + width] { out = out << 8 | x.to_u64() }
+    out
+}
+
+// from は、この番号が書いてあった位置。
+priv fn read_object(b: [u8], t: Table, id: u64, from: u64, depth: u64, mut budget: u64) -> Value fails { Error } {
+    if id >= t.count { fail .Reference { at: from } }
+    let at = read_be(b, t.at + id * t.width, t.width)
+    if at >= t.end { fail .Reference { at: t.at + id * t.width } }
+    if budget < OBJECT { fail .TooLarge }
+    budget -= OBJECT
+    let low = (b[at] & 15).to_u64()
+    match b[at] >> 4 {
+        0 => match low {
+            8 => .Bool { value: false }
+            9 => .Bool { value: true }
+            _ => fail .Unexpected { at }
+        }
+        1 if low < 5 => {
+            let width = room(t, at + 1, 1, 1 << low)?
+            if low == 4 && read_be(b, at + 1, 8) != 0 { fail .Content { at } }
+            let size = if low == 4 { read_be(b, at + 9, 8) } else { read_be(b, at + 1, width) }
+            if low == 3 { int(size.to_i64()) } else { .Int { negative: false, size } }
+        }
+        2 if low == 2 || low == 3 => {
+            let bits = read_be(b, at + 1, room(t, at + 1, 1, 1 << low)?)
+            .Real { value: if low == 2 { std.f32.from_bits(bits.to_u32()).to_f64() } else { std.f64.from_bits(bits) } }
+        }
+        3 if low == 3 => {
+            let since = std.f64.from_bits(read_be(b, at + 1, room(t, at + 1, 1, 8)?))
+            if !(since >= FIRST && since < LAST) { fail .Content { at } }
+            .Date { at: since }
+        }
+        8 if low < 8 => .Uid { id: read_be(b, at + 1, room(t, at + 1, 1, low + 1)?) }
+        4 => {
+            let (start, size) = read_size(b, t, at, 1, mut budget)?
+            .Data { bytes: b[start..start + size].to_vec() }
+        }
+        5 => {
+            let (start, size) = read_size(b, t, at, 1, mut budget)?
+            .Str { value: std.text.from_utf8(b[start..start + size].to_vec()) ?? fail .Content { at } }
+        }
+        6 => {
+            let (start, size) = read_size(b, t, at, 2, mut budget)?
+            let units: Vec<u16> = [read_be(b, start + i * 2, 2).to_u16() for i in 0..size / 2]
+            .Str { value: std.utf16.utf16_to_utf8_strict(units) ?? fail .Content { at } }
+        }
+        10 => {
+            if depth == MAX_DEPTH { fail .TooDeep }
+            let (start, size) = read_size(b, t, at, t.ref_width, mut budget)?
+            let items: Vec<Value> = []
+            for i in 0..size / t.ref_width { items.push(read_ref(b, t, start + i * t.ref_width, depth, mut budget)?) }
+            .List { items }
+        }
+        13 => {
+            if depth == MAX_DEPTH { fail .TooDeep }
+            let (start, size) = read_size(b, t, at, t.ref_width * 2, mut budget)?
+            let entries: Map<str, Value> = Map.new()
+            for i in 0..size / t.ref_width / 2 {
+                let place = start + i * t.ref_width
+                let .Str { value: key } = read_ref(b, t, place, depth, mut budget)? else { fail .Unexpected { at: place } }
+                entries.insert(key, read_ref(b, t, place + size / 2, depth, mut budget)?)
+            }
+            .Dict { entries }
+        }
+        _ => fail .Unexpected { at }
+    }
+}
+
+priv fn read_ref(b: [u8], t: Table, at: u64, depth: u64, mut budget: u64) -> Value fails { Error } {
+    read_object(b, t, read_be(b, at, t.ref_width), at, depth + 1, mut budget)?
+}
+
+// count 個ぶんの大きさを返す。
+priv fn room(t: Table, at: u64, count: u64, width: u64) -> u64 fails { Error } {
+    if at > t.end || count > (t.end - at) / width { fail .Reference { at } }
+    count * width
+}
+
+// 中身の始まりと、その大きさ。15 個以上なら、数が整数のオブジェクトとして続く。
+priv fn read_size(b: [u8], t: Table, at: u64, width: u64, mut budget: u64) -> (u64, u64) fails { Error } {
+    let start = at + 1
+    let count = (b[at] & 15).to_u64()
+    if count == 15 {
+        let head = room(t, start, 1, 1)?
+        let low = (b[start] & 15).to_u64()
+        if b[start] >> 4 != 1 || low > 3 { fail .Unexpected { at: start } }
+        let bytes = room(t, start + head, 1, 1 << low)?
+        count = read_be(b, start + 1, bytes)
+        start += 1 + bytes
+    }
+    let size = room(t, start, count, width)?
+    if size > budget { fail .TooLarge }
+    budget -= size
+    (start, size)
+}
+
+/// As Apple's tools write it, with tabs.
+pub fn to_xml(v: Value) -> str fails { Error } {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+    out.push("\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n")
+    write_xml(v, "", mut out)?
+    out.push("</plist>")
+    out
+}
+
+priv fn write_xml(v: Value, tabs: str, mut out: str) fails { Error } {
+    out.push(tabs)
+    match v {
+        .Bool { value } => out.push("<$value/>\n")
+        .Int { negative, size } => out.push("<integer>${if negative { "-" } else { "" }}$size</integer>\n")
+        .Real { value } => {
+            let text = if value.is_nan() { "nan" } else if value.is_infinite() { if value > 0.0 { "+infinity" } else { "-infinity" } }
+                else if value == 0.0 && value.to_bits() > 0 { "-0" }
+                else { js_number.to_str(value) }
+            out.push("<real>$text</real>\n")
+        }
+        .Str { value } => write_text("string", value, mut out)?
+        .Date { at } => out.push("<date>${write_date(at)?}</date>\n")
+        .Data { bytes } => {
+            out.push("<data>\n")
+            for i in 0..(bytes.len() + 50) / 51 {
+                out.push("$tabs${std.enc.base64_str(bytes[i * 51..std.num.min(i * 51 + 51, bytes.len())], .Standard)}\n")
+            }
+            out.push("$tabs</data>\n")
+        }
+        .Uid { .. } => fail .NotInXml
+        .List { items } => {
+            if items.is_empty() { out.push("<array/>\n"); return }
+            out.push("<array>\n")
+            for x in items { write_xml(x, "$tabs\t", mut out)? }
+            out.push("$tabs</array>\n")
+        }
+        .Dict { entries } => {
+            if entries.is_empty() { out.push("<dict/>\n"); return }
+            out.push("<dict>\n")
+            let (keys, values) = (entries.keys_view(), entries.values_view())
+            for i in 0..keys.len() {
+                out.push("$tabs\t")
+                write_text("key", keys[i], mut out)?
+                write_xml(values[i], "$tabs\t", mut out)?
+            }
+            out.push("$tabs</dict>\n")
+        }
+    }
+}
+
+priv fn write_text(name: str, text: str, mut out: str) fails { Error } {
+    out.push("<$name>")
+    for c in text.chars() {
+        let c: u32 = c
+        match c {
+            '&' => out.push("&amp;")
+            '<' => out.push("&lt;")
+            '>' => out.push("&gt;")
+            // 生の \r は、読むときに改行に変わる。
+            '\r' => out.push("&#13;")
+            _ => {
+                if c < 0x20 && c != '\t' && c != '\n' || c == 0xfffe || c == 0xffff { fail .NotInXml }
+                out.push_char(std.text.Char(c))
+            }
+        }
+    }
+    out.push("</$name>\n")
+}
+
+/// Equal numbers, strings and other single values are stored once.
+pub fn to_binary(v: Value) -> Vec<u8> {
+    let w = Writer { ids: Map.new(), next: 0, objects: [], done: Map.new() }
+    let root = w.number(encode(v))
+    w.plan(v, root)
+    let out: Vec<u8> = MAGIC.to_vec()
+    let width = width_of(w.next)
+    let offsets: Vec<u64> = std.Vec.filled(w.next, 0)
+    for o in w.objects {
+        offsets[o.id] = out.len()
+        out.append_copy(o.head)
+        for id in o.refs { push_be(mut out, id, width) }
+    }
+    let table = out.len()
+    for at in offsets { push_be(mut out, at, width_of(table)) }
+    push_be(mut out, width_of(table) << 8 | width, 8)
+    push_be(mut out, w.next, 8)
+    push_be(mut out, 0, 8)
+    push_be(mut out, table, 8)
+    out
+}
+
+priv struct Object { id: u64, head: Vec<u8>, refs: Vec<u64> }
+
+// ids は、値ひとつのオブジェクトの番号を、書いたときのバイト列から引く。done は objects に入れ終えた番号。
+priv struct Writer { ids: Map<Vec<u8>, u64>, next: u64, objects: Vec<Object>, done: Map<u64, bool> }
+
+// 入れ物はいつも新しい番号になる。
+priv fn Writer.number(mut w: Writer, single: Option<Vec<u8>>) -> u64 {
+    let id = w.next
+    if single is .Some(bytes) {
+        if w.ids.lookup(bytes) is .Some(known) { return known }
+        w.ids.insert(bytes.clone(), id)
+    }
+    w.next += 1
+    id
+}
+
+priv fn Writer.put(mut w: Writer, id: u64, move head: Vec<u8>, move refs: Vec<u64>) {
+    if w.done.contains(id) { return }
+    w.done.insert(id, true)
+    w.objects.push(Object { id, head, refs })
+}
+
+// 番号は、入れ物の中身すべてに付けてから、中身を順にたどる。
+priv fn Writer.plan(mut w: Writer, v: Value, id: u64) {
+    match v {
+        .List { items } => {
+            let refs = [w.number(encode(x)) for x in items]
+            w.put(id, header(0xa0, items.len()), refs.clone())
+            for i in 0..items.len() { w.plan(items[i], refs[i]) }
+        }
+        .Dict { entries } => {
+            let names = [encode_text(key) for key in entries.keys_view()]
+            let refs = [w.number(.Some(name.clone())) for name in names]
+            for x in entries.values_view() { refs.push(w.number(encode(x))) }
+            w.put(id, header(0xd0, names.len()), refs.clone())
+            for i in 0..names.len() { w.put(refs[i], names[i].clone(), []) }
+            for i in 0..names.len() { w.plan(entries.values_view()[i], refs[names.len() + i]) }
+        }
+        _ => w.put(id, encode(v) ?? [], [])
+    }
+}
+
+// 入れ物なら .None。
+priv fn encode(v: Value) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    match v {
+        .Bool { value } => out.push(if value { 9 } else { 8 })
+        .Int { negative, size } => {
+            let bits = if negative { std.u64.MAX - size + 1 } else { size }
+            if !negative && size >> 63 > 0 {
+                out.push(0x14)
+                push_be(mut out, 0, 8)
+                push_be(mut out, size, 8)
+            } else {
+                let width = if negative { 8 } else { width_of(size) }
+                out.push(0x10 | width.trailing_zeros().to_u8())
+                push_be(mut out, bits, width)
+            }
+        }
+        .Real { value } => { out.push(0x23); push_be(mut out, value.to_bits(), 8) }
+        .Date { at } => { out.push(0x33); push_be(mut out, at.to_bits(), 8) }
+        .Data { bytes } => {
+            out = header(0x40, bytes.len())
+            out.append_copy(bytes)
+        }
+        .Str { value } => out = encode_text(value)
+        .Uid { id } => { out.push(0x7f + width_of(id).to_u8()); push_be(mut out, id, width_of(id)) }
+        .List { .. } | .Dict { .. } => return .None
+    }
+    .Some(out)
+}
+
+priv fn encode_text(text: str) -> Vec<u8> {
+    if std.text.is_ascii(text) {
+        let out = header(0x50, text.len())
+        out.append_copy(std.bytes.of_str(text))
+        return out
+    }
+    let units = std.utf16.utf8_to_utf16(text)
+    let out = header(0x60, units.len())
+    for u in units { push_be(mut out, u.to_u64(), 2) }
+    out
+}
+
+priv fn header(kind: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if count < 15 {
+        out.push(kind | count.to_u8())
+    } else {
+        out.push(kind | 15)
+        out.push(0x10 | width_of(count).trailing_zeros().to_u8())
+        push_be(mut out, count, width_of(count))
+    }
+    out
+}
+
+// 1, 2, 4, 8 のうち、n が入る最小のバイト数。
+priv fn width_of(n: u64) -> u64 { if n < 1 << 8 { 1 } else if n < 1 << 16 { 2 } else if n < 1 << 32 { 4 } else { 8 } }
+
+priv fn push_be(mut out: Vec<u8>, n: u64, width: u64) {
+    for i in 0..width { out.push((n >> 8 * (width - 1 - i).to_u32() & 255).to_u8()) }
+}

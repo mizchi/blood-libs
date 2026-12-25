@@ -1,4 +1,4 @@
-//! crates/oracle_math.blood と対になる。
+//! tests/crates/oracle_math.blood と対になる。
 use crate::{row, Case};
 use rand_distr::*;
 use rand_pcg::rand_core::{Rng, SeedableRng};

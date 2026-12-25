@@ -1,0 +1,162 @@
+/// Bech32 and Bech32m: text for binary data with a prefix and a strong checksum, as in Bitcoin addresses.
+namespace bech32
+
+@derive(Copy, Eq)
+pub enum Variant { Bech32, Bech32m }
+
+@derive(Copy)
+pub enum Error {
+    /// The part before the last `1` is missing, too long or holds characters outside `!`..=`~`.
+    Prefix
+    Invalid { at: u64 }
+    /// Upper and lower case in one string.
+    MixedCase
+    Checksum
+    /// Leftover bits that are not zero, or a whole character too many.
+    Padding
+    /// Over 1023 characters, where the checksum no longer catches all small errors.
+    TooLong
+    /// A segwit address with a wrong version, length or variant.
+    Program
+}
+
+pub struct Decoded { prefix: str, data: Vec<u8>, variant: Variant }
+
+priv const DIGITS: [u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+priv const STEPS: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+
+priv fn check(prefix: [u8], values: [u8]) -> u32 {
+    let sum: u32 = 1
+    for c in prefix { sum = stepped(sum, lower(c) >> 5) }
+    sum = stepped(sum, 0)
+    for c in prefix { sum = stepped(sum, lower(c) & 31) }
+    for v in values { sum = stepped(sum, v) }
+    sum
+}
+
+priv fn stepped(sum: u32, v: u8) -> u32 {
+    let next = (sum & 0x1ffffff) << 5 ^ v.to_u32()
+    for i: u32 in 0..5 { if sum >> 25 + i & 1 == 1 { next ^= STEPS[i.to_u64()] } }
+    next
+}
+
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn Variant.mark(v: Variant) -> u32 { match v { .Bech32 => 1, .Bech32m => 0x2bc830a3 } }
+
+// 8 ビットの列を 5 ビットずつに分け直す。
+priv fn fives(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let held: u32 = 0
+    let bits: u32 = 0
+    for b in data {
+        held = (held << 8 | b.to_u32()) & 0xfff
+        bits += 8
+        while bits >= 5 { bits -= 5; out.push((held >> bits & 31).to_u8()) }
+    }
+    if bits > 0 { out.push((held << 5 - bits & 31).to_u8()) }
+    out
+}
+
+priv fn eights(values: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let held: u32 = 0
+    let bits: u32 = 0
+    for v in values {
+        held = (held << 5 | v.to_u32()) & 0xfff
+        bits += 5
+        if bits >= 8 { bits -= 8; out.push((held >> bits & 255).to_u8()) }
+    }
+    if bits >= 5 || held & (1 << bits) - 1 != 0 { fail .Padding }
+    out
+}
+
+priv fn is_prefix(s: str) -> bool {
+    if s.is_empty() || s.len() > 83 { return false }
+    let b: [u8] = s
+    for c in b { if c < 33 || c > 126 { return false } }
+    true
+}
+
+priv fn written(prefix: str, values: [u8], variant: Variant) -> str {
+    let all: Vec<u8> = values.to_vec()
+    for _ in 0..6 { all.push(0) }
+    let sum = check(prefix, all) ^ variant.mark()
+    let out: str = ""
+    let p: [u8] = prefix
+    for c in p { out.push_char(std.text.Char(lower(c).to_u32())) }
+    out.push("1")
+    for i in 0..all.len() {
+        let v = if i < values.len() { all[i] } else { (sum >> 5 * (all.len() - 1 - i).to_u32() & 31).to_u8() }
+        out.push_char(std.text.Char(DIGITS[v.to_u64()].to_u32()))
+    }
+    out
+}
+
+/// The result is in lower case.
+pub fn encode(prefix: str, data: [u8], variant: Variant = .Bech32m) -> str fails { Error } {
+    if !is_prefix(prefix) || mixed(prefix) { fail .Prefix }
+    let values = fives(data)
+    if prefix.len() + 7 + values.len() > 1023 { fail .TooLong }
+    written(prefix, values, variant)
+}
+
+pub fn decode(s: str) -> Decoded fails { Error } {
+    let (at, values, variant) = read(s)?
+    Decoded { prefix: s[0..at].clone(), data: eights(values)?, variant }
+}
+
+priv fn mixed(s: str) -> bool {
+    let upper = false
+    let small = false
+    let b: [u8] = s
+    for c in b {
+        if c >= 'A' && c <= 'Z' { upper = true }
+        if c >= 'a' && c <= 'z' { small = true }
+    }
+    upper && small
+}
+
+priv fn read(s: str) -> (u64, Vec<u8>, Variant) fails { Error } {
+    if s.len() > 1023 { fail .TooLong }
+    let b: [u8] = s
+    let at = s.len()
+    for i in 0..b.len() { if b[i] == '1' { at = i } }
+    if at == s.len() || !is_prefix(s[0..at]) { fail .Prefix }
+    if mixed(s) { fail .MixedCase }
+    let values: Vec<u8> = []
+    for i in at + 1..b.len() {
+        let v = std.bytes.find_byte(DIGITS, 0, 32, lower(b[i]))
+        if v == 32 { fail .Invalid { at: i } }
+        values.push(v.to_u8())
+    }
+    if values.len() < 6 { fail .Checksum }
+    let sum = check(b[0..at], values)
+    let variant: Variant = if sum == 1 { .Bech32 } else if sum == 0x2bc830a3 { .Bech32m } else { fail .Checksum }
+    values.truncate(values.len() - 6)
+    (at, values, variant)
+}
+
+pub struct Address { prefix: str, version: u8, program: Vec<u8> }
+
+/// Reads a Bitcoin segwit address; `prefix` is `bc` for the main network.
+pub fn decode_segwit(s: str) -> Address fails { Error } {
+    if s.len() > 90 { fail .TooLong }
+    let (at, values, variant) = read(s)?
+    if values.is_empty() { fail .Program }
+    let version = values[0]
+    let program = eights(values[1..values.len()])?
+    if !fits(version, program.len()) || (variant == .Bech32) != (version == 0) { fail .Program }
+    Address { prefix: s[0..at].clone(), version, program }
+}
+
+pub fn encode_segwit(prefix: str, version: u8, program: [u8]) -> str fails { Error } {
+    if !is_prefix(prefix) || mixed(prefix) { fail .Prefix }
+    if !fits(version, program.len()) { fail .Program }
+    let values: Vec<u8> = [version]
+    for v in fives(program) { values.push(v) }
+    if prefix.len() + 7 + values.len() > 90 { fail .TooLong }
+    written(prefix, values, if version == 0 { .Bech32 } else { .Bech32m })
+}
+
+priv fn fits(version: u8, len: u64) -> bool { version <= 16 && len >= 2 && len <= 40 && (version != 0 || len == 20 || len == 32) }

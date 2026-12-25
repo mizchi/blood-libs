@@ -1,0 +1,44 @@
+namespace rigid
+
+test "Crew: every job runs its passes in the promised order" {
+    provide { std.tasks.PoolTasks } {
+        for far in [0u64, 1u64] {
+            let bands: u64 = 5
+            let c = crew_of(bands)
+            let want_seam: [u64; 5] = [1, 1, 0, 1, far]
+            for i in 0..5u64 { note(c.needed, i, want_seam[i]) }
+            ready_for(mut c, 6, true, 7)
+            // 帯ごとに、受け持った仕事の番号を順に書き留める。
+            let logs = counters(bands * 64)
+            let ends = counters(bands)
+            let early = counters(2)
+            std.tasks.parallel_for(4, |_: u64| -> () {
+                toil(c, take_post(c.owner, c.filled, 0, 4), 4, |k: u64, _: u64| -> () {
+                    if k >= SCOUT {
+                        // まとめは、下調べが全部済んだ後に 1 度だけ。
+                        if k == GATHER { note(early, 1, seen(early, 1) + seen(early, 0)) } else { let _ = bump(early, 0) }
+                        return
+                    }
+                    for b in 0..bands {
+                        let touches = if k < bands { k == b } else if k < bands * 2 - 1 { b == k - bands || b == k - bands + 1 } else { true }
+                        if !touches { continue }
+                        let at = bump(ends, b)
+                        note(logs, b * 64 + at, k + 1)
+                    }
+                })
+            })
+            assert seen(early, 1) == 7
+            for b in 0..bands {
+                let want: Vec<u64> = []
+                for _ in 0..6 {
+                    want.push(b + 1)
+                    for parity in 0..2u64 { for s in 0..4u64 { if s % 2 == parity && s != 2 && (s == b || s + 1 == b) { want.push(bands + s + 1) } } }
+                    if far == 1 { want.push(bands * 2) }
+                }
+                want.push(b + 1)
+                assert seen(ends, b) == want.len()
+                for i in 0..want.len() { assert seen(logs, b * 64 + i) == want[i] }
+            }
+        }
+    }
+}

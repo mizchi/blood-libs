@@ -1,0 +1,634 @@
+/// JSONPath (RFC 9535): `$.items[?@.price < 10].name` picks values out of a JSON document.
+namespace jsonpath
+
+/// Brackets and parentheses inside each other.
+pub const MAX_DEPTH: u64 = 128
+/// Values one query may visit: each `..` can come to the same value several times.
+pub const MAX_VISITS: u64 = 10_000_000
+priv const MAX_WALK: u64 = 1024
+priv const MAX_INT: i64 = 9007199254740991
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    End
+    Unexpected { at: u64 }
+    Escape { at: u64 }
+    /// A position that is not a whole number within 2^53.
+    Number { at: u64 }
+    /// An unknown function, or one whose arguments or result do not fit there.
+    Function { at: u64 }
+    TooDeep
+    TooManyVisits
+}
+
+pub struct Path { segments: Vec<Segment> }
+
+// budget はあと何回値を訪ねてよいか、depth は visit の入れ子(条件の中の $ が根からたどり直すので、文書より深くなる)。
+// paths は選んだ値の場所で、要らなければ空の道筋から始める。
+priv struct Walk {
+    budget: u64
+    depth: u64
+    paths: Vec<str>
+}
+
+priv struct Segment { deep: bool, selectors: Vec<Selector> }
+
+priv enum Selector {
+    Name { name: str }
+    Any
+    Index { at: i64 }
+    Slice { from: Option<i64>, to: Option<i64>, step: i64 }
+    Filter { when: Box<Test> }
+}
+
+priv struct Query { rooted: bool, segments: Vec<Segment> }
+
+priv enum Test {
+    Any { tests: Vec<Test> }
+    All { tests: Vec<Test> }
+    Not { when: Box<Test> }
+    Exists { query: Query }
+    Compare { op: Op, left: Operand, right: Operand }
+    Match { text: Operand, pattern: Pattern, whole: bool }
+}
+
+@derive(Copy, Eq)
+priv enum Op { Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual }
+
+priv enum Operand {
+    Literal { value: std.json.Value }
+    Only { query: Query }
+    Length { of: Box<Operand> }
+    Count { query: Query }
+}
+
+priv enum Pattern {
+    Ready { matcher: Option<Box<regex.Matcher>> }
+    Given { by: Operand }
+}
+
+// 演算子が続くかどうかを見るまでは、比べる値なのか条件なのかが決まらない。
+priv enum Term {
+    Value { operand: Operand }
+    Nodes { query: Query }
+    Logic { when: Test }
+}
+
+pub fn parse(text: str) -> Path fails { Error } {
+    let at: u64 = 0
+    if peek(text, at) != '$' { fail wrong(text, at) }
+    at += 1
+    let segments = read_segments(text, mut at, 0)?
+    if at < text.len() { fail .Unexpected { at } }
+    Path { segments }
+}
+
+/// The picked values in the order of the document. A match pattern that `pkg/regex` refuses matches nothing.
+pub fn Path.query(p: Path, root: std.json.Value) -> Vec<view std.json.Value> fails { Error } {
+    let w = Walk { budget: MAX_VISITS, depth: 0, paths: [] }
+    let out: Vec<view std.json.Value> = []
+    visit(p.segments, 0, root, "", root, mut w, mut out)?
+    out
+}
+
+/// Where the values of `query` are, as `$['items'][0]`: each a path that leads to one of them alone.
+pub fn Path.locate(p: Path, root: std.json.Value) -> Vec<str> fails { Error } {
+    let w = Walk { budget: MAX_VISITS, depth: 0, paths: [] }
+    let out: Vec<view std.json.Value> = []
+    visit(p.segments, 0, root, "$", root, mut w, mut out)?
+    move w.paths
+}
+
+priv fn peek(b: [u8], at: u64) -> u8 { if at < b.len() { b[at] } else { 0 } }
+
+priv fn wrong(b: [u8], at: u64) -> Error { if at < b.len() { .Unexpected { at } } else { .End } }
+
+priv fn skip_blank(b: [u8], mut at: u64) {
+    while at < b.len() && (b[at] == ' ' || b[at] == '\t' || b[at] == '\n' || b[at] == '\r') { at += 1 }
+}
+
+// 空白のあとに c があれば、その次まで進む。
+priv fn eat(b: [u8], mut at: u64, c: u8) -> bool {
+    let next = at
+    skip_blank(b, mut next)
+    if peek(b, next) != c { return false }
+    at = next + 1
+    true
+}
+
+priv fn expect(b: [u8], mut at: u64, c: u8) fails { Error } {
+    skip_blank(b, mut at)
+    if peek(b, at) != c { fail wrong(b, at) }
+    at += 1
+}
+
+priv fn deeper(depth: u64) -> u64 fails { Error } {
+    if depth == MAX_DEPTH { fail .TooDeep }
+    depth + 1
+}
+
+priv fn read_segments(text: str, mut at: u64, depth: u64) -> Vec<Segment> fails { Error } {
+    let out: Vec<Segment> = []
+    loop {
+        let next = at
+        skip_blank(text, mut next)
+        if peek(text, next) == '[' {
+            at = next
+            out.push(Segment { deep: false, selectors: read_brackets(text, mut at, depth)? })
+        } else if peek(text, next) == '.' {
+            at = next + 1
+            let deep = peek(text, at) == '.'
+            if deep { at += 1 }
+            let selectors: Vec<Selector> = []
+            if deep && peek(text, at) == '[' {
+                selectors = read_brackets(text, mut at, depth)?
+            } else {
+                selectors.push(read_member(text, mut at)?)
+            }
+            out.push(Segment { deep, selectors: move selectors })
+        } else {
+            return out
+        }
+    }
+}
+
+priv fn read_member(text: str, mut at: u64) -> Selector fails { Error } {
+    if peek(text, at) == '*' {
+        at += 1
+        return .Any
+    }
+    let from = at
+    while is_name(peek(text, at)) || at > from && is_digit(peek(text, at)) { at += 1 }
+    if at == from { fail wrong(text, at) }
+    .Name { name: text[from..at].clone() }
+}
+
+priv fn is_name(b: u8) -> bool { 'a' <= b | 0x20 && b | 0x20 <= 'z' || b == '_' || b >= 0x80 }
+
+priv fn is_digit(b: u8) -> bool { '0' <= b && b <= '9' }
+
+priv fn read_brackets(text: str, mut at: u64, depth: u64) -> Vec<Selector> fails { Error } {
+    let inner = deeper(depth)?
+    at += 1
+    let out: Vec<Selector> = []
+    loop {
+        skip_blank(text, mut at)
+        out.push(read_selector(text, mut at, inner)?)
+        if eat(text, mut at, ',') { continue }
+        expect(text, mut at, ']')?
+        return out
+    }
+}
+
+priv fn read_selector(text: str, mut at: u64, depth: u64) -> Selector fails { Error } {
+    match peek(text, at) {
+        '"' | '\'' => .Name { name: read_string(text, mut at)? }
+        '*' => {
+            at += 1
+            .Any
+        }
+        '?' => {
+            at += 1
+            .Filter { when: Box.new(read_any(text, mut at, depth)?) }
+        }
+        _ => {
+            let from = read_int(text, mut at)?
+            if !eat(text, mut at, ':') { return if from is .Some(i) { .Index { at: i } } else { fail wrong(text, at) } }
+            skip_blank(text, mut at)
+            let to = read_int(text, mut at)?
+            let step: i64 = 1
+            if eat(text, mut at, ':') {
+                skip_blank(text, mut at)
+                step = read_int(text, mut at)? ?? 1
+            }
+            .Slice { from, to, step }
+        }
+    }
+}
+
+priv fn read_int(text: str, mut at: u64) -> Option<i64> fails { Error } {
+    let from = at
+    if !skip_int(text, mut at) { return .None }
+    let n = std.num.parse_i64(text[from..at]) ?? fail .Number { at: from }
+    if n.abs() > MAX_INT || n == 0 && at > from + 1 { fail .Number { at: from } }
+    .Some(n)
+}
+
+// 数字が無ければ動かない。
+priv fn skip_int(b: [u8], mut at: u64) -> bool {
+    let next = if peek(b, at) == '-' { at + 1 } else { at }
+    if !is_digit(peek(b, next)) { return false }
+    at = next + 1
+    if b[next] != '0' { skip_digits(b, mut at) }
+    true
+}
+
+priv fn skip_digits(b: [u8], mut at: u64) {
+    while is_digit(peek(b, at)) { at += 1 }
+}
+
+priv fn read_string(text: str, mut at: u64) -> str fails { Error } {
+    let quote = peek(text, at)
+    at += 1
+    let out: str = ""
+    loop {
+        let from = at
+        while peek(text, at) >= 0x20 && peek(text, at) != quote && peek(text, at) != '\\' { at += 1 }
+        out.push(text[from..at])
+        let c = peek(text, at)
+        if c < 0x20 { fail wrong(text, at) }
+        at += 1
+        if c == quote { return out }
+        let escape = at - 1
+        let e = peek(text, at)
+        at += 1
+        match e {
+            'b' => out.push("\x08")
+            'f' => out.push("\x0c")
+            'n' => out.push("\n")
+            'r' => out.push("\r")
+            't' => out.push("\t")
+            '/' => out.push("/")
+            '\\' => out.push("\\")
+            'u' => {
+                let unit = read_hex(text, mut at) ?? fail .Escape { at: escape }
+                let low: u32 = 0
+                if unit >> 10 == 0x36 && peek(text, at) == '\\' && peek(text, at + 1) == 'u' {
+                    at += 2
+                    low = read_hex(text, mut at) ?? fail .Escape { at: escape }
+                }
+                if unit >> 10 == 0x36 && low >> 10 == 0x37 {
+                    out.push_char(std.text.Char(0x10000 + ((unit & 0x3ff) << 10) + (low & 0x3ff)))
+                } else if unit >> 11 == 0x1b {
+                    fail .Escape { at: escape }
+                } else {
+                    out.push_char(std.text.Char(unit))
+                }
+            }
+            _ => {
+                if e != quote { fail .Escape { at: escape } }
+                out.push(if quote == '"' { "\"" } else { "'" })
+            }
+        }
+    }
+}
+
+priv fn read_hex(b: [u8], mut at: u64) -> Option<u32> {
+    let out: u32 = 0
+    for _ in 0..4 {
+        out = out << 4 | std.enc.hex_nibble(peek(b, at))?.to_u32()
+        at += 1
+    }
+    .Some(out)
+}
+
+priv fn read_any(text: str, mut at: u64, depth: u64) -> Test fails { Error } {
+    let first = read_all(text, mut at, depth)?
+    if !eat_twice(text, mut at, '|') { return first }
+    let tests: Vec<Test> = [move first]
+    loop {
+        tests.push(read_all(text, mut at, depth)?)
+        if !eat_twice(text, mut at, '|') { return .Any { tests } }
+    }
+}
+
+priv fn read_all(text: str, mut at: u64, depth: u64) -> Test fails { Error } {
+    let first = read_test(text, mut at, depth)?
+    if !eat_twice(text, mut at, '&') { return first }
+    let tests: Vec<Test> = [move first]
+    loop {
+        tests.push(read_test(text, mut at, depth)?)
+        if !eat_twice(text, mut at, '&') { return .All { tests } }
+    }
+}
+
+priv fn eat_twice(b: [u8], mut at: u64, c: u8) -> bool {
+    let next = at
+    if !eat(b, mut next, c) || peek(b, next) != c { return false }
+    at = next + 1
+    true
+}
+
+priv fn read_test(text: str, mut at: u64, depth: u64) -> Test fails { Error } {
+    let negated = eat(text, mut at, '!')
+    if eat(text, mut at, '(') {
+        let when = read_any(text, mut at, deeper(depth)?)?
+        expect(text, mut at, ')')?
+        return if negated { .Not { when: Box.new(move when) } } else { when }
+    }
+    skip_blank(text, mut at)
+    let from = at
+    let term = read_term(text, mut at, depth)?
+    let op: Option<Op> = if negated { .None } else { read_op(text, mut at) }
+    if op is .Some(op) {
+        let left = to_operand(move term, from)?
+        skip_blank(text, mut at)
+        let start = at
+        let right = to_operand(read_term(text, mut at, depth)?, start)?
+        return .Compare { op, left, right }
+    }
+    let when: Test = match move term {
+        .Nodes { query } => .Exists { query }
+        .Logic { when } => when
+        .Value { operand } => if operand is .Literal { .. } { fail wrong(text, at) } else { fail .Function { at: from } }
+    }
+    if negated { .Not { when: Box.new(move when) } } else { when }
+}
+
+priv fn read_op(b: [u8], mut at: u64) -> Option<Op> {
+    skip_blank(b, mut at)
+    let c = peek(b, at)
+    let long = peek(b, at + 1) == '='
+    let op: Op = match c {
+        '=' if long => .Equal
+        '!' if long => .NotEqual
+        '<' => if long { .LessEqual } else { .Less }
+        '>' => if long { .GreaterEqual } else { .Greater }
+        _ => return .None
+    }
+    at += if long { 2 } else { 1 }
+    .Some(op)
+}
+
+priv fn to_operand(move term: Term, at: u64) -> Operand fails { Error } {
+    match move term {
+        .Value { operand } => operand
+        .Nodes { query } => if is_single(query.segments) { .Only { query } } else { fail .Unexpected { at } }
+        .Logic { .. } => fail .Function { at }
+    }
+}
+
+priv fn is_single(segments: Vec<Segment>) -> bool {
+    segments.all { s => !s.deep && s.selectors.len() == 1 && (s.selectors[0] is .Name { .. } || s.selectors[0] is .Index { .. }) }
+}
+
+priv fn read_term(text: str, mut at: u64, depth: u64) -> Term fails { Error } {
+    let from = at
+    let c = peek(text, at)
+    if c == '@' || c == '$' {
+        at += 1
+        return .Nodes { query: Query { rooted: c == '$', segments: read_segments(text, mut at, depth)? } }
+    }
+    if c == '"' || c == '\'' { return literal(.Str { value: read_string(text, mut at)? }) }
+    if skip_int(text, mut at) {
+        if peek(text, at) == '.' && is_digit(peek(text, at + 1)) {
+            at += 1
+            skip_digits(text, mut at)
+        }
+        if peek(text, at) | 0x20 == 'e' {
+            let digits = if peek(text, at + 1) == '+' || peek(text, at + 1) == '-' { at + 2 } else { at + 1 }
+            if is_digit(peek(text, digits)) {
+                at = digits
+                skip_digits(text, mut at)
+            }
+        }
+        return literal(.Number { value: std.json.Number { text: text[from..at].clone() } })
+    }
+    while 'a' <= peek(text, at) && peek(text, at) <= 'z' || at > from && (peek(text, at) == '_' || is_digit(peek(text, at))) { at += 1 }
+    if peek(text, at) == '(' { return read_call(text, from, mut at, deeper(depth)?)? }
+    match text[from..at] {
+        "true" => literal(.Bool { value: true })
+        "false" => literal(.Bool { value: false })
+        "null" => literal(.Null)
+        _ => fail wrong(text, from)
+    }
+}
+
+priv fn literal(move value: std.json.Value) -> Term { .Value { operand: .Literal { value } } }
+
+priv fn read_call(text: str, from: u64, mut at: u64, depth: u64) -> Term fails { Error } {
+    let name = text[from..at]
+    let terms: Vec<Term> = []
+    let starts: Vec<u64> = []
+    at += 1
+    if !eat(text, mut at, ')') {
+        loop {
+            skip_blank(text, mut at)
+            starts.push(at)
+            terms.push(read_term(text, mut at, depth)?)
+            if eat(text, mut at, ',') { continue }
+            expect(text, mut at, ')')?
+            break
+        }
+    }
+    let wanted: u64 = match name {
+        "length" | "count" | "value" => 1
+        "match" | "search" => 2
+        _ => 0
+    }
+    if wanted == 0 || terms.len() != wanted { fail .Function { at: from } }
+    let last = terms.pop() ?? fail .End
+    if name == "length" { return .Value { operand: .Length { of: Box.new(to_operand(move last, starts[0])?) } } }
+    if name == "count" || name == "value" {
+        let query: Query = match move last {
+            .Nodes { query } => query
+            .Value { .. } | .Logic { .. } => fail .Function { at: starts[0] }
+        }
+        return .Value { operand: if name == "count" { .Count { query } } else { .Only { query } } }
+    }
+    let text = to_operand(terms.pop() ?? fail .End, starts[0])?
+    let by = to_operand(move last, starts[1])?
+    let pattern: Pattern = if by is .Literal { value } { .Ready { matcher: compile(value) } } else { .Given { by } }
+    .Logic { when: .Match { text, pattern, whole: name == "match" } }
+}
+
+// RFC 9485 では、. は \r にも合わない。
+priv fn compile(pattern: std.json.Value) -> Option<Box<regex.Matcher>> {
+    let .Some(text) = pattern.as_str_view() else { return .None }
+    let out: str = ""
+    let b: [u8] = text
+    let (from, i, in_class): (u64, u64, bool) = (0, 0, false)
+    while i < b.len() {
+        match b[i] {
+            '\\' => i += 1
+            '[' => in_class = true
+            ']' => in_class = false
+            '.' if !in_class => {
+                out.push(text[from..i])
+                out.push("[^\\n\\r]")
+                from = i + 1
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    out.push(text[from..])
+    match try regex.Matcher.compile(out, budget: .Runtime) {
+        .Ok(m) => .Some(Box.new(m))
+        .Err(_) => .None
+    }
+}
+
+// 値を一つずつ最後の段まで追う。値の順は、段ごとに並びを作る RFC の書き方と同じになる。
+priv fn visit(segments: Vec<Segment>, k: u64, root: std.json.Value, path: str, v: std.json.Value, mut w: Walk, mut out: Vec<view std.json.Value>)
+    fails { Error } {
+    if w.budget == 0 { fail .TooManyVisits }
+    if w.depth == MAX_WALK { fail .TooDeep }
+    w.budget -= 1
+    if k == segments.len() {
+        if path != "" { w.paths.push(path.clone()) }
+        let picked: view std.json.Value = v
+        out.push(picked)
+        return
+    }
+    w.depth += 1
+    let size = if v is .Str { .. } { 0 } else { v.len() }
+    for selector in segments[k].selectors {
+        match selector {
+            .Name { name } => if v.get_view(name) is .Some(c) { visit(segments, k + 1, root, under(path, name), c, mut w, mut out)? }
+            .Any => for i in 0..size { visit(segments, k + 1, root, child_path(path, v, i), child(v, i), mut w, mut out)? }
+            .Index { at } => {
+                let i = if at < 0 { at + size.to_i64() } else { at }
+                if v is .List { .. } && 0 <= i && i < size.to_i64() {
+                    visit(segments, k + 1, root, child_path(path, v, i.to_u64()), child(v, i.to_u64()), mut w, mut out)?
+                }
+            }
+            .Slice { from, to, step } => if v is .List { .. } {
+                let (low, high): (i64, i64) = if step > 0 { (0, size.to_i64()) } else { (-1, size.to_i64() - 1) }
+                let i = bound(from, size.to_i64(), low, high) ?? if step > 0 { low } else { high }
+                let end = bound(to, size.to_i64(), low, high) ?? if step > 0 { high } else { low }
+                while step > 0 && i < end || step < 0 && i > end {
+                    visit(segments, k + 1, root, child_path(path, v, i.to_u64()), child(v, i.to_u64()), mut w, mut out)?
+                    i += step
+                }
+            }
+            .Filter { when } => for i in 0..size {
+                if holds(when.view(), root, child(v, i), mut w)? {
+                    visit(segments, k + 1, root, child_path(path, v, i), child(v, i), mut w, mut out)?
+                }
+            }
+        }
+    }
+    if segments[k].deep {
+        for i in 0..size { visit(segments, k, root, child_path(path, v, i), child(v, i), mut w, mut out)? }
+    }
+    w.depth -= 1
+}
+
+priv fn bound(at: Option<i64>, size: i64, low: i64, high: i64) -> Option<i64> {
+    let i = at?
+    .Some(std.num.min(std.num.max(if i < 0 { i + size } else { i }, low), high))
+}
+
+priv fn child_path(path: str, v: std.json.Value, i: u64) -> str {
+    if v is .Object { keys, .. } { under(path, keys.get(i)) } else if path == "" { "" } else { "${path}[$i]" }
+}
+
+priv fn child(v: std.json.Value, i: u64) -> view std.json.Value {
+    match v {
+        .Object { values, .. } => values.get(i)
+        .List { items } => items.get(i)
+        _ => v
+    }
+}
+
+// 条件の中で通る値の道筋は使わないので、空のままにして組み立てない。
+priv fn under(path: str, name: str) -> str {
+    if path == "" { return "" }
+    let out: str = path.clone()
+    out.push("['")
+    let b: [u8] = name
+    let from: u64 = 0
+    for i in 0..b.len() {
+        if b[i] >= 0x20 && b[i] != '\'' && b[i] != '\\' { continue }
+        out.push(name[from..i])
+        from = i + 1
+        match b[i] {
+            0x08 => out.push("\\b")
+            0x0c => out.push("\\f")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            '\'' => out.push("\\'")
+            '\\' => out.push("\\\\")
+            _ => out.push("\\u${std.text.fmt_hex_u64(b[i].to_u64(), 4)}")
+        }
+    }
+    out.push(name[from..])
+    out.push("']")
+    out
+}
+
+priv fn holds(when: Test, root: std.json.Value, here: std.json.Value, mut w: Walk) -> bool fails { Error } {
+    match when {
+        .Any { tests } => {
+            for t in tests {
+                if holds(t, root, here, mut w)? { return true }
+            }
+            false
+        }
+        .All { tests } => {
+            for t in tests {
+                if !holds(t, root, here, mut w)? { return false }
+            }
+            true
+        }
+        .Not { when } => !holds(when.view(), root, here, mut w)?
+        .Exists { query } => !nodes_of(query, root, here, mut w)?.is_empty()
+        .Compare { op, left, right } => {
+            let (a, b) = (value_of(left, root, here, mut w)?, value_of(right, root, here, mut w)?)
+            match op {
+                .Equal => same(a, b)
+                .NotEqual => !same(a, b)
+                .Less => less(a, b)
+                .LessEqual => less(a, b) || same(a, b)
+                .Greater => less(b, a)
+                .GreaterEqual => less(b, a) || same(a, b)
+            }
+        }
+        .Match { text, pattern, whole } => {
+            let .Some(.Str { value: text }) = value_of(text, root, here, mut w)? else { return false }
+            match pattern {
+                .Ready { matcher } => matcher is .Some(m) && matches(m.view(), text, whole)
+                .Given { by } => {
+                    let given = value_of(by, root, here, mut w)?
+                    given is .Some(p) && compile(p) is .Some(m) && matches(m.view(), text, whole)
+                }
+            }
+        }
+    }
+}
+
+priv fn matches(m: regex.Matcher, text: str, whole: bool) -> bool {
+    if whole { m.matches(text) } else { regex.is_match(m, text) }
+}
+
+priv fn nodes_of(query: Query, root: std.json.Value, here: std.json.Value, mut w: Walk) -> Vec<view std.json.Value> fails { Error } {
+    let start: view std.json.Value = if query.rooted { root } else { here }
+    let out: Vec<view std.json.Value> = []
+    visit(query.segments, 0, root, "", start, mut w, mut out)?
+    out
+}
+
+// 無いことと null は別のものとして比べる。
+priv fn value_of(o: Operand, root: std.json.Value, here: std.json.Value, mut w: Walk) -> Option<std.json.Value> fails { Error } {
+    match o {
+        .Literal { value } => .Some(value.clone())
+        .Only { query } => {
+            let nodes = nodes_of(query, root, here, mut w)?
+            if nodes.len() == 1 { .Some(nodes[0].to_owned()) } else { .None }
+        }
+        .Count { query } => .Some(std.json.Value.from_u64(nodes_of(query, root, here, mut w)?.len()))
+        .Length { of } => match value_of(of.view(), root, here, mut w)? {
+            .Some(.Str { value }) => .Some(std.json.Value.from_u64(value.char_count()))
+            .Some(v) if v is .List { .. } || v is .Object { .. } => .Some(std.json.Value.from_u64(v.len()))
+            _ => .None
+        }
+    }
+}
+
+priv fn same(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => json_value.equal(x, y)
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+priv fn less(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match (a, b) {
+        (.Some(.Number { value: x }), .Some(.Number { value: y })) => json_value.compare(x, y) == .Some(.Less)
+        (.Some(.Str { value: x }), .Some(.Str { value: y })) => x < y
+        _ => false
+    }
+}

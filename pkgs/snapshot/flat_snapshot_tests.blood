@@ -1,0 +1,281 @@
+namespace snapshot
+
+// Snapshot と異なるフィールド順・入れ子・既定値でも同じ deriver を使う。
+@derive(flatbuffers.FlatBuffers, Eq)
+priv struct Log {
+    label: str
+    count: u64 = 7
+    snapshots: Vec<Snapshot>
+    stamp: u64
+}
+
+@derive(flatbuffers.FlatBuffers)
+priv struct Archive {
+    logs: Vec<Log>
+    extra: Vec<Entry>
+}
+
+test "FlatBuffers schema follows nested vectors and emits shared tables once" {
+    let schema = flatbuffers.FlatBuffers.schema<Archive>()
+    assert schema.starts_with("table Entry {\n")
+    assert schema.split("table Entry {").len() == 2
+    assert schema.contains("  key:string (required);\n  value:string (required);")
+    assert schema.contains("  count:ulong = 7;\n  snapshots:[Snapshot] (required);\n  stamp:ulong = 0;")
+    assert schema.contains("  logs:[Log] (required);\n  extra:[Entry] (required);")
+    assert schema.ends_with("root_type Archive;\n")
+    assert !schema.contains("file_identifier")
+}
+
+test "FlatBuffers root schema uses the binary identifier and only reachable types" {
+    let schema = flatbuffers.FlatBuffers.schema<Snapshot>()
+    assert schema.starts_with("namespace Playground.KV;\n")
+    assert schema.ends_with("root_type Snapshot;\nfile_identifier \"BKVS\";\nfile_extension \"bkvs\";\n")
+    assert !schema.contains("table Log")
+    let bytes = encode(Snapshot { entries: [] })?
+    assert std.bytes.cmp(bytes.view_of()[4..8], "BKVS") == .Equal
+}
+
+test "FlatBuffers derive maps fields in declaration order across nested tables" {
+    let input = Log { label: "複数", stamp: 100, snapshots: [
+        Snapshot { entries: [] },
+        Snapshot { revision: 25, entries: [Entry { key: "k", value: "v" }] }
+    ] }
+    let buf = flatbuffers.encode(input, "BLOG")?
+    let table = flatbuffers.root(buf.view_of(), "BLOG")?
+    assert table.uint64(1, 42)? == 42
+    assert table.tables(2)?.len() == 2
+    assert table.uint64(3, 0)? == 100
+    assert flatbuffers.decode<Log>(buf.view_of(), "BLOG")? == input
+    assert (try decode(buf.view_of())) is .Err(_)
+    let other = Log { label: "a", count: 0, snapshots: [], stamp: 5 }
+    let second = flatbuffers.encode(other, "BLOG")?
+    assert flatbuffers.decode<Log>(second.view_of(), "BLOG")? == other
+}
+
+@derive(flatbuffers.FlatBuffers)
+priv struct SnapshotV2 {
+    revision: u64
+    entries: Vec<Entry>
+    epoch: u64 = 7
+}
+
+test "FlatBuffers derive supports appending a scalar with a default" {
+    let original = Snapshot { revision: 12, entries: [Entry { key: "k", value: "v" }] }
+    let before = encode(original)?
+    let upgraded = flatbuffers.decode<SnapshotV2>(before.view_of(), "BKVS")?
+    assert upgraded.epoch == 7
+    upgraded.epoch = 123
+    let after = flatbuffers.encode(upgraded, "BKVS")?
+    assert flatbuffers.decode<SnapshotV2>(after.view_of(), "BKVS")?.epoch == 123
+    assert decode(after.view_of())? == original
+    assert lookup_matches(after.view_of(), "k", "v")?
+}
+
+@derive(flatbuffers.FlatBuffers, Eq, Copy)
+priv struct Counter { n: u64 = 7 }
+
+@derive(flatbuffers.FlatBuffers, Eq)
+priv struct WideRow {
+    a: str
+    counters: Vec<Counter>
+    stamp: u64
+    b: str
+    c: str
+}
+
+test "FlatBuffers packed layouts preserve padding, reference slots and per-row defaults" {
+    // 5 フィールドの vtable は 14 バイト + パディング 2 バイト。
+    // 内側の Counter は参照がなく、既定値の有無が行ごとに変わる。
+    let row = WideRow {
+        a: "a", b: "bb", c: "ccc", stamp: 42,
+        counters: [Counter {}, Counter { n: 123 }, Counter {}, Counter { n: 0 }]
+    }
+    let buf = flatbuffers.encode(row, "WIDE")?
+    assert flatbuffers.decode<WideRow>(buf.view_of(), "WIDE")? == row
+    let table = flatbuffers.root(buf.view_of(), "WIDE")?
+    assert table.uint64(2, 0)? == 42
+    let counters = table.tables(1)?
+    for i in 0..counters.len() {
+        let cell = counters.get(buf.view_of(), i)?
+        assert cell.uint64(0, 99)? == [99u64, 123u64, 99u64, 0u64][i]
+    }
+}
+
+test "FlatBuffers round trip preserves order, empty strings, UTF-8 and a 64-bit revision" {
+    let input = Snapshot {
+        revision: 0xffffffffffffffff,
+        entries: [
+            Entry { key: "日本語", value: "🩸" },
+            Entry { key: "", value: "" },
+            Entry { key: "a", value: "1" },
+            Entry { key: "a", value: "2" }
+        ]
+    }
+    let buf = encode(input)?
+    assert decode(buf.view_of())? == input
+    let view = open(buf.view_of())?
+    assert view.len() == 4
+    assert view.lookup("missing")? is .None
+    let .Some(empty) = view.lookup("")? else { assert false; return }
+    assert empty.is_empty()
+    let .Some(first) = view.lookup("a")? else { assert false; return }
+    assert std.bytes.cmp(first, "1") == .Equal
+}
+
+test "FlatBuffers omits the default revision and keeps the required empty vector" {
+    let buf = encode(Snapshot { entries: [] })?
+    let view = open(buf.view_of())?
+    assert view.revision == 0
+    assert view.len() == 0
+    assert (try view.entry(0)) is .Err(_)
+    let root = flatbuffers.root(buf.view_of(), "BKVS")?
+    assert root.uint64(0, 42)? == 42
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn lookup_matches(data: [u8], key: str, expected: str) -> bool fails { std.Malformed } {
+    let view = open(data)?
+    let .Some(value) = view.lookup(key)? else { return false }
+    std.bytes.cmp(value, expected) == .Equal
+}
+
+test "FlatBuffers lookup borrows a 64 KiB value without allocation or copying" {
+    let value = std.text.repeat("x", 65536)
+    let buf = encode(Snapshot { entries: [
+        Entry { key: "first", value: "一" },
+        Entry { key: "last", value: value.clone() }
+    ] })?
+    assert lookup_matches(buf.view_of(), "last", value)?
+    assert sorted_matches(buf.view_of(), "last", value)?
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn sorted_matches(data: [u8], key: str, expected: str) -> bool fails { std.Malformed, NotSorted } {
+    let view = open(data)?.sorted()?
+    let .Some(value) = view.lookup(key)? else { return false }
+    std.bytes.cmp(value, expected) == .Equal
+}
+
+test "FlatBuffers binary search returns the first duplicate and handles boundary keys" {
+    let entries = [
+        Entry { key: "", value: "empty" },
+        Entry { key: "a", value: "first" },
+        Entry { key: "a", value: "second" },
+        Entry { key: "a", value: "third" },
+        Entry { key: "ab", value: "" },
+        Entry { key: "言語", value: "Blood" },
+        Entry { key: "🩸", value: "last" }
+    ]
+    // すべての長さについて、存在するキーと挿入位置の前後を線形探索と照合する。
+    for n in 0..=entries.len() {
+        let buf = encode(Snapshot { entries: entries[..n].to_vec() })?
+        let linear = open(buf.view_of())?
+        let sorted = linear.sorted()?
+        for key in ["", "0", "a", "aa", "ab", "b", "言語", "🩸", "🩸a"] {
+            match linear.lookup(key)? {
+                .None => assert sorted.lookup(key)? is .None
+                .Some(expected) => {
+                    let .Some(value) = sorted.lookup(key)? else { assert false; return }
+                    assert std.bytes.cmp(expected, value) == .Equal
+                }
+            }
+        }
+    }
+}
+
+test "FlatBuffers sorted view rejects inversions and leaves ordinary lookup usable" {
+    let buf = encode(Snapshot { entries: [
+        Entry { key: "a", value: "1" }, Entry { key: "c", value: "3" }, Entry { key: "b", value: "2" }
+    ] })?
+    let view = open(buf.view_of())?
+    let at: u64 = try { let _ = view.sorted()?; 0 } catch {
+        NotSorted { index } => index
+        _ => ?
+    }
+    assert at == 2
+    assert lookup_matches(buf.view_of(), "b", "2")?
+}
+
+test "FlatBuffers validates even an unvisited key before allowing binary search" {
+    let buf = encode(Snapshot { entries: [
+        Entry { key: "a", value: "first" }, Entry { key: "b", value: "middle" }, Entry { key: "c", value: "last" }
+    ] })?
+    let bytes = buf.view_of().to_vec()
+    let view = open(buf.view_of())?
+    let (start, end) = view.entries.get(view.data, 2)?.string_range(0)?
+    // 文字列長の上位バイト、先頭の UTF-8、終端の NUL を個別に壊す。
+    for at in [start - 1, start, end] {
+        bytes[at] = 0xff
+        assert lookup_matches(bytes.view_of(), "a", "first")?
+        let malformed = try { let _ = open(bytes.view_of())?.sorted()?; false } catch {
+            std.Malformed { .. } => true
+            _ => ?
+        }
+        assert malformed
+        bytes[at] = buf.view_of()[at]
+    }
+}
+
+test "FlatBuffers sorted lookup handles mixed key offsets and a trailing vtable" {
+    // 2 行目だけ key と value の物理順を逆にする。vtable は本体の後方に置く。
+    let buf = encode(Snapshot { entries: [
+        Entry { key: "a", value: "one" }, Entry { key: "two", value: "b" }, Entry { key: "c", value: "three" }
+    ] })?
+    let view = open(buf.view_of())?
+    let pos = view.entries.get(view.data, 1)?.position()
+    let distance = buf.len() - pos
+    buf.push_u16_le(8)
+    buf.push_u16_le(12)
+    buf.push_u16_le(8)
+    buf.push_u16_le(4)
+    buf.put_u32_le(pos, (0x100000000 - distance).to_u32())
+    assert sorted_matches(buf.view_of(), "a", "one")?
+    assert sorted_matches(buf.view_of(), "b", "two")?
+    assert sorted_matches(buf.view_of(), "c", "three")?
+}
+
+test "FlatBuffers rejects truncated headers, tables, vectors and strings" {
+    // 3 バイトの値 + NUL で最後にパディングがないデータを作る。
+    let buf = encode(Snapshot { entries: [Entry { key: "ab", value: "abc" }] })?
+    let bytes = buf.view_of()
+    for end in 0..bytes.len() {
+        assert (try decode(bytes[..end])) is .Err(_)
+    }
+}
+
+test "FlatBuffers rejects malformed offsets and missing required fields" {
+    let buf = encode(Snapshot { revision: 1, entries: [Entry { key: "k", value: "abc" }] })?
+    // root, identifier, vtable, vector, element, table, key, value, string lengths.
+    for at in [0u64, 4u64, 8u64, 12u64, 16u64, 20u64, 32u64, 36u64,
+               40u64, 44u64, 48u64, 52u64, 56u64, 60u64, 68u64] {
+        let bytes = buf.view_of().to_vec()
+        bytes.put_u32_le(at, 0x7fffffff)
+        assert (try decode(bytes.view_of())) is .Err(_)
+    }
+    buf.put_u16_le(44, 0)
+    assert (try decode(buf.view_of())) is .Err(_)
+}
+
+test "FlatBuffers checks UTF-8 and a trailing NUL only when a field is visited" {
+    let buf = encode(Snapshot { entries: [
+        Entry { key: "first", value: "ok" },
+        Entry { key: "last", value: "abc" }
+    ] })?
+    let bytes = buf.view_of().to_vec()
+    let last = bytes.len() - 1
+    bytes[last] = 1
+    assert lookup_matches(bytes.view_of(), "first", "ok")?
+    assert sorted_matches(bytes.view_of(), "first", "ok")?
+    let sorted = open(bytes.view_of())?.sorted()?
+    assert (try sorted.lookup("last")) is .Err(_)
+    assert (try decode(bytes.view_of())) is .Err(_)
+    bytes[last] = 0
+    bytes[last - 1] = 0xff
+    let bad_value = open(bytes.view_of())?.sorted()?
+    assert (try bad_value.lookup("last")) is .Err(_)
+    // 復元でも、文字列内の相対位置ではなくバッファ内の文字列先頭を報告する。
+    let offset: u64 = try { let _ = decode(bytes.view_of())?; 0 } catch {
+        std.Malformed { at } => at
+    }
+    assert offset == last - 3
+}

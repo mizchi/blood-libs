@@ -1,0 +1,938 @@
+namespace sqlite
+
+// SQLite ファイル形式の B-tree。表 (rowid 順) と索引 (レコード順) の両方を扱う。
+
+priv const LEAF_TABLE: u8 = 13
+priv const LEAF_INDEX: u8 = 10
+priv const INNER_TABLE: u8 = 5
+priv const INNER_INDEX: u8 = 2
+
+priv fn base_of(pg: u32) -> u64 {
+    if pg == 1 { 100 } else { 0 }
+}
+
+priv fn page_kind(d: [u8], base: u64) -> u8 {
+    d[base]
+}
+
+priv fn cell_count(d: [u8], base: u64) -> u64 {
+    d.load_u16_be(base + 3).to_u64()
+}
+
+priv fn is_leaf(kind: u8) -> bool {
+    kind >= 8
+}
+
+priv fn pointers_at(d: [u8], base: u64) -> u64 {
+    if is_leaf(d[base]) { base + 8 } else { base + 12 }
+}
+
+priv fn cell_at(d: [u8], base: u64, i: u64) -> u64 {
+    d.load_u16_be(pointers_at(d, base) + 2 * i).to_u64()
+}
+
+priv fn right_child(d: [u8], base: u64) -> u32 {
+    d.load_u32_be(base + 8)
+}
+
+/// i 番目の子。i == セル数なら右端の子。
+priv fn child_at(d: [u8], base: u64, i: u64) -> u32 {
+    if i >= cell_count(d, base) { right_child(d, base) } else { d.load_u32_be(cell_at(d, base, i)) }
+}
+
+priv fn local_size(usable: u64, payload: u64, table: bool) -> u64 {
+    let max = if table { usable - 35 } else { (usable - 12) * 64 / 255 - 23 }
+    if payload <= max {
+        return payload
+    }
+    let min = (usable - 12) * 32 / 255 - 23
+    let k = min + (payload - min) % (usable - 4)
+    if k <= max { k } else { min }
+}
+
+/// セルの分解: 本文の長さ、本文の位置、ページ内の長さ、セル全体の長さ、rowid。
+@derive(Copy)
+pub struct Cell { payload: u64, at: u64, local: u64, size: u64, rowid: i64 }
+
+priv fn parse_cell(d: [u8], at: u64, kind: u8, usable: u64) -> Cell {
+    if kind == INNER_TABLE {
+        let (rowid, n) = read_varint(d, at + 4)
+        return Cell { payload: 0, at: at + 4, local: 0, size: 4 + n, rowid: rowid.to_i64() }
+    }
+    let from = if kind == INNER_INDEX { at + 4 } else { at }
+    let (payload, n) = read_varint(d, from)
+    let body = from + n
+    let rowid: i64 = 0
+    if kind == LEAF_TABLE {
+        let (r, m) = read_varint(d, body)
+        rowid = r.to_i64()
+        body += m
+    }
+    let local = local_size(usable, payload, kind == LEAF_TABLE)
+    let size = body - at + local + if local < payload { 4 } else { 0 }
+    Cell { payload, at: body, local, size: std.num.max(size, 4), rowid }
+}
+
+pub fn Pager.cell(p: Pager, pg: u32, i: u64) -> Cell {
+    let d = p.page(pg)
+    let base = base_of(pg)
+    parse_cell(d, cell_at(d, base, i), d[base], p.usable)
+}
+
+/// セルの本文を out へ読む。あふれページもたどる。
+pub fn Pager.payload(p: Pager, pg: u32, i: u64, mut out: Vec<u8>) {
+    out.clear()
+    let c = p.cell(pg, i)
+    let d = p.page(pg)
+    out.push_bytes(d[c.at..std.num.min(c.at + c.local, d.len())])
+    if c.local < c.payload {
+        let next = d.load_u32_be(c.at + c.local)
+        while out.len() < c.payload && next != 0 && next.to_u64() <= p.pages.len() {
+            let o = p.page(next)
+            let n = std.num.min(c.payload - out.len(), p.usable - 4)
+            out.push_bytes(o[4..4 + n])
+            next = o.load_u32_be(0)
+        }
+    }
+}
+
+// ---- 走査 ----
+
+@derive(Copy)
+pub struct Step { page: u32, at: u64 }
+
+pub struct Cursor {
+    path: Vec<Step>
+    valid: bool
+}
+
+pub fn Cursor.new() -> Cursor {
+    Cursor { path: [], valid: false }
+}
+
+pub fn Pager.descend_first(p: Pager, mut c: Cursor, page: u32) {
+    let pg = page
+    loop {
+        c.path.push(Step { page: pg, at: 0 })
+        let d = p.page(pg)
+        let base = base_of(pg)
+        if is_leaf(d[base]) || c.path.len() > 40 {
+            break
+        }
+        pg = child_at(d, base, 0)
+        continue()
+    }
+}
+
+pub fn Pager.descend_last(p: Pager, mut c: Cursor, page: u32) {
+    let pg = page
+    loop {
+        let d = p.page(pg)
+        let base = base_of(pg)
+        let n = cell_count(d, base)
+        if is_leaf(d[base]) || c.path.len() > 40 {
+            c.path.push(Step { page: pg, at: if n == 0 { 0 } else { n - 1 } })
+            break
+        }
+        c.path.push(Step { page: pg, at: n })
+        pg = right_child(d, base)
+        continue()
+    }
+}
+
+pub fn Pager.first(p: Pager, mut c: Cursor, root: u32) {
+    c.path.clear()
+    p.descend_first(mut c, root)
+    p.settle(mut c)
+}
+
+pub fn Pager.last(p: Pager, mut c: Cursor, root: u32) {
+    c.path.clear()
+    p.descend_last(mut c, root)
+    let top = c.path[c.path.len() - 1]
+    c.valid = cell_count(p.page(top.page), base_of(top.page)) > 0
+}
+
+/// 葉の末尾を過ぎていれば次の項目へ進む。
+pub fn Pager.settle(p: Pager, mut c: Cursor) {
+    loop {
+        let n = c.path.len()
+        if n == 0 {
+            c.valid = false
+            return
+        }
+        let s = c.path[n - 1]
+        let d = p.page(s.page)
+        let base = base_of(s.page)
+        let kind = d[base]
+        if s.at < cell_count(d, base) {
+            if is_leaf(kind) || kind == INNER_INDEX {
+                c.valid = true
+                return
+            }
+        }
+        // 葉の終わり、または内部ノードの右端の子を読み終えた。
+        c.path.truncate(n - 1)
+        if n >= 2 {
+            let up = c.path[n - 2]
+            let e = p.page(up.page)
+            let b = base_of(up.page)
+            if e[b] == INNER_TABLE {
+                if up.at < cell_count(e, b) {
+                    c.path[n - 2].at = up.at + 1
+                    p.descend_first(mut c, child_at(e, b, up.at + 1))
+                }
+            }
+        }
+        continue()
+    }
+}
+
+pub fn Pager.next(p: Pager, mut c: Cursor) {
+    let n = c.path.len()
+    if n == 0 {
+        c.valid = false
+        return
+    }
+    let s = c.path[n - 1]
+    let d = p.page(s.page)
+    let base = base_of(s.page)
+    c.path[n - 1].at = s.at + 1
+    if d[base] == INNER_INDEX {
+        p.descend_first(mut c, child_at(d, base, s.at + 1))
+    }
+    p.settle(mut c)
+}
+
+pub fn Pager.prev(p: Pager, mut c: Cursor) {
+    let n = c.path.len()
+    if n == 0 {
+        c.valid = false
+        return
+    }
+    let s = c.path[n - 1]
+    let d = p.page(s.page)
+    let base = base_of(s.page)
+    if d[base] == INNER_INDEX {
+        p.descend_last(mut c, child_at(d, base, s.at))
+        return
+    }
+    if s.at > 0 {
+        c.path[n - 1].at = s.at - 1
+        return
+    }
+    loop {
+        let k = c.path.len()
+        c.path.truncate(k - 1)
+        if k == 1 {
+            c.valid = false
+            return
+        }
+        let up = c.path[k - 2]
+        if up.at > 0 {
+            c.path[k - 2].at = up.at - 1
+            let e = p.page(up.page)
+            let b = base_of(up.page)
+            if e[b] == INNER_TABLE {
+                p.descend_last(mut c, child_at(e, b, up.at - 1))
+            }
+            return
+        }
+        continue()
+    }
+}
+
+/// カーソル位置の rowid
+pub fn Pager.rowid(p: Pager, c: Cursor) -> i64 {
+    let s = c.path[c.path.len() - 1]
+    p.cell(s.page, s.at).rowid
+}
+
+pub fn Pager.read(p: Pager, c: Cursor, mut out: Vec<u8>) {
+    let s = c.path[c.path.len() - 1]
+    p.payload(s.page, s.at, mut out)
+}
+
+/// rowid 以上の最初の行へ移る。ちょうど一致すれば真。
+pub fn Pager.seek_rowid(p: Pager, mut c: Cursor, root: u32, rowid: i64) -> bool {
+    c.path.clear()
+    let pg = root
+    loop {
+        let d = p.page(pg)
+        let base = base_of(pg)
+        let lo: u64 = 0
+        let hi = cell_count(d, base)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if p.cell(pg, mid).rowid < rowid {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        c.path.push(Step { page: pg, at: lo })
+        if is_leaf(d[base]) || c.path.len() > 40 {
+            break
+        }
+        pg = child_at(d, base, lo)
+        continue()
+    }
+    p.settle(mut c)
+    c.valid && p.rowid(c) == rowid
+}
+
+pub fn Pager.compare_entry(p: Pager, pg: u32, i: u64, key: [Value], spec: [KeySpec]) -> Ordering {
+    let c = p.cell(pg, i)
+    if c.local == c.payload {
+        let d = p.page(pg)
+        return compare_record(d[c.at..c.at + c.local], key, spec)
+    }
+    let buf: Vec<u8> = []
+    p.payload(pg, i, mut buf)
+    compare_record(buf, key, spec)
+}
+
+/// 索引で key 以上 (after なら key より後) の最初の項目へ移る。
+pub fn Pager.seek_key(p: Pager, mut c: Cursor, root: u32, key: [Value], spec: [KeySpec], after: bool) {
+    c.path.clear()
+    let pg = root
+    loop {
+        let d = p.page(pg)
+        let base = base_of(pg)
+        let lo: u64 = 0
+        let hi = cell_count(d, base)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let o = p.compare_entry(pg, mid, key, spec)
+            if o is .Less || (after && o is .Equal) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        c.path.push(Step { page: pg, at: lo })
+        if is_leaf(d[base]) || c.path.len() > 40 {
+            break
+        }
+        pg = child_at(d, base, lo)
+        continue()
+    }
+    p.settle(mut c)
+}
+
+// ---- ページ内の編集 ----
+
+/// セルを並べ直してページを作る。
+priv fn build_page(size: u64, usable: u64, base: u64, old: [u8], kind: u8, cells: [Vec<u8>], right: u32) -> Vec<u8> {
+    let out = zeroed(size)
+    for i in 0..base {
+        out[i] = old[i]
+    }
+    out[base] = kind
+    let top = usable
+    let ptrs = if is_leaf(kind) { base + 8 } else { base + 12 }
+    for i in 0..cells.len() {
+        let n = cells[i].len()
+        top -= n
+        out.copy_from_slice(top, cells[i], 0, n)
+        out.put_u16_be(ptrs + 2 * i, top.to_u16())
+    }
+    out.put_u16_be(base + 3, cells.len().to_u16())
+    out.put_u16_be(base + 5, (top & 0xffff).to_u16())
+    if !is_leaf(kind) {
+        out.put_u32_be(base + 8, right)
+    }
+    out
+}
+
+pub fn Pager.cells(p: Pager, pg: u32) -> Vec<Vec<u8>> {
+    let d = p.page(pg)
+    let base = base_of(pg)
+    let n = cell_count(d, base)
+    let out: Vec<Vec<u8>> = Vec.with_capacity(n + 1)
+    for i in 0..n {
+        let at = cell_at(d, base, i)
+        let c = parse_cell(d, at, d[base], p.usable)
+        out.push(cell_bytes(d, at, c.size))
+    }
+    out
+}
+
+/// 4 バイト未満のセルは 0 で埋めた形で取り出す。
+priv fn cell_bytes(d: [u8], at: u64, size: u64) -> Vec<u8> {
+    let end = std.num.min(at + size, d.len())
+    let v = d[at..end].to_vec()
+    while v.len() < size {
+        v.push(0)
+    }
+    v
+}
+
+priv fn cells_size(cells: [Vec<u8>]) -> u64 {
+    let n: u64 = 0
+    for c in cells {
+        n += c.len() + 2
+    }
+    n
+}
+
+priv fn page_room(usable: u64, base: u64, kind: u8) -> u64 {
+    usable - base - if is_leaf(kind) { 8 } else { 12 }
+}
+
+pub fn Pager.rewrite(mut p: Pager, pg: u32, kind: u8, cells: [Vec<u8>], right: u32) {
+    p.touch(pg)
+    let at = pg.to_u64() - 1
+    let page = build_page(p.page_size, p.usable, base_of(pg), p.pages[at], kind, cells, right)
+    p.pages[at] = move page
+}
+
+/// 空きがあればセルを挿入して真を返す。
+pub fn Pager.insert_in_page(mut p: Pager, pg: u32, i: u64, cell: [u8]) -> bool {
+    let base = base_of(pg)
+    let usable = p.usable
+    let kind = p.page(pg)[base]
+    let n = cell_count(p.page(pg), base)
+    let ptrs = pointers_at(p.page(pg), base)
+    let top = p.page(pg).load_u16_be(base + 5).to_u64()
+    if top == 0 {
+        top = 65536
+    }
+    if top < ptrs + 2 * n + 2 + cell.len() {
+        // 隙間が足りなければ詰め直してから判断する。
+        let cells = p.cells(pg)
+        if cells_size(cells) + cell.len() + 2 > page_room(usable, base, kind) {
+            return false
+        }
+        cells.insert(i, cell.to_vec()) ?? ()
+        let right = if is_leaf(kind) { 0 } else { right_child(p.page(pg), base) }
+        p.rewrite(pg, kind, cells, right)
+        return true
+    }
+    p.touch(pg)
+    let at = pg.to_u64() - 1
+    top -= cell.len()
+    p.pages[at].copy_from_slice(top, cell, 0, cell.len())
+    let k = n
+    while k > i {
+        let v = p.pages[at].view_of().load_u16_be(ptrs + 2 * (k - 1))
+        p.pages[at].put_u16_be(ptrs + 2 * k, v)
+        k -= 1
+    }
+    p.pages[at].put_u16_be(ptrs + 2 * i, top.to_u16())
+    p.pages[at].put_u16_be(base + 3, (n + 1).to_u16())
+    p.pages[at].put_u16_be(base + 5, (top & 0xffff).to_u16())
+    true
+}
+
+/// 空きが先頭の隙間だけにまとまっているページなら、セル領域の始まりを返す。
+priv fn packed_top(d: [u8], base: u64) -> Option<u64> {
+    if d.load_u16_be(base + 1) != 0 || d[base + 7] != 0 {
+        return .None
+    }
+    let top = d.load_u16_be(base + 5).to_u64()
+    .Some(if top == 0 { 65536 } else { top })
+}
+
+/// セルとその位置表が占めるバイト数
+priv fn page_used(d: [u8], base: u64, usable: u64) -> u64 {
+    let n = cell_count(d, base)
+    if packed_top(d, base) is .Some(top) {
+        return 2 * n + usable - top
+    }
+    let used = 2 * n
+    for i in 0..n {
+        used += parse_cell(d, cell_at(d, base, i), d[base], usable).size
+    }
+    used
+}
+
+pub fn Pager.remove_in_page(mut p: Pager, pg: u32, i: u64) {
+    let base = base_of(pg)
+    let kind = p.page(pg)[base]
+    let old = cell_at(p.page(pg), base, i)
+    let size = parse_cell(p.page(pg), old, kind, p.usable).size
+    if packed_top(p.page(pg), base) is .Some(top) {
+        if top <= old && old + size <= p.usable {
+            // 前にあるセルを後ろへずらして、空きを一か所に保つ。
+            p.touch(pg)
+            let at = pg.to_u64() - 1
+            let n = cell_count(p.pages[at], base)
+            let ptrs = pointers_at(p.pages[at], base)
+            let front = p.pages[at][top..old].to_vec()
+            p.pages[at].copy_from_slice(top + size, front, 0, front.len())
+            for k in top..top + size {
+                p.pages[at][k] = 0
+            }
+            let to: u64 = 0
+            for k in 0..n {
+                if k != i {
+                    let c = cell_at(p.pages[at], base, k)
+                    p.pages[at].put_u16_be(ptrs + 2 * to, (if c < old { c + size } else { c }).to_u16())
+                    to += 1
+                }
+            }
+            p.pages[at].put_u16_be(ptrs + 2 * to, 0)
+            p.pages[at].put_u16_be(base + 3, to.to_u16())
+            p.pages[at].put_u16_be(base + 5, ((top + size) & 0xffff).to_u16())
+            return
+        }
+    }
+    let cells = p.cells(pg)
+    let _ = cells.remove(i) ?? []
+    let right = if is_leaf(kind) { 0 } else { right_child(p.page(pg), base) }
+    p.rewrite(pg, kind, cells, right)
+}
+
+/// 子ページ番号を書き換える (i == セル数なら右端)。
+pub fn Pager.set_child(mut p: Pager, pg: u32, i: u64, child: u32) {
+    let base = base_of(pg)
+    let d = p.page(pg)
+    let at = if i >= cell_count(d, base) { base + 8 } else { cell_at(d, base, i) }
+    p.touch(pg)
+    p.pages[pg.to_u64() - 1].put_u32_be(at, child)
+}
+
+// ---- 挿入・分割 ----
+
+/// path の level 段目のページの i 番目へセルを入れ、必要なら分割する。
+pub fn Pager.insert_cell(mut p: Pager, path: [Step], level: u64, i: u64, cell: [u8]) {
+    let pg = path[level].page
+    if p.insert_in_page(pg, i, cell) {
+        return
+    }
+    let base = base_of(pg)
+    let kind = p.page(pg)[base]
+    let right = if is_leaf(kind) { 0 } else { right_child(p.page(pg), base) }
+    let cells = p.cells(pg)
+    let append = i == cells.len() && is_leaf(kind)
+    cells.insert(i, cell.to_vec()) ?? ()
+    if level == 0 {
+        // 根のページ番号は変えず、中身を新しい子へ移す。
+        let child = p.allocate(0)
+        p.rewrite(pg, if kind == LEAF_TABLE || kind == INNER_TABLE { INNER_TABLE } else { INNER_INDEX }, [], child)
+        p.split(mut [Step { page: pg, at: 0 }, Step { page: child, at: 0 }], 1, kind, move cells, right, append)
+        return
+    }
+    let steps = path[0..level + 1].to_vec()
+    p.split(mut steps, level, kind, move cells, right, append)
+}
+
+/// cells を複数のページへ分け、親へ区切りを入れる。
+pub fn Pager.split(mut p: Pager, mut path: Vec<Step>, level: u64, kind: u8, move cells: Vec<Vec<u8>>, right: u32, append: bool) {
+    let pg = path[level].page
+    let room = page_room(p.usable, base_of(pg), kind)
+    // 左から貪欲に詰める。追記でなければ半分を目安にする。
+    let total = cells_size(cells)
+    let goal = if append { room } else { std.num.min(room, total / 2 + 1) }
+    let groups: Vec<Vec<Vec<u8>>> = [[]]
+    let used: u64 = 0
+    let left = total
+    for c in move cells {
+        let n = c.len() + 2
+        let g = groups.len() - 1
+        if groups[g].len() > 0 && (used + n > room || (groups.len() == 1 && used + n > goal && left <= room)) {
+            groups.push([])
+            used = 0
+            g += 1
+        }
+        used += n
+        left -= n
+        groups[g].push(move c)
+    }
+    let last = groups.len() - 1
+    let dividers: Vec<(u32, Vec<u8>)> = []
+    let page = pg
+    let g: u64 = 0
+    for group in move groups {
+        let items = move group
+        if g == last {
+            p.rewrite(page, kind, items, right)
+            break
+        }
+        if kind == LEAF_TABLE {
+            let k = items.len() - 1
+            let c = parse_cell(items[k], 0, kind, p.usable)
+            p.rewrite(page, kind, items, 0)
+            let d: Vec<u8> = []
+            d.push_u32_be(page)
+            push_varint(mut d, c.rowid.to_u64())
+            dividers.push((page, move d))
+        } else {
+            // 最後のセルを親へ引き上げる。
+            let d = items.pop() ?? []
+            if is_leaf(kind) {
+                p.rewrite(page, kind, items, 0)
+                let up: Vec<u8> = []
+                up.push_u32_be(page)
+                up.push_bytes(d)
+                dividers.push((page, move up))
+            } else {
+                let mid = d.view_of().load_u32_be(0)
+                p.rewrite(page, kind, items, mid)
+                d.put_u32_be(0, page)
+                dividers.push((page, move d))
+            }
+        }
+        page = p.allocate(0)
+        g += 1
+    }
+    // 親の元の位置は最後のページを指し、その手前へ区切りを入れる。
+    p.set_child(path[level - 1].page, path[level - 1].at, page)
+    p.insert_dividers(path, level - 1, move dividers)
+}
+
+pub fn Pager.insert_dividers(mut p: Pager, path: [Step], level: u64, move dividers: Vec<(u32, Vec<u8>)>) {
+    if dividers.len() == 1 {
+        p.insert_cell(path, level, path[level].at, dividers[0].1)
+        return
+    }
+    let pg = path[level].page
+    let base = base_of(pg)
+    let kind = p.page(pg)[base]
+    let cells = p.cells(pg)
+    let at = path[level].at
+    for d in dividers {
+        cells.insert(at, d.1.clone()) ?? ()
+        at += 1
+    }
+    let right = right_child(p.page(pg), base)
+    if cells_size(cells) <= page_room(p.usable, base, kind) {
+        p.rewrite(pg, kind, cells, right)
+        return
+    }
+    if level == 0 {
+        let child = p.allocate(0)
+        p.rewrite(pg, kind, [], child)
+        p.split(mut [Step { page: pg, at: 0 }, Step { page: child, at: 0 }], 1, kind, move cells, right, false)
+        return
+    }
+    let steps = path[0..level + 1].to_vec()
+    p.split(mut steps, level, kind, move cells, right, false)
+}
+
+/// 本文をセルにする。あふれた分は専用ページへ書く。
+pub fn Pager.make_cell(mut p: Pager, table: bool, rowid: i64, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(payload.len(), p.usable) + 20)
+    push_varint(mut out, payload.len())
+    if table {
+        push_varint(mut out, rowid.to_u64())
+    }
+    let local = local_size(p.usable, payload.len(), table)
+    out.push_bytes(payload[0..local])
+    if local < payload.len() {
+        let chunk = p.usable - 4
+        let pages: Vec<u32> = []
+        let at = local
+        while at < payload.len() {
+            pages.push(p.allocate(0))
+            at += chunk
+        }
+        out.push_u32_be(pages[0])
+        at = local
+        for i in 0..pages.len() {
+            let n = std.num.min(chunk, payload.len() - at)
+            let k = pages[i].to_u64() - 1
+            p.touch(pages[i])
+            p.pages[k].put_u32_be(0, if i + 1 < pages.len() { pages[i + 1] } else { 0 })
+            p.pages[k].copy_from_slice(4, payload, at, n)
+            at += n
+        }
+    }
+    while out.len() < 4 {
+        out.push(0)
+    }
+    out
+}
+
+pub fn Pager.free_overflow(mut p: Pager, pg: u32, i: u64) {
+    let c = p.cell(pg, i)
+    if c.local >= c.payload {
+        return
+    }
+    let next = p.page(pg).load_u32_be(c.at + c.local)
+    while next != 0 && next.to_u64() <= p.pages.len() {
+        let after = p.page(next).load_u32_be(0)
+        p.free(next)
+        next = after
+    }
+}
+
+/// 表へ行を入れる。同じ rowid の行は置き換える。
+pub fn Pager.insert_row(mut p: Pager, root: u32, rowid: i64, payload: [u8]) {
+    p.forget(root)
+    let c = Cursor.new()
+    if p.seek_leaf(mut c, root, rowid) {
+        let s = c.path[c.path.len() - 1]
+        p.free_overflow(s.page, s.at)
+        p.remove_in_page(s.page, s.at)
+    }
+    let cell = p.make_cell(true, rowid, payload)
+    let level = c.path.len() - 1
+    p.insert_cell(c.path, level, c.path[level].at, cell)
+}
+
+/// 挿入位置を葉で求める (settle しない)。
+pub fn Pager.seek_leaf(p: Pager, mut c: Cursor, root: u32, rowid: i64) -> bool {
+    c.path.clear()
+    let pg = root
+    loop {
+        let d = p.page(pg)
+        let base = base_of(pg)
+        let lo: u64 = 0
+        let hi = cell_count(d, base)
+        // 末尾への追記を速くする。
+        if hi > 0 && p.cell(pg, hi - 1).rowid < rowid {
+            lo = hi
+        }
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if p.cell(pg, mid).rowid < rowid {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        c.path.push(Step { page: pg, at: lo })
+        if is_leaf(d[base]) {
+            return lo < cell_count(d, base) && p.cell(pg, lo).rowid == rowid
+        }
+        pg = child_at(d, base, lo)
+        continue()
+    }
+}
+
+/// 索引へ項目を入れる。key は payload を復号した値。
+pub fn Pager.insert_key(mut p: Pager, root: u32, key: [Value], spec: [KeySpec], payload: [u8]) {
+    let path: Vec<Step> = []
+    let pg = root
+    loop {
+        let d = p.page(pg)
+        let base = base_of(pg)
+        let lo: u64 = 0
+        let hi = cell_count(d, base)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if p.compare_entry(pg, mid, key, spec) is .Less {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        path.push(Step { page: pg, at: lo })
+        if is_leaf(d[base]) {
+            break
+        }
+        pg = child_at(d, base, lo)
+        continue()
+    }
+    let cell = p.make_cell(false, 0, payload)
+    let level = path.len() - 1
+    p.insert_cell(path, level, path[level].at, cell)
+}
+
+// ---- 削除・併合 ----
+
+/// カーソル位置の項目を消す。カーソルは使えなくなる。
+pub fn Pager.delete_at(mut p: Pager, move c: Cursor) {
+    let path = std.mem.take(mut c.path)
+    p.forget(path[0].page)
+    let level = path.len() - 1
+    let s = path[level]
+    p.free_overflow(s.page, s.at)
+    let kind = p.page(s.page)[base_of(s.page)]
+    if is_leaf(kind) {
+        p.remove_in_page(s.page, s.at)
+        p.balance(path, level)
+        return
+    }
+    // 索引の内部ノードの項目は、直前の葉の項目で置き換える。
+    let leaf = Cursor { path: path.clone(), valid: true }
+    p.descend_last(mut leaf, child_at(p.page(s.page), base_of(s.page), s.at))
+    let depth = leaf.path.len() - 1
+    let from = leaf.path[depth]
+    let d = p.page(from.page)
+    let at = cell_at(d, base_of(from.page), from.at)
+    let n = parse_cell(d, at, d[base_of(from.page)], p.usable).size
+    let cell: Vec<u8> = []
+    cell.push_u32_be(child_at(p.page(s.page), base_of(s.page), s.at))
+    cell.push_bytes(cell_bytes(d, at, n))
+    p.remove_in_page(from.page, from.at)
+    p.remove_in_page(s.page, s.at)
+    // 先に葉を整えると位置がずれるため、置き換えを終えてから探し直す。
+    if p.insert_in_page(s.page, s.at, cell) {
+        p.balance(leaf.path, depth)
+    } else {
+        p.insert_cell(path, level, s.at, cell)
+        p.fix_empty(path[0].page)
+    }
+}
+
+/// 使用量が 1/3 を下回ったページを隣と併合する。
+pub fn Pager.balance(mut p: Pager, path: [Step], level: u64) {
+    let pg = path[level].page
+    let base = base_of(pg)
+    let kind = p.page(pg)[base]
+    if level == 0 {
+        // 子が 1 つだけになった根は、子の中身を引き上げる。
+        if !is_leaf(kind) && cell_count(p.page(pg), base) == 0 {
+            let child = right_child(p.page(pg), base)
+            let ck = p.page(child)[0]
+            let inner = p.cells(child)
+            if cells_size(inner) <= page_room(p.usable, base, ck) {
+                let right = if is_leaf(ck) { 0 } else { right_child(p.page(child), 0) }
+                p.rewrite(pg, ck, inner, right)
+                p.free(child)
+                if !is_leaf(ck) && inner.is_empty() {
+                    p.balance(path, 0)
+                }
+            }
+        }
+        return
+    }
+    if page_used(p.page(pg), base, p.usable) * 3 >= page_room(p.usable, base, kind) {
+        return
+    }
+    let up = path[level - 1]
+    let ub = base_of(up.page)
+    let n = cell_count(p.page(up.page), ub)
+    if n == 0 {
+        p.balance(path, level - 1)
+        return
+    }
+    // up.at の子が自分。右隣がなければ左隣と組む。
+    let at = if up.at < n { up.at } else { up.at - 1 }
+    let a = child_at(p.page(up.page), ub, at)
+    let b = child_at(p.page(up.page), ub, at + 1)
+    let all = p.cells(a)
+    let a_right = if is_leaf(kind) { 0 } else { right_child(p.page(a), 0) }
+    let b_right = if is_leaf(kind) { 0 } else { right_child(p.page(b), 0) }
+    let ud = p.page(up.page)
+    let dat = cell_at(ud, ub, at)
+    let divider = cell_bytes(ud, dat, parse_cell(ud, dat, ud[ub], p.usable).size)
+    if kind != LEAF_TABLE {
+        if is_leaf(kind) {
+            all.push(divider[4..].to_vec())
+        } else {
+            divider.put_u32_be(0, a_right)
+            all.push(move divider)
+        }
+    }
+    for c in p.cells(b) {
+        all.push(c.clone())
+    }
+    // 区切りを親から外し、二つのページを一つの列として詰め直す。
+    p.remove_in_page(up.page, at)
+    let steps = path[0..level].to_vec()
+    steps[level - 1].at = at
+    steps.push(Step { page: a, at: 0 })
+    p.set_child(up.page, at, a)
+    p.free(b)
+    if cells_size(all) <= page_room(p.usable, 0, kind) {
+        p.rewrite(a, kind, all, b_right)
+        p.balance(steps, level - 1)
+    } else {
+        p.split(mut steps, level, kind, move all, b_right, false)
+    }
+}
+
+/// 空になった葉を探して併合する (まれな経路のための保険)。
+pub fn Pager.fix_empty(mut p: Pager, root: u32) {
+    let c = Cursor.new()
+    p.descend_first(mut c, root)
+    let guard: u64 = 0
+    loop {
+        guard += 1
+        let n = c.path.len()
+        if n <= 1 || guard > 1000000 {
+            return
+        }
+        let s = c.path[n - 1]
+        if cell_count(p.page(s.page), base_of(s.page)) == 0 {
+            p.balance(c.path, n - 1)
+            c.path.clear()
+            p.descend_first(mut c, root)
+            continue
+        }
+        // 次の葉へ
+        loop {
+            let k = c.path.len()
+            if k <= 1 {
+                return
+            }
+            c.path.truncate(k - 1)
+            let up = c.path[k - 2]
+            let e = p.page(up.page)
+            let b = base_of(up.page)
+            if up.at < cell_count(e, b) {
+                c.path[k - 2].at = up.at + 1
+                p.descend_first(mut c, child_at(e, b, up.at + 1))
+                break
+            }
+            continue()
+        }
+        continue()
+    }
+}
+
+// ---- 木の作成・破棄 ----
+
+pub fn Pager.create_tree(mut p: Pager, index: bool) -> u32 {
+    let pg = p.allocate(1)
+    p.rewrite(pg, if index { LEAF_INDEX } else { LEAF_TABLE }, [], 0)
+    pg
+}
+
+/// 根を残して中身を消す。
+pub fn Pager.clear_tree(mut p: Pager, root: u32) {
+    p.forget(root)
+    let kind = p.page(root)[base_of(root)]
+    p.drop_children(root)
+    p.rewrite(root, if kind == LEAF_TABLE || kind == INNER_TABLE { LEAF_TABLE } else { LEAF_INDEX }, [], 0)
+}
+
+pub fn Pager.drop_children(mut p: Pager, pg: u32) {
+    let base = base_of(pg)
+    let kind = p.page(pg)[base]
+    let n = cell_count(p.page(pg), base)
+    if kind != INNER_TABLE {
+        for i in 0..n {
+            p.free_overflow(pg, i)
+        }
+    }
+    if !is_leaf(kind) {
+        for i in 0..n + 1 {
+            let child = child_at(p.page(pg), base, i)
+            p.drop_children(child)
+            p.free(child)
+        }
+    }
+}
+
+pub fn Pager.drop_tree(mut p: Pager, root: u32) {
+    p.forget(root)
+    p.drop_children(root)
+    p.free(root)
+}
+
+/// 表の最大 rowid。空なら 0 と偽。
+pub fn Pager.max_rowid(p: Pager, root: u32) -> (i64, bool) {
+    let c = Cursor.new()
+    p.last(mut c, root)
+    if c.valid { (p.rowid(c), true) } else { (0, false) }
+}
+
+/// 木の項目の数
+pub fn Pager.count_entries(p: Pager, pg: u32) -> i64 {
+    let d = p.page(pg)
+    let base = base_of(pg)
+    let n = cell_count(d, base)
+    if is_leaf(d[base]) {
+        return n.to_i64()
+    }
+    let sum: i64 = if d[base] == INNER_INDEX { n.to_i64() } else { 0 }
+    for i in 0..n + 1 {
+        sum += p.count_entries(child_at(d, base, i))
+    }
+    sum
+}

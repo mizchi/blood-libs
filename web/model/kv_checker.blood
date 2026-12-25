@@ -1,0 +1,109 @@
+namespace wal_model
+
+@derive(Copy, std.Json)
+priv struct Edge {
+    src: u64
+    dst: u64
+    action: Action
+}
+
+@derive(Copy, Eq, std.Json)
+priv enum Verdict { Proved, Violated }
+
+@derive(std.Json)
+priv struct Report {
+    verdict: Verdict
+    states: Vec<State>
+    edges: Vec<Edge>
+    steps: Vec<Action>
+    path: Vec<u64>
+}
+
+priv fn index_of(states: [State], state: State) -> u64 fails { std.NotFound } {
+    for i in 0..states.len() {
+        if states[i] == state { return i }
+    }
+    fail std.NotFound {}
+}
+
+priv fn witness(proof: verify.Proof<Action>) -> Vec<Action> fails { std.NotFound } {
+    if proof is .Violated { id, witness: .Trace { steps, .. }, .. } {
+        if id == verify.FailureId.in_suite("WAL", "recovery", .Custom("lost-ack")) {
+            return steps.clone()
+        }
+    }
+    fail std.NotFound {}
+}
+
+priv fn explore(skip: bool) -> Report fails { std.NotFound } {
+    let protocol = Protocol { skip_parent_sync: skip }
+    let spec = verify.spec<Protocol, State, Action>(protocol)
+    let run = spec.try_explore(.{ name: "WAL" })
+    let states: Vec<State> = []
+    for i in 0..run.space.states_len() {
+        let .Some(s) = run.space.get_cloned(i) else { fail std.NotFound {} }
+        states.push(s)
+    }
+    // Space は辺を公開していない。幅優先の登録順で展開し、探索停止以降の辺を含めない。
+    let edges: Vec<Edge> = []
+    let actions: Vec<Action> = []
+    for src in 0..states.len() {
+        if edges.len() == run.space.generated_edges() { break }
+        actions.clear()
+        verify.Model.actions(protocol, states[src], mut actions)
+        for action in actions {
+            if verify.Model.step(protocol, states[src], action) is .Some(next) {
+                let dst = index_of(states.view_of(), next)?
+                edges.push(Edge { src, dst, action })
+            }
+        }
+    }
+    if edges.len() != run.space.generated_edges() { fail std.NotFound {} }
+    let (verdict, steps) = if run.verdict is .Proved { .. } && !skip {
+        // 正常系では同期を省いたモデルの反例を、同じ操作順で比較する。
+        let faulty = verify.spec<Protocol, State, Action>(Protocol { skip_parent_sync: true })
+        let bad = faulty.try_explore(.{ name: "WAL" })
+        (Verdict.Proved, witness(bad.verdict)?)
+    } else {
+        (Verdict.Violated, witness(run.verdict)?)
+    }
+    if steps.is_empty() { fail std.NotFound {} }
+    let path: Vec<u64> = [0]
+    let at = 0u64
+    for action in steps {
+        // 比較先でも実際に探索された辺だけをたどる。
+        let .Some(edge) = edges.find { e => e.src == at && e.action == action } else { fail std.NotFound {} }
+        at = edge.dst
+        path.push(at)
+    }
+    Report {
+        verdict,
+        states: move states, edges: move edges, steps: move steps, path: move path
+    }
+}
+
+// JSON の必要バイト数を返す。領域不足なら何も書かず、検査結果を構成できなければ 0。
+@export("verify_wal")
+pub fn verify_wal(skip: u32, mut out: [u8]) -> u32 {
+    let report = explore(skip != 0) ?? return 0
+    let json = std.json.encode(report)
+    if out.len() >= json.len() {
+        for i in 0..json.len() { out[i] = json.byte(i) }
+    }
+    json.len().to_u32()
+}
+
+test "KV model browser reports replay the same operations with different recovery outcomes" {
+    let bad = explore(true)?
+    let good = explore(false)?
+    assert bad.verdict == .Violated
+    assert good.verdict == .Proved
+    assert bad.steps == good.steps
+    assert good.steps.len() == 5
+    assert bad.states.len() == 24 && bad.edges.len() == 84
+    assert good.states.len() == 12 && good.edges.len() == 42
+    let lost = bad.states[bad.path[5]]
+    let kept = good.states[good.path[5]]
+    assert lost.acknowledged == .New && lost.current == .Old
+    assert kept.acknowledged == .New && kept.current == .New
+}

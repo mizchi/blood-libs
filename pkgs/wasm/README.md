@@ -1,0 +1,130 @@
+# Wasm runtime
+
+An ahead-of-time (AOT) runtime that runs WebAssembly modules and components. The translator is written in Blood. The first run goes straight to machine code without going through C, so the program starts at once. Later runs use an executable that was turned into C and optimised by Clang. For WASI, it supports preview1, 0.3, and the part of 0.2 that 0.3 components actually use.
+
+Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood-playground).
+
+```sh
+blood pkg add github:mizchi/blood-playground@wasm-v0.1.0 --path pkgs/wasm --caps Env,Fs,Process,Scheduler,Stdio --allow-ffi
+```
+
+It starts Clang and the translated program, hence the long list. A project can have the command line below as its own program. It needs `ffi: Ffi {}` in its `package.blood` too.
+
+```blood
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.os.Libc } {
+    provide { std.tasks.PoolTasks } { wasm.cli.start(std.os.args()) }
+}
+```
+
+```sh
+just wasm-rt run app.wasm one two                 # run with arguments
+just wasm-rt run --dir . --env LANG app.wasm      # show it the current directory and the environment variable LANG
+just wasm-rt run --dir data::/ --env MODE=fast app.wasm
+just wasm-rt compile app.wasm app                 # make a standalone executable
+just wasm-rt emit app.wasm > app.c                # look at the generated C
+
+wasm-tools parse examples/shout.wat -o shout.wasm # an example with 2 components
+just wasm-rt run shout.wasm                       # HELLO, COMPONENT MODEL!
+```
+
+Running needs Clang (confirmed with 18). Whether the input is a module or a component is told from its contents.
+
+When `run` sees an input for the first time, it translates it straight to machine code, runs it at once, and builds the optimised version in the background. From then on it uses the optimised version and only has to start it. A program whose first run takes long also runs to the end in the first-run version, so set `BLOOD_WASM_TIER=best` if you want full speed from the start. Both versions are kept in `~/.cache/blood-wasm` and are reused as long as the input, Clang and the settings are the same.
+
+Translating straight to machine code is used in the environments below. Elsewhere the first run is also built with Clang (`-O0`), which took 0.2–1.1 seconds on the machine used for the measurements.
+
+| CPU | OS | How it was checked |
+| --- | --- | --- |
+| x86-64 (`x86-64-v3` or later, with AVX2 and BMI2) | Linux | All tests on real hardware |
+| AArch64 (with dot product instructions, which every Apple silicon model has) | Linux | All tests under QEMU emulation |
+| AArch64 | macOS | **Not run.** It was only checked that the generated C compiles with the macOS headers |
+
+[The measurements](../../bench/WASM.md) compare it with Wasmtime, Wasmer, WasmEdge, WAMR and WAVM.
+
+## What is supported
+
+| Kind | Supported | Not supported |
+| --- | --- | --- |
+| Core | Wasm 2.0 (SIMD, bulk memory operations, reference types, multi-value), tail calls, multiple memories, extended constant expressions, relaxed SIMD, wide arithmetic | GC, exceptions, threads, memory64, typed function references, custom page sizes |
+| Component Model | Passing value types, resources, nesting and aliases, several string encodings, post-return, `async`, `stream` and `future` (including transfer, cancellation and backpressure) | Cooperative threads (`thread.*`), `error-context`, `map`, importing and exporting values and `start`, anything that uses GC types |
+| WASI 0.3 | `cli`, `clocks`, `random`, `filesystem` | `sockets`, `http`, `clocks/timezone` |
+| WASI preview1 | All 72 official tests | Creating sockets (not in the original specification either) |
+| WASI 0.2 | `cli`, `clocks`, `random`, `filesystem`, `io` | `sockets`, `http`. There are no plans to extend it |
+
+When you build a WASI 0.3 component in Rust, the standard library also imports 0.2 interfaces. The 0.2 layer is kept for that.
+
+For components, types are checked only as far as linking and translating need. It may accept a component that is not valid under the specification, so pass input you do not trust through `wasm-tools validate` first. Core modules are validated as the specification says.
+
+## How it works
+
+```text
+.wasm ─ parse and validate ─ assemble if a component ─┬─ machine code ─ combine with the base ─ first run
+                                                      └─ C ─ clang -O3 ──────────────────────── executable for later runs
+```
+
+**Memory.** Each linear memory gets 8 GiB of address space, and only the valid part of it can be read and written. The sum of a 32-bit address and a 32-bit offset always falls inside this, so the MMU catches references out of range and no instructions are needed to check bounds. The start address is a constant, so no register has to hold the base of the memory. The exception is the first-run machine code on AArch64: a 64-bit constant cannot be written in one instruction there, so the start address stays in a register.
+
+**The first translation.** Machine code is written directly [while reading the function body once from the start](wasm_fast.blood). A value on the stack is remembered as a register, a constant or a local variable, and becomes an instruction only when it is used. Local variables that are used often are counted beforehand, when the function is validated in one pass, and stay in registers. A branch right after a comparison, and adding a constant to an address, are merged into a single instruction. Everything up to register allocation is shared between x86-64 and AArch64, and only [what comes after choosing instructions](wasm_target.blood) is written for each CPU.
+
+**The base.** The environment a program runs in, such as WASI, does not depend on the input, so it is built with Clang only once, as [an executable with empty sections at fixed addresses](wasm_first.blood). From the second program on, it is enough to add machine code to a copy of the base and rewrite the ELF header, without running Clang or a linker. The base for components holds, besides WASI, the functions that deal with tables of handles and with waiting.
+
+On AArch64 the base is not copied. The machine code is put in a separate file, which the base loads on start. This is because on macOS a signed executable no longer starts once it has been changed, and low addresses cannot be used. The address of the code is not known until it runs, so inside the code only relative branches are used, and the start address is added to values that point to functions when they are loaded.
+
+**The optimising compilation.** The C is split into parts of about equal size, which are compiled at the same time on all cores. Short functions are made visible to every part, so that they can be inlined across the split.
+
+**128-bit multiplication.** Wasm has no instruction that gives the upper 64 bits of a product, so C and Rust compilers call a function named `__multi3`. The translator [finds this function](wasm_wide.blood) and replaces it with a form that uses a single multiply instruction of the CPU. It does not rely on the name or on the sequence of instructions: it computes with polynomials to confirm that the value written is equal to the product modulo 2^128. If that cannot be confirmed, the function is translated as it is. The first translation does not do this.
+
+**Components.** Assembling them involves no conditional branches, so which instance calls which function is decided at translation time. [The linker](wasm_component.blood) evaluates the definitions in order to settle the layout, and makes [a function of its own](wasm_adapter.blood) for each call that crosses a boundary. Data is copied straight from the memory of the sender to that of the receiver, with no host representation in between. These functions are written in Wasm instructions and [gathered into one module](wasm_glue.blood) that is added to the program, so the same translator as for guest code can turn them into both the first-run machine code and the C to be optimised. In the optimised version, Clang inlines calls that pass only numbers, and the call itself can disappear.
+
+**Async.** To wait in the middle of a function, a built-in function such as `waitable-set.wait` or a `stream.read` that waits synchronously is needed. The functions of a component that imports none of these always return, so even if they are `async` they run directly on the stack of the caller. Functions that can wait on the way are started on [a stack of their own](wasm_async.blood). In both cases, if the callee finishes without waiting, the result is returned on the spot and nothing has to be arranged for waiting. Functions in the callback form give back their stack while they wait. A stream copies the data once, from the memory of the writer to that of the reader, as soon as both ends are ready.
+
+**Streams in WASI 0.3.** Files and standard input and output are read and written by the OS directly in the area the guest prepared. A 64 KiB buffer is used only when host ends are joined, such as when the standard input stream is passed on as standard output. What waits is reading and timers. While writing or a file operation is going on, the other tasks stop until it is finished.
+
+| Files | What they do |
+| --- | --- |
+| [`wasm_reader`](wasm_reader.blood), [`wasm_module`](wasm_module.blood), [`wasm_layout`](wasm_layout.blood) | Parsing the binary, and numbering things across the whole program |
+| [`wasm_code`](wasm_code.blood), [`wasm_simd`](wasm_simd.blood), [`wasm_wide`](wasm_wide.blood) | Validating function bodies and turning them into C, and finding 128-bit products |
+| [`wasm_program`](wasm_program.blood), [`wasm_runtime`](wasm_runtime.blood) | Putting the whole C program together, and the parts used at run time |
+| [`wasm_check`](wasm_check.blood), [`wasm_fast`](wasm_fast.blood), [`wasm_target`](wasm_target.blood) | The first translation: validating function bodies and counting, register allocation, switching between CPUs |
+| [`wasm_x64`](wasm_x64.blood), [`wasm_x64_ops`](wasm_x64_ops.blood), [`wasm_x64_simd`](wasm_x64_simd.blood) | Choosing and encoding instructions for x86-64 |
+| [`wasm_a64`](wasm_a64.blood), [`wasm_a64_ops`](wasm_a64_ops.blood), [`wasm_a64_simd`](wasm_a64_simd.blood) | Choosing and encoding instructions for AArch64 |
+| [`wasm_blob`](wasm_blob.blood), [`wasm_first`](wasm_first.blood), [`wasm_elf`](wasm_elf.blood) | Assigning addresses, the base, and putting the executable together |
+| [`wasm_component`](wasm_component.blood), [`wasm_adapter`](wasm_adapter.blood), [`wasm_glue`](wasm_glue.blood), [`wasm_async`](wasm_async.blood) | Linking components, passing values, async |
+| [`wasm_wasi`](wasm_wasi.blood), [`wasm_host`](wasm_host.blood), [`wasm_wasi2`](wasm_wasi2.blood), [`wasm_wasi3`](wasm_wasi3.blood) | The WASI host |
+| [`wasm_engine`](wasm_engine.blood), [`wasm_cli`](wasm_cli.blood) | Running Clang, and the commands |
+
+## Settings
+
+| Environment variable | Default | Meaning |
+| --- | --- | --- |
+| `BLOOD_CC` | `clang` | The Clang to use |
+| `BLOOD_WASM_CPU` | `native` | The value of `-march` (`-mcpu` on AArch64). For an executable to run on another machine, give `x86-64-v3` or the like |
+| `BLOOD_WASM_TIER` | None | With `best`, the first run also waits until optimising is done. With `quick`, no optimised version is made, and `compile` produces the first-run version too |
+| `BLOOD_WASM_OPT` | `3` | Optimisation level. `1` compiles faster |
+| `BLOOD_WASM_STRICT` | None | If set, loads whose result is unused are always carried out |
+| `BLOOD_WASM_CHUNK` | `80000` | Size of the parts compiled in parallel (in bytes of generated C). With `0` it is not split |
+| `BLOOD_WASM_CFLAGS` | None | Extra options for the optimising Clang. Not used for the first-run base |
+| `BLOOD_WASM_CACHE` | `~/.cache/blood-wasm` | Where the results of `run` are kept |
+
+The first-run version does not leave out loads whose result is unused. In the optimised version, Clang may remove them. If a removed load was out of range, the program goes past a point where the specification says it should trap. To match the specification on whether it traps as well, use `BLOOD_WASM_STRICT=1`. With either setting, memory out of range is never touched.
+
+What `compile` produces reads `WASM_DIRS` (`host::guest`, separated by newlines) and `WASM_ENV` (the names of the environment variables to show the guest, separated by commas) on start.
+
+## Tests
+
+```sh
+just wasm-rt-test        # on the CPU of this machine
+just wasm-rt-test-arm    # on x86-64 Linux, AArch64 machine code in QEMU
+```
+
+Clone [testsuite](https://github.com/WebAssembly/testsuite), [component-model](https://github.com/WebAssembly/component-model) and [wasi-testsuite](https://github.com/WebAssembly/wasi-testsuite) (the `prod/testsuite-base` branch) into `../webassembly`, and install Clang, `wasm-tools` and the `wasm32-wasip2` target of Rust. `wasm-rt-test-arm` also needs `qemu-aarch64-static` and a libc for AArch64 (on Ubuntu, `qemu-user-static` and `libc6-dev-arm64-cross`).
+
+For macOS, every PR that changes files of the Wasm runtime runs the same things as `wasm-rt-test` on [an Apple silicon Mac in GitHub Actions](../../.github/workflows/wasm-macos.yml).
+
+Of the specification tests for core and components, 59,070 pass and 0 fail in all 4 combinations: x86-64 and AArch64, the first translation and the one through C. The remaining 5,905 are not run, because they use features that are not supported or for similar reasons.
+
+Besides these, random modules made with `wasm-tools smith` were run with both translations, and the return values and the reasons for traps were compared. There were about 120,000 calls on x86-64 and about 60,000 on AArch64, with no disagreement. This comparison found 2 bugs in which the translation through C produced invalid C, and both were fixed.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

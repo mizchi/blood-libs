@@ -1,0 +1,23 @@
+# tinytemplate
+
+Small templates with only branches and loops.
+
+A port of the Rust crate [`tinytemplate`](https://crates.io/crates/tinytemplate) 1.2.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
+
+```sh
+blood pkg add github:mizchi/blood-playground@tinytemplate-v0.1.0 --path pkgs/tinytemplate
+```
+
+```blood
+let t = tinytemplate.Templates.new()
+t.add("hi", "Hi {{ for n in names }}{n}{{ if not @last }}, {{ endif }}{{ endfor }}!")?
+t.render("hi", std.json.decode<std.json.Value>("{\"names\":[\"Mio\",\"<Rei>\"]}")?)? // => "Hi Mio, &lt;Rei&gt;!"
+```
+
+## Differences from the crate
+
+`{{ if not }}` and a trailing `\`, which make the crate panic, are refused or treated as text. `@root` can be passed to `with` and `call` too, and `@index` and the like can have a formatter.
+
+## Licence
+
+MIT. The copyright notice of the original is in [LICENSE](LICENSE).
