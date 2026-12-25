@@ -186,6 +186,7 @@ wasm-rt-test:
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast"
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --strict
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --ordered
+    python3 tests/wasm/tiers.py --wasm "$tools/wasm"
     python3 tests/wasm/wasi.py --wasm "$tools/wasm"
     case "$(uname -sm)" in
         "Linux x86_64") first=--quick ;;

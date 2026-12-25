@@ -1,0 +1,127 @@
+name: Wasm (macOS)
+
+# Wasm ランタイムを Apple Silicon の Mac で試す。中身は `just wasm-rt-test` と同じ。
+# 途中で失敗しても残りを続け、1 回の実行でどこまで動くかを分かるようにする。
+
+on:
+  pull_request:
+    paths: &paths
+      - "wasm_*.blood"
+      - "package.*"
+      - "tests/wasm/**"
+      - "examples/shout.wat"
+      - ".github/workflows/wasm-macos.yml"
+  push:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: 0.0.22
+  BLOOD_SHA256: c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+  WASM_TOOLS_VERSION: 1.264.0
+  WASM_TOOLS_SHA256: d62e818727b3ee2d7c90835ab8cf6f0c5aea3eb14e02ea883dc8332b8ee6a3f1
+  BLOOD_NO_VERDICT_CACHE: 1
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: blood-playground
+    steps:
+      # テストは ../webassembly にある公式のスイートを読むので、横に並べて置く。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: blood-playground
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebAssembly/testsuite
+          ref: 8e2554a5363cfc97c12b99604cde12bd04c4e11c
+          path: webassembly/testsuite
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebAssembly/component-model
+          ref: 5a1a972d35f3583bc818577cf787ecf21f8bc0a2
+          path: webassembly/component-model
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebAssembly/wasi-testsuite
+          ref: de056c60895ff589996da758c91200cda41feebe # prod/testsuite-base
+          path: webassembly/wasi-testsuite
+          persist-credentials: false
+
+      - name: 道具を入れる
+        run: |
+          fetch() {
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/archive.tar.gz" "$1"
+            echo "$2  $RUNNER_TEMP/archive.tar.gz" | shasum -a 256 -c -
+            mkdir -p "$3"
+            tar xzf "$RUNNER_TEMP/archive.tar.gz" -C "$3" --strip-components "$4"
+            echo "$3" >> "$GITHUB_PATH"
+          }
+          fetch "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-macos-arm64.tar.gz" \
+            "$BLOOD_SHA256" "$RUNNER_TEMP/blood" 0
+          fetch "https://github.com/bytecodealliance/wasm-tools/releases/download/v$WASM_TOOLS_VERSION/wasm-tools-$WASM_TOOLS_VERSION-aarch64-macos.tar.gz" \
+            "$WASM_TOOLS_SHA256" "$RUNNER_TEMP/wasm-tools" 1
+          rustup target add wasm32-wasip2
+
+      - name: 環境
+        run: |
+          sw_vers
+          sysctl machdep.cpu.brand_string hw.ncpu hw.memsize hw.pagesize
+          clang --version
+          blood --version
+          wasm-tools --version
+          rustc --version
+          python3 --version
+
+      - name: ビルド
+        id: build
+        run: |
+          blood pkg fetch
+          blood build playground.wasm.wast.main --release -o "$RUNNER_TEMP/wast"
+          blood build playground.wasm.cli.main --release -o "$RUNNER_TEMP/wasm"
+
+      - name: 単体テスト
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: blood test -k Wasm --engine native
+
+      - name: 段の切り替え
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/wasm/tiers.py --wasm "$RUNNER_TEMP/wasm"
+
+      - name: 仕様テスト（初回の変換）
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/wasm/spec.py --quiet --tool "$RUNNER_TEMP/wast" --fast --opt 0
+
+      - name: WASI（初回の変換）
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/wasm/wasi.py --wasm "$RUNNER_TEMP/wasm" --run
+
+      - name: 仕様テスト（C を経る変換）
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/wasm/spec.py --quiet --tool "$RUNNER_TEMP/wast"
+
+      - name: 仕様テスト（厳密）
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/wasm/spec.py --quiet --tool "$RUNNER_TEMP/wast" --strict
+
+      - name: 仕様テスト（定数の表）
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/wasm/spec.py --quiet --tool "$RUNNER_TEMP/wast" --ordered
+
+      - name: WASI（C を経る変換）
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/wasm/wasi.py --wasm "$RUNNER_TEMP/wasm"

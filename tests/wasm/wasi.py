@@ -89,6 +89,9 @@ def suite(path):
                     _, errors = process.communicate(timeout=60)
                     if process.returncode != step.get("exit_code", 0):
                         return name, f"exit {process.returncode}: " + errors.decode(errors="replace")[-300:]
+                    # Clang での作り直しに逃げても出力は合うので、別に調べる。
+                    if args.run and b"using Clang: " in errors:
+                        return name, errors.decode(errors="replace")[-300:]
                 case kind:
                     return name, f"unknown operation {kind}"
     except subprocess.TimeoutExpired:
