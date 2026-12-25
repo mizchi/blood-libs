@@ -24,6 +24,9 @@ priv struct Frame {
     arrived: u64 = 0
     // if の条件が成り立たなかった回数。
     skipped: u64 = 0
+    // loop に入った回数と、その中の最初の位置。
+    before: u64 = 0
+    first: u64 = 0
 }
 
 /// 生成コードが必要とする宣言。前置きを書くときにまとめて読む。
@@ -81,21 +84,54 @@ priv struct Gen {
     // いまの場所を通った回数と、それが変わった位置。
     now: u64 = 0
     marks: Vec<Mark> = []
+    // 最後に入った loop のラベルと、毎回通る場所とみなす回数。
+    inner: u64 = 0
+    busy: u64 = 0
+    // その毎回通る場所で、定数でない歩幅で進めたローカルと、分岐の条件が読んだローカル。Refs と同じ集合。
+    stepped: u64 = 0
+    tested: u64 = 0
     // 関数 1 つの、行ごとの回数の合計。
     weight: u64 = 0
     // Clang に渡す、いまの関数の行ごとの回数。
     profile: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
+/// shown は、Clang に見せる回数。ふつうは count と同じ。
 @derive(Copy)
-priv struct Mark { at: u64, count: u64 }
+priv struct Mark { at: u64, count: u64, shown: u64 }
 
 priv fn counted(g: Gen, site: u64) -> u64 { if g.first_site + site < g.counts.len() { g.counts[g.first_site + site] } else { 0 } }
 
 /// ここから先を通った回数を決める。
 priv fn mark(mut g: Gen, count: u64) {
     g.now = count
-    if !g.counts.is_empty() { g.marks.push(Mark { at: g.out.len(), count }) }
+    if !g.counts.is_empty() { g.marks.push(Mark { at: g.out.len(), count, shown: count }) }
+}
+
+/// 歩幅がローカルのループを、この平均回数に見せる。展開をやめる境目（-flat-loop-tripcount-threshold の 20 回）の少し下。
+priv const FLAT: u64 = 18
+
+/// 代入が、変数 local を定数でない歩幅で進めるか。
+priv fn strides(local: u32, source: str) -> bool {
+    let ahead = "(l$local+"
+    if source.starts_with(ahead) || source.starts_with("(l$local-") {
+        let c = source.byte(ahead.len())
+        return c < '0' || c > '9'
+    }
+    source.starts_with("(l") && source.ends_with("+l$local)")
+}
+
+/// 閉じるループが歩幅の決まっていない短いループなら、Clang には回数を少なく見せる。
+/// 記録があると Clang は、回数を求めるのに割り算が要るループも展開する。平均 34 回の sieve は、それで 1.7 倍遅くなった。
+/// 長いループは割り算の元が取れるし、少なく見せすぎると、動かないコードとして扱われるので変えない。
+priv fn flatten(mut g: Gen, label: u64, before: u64, first: u64) {
+    if g.counts.is_empty() || g.inner != label || g.stepped & g.tested == 0 || before == 0 { return }
+    let turns = g.marks[first].count / before
+    if turns < FLAT || turns >= 128 { return }
+    for i in first..g.marks.len() {
+        let n = g.marks[i].count
+        if n > before { g.marks[i].shown = std.num.max(before, n * FLAT / turns) }
+    }
 }
 
 /// depth 段外へ飛んだ回数を、飛び先に足す。
@@ -107,7 +143,7 @@ priv fn arrive(mut g: Gen, depth: u64, count: u64) {
 /// 関数 1 つの行ごとの回数を書く。0 行目が関数の宣言で、2 行目から本体が始まる。
 priv fn write_profile(mut g: Gen, name: str) {
     let lines = std.bytes.Bytes.new()
-    let (line, total, m) = (2u64, 0u64, 0u64)
+    let (line, total, shown, m) = (2u64, 0u64, 0u64, 0u64)
     let start: u64 = 0
     let text = g.out.view_of()
     for i in 0..text.len + 1 {
@@ -115,15 +151,15 @@ priv fn write_profile(mut g: Gen, name: str) {
         let ends = if i < text.len { text[i] == '\n' } else { start < i }
         if !ends { continue }
         while m + 1 < g.marks.len() && g.marks[m + 1].at <= start { m += 1 }
-        let n = g.marks[m].count
-        lines.push_str(" $line: $n\n")
-        total += n
+        lines.push_str(" $line: ${g.marks[m].shown}\n")
+        total += g.marks[m].count
+        shown += g.marks[m].shown
         line += 1
         start = i + 1
     }
     g.weight = total
     g.profile.clear()
-    g.profile.push_str("$name:$total:${g.marks[0].count}\n")
+    g.profile.push_str("$name:$shown:${g.marks[0].count}\n")
     g.profile.push_bytes(lines.view_of())
 }
 
@@ -256,6 +292,7 @@ priv fn set_local(mut g: Gen, local: u32, source: str) {
         if g.refs[i].locals & bit(local.to_u64()) != 0 { settle(mut g, i) }
     }
     if value != "l$local" { put(mut g, "l$local=$value;\n") }
+    if !g.counts.is_empty() && g.now >= g.busy && strides(local, source) { g.stepped |= bit(local.to_u64()) }
 }
 
 priv fn push_local(mut g: Gen, t: u8, i: u32) { push_text(mut g, t, "l$i", Refs { locals: bit(i.to_u64()) }) }
@@ -450,11 +487,16 @@ priv fn enter(mut g: Gen, op: u8, t: FuncType) fails { Error } {
     if g.live { for i in g.types.len() - n..g.types.len() { settle(mut g, i) } }
     let label = g.labels
     g.labels += 1
+    let (before, first) = (g.now, g.marks.len())
     if op == 3 {
         put(mut g, "L$label:;\n")
         mark(mut g, g.now + counted(g, g.site))
+        g.inner = label
+        g.busy = g.now / 2
+        g.stepped = 0
+        g.tested = 0
     }
-    g.frames.push(Frame { op, params: t.params.clone(), results: t.results.clone(), height: g.types.len() - n, label, entered: g.live, site: g.site })
+    g.frames.push(Frame { op, params: t.params.clone(), results: t.results.clone(), height: g.types.len() - n, label, entered: g.live, site: g.site, before, first })
     g.site += count_sites(op)
 }
 
@@ -517,7 +559,7 @@ priv fn finish(mut g: Gen) fails { Error } {
         g.live = true
         g.out.push_str("L$label:;\n")
     }
-    if op != 3 && g.live { mark(mut g, come) }
+    if op == 3 { flatten(mut g, label, g.frames[top].before, g.frames[top].first) } else if g.live { mark(mut g, come) }
     let height = g.frames[top].height
     g.frames.truncate(top)
     if joins || !g.live { restart(mut g, results, height) }
@@ -1004,6 +1046,7 @@ priv fn step(mut g: Gen, l: Layout, m: Module, inst: Instance, mut r: Reader) ->
         0x0d => {
             let d = depth_of(g, leb32(mut r)?)?
             let c = pop(mut g, I32)?
+            if g.now >= g.busy { g.tested |= g.taken.locals }
             let types = label_types(g.frames[g.frames.len() - 1 - d])
             check_top(mut g, types)?
             settle_folded(mut g, types.len())
@@ -1185,6 +1228,7 @@ priv fn body(mut g: Gen, l: Layout, m: Module, inst: Instance, data: [u8], index
     g.frames = [Frame { op: 0, params: [], results: t.results.clone(), height: 0, label: 0, entered: true }]
     g.site = 1
     g.marks.clear()
+    g.inner = 0
     mark(mut g, counted(g, 0))
     while step(mut g, l, m, inst, mut r)? { }
     if !at_end(r) { fail .Malformed("END opcode expected") }

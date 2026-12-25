@@ -105,11 +105,13 @@ pub fn native(source: str, parts: u64, full: u64, simd: bool, profile: str, outp
     let compile: Vec<str> = ["-x", "c", "-std=gnu11", "-w", "-O$level", "-ffp-contract=off", "-fwrapv", "-fno-math-errno",
         "-fno-stack-protector", "-fomit-frame-pointer", "-fno-asynchronous-unwind-tables", "-fno-ident",
         "${if arm { "-mcpu" } else { "-march" }}=${o.cpu}",
-        // 直線的なコードを 256 ビットに詰め込むと、並べ替えが増えて遅くなることが多い（gimli で 2.9 倍）。
-        "-mllvm", "-slp-max-reg-size=128",
         // 回数の決まったループを丸ごと展開するのは 8 回まで。大きな関数の中で何重にも展開すると、
         // 1 つの関数に 10 秒以上かかることがある（rust-wat）。Wasm になる前に展開済みなので、上限を下げても遅くならない。
         "-mllvm", "-unroll-full-max-count=8"]
+    // 直線的なコードを SIMD に詰め込む幅。128 ビットより広げるなら、見積もりの得が小さいときは詰め込まない。
+    // 並べ替えばかり増えて、gimli で 2.9 倍遅くなる。広げると xchacha20 で 2 割、ctype で 1.5 割速い。
+    let pack: Vec<str> = if arm { ["-mllvm", "-slp-max-reg-size=128"] } else { ["-mllvm", "-slp-max-reg-size=512", "-mllvm", "-slp-threshold=4"] }
+    for f in pack { compile.push(f.clone()) }
     if linux && wide_masks() { for f in ["-mllvm", "-disable-x86-domain-reassignment"] { compile.push(f.clone()) } }
     if o.quick { compile.push("-DQUICK") }
     if o.strict { compile.push("-DSTRICT") }
@@ -118,8 +120,11 @@ pub fn native(source: str, parts: u64, full: u64, simd: bool, profile: str, outp
     let tuned: Vec<str> = []
     // 短いループが 64 バイトの境界をまたぐと、x86-64 では同じ命令列でも 2 倍以上遅くなることがある。
     if !arm && !o.quick { tuned.push("-falign-loops=64") }
-    // 記録があると Clang は、割り算をしないと回数が分からないループまで展開する。短いループでは遅くなるので止める。
-    if profile != "" { for f in ["-fprofile-sample-use=$profile", "-mllvm", "-unroll-runtime=false"] { tuned.push(f.clone()) } }
+    if profile != "" {
+        // 記録から見て短いループは展開しない。回数を求める割り算や、余りの処理のほうが高くつく。
+        // 初めの数回をループの前へ写すのは、平均 2 回以下のループだけにする。もっと写すと、関数が膨らんで minicsv が 6% 遅くなる。
+        for f in ["-fprofile-sample-use=$profile", "-mllvm", "-flat-loop-tripcount-threshold=20", "-mllvm", "-unroll-peel-max-count=2"] { tuned.push(f.clone()) }
+    }
     let light = LIGHT.to_vec()
     let link: Vec<str> = if linux { ["-no-pie", "-static", "-lm"] } else { ["-lm"] }
     if parts == 1 {

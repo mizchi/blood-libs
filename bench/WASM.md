@@ -7,9 +7,9 @@ just wasm-rt-bench --first '^shootout-'    # compare the time of the first run w
 just wasm-rt-bench-async                   # compare async calls and streams with Wasmtime
 ```
 
-The `.wasm` files of [Sightglass](https://github.com/bytecodealliance/sightglass) (f0d2040) were used as they are. For the run time of the 97 core programs and 5 components, the Blood version has the shortest geometric mean in every group. It beat Wasmtime and Wasmer in all of them, and WasmEdge, WAMR and WAVM in all but 4–8. The first run also finishes in less than 1/3 of the time of Wasmtime for core programs and about 1/7 for components. What is slow is building the optimised version.
+The `.wasm` files of [Sightglass](https://github.com/bytecodealliance/sightglass) (f0d2040) were used as they are. For the run time of 95 core programs and 5 components, the Blood version has the shortest geometric mean in every group. It beat Wasmtime and Wasmer in all of them, and WasmEdge, WAMR and WAVM in all but 2–6. The first run also finishes in less than 1/3 of the time of Wasmtime for core programs and about 1/7 for components. What is slow is building the optimised version.
 
-Measured on an Intel Xeon 2.10 GHz (Sapphire Rapids, virtual machine with 4 cores) with Linux 6.18, Blood 0.0.22 and Clang 18.1.3 on 24 December 2026 (the first run, the versions tuned to a record and the time to build them on the 25th, with Blood 0.0.23). **These are results from this one machine only. AArch64 and macOS were not measured.** There it was only checked that the tests pass.
+Measured on an Intel Xeon 2.10 GHz (Sapphire Rapids, virtual machine with 4 cores) with Linux 6.18, Clang 18.1.3 and Blood 0.0.23 on 25 December 2026. The table of compile times and the async calls are from the 24th, with Blood 0.0.22. **These are results from this one machine only. AArch64 and macOS were not measured.** There it was only checked that the tests pass.
 
 | Compared with | Version | Settings |
 | --- | --- | --- |
@@ -21,102 +21,106 @@ Measured on an Intel Xeon 2.10 GHz (Sapphire Rapids, virtual machine with 4 core
 
 ## Run time
 
-Geometric mean of the time taken, with the Blood version as 1. Above 1, the Blood version is faster. In parentheses is the number of programs in which the other was faster. The `.wasm` itself decides what is measured, and compiling and starting are not included. The Blood version here is what `compile` makes without a record of a first run. The runtimes were run in turns 9 times (5 for libsodium, 11 for components), and the minimum was taken.
+Geometric mean of the time taken, with the Blood version as 1. Above 1, the Blood version is faster. In parentheses is the number of programs in which the other was faster by more than 0.5%. The `.wasm` itself decides what is measured, and compiling and starting are not included. The Blood version here is what `compile` makes without a record of a first run.
+
+The clock of this machine moves between 2.9 and 3.8 GHz, and another virtual machine on the same core can halve the speed. So the time was converted to clock cycles, with a short loop of known length run before and after each program. Runs in which that loop was slowed down, or differed by more than 6% between before and after, were dropped. The runtimes took turns, and the median of the runs that were left is shown: 21 for components, 15 for most others and 9 for libsodium, but fewer for programs that take longer than 50 ms, down to 3. `just wasm-rt-bench` does not do this. It takes the minimum time, which moved by up to 20% here.
 
 | Group | Programs | Wasmtime | Wasmer | WasmEdge | WAMR | WAVM |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Components | 5 | 1.61 (0/5) | — | — | — | — |
-| shootout | 17 | 1.52 (0/17) | 1.50 (0/17) | 1.28 (3/17) | 1.15 (4/17) | 1.15 (5/17) |
-| Applications | 14 | 1.33 (0/14) | 1.41 (0/14) | 1.46 (0/14) | 1.09 (2/14) | 1.11 (2/14) |
-| SIMD | 6 | 1.57 (0/6) | 1.59 (0/6) | 1.30 (1/6) | 1.32 (0/6) | 1.19 (1/6) |
-| libsodium | 60 | 2.00 (0/60) | 1.97 (0/60) | 1.70 (0/60) | 1.49 (0/60) | 1.46 (0/60) |
-| All core programs | 97 | 1.77 (0/97) | 1.77 (0/97) | 1.56 (4/97) | 1.35 (6/97) | 1.33 (8/97) |
+| Components | 5 | 1.65 (0/5) | — | — | — | — |
+| shootout | 17 | 1.54 (0/17) | 1.53 (0/17) | 1.32 (2/17) | 1.18 (2/17) | 1.20 (2/17) |
+| Applications | 14 | 1.36 (0/14) | 1.40 (0/14) | 1.55 (0/14) | 1.16 (1/14) | 1.16 (2/14) |
+| SIMD | 6 | 1.63 (0/6) | 1.67 (0/6) | 1.38 (0/6) | 1.40 (0/6) | 1.29 (0/6) |
+| libsodium | 58 | 2.06 (0/58) | 2.13 (0/58) | 1.68 (0/58) | 1.53 (3/58) | 1.55 (0/58) |
+| All core programs | 95 | 1.81 (0/95) | 1.86 (0/95) | 1.57 (2/95) | 1.39 (6/95) | 1.40 (4/95) |
 
-Wasmtime was the only one of the others that supports the Component Model.
+Wasmtime was the only one of the others that supports the Component Model. `core_ristretto255` and `pwhash_scrypt` of libsodium are left out: they run so long that too few undisturbed runs were left.
 
-Leaving out cryptography, the difference from the 3 that use LLVM is small. For the 14 applications it is around 1.1 times against WAMR and WAVM, and for some single programs the difference cannot be told apart from the noise.
+Leaving out cryptography, the difference from the 3 that use LLVM is small. For the 14 applications it is around 1.16 times against WAMR and WAVM. The largest losses are `shootout-base64` (WAMR takes 0.88 times as long) and `shootout-fib2` (WAMR, 0.93). All others are within 6%.
 
 The large differences in the public-key cryptography of libsodium, in `ed25519` and in `blind-sig` come from finding 128-bit multiplications and replacing them with a single instruction of the CPU. If the same code used wide arithmetic of Wasm, the difference would shrink in runtimes that support it.
 
-<details><summary>Results for each program (ms, and the time taken by the others as a ratio)</summary>
+<details><summary>Results for each program (million clock cycles, and the time taken by the others as a ratio)</summary>
 
-| Benchmark | blood ms | Wasmtime | Wasmer | WasmEdge | WAMR | WAVM |
+| Benchmark | blood, Mcycles | Wasmtime | Wasmer | WasmEdge | WAMR | WAVM |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| cm-online-stats | 9.95 | 1.43 | — | — | — | — |
-| rust-template | 7.00 | 1.67 | — | — | — | — |
-| rust-wasmprinter | 7.50 | 1.81 | — | — | — | — |
-| rust-wat | 6.00 | 1.75 | — | — | — | — |
-| wat-bytecode-interp | 4.42 | 1.46 | — | — | — | — |
-| shootout-base64 | 2.92 | 1.12 | 1.15 | 0.99 | 0.90 | 0.98 |
-| shootout-ctype | 4.55 | 1.16 | 1.21 | 1.05 | 1.12 | 0.95 |
-| shootout-ed25519 | 1.48 | 3.70 | 3.63 | 2.72 | 2.58 | 2.62 |
-| shootout-fib2 | 8.18 | 1.14 | 1.12 | 0.91 | 0.89 | 1.09 |
-| shootout-gimli | 1.44 | 2.91 | 2.89 | 2.52 | 1.00 | 2.36 |
-| shootout-heapsort | 13.52 | 1.13 | 1.17 | 1.02 | 1.02 | 0.99 |
-| shootout-keccak | 3.81 | 3.68 | 2.78 | 1.00 | 1.03 | 1.01 |
-| shootout-matrix | 5.63 | 1.73 | 1.73 | 1.05 | 1.85 | 1.00 |
-| shootout-memmove | 209.71 | 1.10 | 1.08 | 1.37 | 1.04 | 1.02 |
-| shootout-minicsv | 3.31 | 2.49 | 2.38 | 1.61 | 1.17 | 1.19 |
-| shootout-random | 54.40 | 1.11 | 1.10 | 1.00 | 1.00 | 1.00 |
-| shootout-ratelimit | 3.60 | 1.18 | 1.26 | 3.08 | 1.18 | 1.19 |
-| shootout-seqhash | 4.36 | 1.11 | 1.08 | 1.07 | 1.12 | 1.04 |
-| shootout-sieve | 3.56 | 1.90 | 2.05 | 1.01 | 1.29 | 1.02 |
-| shootout-switch | 0.52 | 1.20 | 1.17 | 1.14 | 1.07 | 1.01 |
-| shootout-xblabla20 | 3.71 | 1.14 | 1.14 | 1.27 | 1.09 | 1.07 |
-| shootout-xchacha20 | 4.13 | 1.01 | 1.01 | 0.85 | 1.01 | 0.99 |
-| blake3-scalar | 4.64 | 1.12 | 1.10 | 1.04 | 1.01 | 1.04 |
-| bz2 | 7.30 | 1.04 | 1.11 | 1.02 | 1.06 | 0.98 |
-| gcc-loops | 2.80 | 1.31 | 1.36 | 1.14 | 0.97 | 1.23 |
-| hashset | 9.73 | 1.19 | 1.25 | 1.14 | 1.10 | 1.19 |
-| quicksort | 15.62 | 1.05 | 1.46 | 1.01 | 1.00 | 1.00 |
-| regex | 4.75 | 1.33 | 1.59 | 1.16 | 1.18 | 1.03 |
-| richards | 6.96 | 1.67 | 1.57 | 4.09 | 1.14 | 1.32 |
-| rust-compression | 12.07 | 1.28 | 1.35 | 1.21 | 1.04 | 1.20 |
-| rust-html-rewriter | 6.90 | 1.69 | 1.63 | 2.52 | 1.30 | 1.17 |
-| rust-json | 6.91 | 1.18 | 1.22 | 1.07 | 1.02 | 0.96 |
-| rust-protobuf | 14.27 | 1.22 | 1.23 | 1.25 | 1.13 | 1.12 |
-| sqlite3 | 19.83 | 1.52 | 1.86 | 1.69 | 1.13 | 1.14 |
-| tinygo-json | 5.03 | 1.71 | 1.79 | 3.06 | 1.02 | 1.09 |
-| tinygo-regex | 5.16 | 1.65 | 1.54 | 1.46 | 1.15 | 1.12 |
-| blake3-simd | 3.89 | 1.45 | 1.44 | 0.98 | 1.00 | 1.00 |
-| blind-sig | 2.56 | 5.83 | 5.63 | 2.32 | 2.54 | 2.31 |
-| hex-simd | 8.60 | 1.04 | 1.06 | 1.07 | 1.00 | 1.05 |
-| intgemm-simd | 5.13 | 1.14 | 1.23 | 1.38 | 1.73 | 1.00 |
-| meshoptimizer | 5.12 | 1.12 | 1.16 | 1.08 | 1.07 | 1.04 |
-| pulldown-cmark | 8.20 | 1.31 | 1.31 | 1.33 | 1.14 | 1.11 |
+| cm-online-stats | 29.20 | 1.38 | — | — | — | — |
+| rust-template | 18.18 | 1.74 | — | — | — | — |
+| rust-wasmprinter | 18.30 | 2.08 | — | — | — | — |
+| rust-wat | 16.75 | 1.80 | — | — | — | — |
+| wat-bytecode-interp | 12.37 | 1.37 | — | — | — | — |
+| shootout-base64 | 8.50 | 1.13 | 1.14 | 0.95 | 0.88 | 0.94 |
+| shootout-ctype | 10.72 | 1.40 | 1.48 | 1.26 | 1.37 | 1.16 |
+| shootout-ed25519 | 3.92 | 3.67 | 3.57 | 2.61 | 2.47 | 2.45 |
+| shootout-fib2 | 18.12 | 1.46 | 1.40 | 1.16 | 0.93 | 1.39 |
+| shootout-gimli | 4.17 | 2.95 | 2.94 | 2.22 | 1.00 | 2.37 |
+| shootout-heapsort | 38.44 | 1.08 | 1.15 | 0.99 | 1.00 | 0.97 |
+| shootout-keccak | 10.11 | 1.92 | 1.44 | 1.01 | 1.04 | 1.01 |
+| shootout-matrix | 15.98 | 1.74 | 1.75 | 1.09 | 1.85 | 1.02 |
+| shootout-memmove | 589.06 | 1.13 | 1.15 | 1.36 | 1.08 | 1.03 |
+| shootout-minicsv | 7.86 | 2.98 | 2.99 | 1.86 | 1.37 | 1.42 |
+| shootout-random | 151.57 | 1.11 | 1.10 | 1.01 | 1.01 | 1.01 |
+| shootout-ratelimit | 10.18 | 1.19 | 1.25 | 2.88 | 1.17 | 1.16 |
+| shootout-seqhash | 12.47 | 1.11 | 1.09 | 1.06 | 1.12 | 1.05 |
+| shootout-sieve | 10.25 | 1.94 | 2.08 | 1.07 | 1.04 | 1.08 |
+| shootout-switch | 1.57 | 1.18 | 1.18 | 1.14 | 1.10 | 1.00 |
+| shootout-xblabla20 | 10.21 | 1.19 | 1.24 | 1.33 | 1.15 | 1.10 |
+| shootout-xchacha20 | 9.57 | 1.26 | 1.26 | 1.02 | 1.27 | 1.20 |
+| blake3-scalar | 13.27 | 1.08 | 1.07 | 1.11 | 1.06 | 1.11 |
+| bz2 | 20.04 | 1.07 | 1.13 | 1.05 | 1.09 | 0.99 |
+| gcc-loops | 7.57 | 1.41 | 1.46 | 1.22 | 1.04 | 1.38 |
+| hashset | 27.90 | 1.20 | 1.27 | 1.16 | 1.11 | 1.17 |
+| quicksort | 45.68 | 1.02 | 1.13 | 1.10 | 0.98 | 0.97 |
+| regex | 12.59 | 1.36 | 1.75 | 1.25 | 1.25 | 1.13 |
+| richards | 19.67 | 1.69 | 1.58 | 3.88 | 1.14 | 1.30 |
+| rust-compression | 34.52 | 1.17 | 1.20 | 1.26 | 1.14 | 1.23 |
+| rust-html-rewriter | 18.15 | 1.75 | 1.71 | 2.71 | 1.46 | 1.20 |
+| rust-json | 16.70 | 1.37 | 1.40 | 1.34 | 1.27 | 1.24 |
+| rust-protobuf | 39.79 | 1.24 | 1.22 | 1.32 | 1.19 | 1.21 |
+| sqlite3 | 52.07 | 1.56 | 1.63 | 1.73 | 1.18 | 1.18 |
+| tinygo-json | 12.79 | 1.82 | 1.80 | 3.23 | 1.16 | 1.16 |
+| tinygo-regex | 14.35 | 1.72 | 1.58 | 1.51 | 1.16 | 1.11 |
+| blake3-simd | 11.35 | 1.50 | 1.50 | 1.07 | 1.08 | 1.08 |
+| blind-sig | 7.30 | 5.59 | 5.53 | 2.35 | 2.55 | 2.33 |
+| hex-simd | 23.17 | 1.13 | 1.17 | 1.10 | 1.11 | 1.26 |
+| intgemm-simd | 14.36 | 1.21 | 1.31 | 1.53 | 1.84 | 1.15 |
+| meshoptimizer | 13.97 | 1.26 | 1.21 | 1.19 | 1.12 | 1.08 |
+| pulldown-cmark | 23.10 | 1.33 | 1.39 | 1.38 | 1.19 | 1.15 |
 
 Some of libsodium.
 
-| Benchmark | blood ms | Wasmtime | Wasmer | WasmEdge | WAMR | WAVM |
+| Benchmark | blood, Mcycles | Wasmtime | Wasmer | WasmEdge | WAMR | WAVM |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| box_easy | 1.22 | 4.28 | 4.21 | 2.46 | 2.90 | 2.39 |
-| scalarmult | 1.37 | 4.15 | 4.14 | 2.48 | 2.81 | 2.32 |
-| sign | 209.41 | 3.78 | 3.72 | 2.28 | 2.42 | 2.24 |
-| onetimeauth7 | 2.96 | 2.60 | 2.55 | 1.80 | 1.71 | 1.55 |
-| aead_chacha20poly1305 | 2.58 | 2.09 | 2.20 | 2.70 | 1.50 | 1.48 |
-| hash | 2.97 | 1.27 | 1.24 | 1.46 | 1.15 | 1.10 |
-| pwhash_argon2id | 381.26 | 1.29 | 1.32 | 1.23 | 1.02 | 1.03 |
-| stream2 | 41.09 | 1.08 | 1.09 | 1.10 | 1.06 | 1.07 |
-| siphashx24 | 4.01 | 1.05 | 1.03 | 1.05 | 1.10 | 1.04 |
+| box_easy | 3.65 | 3.91 | 3.88 | 2.34 | 2.76 | 2.26 |
+| scalarmult | 3.89 | 3.96 | 3.86 | 2.40 | 2.81 | 2.25 |
+| sign | 599.70 | 3.54 | 3.80 | 2.30 | 2.46 | 2.34 |
+| onetimeauth7 | 8.40 | 2.53 | 2.58 | 1.76 | 1.72 | 1.61 |
+| aead_chacha20poly1305 | 7.39 | 2.25 | 3.10 | 2.80 | 1.56 | 1.89 |
+| hash | 8.73 | 1.45 | 1.52 | 1.51 | 1.31 | 1.45 |
+| pwhash_argon2id | 1147.56 | 1.27 | 1.30 | 1.20 | 1.03 | 1.03 |
+| stream2 | 113.28 | 1.10 | 1.10 | 1.11 | 1.08 | 1.11 |
+| siphashx24 | 11.58 | 1.04 | 1.04 | 1.04 | 1.13 | 1.01 |
 
 </details>
 
 ### Compared with native C
 
-17 of the shootout programs were compiled directly with `-O3` of the same Clang, and compared with the faster of the builds with and without `-march=native`. The Blood version took 1.06 times as long in the geometric mean. It is slower in `ed25519` (1.74 times), `ctype` (1.62), `matrix` (1.40) and `seqhash` (1.23), and faster in `gimli` (0.57 times) and `minicsv` (0.79). The difference that remains in `ed25519` is because the results of the products go through Wasm memory.
+17 of the shootout programs were compiled directly with `-O3` of the same Clang, and compared with the faster of the builds with and without `-march=native`. The Blood version took 1.04 times as long in the geometric mean. It is slower in `ctype` (1.84 times), `ed25519` (1.58), `matrix` (1.38) and `seqhash` (1.23), and faster in `gimli` (0.57 times), `minicsv` (0.76) and `xchacha20` (0.83). The difference that remains in `ed25519` is because the results of the products go through Wasm memory.
 
 ### After a first run
 
-On x86-64, `run` records which way the branches went in the first run and tunes the optimised version to it. Ratio of the time taken to the same version without a record (geometric mean). The two were run in turns 40 times (9 for `shootout-memmove`), and the minimum was taken.
+On x86-64, `run` records which way the branches went in the first run and tunes the optimised version to it. Ratio of the time taken to the same version without a record (geometric mean), from the same measurement as above.
 
 | Group | Programs | Ratio | Best | Worst |
 | --- | ---: | ---: | ---: | ---: |
-| Components | 5 | 0.91 | 0.82 | 1.00 |
-| shootout | 17 | 1.01 | 0.96 | 1.09 |
-| Applications | 14 | 0.93 | 0.75 | 1.02 |
-| SIMD | 6 | 1.01 | 0.95 | 1.13 |
+| Components | 5 | 0.91 | 0.84 | 1.00 |
+| shootout | 17 | 1.00 | 0.93 | 1.08 |
+| Applications | 14 | 0.94 | 0.80 | 1.03 |
+| SIMD | 6 | 0.99 | 0.96 | 1.04 |
 
-It helps programs with many branches: `tinygo-json` takes 0.75 times as long, `rust-wasmprinter` 0.82, `rust-html-rewriter` 0.85 and `tinygo-regex` 0.87. Most small loops do not change. `blind-sig` is 13% slower and `shootout-minicsv` 9%, and the cause was not found. For 15 programs of libsodium the ratio was 0.99 with an earlier version.
+It helps programs with many branches: `tinygo-json` takes 0.80 times as long, `rust-wasmprinter` 0.84, `tinygo-regex` 0.85 and `rust-protobuf` 0.87. Most small loops do not change. `shootout-fib2` is 8% slower, `hex-simd` 4%, and `shootout-minicsv` and `bz2` 3%. For 15 programs of libsodium the ratio was 0.99 with an earlier version.
+
+The last change to the optimised version was to how it packs code into SIMD registers and which loops it unrolls with a record ([described here](../pkgs/wasm/README.md#how-it-works)). Over 41 programs it takes 0.976 times as long with a record and 0.983 without. `shootout-xchacha20` takes 0.80 times as long, `shootout-ctype` 0.82, `blind-sig` 0.83, `rust-template` 0.90 and `shootout-minicsv` 0.91. The worst program takes 1.02 times as long.
 
 Each program was recorded and measured with the same input, so this is the best case. With another input, the record fits less well.
 
@@ -195,7 +199,7 @@ Total seconds to build the optimised versions. The programs were compiled one at
 | SIMD | 6 | 8.5 | 6.4 | 8.1 |
 | **Total** | 42 | 91.8 | 65.6 | 124.3 |
 
-The CPU time with a record went from 271 to 186 seconds. Most of the gain comes from compiling very large functions apart from the others, compiling the functions that make up the last 0.5% of the run lightly, where before only functions that never ran were, and splitting small programs too. A single program accounts for 33 of the 59 seconds saved: `rust-wat`, where loops were unrolled again and again inside one function. Without it, the total went from 88 to 62 seconds. `rust-wat` also got faster to build without a record, which took the Components from 25.8 to 18.6 seconds; the first table was measured before that.
+The CPU time with a record went from 271 to 186 seconds. Most of the gain comes from compiling very large functions apart from the others, compiling the functions that make up the last 0.5% of the run lightly, where before only functions that never ran were, and splitting small programs too. A single program accounts for 33 of the 59 seconds saved: `rust-wat`, where loops were unrolled again and again inside one function. Without it, the total went from 88 to 62 seconds. The later change to SIMD packing and unrolling left the build with a record as it was (195 seconds of CPU time before and after, measured together) and made the one without a record 5% longer (261 to 273 seconds), most of it in `tinygo-json`. `rust-wat` also got faster to build without a record, which took the Components from 25.8 to 18.6 seconds; the first table was measured before that.
 
 The versions built this way run as fast as before: the geometric mean of the 42 programs is 0.99 times that of the version before, both with and without a record. Aligning the heads of loops to 64 bytes made `shootout-fib2`, `shootout-minicsv` and `shootout-sieve` about 10% faster without a record. Without the alignment, `rust-json` would have become about 10% slower with a record, only because its code landed at other addresses. With a record, `rust-html-rewriter` and `shootout-heapsort` got 4% slower.
 

@@ -39,9 +39,10 @@ if not args.tool:
     subprocess.run(["blood", "build", "blood_libs.wasm.wast.main", "--release", "-o", args.tool], check=True,
                    cwd=pathlib.Path(__file__).resolve().parents[2], stdout=sys.stderr)
 
-FLAGS = ["-x", "c", "-std=gnu11", "-w", "-ffp-contract=off", "-fwrapv", "-fno-math-errno",
-         "-mllvm", "-slp-max-reg-size=128", "-DHARNESS", "-fno-optimize-sibling-calls"]
+FLAGS = ["-x", "c", "-std=gnu11", "-w", "-ffp-contract=off", "-fwrapv", "-fno-math-errno", "-DHARNESS", "-fno-optimize-sibling-calls"]
 ARM = args.arm or platform.machine() in ("aarch64", "arm64")
+# SIMD への詰め込み方は、wasm_engine.blood の native と同じ。
+FLAGS += ["-mllvm", "-slp-max-reg-size=128"] if ARM else ["-mllvm", "-slp-max-reg-size=512", "-mllvm", "-slp-threshold=4"]
 if args.arm:
     FLAGS += ["--target=aarch64-linux-gnu", "-mcpu=apple-m1", "-static"]
 elif ARM:
