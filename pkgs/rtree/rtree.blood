@@ -26,8 +26,11 @@ pub struct Bounds<P> { low: P, high: P }
 
 pub fn Bounds.at<P: Point + Copy>(p: P) -> Bounds<P> { Bounds { low: p, high: p } }
 
+priv fn lower(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+priv fn higher(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+
 priv fn Bounds.join<P: Point>(a: Bounds<P>, b: Bounds<P>) -> Bounds<P> {
-    Bounds { low: Point.made() { k => Point.at(a.low, k).min(Point.at(b.low, k)) }, high: Point.made() { k => Point.at(a.high, k).max(Point.at(b.high, k)) } }
+    Bounds { low: Point.made() { k => lower(Point.at(a.low, k), Point.at(b.low, k)) }, high: Point.made() { k => higher(Point.at(a.high, k), Point.at(b.high, k)) } }
 }
 
 priv fn Bounds.volume<P: Point>(a: Bounds<P>) -> f64 {
@@ -43,9 +46,13 @@ priv fn Bounds.margin<P: Point>(a: Bounds<P>) -> f64 {
     v
 }
 
-pub fn Bounds.overlaps<P: Point>(a: Bounds<P>, b: Bounds<P>) -> bool {
-    for k in 0..Point.axes<P>() { if Point.at(a.low, k) > Point.at(b.high, k) || Point.at(b.low, k) > Point.at(a.high, k) { return false } }
-    true
+pub fn Bounds.overlaps<P: Point>(a: Bounds<P>, b: Bounds<P>) -> bool { a.gap(b) == 0.0 }
+
+// いちばん離れている軸での隙間。どこで離れるかは読めないので、途中でやめるより最後まで計算する方が速い。
+priv fn Bounds.gap<P: Point>(a: Bounds<P>, b: Bounds<P>) -> f64 {
+    let gap = 0.0
+    for k in 0..Point.axes<P>() { gap = higher(higher(gap, Point.at(a.low, k) - Point.at(b.high, k)), Point.at(b.low, k) - Point.at(a.high, k)) }
+    gap
 }
 
 /// Whether `b` lies inside, edges included.
@@ -57,9 +64,7 @@ pub fn Bounds.contains<P: Point>(a: Bounds<P>, b: Bounds<P>) -> bool {
 priv fn Bounds.shared<P: Point>(a: Bounds<P>, b: Bounds<P>) -> f64 {
     let v = 1.0
     for k in 0..Point.axes<P>() {
-        let side = Point.at(a.high, k).min(Point.at(b.high, k)) - Point.at(a.low, k).max(Point.at(b.low, k))
-        if side <= 0.0 { return 0.0 }
-        v *= side
+        v *= higher(lower(Point.at(a.high, k), Point.at(b.high, k)) - higher(Point.at(a.low, k), Point.at(b.low, k)), 0.0)
     }
     v
 }
@@ -69,111 +74,142 @@ pub fn Bounds.distance2<P: Point>(a: Bounds<P>, p: P) -> f64 {
     let sum = 0.0
     for k in 0..Point.axes<P>() {
         let x = Point.at(p, k)
-        let d = (Point.at(a.low, k) - x).max(x - Point.at(a.high, k)).max(0.0)
+        let d = higher(higher(0.0, Point.at(a.low, k) - x), x - Point.at(a.high, k))
         sum += d * d
     }
     sum
 }
 
-priv fn Bounds.center<P: Point>(a: Bounds<P>, axis: u64) -> f64 { Point.at(a.low, axis) / 2.0 + Point.at(a.high, axis) / 2.0 }
+priv fn Bounds.center<P: Point>(a: Bounds<P>) -> P { Point.made() { k => Point.at(a.low, k) / 2.0 + Point.at(a.high, k) / 2.0 } }
 
 /// Values with their boxes. Each entry has a number that stays the same until it is removed; later entries may get it again.
 pub struct RTree<P, T> {
     priv nodes: Vec<Node<P>>,
     priv spare: Vec<u64>,
+    // 空の木には節がない。
     priv root: u64,
-    priv boxes: Vec<Bounds<P>>,
-    priv values: Map<u64, T>,
+    priv values: Vec<Option<T>>,
     // 項目ごとの、入っている葉。
     priv homes: Vec<u64>,
     priv free: Vec<u64>,
 }
 
-// 子の箱を親が持つので、調べるだけなら子に触れずに済む。葉(level 0)の子は項目の番号。
-priv struct Node<P> { level: u64, parent: u64, boxes: Vec<Bounds<P>>, kids: Vec<u64> }
-
 priv const MOST: u64 = 16
 priv const LEAST: u64 = 6
 // あふれたとき、分割の前に入れ直す数。
 priv const AGAIN: u64 = 5
+// 分ける前に 1 つだけあふれる。
+priv const ROOM: u64 = 17
+
+// 子の箱を親が持つので、調べるだけなら子に触れずに済む。葉(level 0)の子は項目の番号。
+priv struct Node<P> { level: u64, parent: u64, count: u64, kids: [u64; 17], boxes: [Bounds<P>; 17] }
 
 pub fn RTree.new<P: Point, T>() -> RTree<P, T> {
-    RTree { nodes: [Node { level: 0, parent: 0, boxes: [], kids: [] }], spare: [], root: 0, boxes: [], values: Map.new(), homes: [], free: [] }
+    RTree { nodes: [], spare: [], root: 0, values: [], homes: [], free: [] }
 }
+
+// 並べ替えで動かすもの。
+@derive(Copy)
+priv struct Spot<P> { center: P, id: u64 }
 
 /// Builds a well-packed tree at once: faster to make and to search than one filled by `insert`. The numbers follow the order given.
 pub fn RTree.bulk<P: Point + Copy + Storable, T>(move items: Vec<(Bounds<P>, T)>) -> RTree<P, T> {
     let t: RTree<P, T> = RTree.new()
-    for (bounds, value) in move items { t.values.insert(t.boxes.len(), move value); t.boxes.push(bounds); t.homes.push(0) }
-    if t.boxes.is_empty() { return t }
-    t.nodes.clear()
-    let boxes = t.boxes.clone()
-    let names: Vec<u64> = [i for i in 0..boxes.len()]
-    let level: u64 = 0
+    if items.is_empty() { return t }
+    let boxes: Vec<Bounds<P>> = Vec.with_capacity(items.len())
+    t.values.reserve(items.len())
+    for (bounds, value) in move items { boxes.push(bounds); t.values.push(.Some(move value)) }
+    t.homes = Vec.filled(boxes.len(), 0)
+    // 段ごとに、子の番号は first から続く。
+    let (first, level) = (0u64, 0u64)
     loop {
-        let above: Vec<Bounds<P>> = []
-        let made: Vec<u64> = []
-        let groups: Vec<Vec<u64>> = []
-        tiled(boxes, [i for i in 0..names.len()], 0, mut groups)
-        for group in groups {
-            let n = t.node(level)
-            for i in group { t.adopt(n, boxes[i], names[i]) }
-            above.push(t.nodes[n].cover())
-            made.push(n)
-        }
-        t.root = made[0]
-        if made.len() == 1 { return t }
+        let start = t.nodes.len()
+        let spots: Vec<Spot<P>> = [Spot { center: boxes[i].center(), id: i } for i in 0..boxes.len()]
+        t.nodes.reserve(boxes.len() / LEAST + 1)
+        t.tile(boxes, mut spots, 0, spots.len(), 0, first, level)
+        t.root = t.nodes.len() - 1
+        if t.root == start { return t }
+        boxes = [t.nodes[n].cover() for n in start..t.nodes.len()]
+        first = start
         level += 1
-        boxes = move above
-        names = move made
     }
 }
 
-// 軸ごとに並べて同じ数ずつ帯に切り、帯の中を次の軸で切る(STR 法)。
-priv fn tiled<P: Point>(boxes: [Bounds<P>], move order: Vec<u64>, axis: u64, mut out: Vec<Vec<u64>>) {
-    let n = order.len()
-    let groups = (n + MOST - 1) / MOST
-    if groups <= 1 { out.push(move order); return }
-    let sorted = move order
-    sorted.sort_by { a, b => std.Ord.cmp(boxes[a].center(axis), boxes[b].center(axis)) }
+// 軸ごとに中心の順で同じ数ずつ帯に切り、帯の中を次の軸で切る(STR 法)。
+priv fn RTree.tile<P: Point + Copy + Storable, T>(mut t: RTree<P, T>, boxes: [Bounds<P>], mut spots: Vec<Spot<P>>, from: u64, to: u64, axis: u64, first: u64, level: u64) {
+    let groups = (to - from + MOST - 1) / MOST
     let left = Point.axes<P>() - axis
     let parts = if left == 1 { groups } else { groups.to_f64().pow(1.0 / left.to_f64()).ceil().to_u64() }
+    let edges: Vec<u64> = [from + (to - from) * k / parts for k in 0..=parts]
+    cut(mut spots, edges, axis)
     for k in 0..parts {
-        let piece = sorted[n * k / parts..n * (k + 1) / parts].to_vec()
-        if left == 1 { out.push(move piece) } else { tiled(boxes, move piece, axis + 1, mut out) }
+        if left == 1 {
+            let n = t.node(level, boxes[spots[edges[k]].id])
+            for i in edges[k]..edges[k + 1] { t.adopt(n, boxes[spots[i].id], first + spots[i].id) }
+        } else {
+            t.tile(boxes, mut spots, edges[k], edges[k + 1], axis + 1, first, level)
+        }
     }
 }
 
-pub fn RTree.len<P, T>(t: RTree<P, T>) -> u64 { t.values.len() }
-pub fn RTree.is_empty<P, T>(t: RTree<P, T>) -> bool { t.values.is_empty() }
+// どの境目についても、手前にあるものが後ろのものより大きくないようにする。境目の間は並べない。
+priv fn cut<P: Point + Copy + Storable>(mut spots: Vec<Spot<P>>, edges: [u64], axis: u64) {
+    if edges.len() <= 2 { return }
+    let half = edges.len() / 2
+    let at = edges[half]
+    let (from, to) = (edges[0], edges[edges.len() - 1])
+    // [from, to) の中で at 番目に来るものを、at に置く。
+    while from <= at && to - from > 1 {
+        let middle = Point.at(spots[from + (to - from) / 2].center, axis)
+        let (i, j) = (from, to - 1)
+        loop {
+            while Point.at(spots[i].center, axis) < middle { i += 1 }
+            while middle < Point.at(spots[j].center, axis) { j -= 1 }
+            if i >= j { break }
+            spots.swap(i, j)
+            i += 1
+            j -= 1
+        }
+        if at < i { to = i } else { from = std.num.max(i, from + 1) }
+    }
+    cut(mut spots, edges[0..=half], axis)
+    cut(mut spots, edges[half..], axis)
+}
+
+pub fn RTree.len<P, T>(t: RTree<P, T>) -> u64 { t.values.len() - t.free.len() }
+pub fn RTree.is_empty<P, T>(t: RTree<P, T>) -> bool { t.len() == 0 }
 
 pub fn RTree.value<P, T>(t: RTree<P, T>, id: u64) -> Option<view T> from { t } {
-    t.values.get_view(id)
+    if id < t.values.len() && t.values[id] is .Some(value) { .Some(value) } else { .None }
 }
 pub fn RTree.bounds<P: Copy, T>(t: RTree<P, T>, id: u64) -> Option<Bounds<P>> {
-    if t.values.contains(id) { .Some(t.boxes[id]) } else { .None }
+    if t.value(id).is_none() { return .None }
+    let n = t.homes[id]
+    .Some(t.nodes[n].boxes[t.slot(n, id)])
 }
 
 /// Adds a value and returns its number.
 pub fn RTree.insert<P: Point + Copy + Storable, T>(mut t: RTree<P, T>, bounds: Bounds<P>, move value: T) -> u64 {
-    let id = t.free.try_pop() ?? t.boxes.len()
-    if id < t.boxes.len() { t.boxes[id] = bounds.clone() } else { t.boxes.push(bounds.clone()); t.homes.push(0) }
-    t.values.insert(id, move value)
+    let id = t.free.try_pop() ?? t.values.len()
+    if id < t.values.len() { t.values[id] = .Some(move value) } else { t.values.push(.Some(move value)); t.homes.push(0) }
     t.put(bounds, id)
     id
 }
 
 /// Removes an entry and returns its value.
 pub fn RTree.remove<P: Point + Copy + Storable, T>(mut t: RTree<P, T>, id: u64) -> Option<T> {
-    let .Some(value) = t.values.remove(id) else { return .None }
+    if id >= t.values.len() { return .None }
+    // 末尾に足した空きと入れ替える。
+    t.values.push(.None)
+    let .Ok(.Some(value)) = try t.values.swap_remove(id) else { return .None }
     t.free.push(id)
-    let orphans: Vec<u64> = []
+    let orphans: Vec<(Bounds<P>, u64)> = []
     let n = t.homes[id]
     t.disown(n, id)
     // 子の減りすぎた節は壊し、その下の項目を入れ直す。
     while n != t.root {
         let up = t.nodes[n].parent
-        if t.nodes[n].kids.len() < LEAST {
+        if t.nodes[n].count < LEAST {
             t.disown(up, n)
             t.scatter(n, mut orphans)
         } else {
@@ -181,45 +217,53 @@ pub fn RTree.remove<P: Point + Copy + Storable, T>(mut t: RTree<P, T>, id: u64) 
         }
         n = up
     }
-    while t.nodes[t.root].level > 0 && t.nodes[t.root].kids.len() == 1 {
+    while t.nodes[t.root].level > 0 && t.nodes[t.root].count == 1 {
         t.spare.push(t.root)
         t.root = t.nodes[t.root].kids[0]
     }
-    if t.nodes[t.root].kids.is_empty() { t.nodes[t.root].level = 0 }
-    for o in orphans { t.put(t.boxes[o].clone(), o) }
+    if t.nodes[t.root].count == 0 { t.nodes[t.root].level = 0 }
+    for o in orphans { t.put(o.0.clone(), o.1) }
     .Some(value)
 }
 
-priv fn RTree.scatter<P, T>(mut t: RTree<P, T>, n: u64, mut out: Vec<u64>) {
-    let kids = t.nodes[n].kids.clone()
-    if t.nodes[n].level == 0 { out.append_copy(kids) } else { for k in kids { t.scatter(k, mut out) } }
+priv fn RTree.scatter<P: Copy, T>(mut t: RTree<P, T>, n: u64, mut out: Vec<(Bounds<P>, u64)>) {
+    for i in 0..t.nodes[n].count {
+        let kid = t.nodes[n].kids[i]
+        if t.nodes[n].level == 0 { out.push((t.nodes[n].boxes[i], kid)) } else { t.scatter(kid, mut out) }
+    }
     t.spare.push(n)
 }
 
-priv fn RTree.node<P, T>(mut t: RTree<P, T>, level: u64) -> u64 {
-    let fresh: Node<P> = Node { level, parent: 0, boxes: [], kids: [] }
+// 子のない節。使わない所にも箱が要るので、どれかの箱を貰う。
+priv fn RTree.node<P: Copy, T>(mut t: RTree<P, T>, level: u64, any: Bounds<P>) -> u64 {
+    let fresh: Node<P> = Node { level, parent: 0, count: 0, kids: [0; 17], boxes: [any; 17] }
     if t.spare.try_pop() is .Some(n) { t.nodes[n] = fresh; return n }
     t.nodes.push(fresh)
     t.nodes.len() - 1
 }
 
+@inline
 priv fn RTree.adopt<P: Copy + Storable, T>(mut t: RTree<P, T>, n: u64, bounds: Bounds<P>, kid: u64) {
-    t.nodes[n].boxes.push(bounds.clone())
-    t.nodes[n].kids.push(kid)
+    let at = t.nodes[n].count
+    t.nodes[n].boxes[at] = bounds
+    t.nodes[n].kids[at] = kid
+    t.nodes[n].count = at + 1
     if t.nodes[n].level == 0 { t.homes[kid] = n } else { t.nodes[kid].parent = n }
 }
 
-priv fn RTree.slot<P, T>(t: RTree<P, T>, n: u64, kid: u64) -> u64 { t.nodes[n].kids.index_of(kid) ?? 0 }
+priv fn RTree.slot<P, T>(t: RTree<P, T>, n: u64, kid: u64) -> u64 { t.nodes[n].kids.find_index() { k => k == kid } ?? 0 }
 
-priv fn RTree.disown<P, T>(mut t: RTree<P, T>, n: u64, kid: u64) {
+priv fn RTree.disown<P: Copy, T>(mut t: RTree<P, T>, n: u64, kid: u64) {
     let at = t.slot(n, kid)
-    let _ = t.nodes[n].kids.try_remove(at)
-    let _ = t.nodes[n].boxes.try_remove(at)
+    let last = t.nodes[n].count - 1
+    t.nodes[n].kids[at] = t.nodes[n].kids[last]
+    t.nodes[n].boxes[at] = t.nodes[n].boxes[last]
+    t.nodes[n].count = last
 }
 
 priv fn Node.cover<P: Point + Copy>(n: Node<P>) -> Bounds<P> {
     let all = n.boxes[0].clone()
-    for b in n.boxes { all = all.join(b) }
+    for i in 1..n.count { all = all.join(n.boxes[i]) }
     all
 }
 
@@ -231,9 +275,12 @@ priv fn RTree.shrink<P: Point + Copy, T>(mut t: RTree<P, T>, n: u64) {
 }
 
 priv fn RTree.put<P: Point + Copy + Storable, T>(mut t: RTree<P, T>, bounds: Bounds<P>, id: u64) {
+    if t.nodes.is_empty() { t.root = t.node(0, bounds) }
+    let .Some(full) = t.place(bounds, id, 0, 0) else { return }
     // 入れ直しを済ませた段の印。
-    let done: u64 = 0
-    let todo: Vec<(Bounds<P>, u64, u64)> = [(bounds.clone(), id, 0)]
+    let done: u64 = 1 << t.nodes[full].level
+    let todo: Vec<(Bounds<P>, u64, u64)> = []
+    t.loosen(full, mut todo)
     while todo.try_pop() is .Some((b, kid, level)) {
         if t.place(b, kid, level, done) is .Some(full) {
             done |= 1 << t.nodes[full].level
@@ -251,13 +298,14 @@ priv fn RTree.place<P: Point + Copy + Storable, T>(mut t: RTree<P, T>, bounds: B
         n = t.nodes[n].kids[k]
     }
     t.adopt(n, bounds, kid)
-    while t.nodes[n].kids.len() > MOST {
+    while t.nodes[n].count > MOST {
         let here = t.nodes[n].level
         if n != t.root && done >> here & 1 == 0 { return .Some(n) }
         let twin = t.split(n)
         if n == t.root {
-            t.root = t.node(here + 1)
-            t.adopt(t.root, t.nodes[n].cover(), n)
+            let cover = t.nodes[n].cover()
+            t.root = t.node(here + 1, cover)
+            t.adopt(t.root, cover, n)
         } else {
             t.shrink(n)
         }
@@ -270,121 +318,145 @@ priv fn RTree.place<P: Point + Copy + Storable, T>(mut t: RTree<P, T>, bounds: B
 
 // 中心から遠い子を外し、入れ直しに回す。古い分け方が、後から来たものに合わせて直る。
 priv fn RTree.loosen<P: Point + Copy + Storable, T>(mut t: RTree<P, T>, n: u64, mut todo: Vec<(Bounds<P>, u64, u64)>) {
-    let all = t.nodes[n].cover()
-    let far: Vec<(f64, u64)> = []
-    for i in 0..t.nodes[n].kids.len() {
-        let d = 0.0
-        for k in 0..Point.axes<P>() {
-            let gap = t.nodes[n].boxes[i].center(k) - all.center(k)
-            d += gap * gap
-        }
-        far.push((d, t.nodes[n].kids[i]))
-    }
-    far.sort_by { a, b => std.Ord.cmp(b.0, a.0) }
+    let all = t.nodes[n].cover().center()
+    let near: [f64; 17] = [0.0; 17]
+    for i in 0..ROOM { near[i] = Bounds.at(all).distance2(t.nodes[n].boxes[i].center()) }
+    let order = ranked(near)
+    let (boxes, kids, level) = (t.nodes[n].boxes, t.nodes[n].kids, t.nodes[n].level)
+    t.nodes[n].count = 0
+    for i in 0..ROOM - AGAIN { t.adopt(n, boxes[order[i]], kids[order[i]]) }
     // 後に積んだものから入る。近いものから戻すと、元の節に収まりやすい。
-    for i in 0..AGAIN {
-        todo.push((t.nodes[n].boxes[t.slot(n, far[i].1)].clone(), far[i].1, t.nodes[n].level))
-        t.disown(n, far[i].1)
-    }
+    for i in 0..AGAIN { let k = order[ROOM - 1 - i]; todo.push((boxes[k], kids[k], level)) }
     let up = n
     while up != t.root { t.shrink(up); up = t.nodes[up].parent }
+}
+
+// 小さい順の番号。
+priv fn ranked(keys: [f64; 17]) -> [u64; 17] {
+    let out: [u64; 17] = [0; 17]
+    for i in 1..ROOM {
+        let j = i
+        while j > 0 && keys[i] < keys[out[j - 1]] { out[j] = out[j - 1]; j -= 1 }
+        out[j] = i
+    }
+    out
 }
 
 // 広げ方が最も小さく済む子。すぐ下が葉なら、兄弟との重なりの増え方で選ぶ。
 priv fn Node.choice<P: Point + Copy>(n: Node<P>, bounds: Bounds<P>) -> u64 {
     let best: u64 = 0
-    let score: (f64, f64, f64) = (std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
-    for i in 0..n.kids.len() {
-        let wide = n.boxes[i].join(bounds)
-        let overlap = 0.0
-        if n.level == 1 { for j in 0..n.kids.len() { if j != i { overlap += wide.shared(n.boxes[j]) - n.boxes[i].shared(n.boxes[j]) } } }
+    let (least, size) = (std.f64.INFINITY, std.f64.INFINITY)
+    for i in 0..n.count {
         let volume = n.boxes[i].volume()
-        let grown = wide.volume() - volume
-        if overlap < score.0 || (overlap == score.0 && (grown < score.1 || (grown == score.1 && volume < score.2))) {
-            best = i
-            score = (overlap, grown, volume)
-        }
+        let grown = n.boxes[i].join(bounds).volume() - volume
+        if grown < least || (grown == least && volume < size) { best = i; least = grown; size = volume }
+    }
+    if n.level > 1 || least == 0.0 { return best }
+    let overlap = n.crowding(best, bounds, std.f64.INFINITY)
+    for i in 0..n.count {
+        if overlap == 0.0 { break }
+        let more = n.crowding(i, bounds, overlap)
+        if more < overlap { best = i; overlap = more }
     }
     best
 }
 
+// i 番目を広げたときの、兄弟との重なりの増え方。enough に届いたら、そこでやめる。
+priv fn Node.crowding<P: Point + Copy>(n: Node<P>, i: u64, bounds: Bounds<P>, enough: f64) -> f64 {
+    let (old, wide) = (n.boxes[i], n.boxes[i].join(bounds))
+    let sum = 0.0
+    for k in 0..n.count {
+        if k != i { sum += wide.shared(n.boxes[k]) - old.shared(n.boxes[k]) }
+        if sum >= enough { break }
+    }
+    sum
+}
+
 // 半分ほどを新しい節へ移す。切る軸は辺の長さの和で、切る所は重なりの小ささで決める。
 priv fn RTree.split<P: Point + Copy + Storable, T>(mut t: RTree<P, T>, n: u64) -> u64 {
-    let boxes = t.nodes[n].boxes.clone()
-    let kids = t.nodes[n].kids.clone()
-    t.nodes[n].boxes.clear()
-    t.nodes[n].kids.clear()
-    let chosen: (Vec<u64>, u64) = ([], 0)
+    let (boxes, kids) = (t.nodes[n].boxes, t.nodes[n].kids)
+    let chosen: ([u64; 17], u64) = ([0; 17], 0)
     let least = std.f64.INFINITY
     for axis in 0..Point.axes<P>() {
-        let order: Vec<u64> = [i for i in 0..boxes.len()]
-        order.sort_by { a, b =>
-            let (x, y) = (boxes[a], boxes[b])
-            std.Ord.cmp(Point.at(x.low, axis), Point.at(y.low, axis)).then(std.Ord.cmp(Point.at(x.high, axis), Point.at(y.high, axis)))
-        }
+        let keys: [f64; 17] = [0.0; 17]
+        for i in 0..ROOM { keys[i] = Point.at(boxes[i].low, axis) }
+        let order = ranked(keys)
+        // rest[i] は i 番目から後ろのすべてを囲む箱。
+        let rest = [boxes[order[ROOM - 1]]; 17]
+        for i in 1..ROOM { let k = ROOM - 1 - i; rest[k] = rest[k + 1].join(boxes[order[k]]) }
+        let left = boxes[order[0]]
         let margins = 0.0
         let best: (f64, f64, u64) = (std.f64.INFINITY, std.f64.INFINITY, LEAST)
-        for at in LEAST..=boxes.len() - LEAST {
-            let left = covered(boxes, order[0..at])
-            let right = covered(boxes, order[at..order.len()])
-            margins += left.margin() + right.margin()
-            let (shared, volume) = (left.shared(right), left.volume() + right.volume())
-            if shared < best.0 || (shared == best.0 && volume < best.1) { best = (shared, volume, at) }
+        for at in 1..=ROOM - LEAST {
+            if at >= LEAST {
+                let right = rest[at]
+                margins += left.margin() + right.margin()
+                let (shared, volume) = (left.shared(right), left.volume() + right.volume())
+                if shared < best.0 || (shared == best.0 && volume < best.1) { best = (shared, volume, at) }
+            }
+            left = left.join(boxes[order[at]])
         }
         if margins < least || axis == 0 { least = margins; chosen = (order, best.2) }
     }
-    let twin = t.node(t.nodes[n].level)
-    for i in 0..boxes.len() { let k = chosen.0[i]; t.adopt(if i < chosen.1 { n } else { twin }, boxes[k], kids[k]) }
+    let twin = t.node(t.nodes[n].level, boxes[0])
+    t.nodes[n].count = 0
+    for i in 0..ROOM { let k = chosen.0[i]; t.adopt(if i < chosen.1 { n } else { twin }, boxes[k], kids[k]) }
     twin
-}
-
-priv fn covered<P: Point + Copy>(boxes: [Bounds<P>], which: [u64]) -> Bounds<P> {
-    let all = boxes[which[0]].clone()
-    for i in which { all = all.join(boxes[i]) }
-    all
 }
 
 /// The entries that share at least an edge with the box, in no particular order.
 pub fn RTree.overlapping<P: Point, T>(t: RTree<P, T>, bounds: Bounds<P>) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let todo: Vec<u64> = [t.root]
-    while todo.try_pop() is .Some(n) {
-        let node = t.nodes[n]
-        for i in 0..node.kids.len() {
-            if node.boxes[i].overlaps(bounds) { if node.level == 0 { out.push(node.kids[i]) } else { todo.push(node.kids[i]) } }
-        }
-    }
+    let out: Vec<u64> = Vec.with_capacity(MOST)
+    if t.nodes.len() > 0 { t.collect(t.nodes[t.root], bounds, false, mut out) }
     out
 }
 
 /// The entries that lie wholly inside the box.
 pub fn RTree.inside<P: Point, T>(t: RTree<P, T>, bounds: Bounds<P>) -> Vec<u64> {
-    [i for i in t.overlapping(bounds) if bounds.contains(t.boxes[i])]
+    let out: Vec<u64> = Vec.with_capacity(MOST)
+    if t.nodes.len() > 0 { t.collect(t.nodes[t.root], bounds, true, mut out) }
+    out
 }
 
-// ヒープは大きい順なので、比べ方を逆にして近いものから出す。level は 0 が項目、それ以外は節。
-@derive(Copy)
-priv struct Near { distance: f64, level: u64, id: u64 }
-impl Eq for Near { fn eq(a: Near, b: Near) -> bool { a.distance == b.distance && a.level == b.level } }
-impl Ord for Near {
-    fn cmp(a: Near, b: Near) -> Ordering { std.Ord.cmp(b.distance, a.distance).then(std.Ord.cmp(a.level, b.level)) }
-    fn unordered(x: Near) -> bool { x.distance.is_nan() }
+// 節を引数で渡す。変数に置くと、箱ごと複製される。
+priv fn RTree.collect<P: Point, T>(t: RTree<P, T>, node: Node<P>, bounds: Bounds<P>, whole: bool, mut out: Vec<u64>) {
+    let gaps: [f64; 17] = [0.0; 17]
+    for i in 0..node.count { gaps[i] = node.boxes[i].gap(bounds) }
+    for i in 0..node.count {
+        if gaps[i] > 0.0 { continue }
+        if node.level > 0 { t.collect(t.nodes[node.kids[i]], bounds, whole, mut out) } else if !whole || bounds.contains(node.boxes[i]) { out.push(node.kids[i]) }
+    }
 }
 
 /// Up to `count` entries closest to the point, nearest first, each with the square of its distance.
 pub fn RTree.nearest<P: Point, T>(t: RTree<P, T>, p: P, count: u64 = 1, max_distance: f64 = std.f64.INFINITY) -> Vec<(u64, f64)> {
-    let out: Vec<(u64, f64)> = []
-    let heap: std.BinaryHeap<Near> = std.BinaryHeap.new()
-    let limit = max_distance * max_distance
-    heap.push(Near { distance: 0.0, level: t.nodes[t.root].level + 1, id: t.root })
-    while out.len() < count {
-        let .Some(next) = heap.pop() else { break }
-        if next.level == 0 { out.push((next.id, next.distance)); continue }
-        let node = t.nodes[next.id]
-        for i in 0..node.kids.len() {
-            let distance = node.boxes[i].distance2(p)
-            if distance <= limit { heap.push(Near { distance, level: node.level, id: node.kids[i] }) }
+    if t.nodes.is_empty() || count == 0 { return [] }
+    let near = Near { count, limit: (max_distance * max_distance).to_bits(), found: std.BinaryHeap.with_capacity(std.num.min(count, MOST)) }
+    t.look(t.nodes[t.root], p, mut near)
+    [(id, std.f64.from_bits(distance)) for (distance, id) in near.found.into_sorted_vec()]
+}
+
+// 見つけた中で近い count 個と、これより遠いものは要らないという距離。
+// 距離は負にならないので、ビットの並びの大小がそのまま距離の大小になる。
+priv struct Near { count: u64, limit: u64, found: std.BinaryHeap<(u64, u64)> }
+
+priv fn RTree.look<P: Point, T>(t: RTree<P, T>, node: Node<P>, p: P, mut near: Near) {
+    let far: [u64; 17] = [std.u64.MAX; 17]
+    for i in 0..node.count { far[i] = node.boxes[i].distance2(p).to_bits() }
+    if node.level == 0 {
+        for i in 0..node.count {
+            if far[i] > near.limit { continue }
+            if near.found.len() < near.count { near.found.push((far[i], node.kids[i])) } else { let _ = near.found.replace_top((far[i], node.kids[i])) }
+            if near.found.len() == near.count && near.found.peek_view() is .Some(last) { near.limit = last.0 }
         }
+        return
     }
-    out
+    // 近い子から見る。見るたびに limit が縮むので、残りの多くは見ずに済む。
+    loop {
+        let (next, least) = (0u64, std.u64.MAX)
+        for i in 0..node.count { if far[i] < least { next = i; least = far[i] } }
+        if least > near.limit { return }
+        far[next] = std.u64.MAX
+        t.look(t.nodes[node.kids[next]], p, mut near)
+    }
 }
