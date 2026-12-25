@@ -41,6 +41,10 @@ physics-test:
     BLOOD_NO_VERDICT_CACHE=1 blood test physics/rigid3d_tests.blood --engine native
     BLOOD_NO_VERDICT_CACHE=1 blood test physics/rigid3d_inner_tests.blood --engine native
     BLOOD_NO_VERDICT_CACHE=1 blood test physics/voxel_tests.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/crew.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/bands2d_tests.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/bands3d_tests.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/tiles_tests.blood --engine native
 
 physics-bench *args:
     python3 bench/physics.py "$@"

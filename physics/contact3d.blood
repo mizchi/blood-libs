@@ -427,14 +427,26 @@ priv fn prepare3(
     mut r: [f32], mut e: [f32], ia: [u64; 8], ib: [u64; 8], mut vel: [Duo], base: [Duo]
     d: V3, ra: Basis, rb: Basis, inv_a: V3, inv_b: V3, patch: Patch, given: bool, held: Held, bouncy: bool, whole: bool, single: bool
 ) -> u64 {
-    let zero = splat(0.0)
-    let one = splat(1.0)
-    let frame = patch.frame
-    let points: u64 = if single { 1 } else { 4 }
     let before = (row(r, C3_L) + row(r, C3_L + 1)) + (row(r, C3_L + 2) + row(r, C3_L + 3))
     let old = held_load(r)
     let a = gather_twin(vel, ia)
     let b = gather_twin(vel, ib)
+    let (new, push) = shape3(mut r, a, b, d, ra, rb, inv_a, inv_b, patch, given, held, single)
+    if bouncy { impact3(r, mut e, ia, ib, base) }
+    if whole { kick(mut vel, ia, ib, a, b, new.push, new.ua, new.ub) } else {
+        kick(mut vel, ia, ib, a, b, sub3(new.push, old.push), sub3(new.ua, old.ua), sub3(new.ub, old.ub))
+    }
+    (push < before * splat(0.5)).bitmask().to_u64()
+}
+// 接触面から拘束の行を作る。引き継いだ力積の合計と、そのうち法線の分を返す。
+@inline(always)
+priv fn shape3(
+    mut r: [f32], a: Twin, b: Twin, d: V3, ra: Basis, rb: Basis, inv_a: V3, inv_b: V3, patch: Patch, given: bool, held: Held, single: bool
+) -> (Load, simd<f32, 8>) {
+    let zero = splat(0.0)
+    let one = splat(1.0)
+    let frame = patch.frame
+    let points: u64 = if single { 1 } else { 4 }
     let turn_a = Basis { x: mul3(inv_a, into(ra, frame.x)), y: mul3(inv_a, into(ra, frame.y)), z: mul3(inv_a, into(ra, frame.z)) }
     let turn_b = Basis { x: mul3(inv_b, into(rb, frame.x)), y: mul3(inv_b, into(rb, frame.y)), z: mul3(inv_b, into(rb, frame.z)) }
     // 同時に解く 0 と 2、1 と 3 が離れるように、2 と 3 を入れ替える。近い 2 点は互いに強く影響する。
@@ -577,15 +589,10 @@ priv fn prepare3(
     put3(mut r, C3_LT, lt)
     put(mut r, C3_LEVER, lever)
     put3(mut r, C3_SLID, v3(zero, zero, zero))
-    if bouncy { impact3(r, mut e, ia, ib, base) }
     let push = (l[0] + l[1]) + (l[2] + l[3])
     let t1 = fma(l[0], y[0], l[1] * y[1]) + fma(l[2], y[2], l[3] * y[3])
     let t2 = zero - (fma(l[0], x[0], l[1] * x[1]) + fma(l[2], x[2], l[3] * x[3]))
-    let new = load_of(r, v3(push, lt.x, lt.y), v3(lt.z, t1, t2))
-    if whole { kick(mut vel, ia, ib, a, b, new.push, new.ua, new.ub) } else {
-        kick(mut vel, ia, ib, a, b, sub3(new.push, old.push), sub3(new.ua, old.ua), sub3(new.ub, old.ub))
-    }
-    (push < before * splat(0.5)).bitmask().to_u64()
+    (load_of(r, v3(push, lt.x, lt.y), v3(lt.z, t1, t2)), push)
 }
 
 @inline(always)

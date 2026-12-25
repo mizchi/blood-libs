@@ -64,29 +64,30 @@ priv fn velocity_at(w: World3, i: u64, p: Point) -> Point { plus(head_of(w.vel[i
 
 priv fn brittle(s: Shard) -> bool { s.strength > 0.0 && s.heft.count >= PIECE * 2 }
 
-// 速く近づいている組を調べ、壊れるほど強く当たるものを壊す。何か壊したら true。
-priv fn smash(mut v: VoxelWorld, dt: f32) -> bool {
-    v.blows.truncate(0)
-    v.yields.truncate(0)
-    for link in v.links {
+// 区切りの中から、壊れるほど強く近づいている組と、支えきれなかった場所を探す。1 つでもあれば true。
+// 見つけた組が必ず壊れるとは限らない。
+priv fn scan_tile(v: VoxelWorld, mut t: Tile, dt: f32, mut hits: Vec<Hit>) -> bool {
+    t.blows.truncate(0)
+    t.yields.truncate(0)
+    for link in t.links {
         let a = link.a.to_u64()
         let b = link.b.to_u64()
         for i in link.first.to_u64()..(link.first + link.count).to_u64() {
-            if v.faces[i * FACE + 3].lane(3) >= 2.0 { v.yields.push(weak_spot(v.faces[i * FACE..(i + 1) * FACE], link, bearing(v.shards[a]) <= bearing(v.shards[b]))) }
+            if t.faces[i * FACE + 3].lane(3) >= 2.0 { t.yields.push(weak_spot(t.faces[i * FACE..(i + 1) * FACE], link, bearing(v.shards[a]) <= bearing(v.shards[b]))) }
         }
         let limit = std.f32.INFINITY
         for i in [a, b] { if brittle(v.shards[i]) { limit = std.num.min(limit, v.shards[i].strength * SOFT_HIT) } }
         let dv = minus(head_of(v.rigid.vel[b]), head_of(v.rigid.vel[a]))
         let ahead = length(dv) * dt + v.whirl[a] + v.whirl[b]
         if ahead < limit * dt || link.room - v.stir[a] - v.stir[b] > ahead || !overlap3(v.rigid.fat, link.a, link.b) { continue }
-        let _ = find_hits(v.shards, v.rigid.pose, v.rigid.shape, a, b, dv, dt, v.size, mut v.hits)
-        if v.hits.len() == 0 { continue }
+        let _ = find_hits(v.shards, v.rigid.pose, v.rigid.shape, a, b, dv, dt, v.size, mut hits)
+        if hits.len() == 0 { continue }
         // 最も深い点と同じ向きで、深さがほぼ同じ点の平均を衝突の中心とみなす。
-        let lead = v.hits[0]
-        for h in v.hits { if h.gap < lead.gap { lead = h } }
+        let lead = hits[0]
+        for h in hits { if h.gap < lead.gap { lead = h } }
         let sum = point(0.0, 0.0, 0.0)
         let count: f32 = 0.0
-        for h in v.hits {
+        for h in hits {
             if inner(h.n, lead.n) > 0.85 && h.gap < lead.gap + 0.3 * v.size {
                 sum = plus(sum, h.p)
                 count += 1.0
@@ -96,7 +97,18 @@ priv fn smash(mut v: VoxelWorld, dt: f32) -> bool {
         let speed = 0.0 - inner(lead.n, minus(velocity_at(v.rigid, b, p), velocity_at(v.rigid, a, p)))
         if speed < limit { continue }
         let give = yielding(v.rigid, a, p, lead.n) + yielding(v.rigid, b, p, lead.n)
-        if give > 0.0 { v.blows.push(Blow { a: link.a, b: link.b, p, n: lead.n, speed, mass: 1.0 / give }) }
+        if give > 0.0 { t.blows.push(Blow { a: link.a, b: link.b, p, n: lead.n, speed, mass: 1.0 / give }) }
+    }
+    t.blows.len() + t.yields.len() > 0
+}
+
+// scan_tile が見つけた場所を、強い順に壊す。何か壊したら true。
+priv fn smash(mut v: VoxelWorld) -> bool {
+    v.blows.truncate(0)
+    v.yields.truncate(0)
+    for t in v.tiles {
+        for b in t.blows { v.blows.push(b) }
+        for y in t.yields { v.yields.push(y) }
     }
     v.hurt.truncate(0)
     let any = false
@@ -322,7 +334,9 @@ priv fn shatter(mut v: VoxelWorld, i: u64) {
         }
     }
     // 組を探し直すまでの間、前の形の接触面は使わせない。力積だけは同じ場所の点に引き継ぐ。
-    for k in 0..v.links.len() { if v.links[k].a.to_u64() == i || v.links[k].b.to_u64() == i { v.links[k].room = -1.0 } }
+    for t in mut v.tiles {
+        for k in 0..t.links.len() { if t.links[k].a.to_u64() == i || t.links[k].b.to_u64() == i { t.links[k].room = -1.0 } }
+    }
     if parts.len() == 0 {
         v.rigid.remove(i)
         return

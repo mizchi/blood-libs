@@ -70,7 +70,7 @@ def main():
     p.add_argument("--js", action="store_true", help="JavaScript と wasm のエンジン (Node.js と npm が必要)")
     p.add_argument("--label", action="store_true", help="cc3d と SciPy の連結成分ラベリング (Python に両方が必要)")
     p.add_argument("--rounds", type=int, default=1, help="全体を何周するか。場面ごとに平均が最も短い周を採る")
-    p.add_argument("--threads", type=int, default=1, help="Blood・Box2D・Box3D のスレッド数。Blood で並列化しているのは剛体と砂。ほかのエンジンは常に 1 本")
+    p.add_argument("--threads", type=int, default=1, help="Blood・Box2D・Box3D のスレッド数。Blood で並列化しているのは剛体・砂・ボクセル。ほかのエンジンは常に 1 本")
     a = p.parse_args()
     suites = a.suites or SUITES
     if set(suites) - set(SUITES):
