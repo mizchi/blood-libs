@@ -17,6 +17,9 @@ use std::hint::black_box;
 use std::rc::Rc;
 use std::time::Instant;
 
+// 移植のライブラリのハッシュ。変わったときに cargo がつなぎ直すように、ここで読む。
+const _: Option<&str> = option_env!("PORTS");
+
 #[link(name = "ports", kind = "static")]
 extern "C" {
     fn ports_bench(

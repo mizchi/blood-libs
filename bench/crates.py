@@ -8,6 +8,7 @@
 出力が 1 つでも違えば失敗する。計測した値は dist/crates/bench.json に残す。
 """
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -33,9 +34,11 @@ def build():
     # Blood の --release と同じ命令を crate にも使わせる。
     if platform.machine() in ("x86_64", "AMD64"):
         flags += " -C target-cpu=x86-64-v3"
+    # cargo はライブラリの変化に気づかない。main.rs が読む環境変数で、中身が変わったことを伝える。
+    ports = hashlib.sha256((WORK / "libports.a").read_bytes()).hexdigest()
     subprocess.run(["cargo", "build", "--quiet", "--locked", "--features", "bench", "--bin", "bench",
                     "--profile", "speed", "--target-dir", WORK],
-                   cwd=CRATES, env={**os.environ, "RUSTFLAGS": flags}, check=True)
+                   cwd=CRATES, env={**os.environ, "RUSTFLAGS": flags, "PORTS": ports}, check=True)
     return WORK / "speed/bench"
 
 
