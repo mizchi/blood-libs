@@ -5,7 +5,7 @@
 初回の変換に対応した環境では、Clang での作り直しに逃げていないことも確かめる。
 clang と wasm-tools を PATH に入れておく。
 """
-import argparse, os, pathlib, platform, subprocess, sys, tempfile, time
+import argparse, os, pathlib, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CORE = """(module
@@ -34,7 +34,6 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--wasm", required=True, type=pathlib.Path, help="ビルド済みの playground.wasm.main")
 args = parser.parse_args()
 tool = args.wasm.resolve()
-arm = platform.machine() in ("aarch64", "arm64")
 failed = 0
 
 with tempfile.TemporaryDirectory() as scratch:
@@ -42,12 +41,11 @@ with tempfile.TemporaryDirectory() as scratch:
     cache = work / "cache"
     (work / "core.wat").write_text(CORE)
 
-    def check(label, command, want, notice="", tier=""):
-        """notice は、標準エラーに出てよい唯一の文。"""
+    def check(label, command, want, tier=""):
         global failed
         env = {**os.environ, "BLOOD_WASM_CACHE": str(cache), "BLOOD_WASM_TIER": tier}
         done = subprocess.run([str(c) for c in command], capture_output=True, text=True, errors="replace", timeout=300, env=env)
-        good = (done.returncode, done.stdout, done.stderr.strip()) == (0, want, notice)
+        good = (done.returncode, done.stdout, done.stderr.strip()) == (0, want, "")
         failed += not good
         print(f"{label}: " + ("passed" if good else f"exit {done.returncode} {done.stdout[-300:]!r} {done.stderr[-2000:]}"), flush=True)
 
@@ -68,10 +66,8 @@ with tempfile.TemporaryDirectory() as scratch:
         else:
             failed += 1
             print(f"{name} 最適化した版: 120 秒待ってもできない")
-        # AArch64 では、コンポーネントの受け渡しをする関数を 1 つのファイルに収められない。
-        notice = "using Clang: adapters cannot be put in one file on AArch64" if arm and name == "component" else ""
         for tier, label in (("quick", "初回用の実行ファイル"), ("", "最適化した実行ファイル")):
             out = work / f"{name}{tier}"
-            check(f"{name} {label}を作る", [tool, "compile", wasm, out], "", notice if tier else "", tier)
+            check(f"{name} {label}を作る", [tool, "compile", wasm, out], "", tier)
             check(f"{name} {label}", [out], want)
 sys.exit(bool(failed))
