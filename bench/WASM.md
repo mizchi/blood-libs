@@ -126,16 +126,16 @@ Time from being given a new `.wasm` until the program ends (ms). Minimum of 11 r
 
 | Program | blood | Without recording | Wasmtime | Wasmtime (Winch) |
 | --- | ---: | ---: | ---: | ---: |
-| shootout-switch | 7 | 6 | 29 | 12 |
-| shootout-fib2 | 15 | 13 | 40 | 24 |
-| shootout-random | 61 | 61 | 91 | 99 |
-| rust-json | 23 | 19 | 86 | 47 |
-| rust-protobuf | 33 | 31 | 79 | 59 |
-| regex | 19 | 17 | 189 | 63 |
-| tinygo-json | 21 | 18 | 241 | 47 |
-| sqlite3 | 50 | 43 | 400 | 174 |
-| blake3-simd | 18 | 18 | 40 | 29 |
-| **Total of 37** | 1,010 | 958 | 3,542 | 1,865 |
+| shootout-switch | 8 | 7 | 33 | 13 |
+| shootout-fib2 | 13 | 12 | 36 | 25 |
+| shootout-random | 62 | 61 | 89 | 98 |
+| rust-json | 19 | 19 | 90 | 47 |
+| rust-protobuf | 31 | 30 | 78 | 59 |
+| regex | 21 | 19 | 195 | 67 |
+| tinygo-json | 23 | 20 | 251 | 45 |
+| sqlite3 | 51 | 44 | 406 | 178 |
+| blake3-simd | 17 | 17 | 43 | 31 |
+| **Total of 37** | 1,009 | 960 | 3,569 | 1,874 |
 
 It is faster than Cranelift and Winch in all 37 programs. The difference is smallest where a program computes for a long time, because the speed of the resulting code then matters more than the speed of translating. Recording makes the first run about 5% longer. `sqlite3`, the largest, takes 7 ms longer.
 
@@ -143,12 +143,12 @@ For components it is faster than Wasmtime in all 5.
 
 | Components | blood | Without recording | Wasmtime |
 | --- | ---: | ---: | ---: |
-| cm-online-stats | 16 | 15 | 32 |
-| rust-template | 30 | 28 | 248 |
-| rust-wasmprinter | 27 | 26 | 197 |
-| rust-wat | 24 | 23 | 211 |
-| wat-bytecode-interp | 11 | 11 | 19 |
-| **Total of 5** | 108 | 102 | 707 |
+| cm-online-stats | 16 | 15 | 30 |
+| rust-template | 27 | 25 | 234 |
+| rust-wasmprinter | 24 | 23 | 170 |
+| rust-wat | 24 | 22 | 204 |
+| wat-bytecode-interp | 11 | 10 | 19 |
+| **Total of 5** | 104 | 95 | 658 |
 
 An earlier version built the first run with `-O0` of Clang. It took 14,034 ms for the 37 programs.
 
@@ -160,12 +160,14 @@ Ratio of the time taken, comparing only the measured part (geometric mean). Mini
 
 | Group | Ratio to the optimised version | Largest | Ratio to Wasmtime |
 | --- | ---: | ---: | ---: |
-| shootout | 1.21 | 2.56 | 0.81 |
-| Applications | 1.20 | 1.41 | 0.88 |
-| SIMD | 1.30 | 1.82 | 0.81 |
-| Components | 1.36 | 1.49 | 0.84 |
+| shootout | 1.19 | 2.63 | 0.80 |
+| Applications | 1.16 | 1.36 | 0.86 |
+| SIMD | 1.20 | 1.77 | 0.75 |
+| Components | 1.28 | 1.42 | 0.79 |
 
 This translation has no optimising stage, yet the code runs about as fast as code optimised by Cranelift. The largest difference is in `shootout-gimli`. Local variables move into free registers while a loop that makes no calls runs. This took `blind-sig` from 3.00 to 1.82 times the optimised version and `rust-json` from 1.48 to 1.37, measured in turns with the version before it. For most other programs the difference is within the noise.
+
+Finding last reads, writing to the frame later, rotating lanes in one instruction and aligning loops took another 3.5% off the geometric mean of these 42 programs, again measured in turns. `blake3-simd` takes 29% less time, and `rust-template`, `shootout-sieve`, `rust-json`, `sqlite3`, `rust-html-rewriter` and `rust-wasmprinter` 8–10% less. `quicksort` and `shootout-minicsv` got 6–7% slower. `shootout-gimli` did not change: it has more than 25 values in use at once, more than there are registers, and the optimised version keeps them in vectors. The total time of the first run did not change either, because translating now takes about 11% more instructions and these programs are short.
 
 From the second run on, the optimised version is used. The time outside the measured part is 1.3 ms for the Blood version, 5.3 ms for Wasmtime, 6.0 ms for WasmEdge, 7.1 ms for Wasmer, 11.3 ms for WAMR and 44.6 ms for WAVM (minimum for the same precompiled program). With `run`, finding the version in the cache adds 1.3–1.7 ms.
 
