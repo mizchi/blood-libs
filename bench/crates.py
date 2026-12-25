@@ -3,7 +3,8 @@
     python3 bench/crates.py               全部
     python3 bench/crates.py heck css      選んだパッケージだけ
     python3 bench/crates.py css.parse     場面を 1 つだけ
-    python3 bench/crates.py --write       全部を測り、bench/CRATES.md の表を書き直す
+    python3 bench/crates.py --quick css   直しながら測る。つなぎ直しが速い代わりに、crate は少し遅くなることがある
+    python3 bench/crates.py --write       全部を測り、bench/CRATES.md と各パッケージの README を書き直す
 
 出力が 1 つでも違えば失敗する。計測した値は dist/crates/bench.json に残す。
 """
@@ -19,27 +20,27 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CRATES = ROOT / "tests/crates"
-WORK = ROOT / "dist/crates/bench"
+WORK = ROOT / "dist/crates"
 REPORT = ROOT / "dist/crates/bench.json"
 TABLE = Path(__file__).with_name("CRATES.md")
 START, END = "<!-- results -->", "<!-- /results -->"
 
 
-def build():
+def build(profile):
     """移植を静的ライブラリにし、元の crate と同じプログラムにつなぐ。"""
-    WORK.mkdir(parents=True, exist_ok=True)
+    work = WORK / profile
+    work.mkdir(parents=True, exist_ok=True)
+    library = work / "libports.a"
     subprocess.run(["blood", "build", "oracle.bench.ports_bench", "--release", "--opt", "3",
-                    "--emit", "staticlib", "-o", WORK / "libports.a"], cwd=ROOT, check=True)
-    flags = f"-L native={WORK}"
+                    "--emit", "staticlib", "-o", library], cwd=ROOT, check=True)
     # Blood の --release と同じ命令を crate にも使わせる。
-    if platform.machine() in ("x86_64", "AMD64"):
-        flags += " -C target-cpu=x86-64-v3"
+    flags = "-C target-cpu=x86-64-v3" if platform.machine() in ("x86_64", "AMD64") else ""
     # cargo はライブラリの変化に気づかない。main.rs が読む環境変数で、中身が変わったことを伝える。
-    ports = hashlib.sha256((WORK / "libports.a").read_bytes()).hexdigest()
-    subprocess.run(["cargo", "build", "--quiet", "--locked", "--features", "bench", "--bin", "bench",
-                    "--profile", "speed", "--target-dir", WORK],
+    ports = hashlib.sha256(library.read_bytes()).hexdigest()
+    subprocess.run(["cargo", "rustc", "--quiet", "--locked", "--features", "bench", "--bin", "bench",
+                    "--profile", profile, "--target-dir", work, "--", "-L", f"native={work}"],
                    cwd=CRATES, env={**os.environ, "RUSTFLAGS": flags, "PORTS": ports}, check=True)
-    return WORK / "speed/bench"
+    return work / profile / "bench"
 
 
 def time(ns):
@@ -115,11 +116,12 @@ def main():
     parser.add_argument("names", nargs="*", help="パッケージか場面の名前")
     parser.add_argument("--samples", type=int, default=10, help="1 周での計測の回数 (既定は 10)")
     parser.add_argument("--rounds", type=int, default=3, help="全体を測る周の数 (既定は 3)")
-    parser.add_argument("--write", action="store_true", help="bench/CRATES.md の表を書き直す")
+    parser.add_argument("--quick", action="store_true", help="つなぎ直しの速いビルドで測る")
+    parser.add_argument("--write", action="store_true", help="bench/CRATES.md と各パッケージの README を書き直す")
     args = parser.parse_args()
-    if args.write and args.names:
-        parser.error("--write は全部を測るときだけ使える")
-    exe = build()
+    if args.write and (args.names or args.quick):
+        parser.error("--write は全部を、ふつうのビルドで測るときだけ使える")
+    exe = build("quick" if args.quick else "speed")
     rounds = [measure(exe, args.samples, args.names)]
     if not rounds[0]:
         parser.error("その名前の場面はない")
