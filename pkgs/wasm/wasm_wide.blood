@@ -150,19 +150,25 @@ priv fn derive(mut a: Algebra, op: u8, x: u64, y: u64) -> Option<u64> {
     }
 }
 
-/// 型の合う関数が __multi3 と同じ働きをするなら、書き込む 2 語の (offset, 上位か) を実行順に返す。
+/// 番地と 128 ビットの値 2 つを受け取り、何も返さない関数か。
+priv fn product_type(m: Module, index: u64) -> bool {
+    let type_index = m.funcs[index].to_u64()
+    if m.types[type_index].params.len() != 5 || !m.types[type_index].results.is_empty() { return false }
+    for i in 0..5 { if m.types[type_index].params[i] != (if i == 0 { I32 } else { I64 }) { return false } }
+    true
+}
+
+/// 関数が __multi3 と同じ働きをするなら、書き込む 2 語の (offset, 上位か) を実行順に返す。
 priv fn wide_product(m: Module, data: [u8], index: u64) -> Option<[(u64, bool); 2]> {
     let code = m.codes[index - m.imported_funcs]
-    if code.end - code.start > 400 { return .None }
+    if !product_type(m, index) || code.end - code.start > 400 { return .None }
     if (try find_product(reader(data, code.start, code.end))) is .Ok(found) { found } else { .None }
 }
 
 /// 呼び出す関数が __multi3 と同じ働きをするなら、wide_product の答えを返す。同じ関数は 1 度だけ調べる。
 priv fn product_called(mut known: Map<u64, Option<[(u64, bool); 2]>>, m: Module, inst: Instance, data: [u8], index: u64) -> Option<[(u64, bool); 2]> {
     // 呼び出しのたびに通るので、ほとんどの関数は型だけで除く。
-    let type_index = m.funcs[index].to_u64()
-    if index < m.imported_funcs || m.types[type_index].params.len() != 5 || !m.types[type_index].results.is_empty() { return .None }
-    for i in 0..5 { if m.types[type_index].params[i] != (if i == 0 { I32 } else { I64 }) { return .None } }
+    if index < m.imported_funcs || !product_type(m, index) { return .None }
     if known.lookup(inst.funcs[index]) is .Some(found) { return found }
     let found = wide_product(m, data, index)
     known.insert(inst.funcs[index], found)

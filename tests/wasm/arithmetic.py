@@ -122,6 +122,16 @@ def product():
     # 書き込み先がメモリの外なら停止する。
     body.append('(func (export "outside") i32.const 65528 i64.const 2 i64.const 0 i64.const 3 i64.const 0 call $product)')
     checks.append('(assert_trap (invoke "outside") "out of bounds memory access")')
+    # 本体が同じでも、引数が 1 つ少なく、代わりのローカルが 0 のままの関数は、積の関数として扱わない。
+    head = "$product (param i32 i64 i64 i64 i64) (local i64)"
+    assert head in PRODUCT
+    body.append(PRODUCT.replace(head, "$short (param i32 i64 i64 i64) (local i64 i64)"))
+    for half in (0, 8):
+        body.append(f'(func (export "short_{half}") (param i64 i64) (result i64) i32.const 32 local.get 0 i64.const 5 local.get 1 '
+                    f"call $short i32.const 32 i64.load offset={half})")
+        for a, b in zip(words, reversed(words)):
+            checks.append(f'(assert_return (invoke "short_{half}" (i64.const {a}) (i64.const {b})) '
+                          f"(i64.const {(a + (5 << 64)) * b >> half * 8 & (1 << 64) - 1}))")
     # 積の関数かどうかは、その本体を検証する前に調べる。番号が正しくなくても、検証の誤りとして報告する。
     for wrong in ("(i64.store (local.get 0) (local.get 99))", "(local.set 99 (local.get 1))", "(local.set 0 (local.get 1))", "(i64.mul)"):
         checks.append('(assert_invalid (module (memory 1) (func (call 1 (i32.const 0) (i64.const 1) (i64.const 2) (i64.const 3) (i64.const 4)))'
