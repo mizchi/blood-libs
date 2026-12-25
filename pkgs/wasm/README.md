@@ -115,7 +115,7 @@ With a record, the functions that make up 99.9% of the run are optimised with th
 | `BLOOD_WASM_CFLAGS` | None | Extra options for the optimising Clang. Not used for the first-run base |
 | `BLOOD_WASM_CACHE` | `~/.cache/blood-wasm` | Where the results of `run` are kept |
 
-The first-run version does not leave out loads whose result is unused. In the optimised version, Clang may remove them. If a removed load was out of range, the program goes past a point where the specification says it should trap. To match the specification on whether it traps as well, use `BLOOD_WASM_STRICT=1`. With either setting, memory out of range is never touched.
+The first-run version does not leave out loads whose result is unused. In the optimised version, Clang may remove them. If a removed load was out of range, the program goes past a point where the specification says it should trap. To match the specification on whether it traps as well, use `BLOOD_WASM_STRICT=1`. With either setting, memory out of range is never touched. The values of global variables and memory after a trap are not defined in the optimised version.
 
 What `compile` produces reads `WASM_DIRS` (`host::guest`, separated by newlines) and `WASM_ENV` (the names of the environment variables to show the guest, separated by commas) on start. To tune a standalone executable to a typical run, make one that records, run it, and pass the record on:
 
@@ -138,7 +138,7 @@ For macOS, every PR that changes files of the Wasm runtime runs the same things 
 
 Of the specification tests for core and components, 59,070 pass and 0 fail in all 4 combinations: x86-64 and AArch64, the first translation and the one through C. The remaining 5,905 are not run, because they use features that are not supported or for similar reasons.
 
-Besides these, random modules made with `wasm-tools smith` were run with both translations, and the return values and the reasons for traps were compared. There were about 120,000 calls on x86-64 and about 60,000 on AArch64, with no disagreement. This comparison found 2 bugs in which the translation through C produced invalid C, and both were fixed.
+Besides these, random modules made with `wasm-tools smith` were run with both translations, and the return values and the reasons for traps were compared. There were about 210,000 calls on x86-64 and about 60,000 on AArch64. This comparison found 2 bugs in which the translation through C produced invalid C, and both were fixed. In 2 other modules, calling a function again after a trap gave a different result: Clang had moved a write to a global variable past the store that trapped. The commands here end at a trap, so a program cannot notice this. Without the optimisation of Clang, the results were the same.
 
 ## Licence
 
