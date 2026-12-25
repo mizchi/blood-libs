@@ -4,6 +4,7 @@
 コアとコンポーネントを 1 つずつ、初回用の版、裏で最適化した版、単体の実行ファイルで動かす。
 初回の変換に対応した環境では、Clang での作り直しに逃げていないことも確かめる。
 x86-64 では、初回の実行回数の記録が、最適化した版を作るのに使われることも確かめる。
+初回用の機械語を収めたファイルが壊れていれば、動かす前に断ることも確かめる。
 同じ入力を読み直さずに済ませる仕組みが、書き換えた入力を取り違えないことも確かめる。
 裏の作業が途中で止まっても、次の回に、記録に合わせた版ができることも確かめる。
 clang と wasm-tools を PATH に入れておく。
@@ -114,6 +115,21 @@ exec clang "$@"
             out = work / f"{name}{tier}"
             check(f"{name} {label}を作る", [tool, "compile", wasm, out], "", tier=tier)
             check(f"{name} {label}", [out], want)
+            # 1 つで動く実行ファイルは、ほかのファイルを指す環境変数があっても、自分の中身を使う。
+            check(f"{name} {label}に別のファイルを渡す", [out], want, WASM_BLOB=str(wasm))
+        # 台だけでは動かない。機械語のファイルが途中で切れていれば、動かす前に断る。
+        # 使う台の名前は、ファイルの 32 バイト目から入っている。
+        whole = max(cache.glob("*.quick"), key=lambda p: p.stat().st_mtime_ns)
+        kind = whole.read_bytes()[32:64].rstrip(b"\0").decode()
+        base = next(p for p in cache.glob(f"base-{kind}-*") if len(p.name) == len(f"base-{kind}-") + 64)
+        cut = work / "cut"
+        for label, size in (("空の", 0), ("先頭だけの", 64), ("最後が欠けた", whole.stat().st_size - 1), ("元のままの", None)):
+            cut.write_bytes(whole.read_bytes()[:size])
+            done = subprocess.run([base], env={**os.environ, "WASM_BLOB": str(cut)}, capture_output=True, text=True)
+            good = done.returncode == 0 if size is None else done.returncode > 0 and "program" in done.stderr and not done.stdout
+            expect(f"{name} {label}機械語のファイル", good)
+        done = subprocess.run([base], env={k: v for k, v in os.environ.items() if k != "WASM_BLOB"}, capture_output=True, text=True)
+        expect(f"{name} 機械語のファイルを渡さない台", done.returncode > 0 and "no program" in done.stderr)
         if platform.system() == "Linux" and not arm:
             out, counts = work / f"{name}-count", work / f"{name}.counts"
             check(f"{name} 実行回数を数える実行ファイルを作る", [tool, "compile", wasm, out], "", tier="count")
@@ -140,14 +156,19 @@ exec clang "$@"
         check("待ち続ける実行ファイルを作る", [tool, "compile", work / "wait.wasm", out], "", tier="count")
         running = subprocess.Popen([out], stdin=subprocess.PIPE, env={**os.environ, "WASM_COUNTS": str(counts)},
                                    preexec_fn=lambda: signal.signal(signal.SIGXFSZ, signal.SIG_IGN))
-        limit = time.monotonic() + 60
-        while not (counts.exists() and counts.stat().st_size) and time.monotonic() < limit:
-            time.sleep(0.01)
-        saved = counts.exists() and counts.stat().st_size > 16
-        resource.prlimit(running.pid, resource.RLIMIT_FSIZE, (16, 16))
-        running.stdin.close()
-        expect("動いている間の記録の保存", saved)
-        expect("書き直しに失敗した記録", running.wait(timeout=60) == 0 and counts.stat().st_size == 0)
+        try:
+            limit = time.monotonic() + 60
+            while not (counts.exists() and counts.stat().st_size) and time.monotonic() < limit:
+                time.sleep(0.01)
+            saved = counts.exists() and counts.stat().st_size > 16
+            resource.prlimit(running.pid, resource.RLIMIT_FSIZE, (16, 16))
+            running.stdin.close()
+            expect("動いている間の記録の保存", saved)
+            expect("書き直しに失敗した記録", running.wait(timeout=60) == 0 and counts.stat().st_size == 0)
+        finally:
+            # 待ち時間を超えて失敗しても、残さない。
+            running.kill()
+            running.wait()
 
     # 一度読んだ入力は、読み直さずにファイルの番号と変更時刻から引く。書き換えた入力を、前の中身と取り違えてはいけない。
     # 2 つのモジュールは同じ大きさで、答えだけが違う。

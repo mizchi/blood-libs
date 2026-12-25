@@ -526,7 +526,21 @@ priv fn finish(mut g: Gen) fails { Error } {
 @derive(Copy)
 priv struct Access { memory: u64, offset: u64 }
 
+/// natural は 4 以下。
+@inline(always)
 priv fn memarg(m: Module, inst: Instance, mut r: Reader, natural: u64) -> Access fails { Error } {
+    let at = r.pos
+    // 先頭のメモリを読み書きする命令は、ほとんどが 2〜3 バイトで済む。
+    if r.end - at >= 3 && !m.memories.is_empty() && r.data[at].to_u64() <= natural {
+        r.pos = at + 1
+        let offset = leb_short(mut r)
+        if offset != ~0 { return Access { memory: inst.memories[0], offset } }
+        r.pos = at
+    }
+    memarg_long(m, inst, mut r, natural)?
+}
+
+priv fn memarg_long(m: Module, inst: Instance, mut r: Reader, natural: u64) -> Access fails { Error } {
     let flags = leb32(mut r)?.to_u64()
     if flags >= 128 { fail .Malformed("malformed memop flags") }
     let index: u32 = if flags & 64 != 0 { leb32(mut r)? } else { 0 }

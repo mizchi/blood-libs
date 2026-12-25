@@ -95,9 +95,31 @@ priv fn remember(dir: str, link: str, name: str) needs { std.sys.Fs, std.sys.Pro
     std.sys.Fs.rename(temp, link)?
 }
 
+// 中身のハッシュを、分けて求めるときの大きさ。
+priv const PIECE: u64 = 131072
+// これより小さい入力は、1 本で読む。
+priv const POOL_BYTES: u64 = 524288
+
+/// 中身と設定のハッシュ。大きい入力を 1 本で読むと待たされるので、同じ大きさに切り、コアに配って求める。
+priv fn fingerprint(data: [u8], setting: str) -> str needs { std.tasks.Tasks } {
+    let sums: Vec<[u8; 32]> = []
+    for _ in 0..(data.len + PIECE - 1) / PIECE { sums.push([0; 32]) }
+    // 小さければ、コアを起こすほうが高くつく。
+    let each = if data.len < POOL_BYTES { std.num.max(sums.len(), 1) } else { 1 }
+    std.tasks.par_for_chunks_mut(mut sums.view_of_mut(), each, |at: u64, mut out: [[u8; 32]]| -> () {
+        for i in 0..out.len { out[i] = std.crypto.sha256(data[(at + i) * PIECE..std.num.min(data.len, (at + i + 1) * PIECE)]) }
+    })
+    let h = std.crypto.Sha256.new()
+    // 長さで切れ目の数が決まるので、ほかの入力と紛れない。
+    h.update("${data.len} ")
+    for s in sums { h.update(s) }
+    h.update(setting)
+    hex(h.finish())
+}
+
 /// 入力と処理系と設定から決まる、実行ファイルの置き場所。
 /// 中身のハッシュは大きい入力では時間がかかるので、ファイルの番号と変更時刻から引けるリンクを残し、次からは読まずに済ませる。
-priv fn cached(path: str, o: wasm.Options) -> Found needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+priv fn cached(path: str, o: wasm.Options) -> Found needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let me = std.sys.Fs.stat(std.sys.Process.self_path()?)?
     let setting = "${me.len} ${me.modified} ${o.clang} ${o.cpu} ${o.level} ${o.strict} ${o.chunk} ${std.text.join(o.flags, " ")}"
     let dir = cache_dir()
@@ -112,10 +134,7 @@ priv fn cached(path: str, o: wasm.Options) -> Found needs { std.sys.Fs, std.sys.
         }
     }
     let data = std.sys.Fs.read(path)?
-    let h = std.crypto.Sha256.new()
-    h.update(data.view_of())
-    h.update(setting)
-    let name = hex(h.finish())
+    let name = fingerprint(data.view_of(), setting)
     // 読む間に書き換わったかもしれないときは残さない。
     if id != "" && (try identity(path)) is .Ok((again, _)) && again == id {
         if (try remember(dir, link, name)) is .Err(_) {
@@ -144,15 +163,18 @@ rm -f "$4"
 rm -rf "$1"
 "#
 
-/// 実行できるファイルとして書き出す。parts は、ファイルの中の位置と、そこに置くもの。
-priv fn write_program(path: str, parts: [(u64, [u8])]) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn write_all(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < bytes.len { done += std.sys.Fs.write_at(fd, at + done, bytes[done..])? }
+}
+
+/// 実行できるファイルとして書き出す。parts は、ファイルの中の位置と、そこに置くもの。code の pieces は、at から先に置く。
+priv fn write_program(path: str, parts: [(u64, [u8])], at: u64, pieces: Vec<wasm.CodePiece>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let temp = "$path.${std.sys.Process.pid()}"
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o755)?
     let written = try {
-        for (at, bytes) in parts {
-            let done: u64 = 0
-            while done < bytes.len { done += std.sys.Fs.write_at(fd, at + done, bytes[done..])? }
-        }
+        for (place, bytes) in parts { write_all(fd, place, bytes)? }
+        for x in pieces { write_all(fd, at + x.at, x.bytes.view_of())? }
     }
     std.sys.Fs.close(move fd)?
     written?
@@ -189,7 +211,6 @@ priv fn build_base(path: str, d: wasm.Draft, o: wasm.Options) needs { std.sys.Fs
 
 /// 塊のファイルなら、それを読み込む台の置き場所。
 priv fn loader_of(path: str, o: wasm.Options) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    if !(wasm.first_target() is .Some(t) && t.arm) { return .None }
     let head = std.bytes.Bytes.new()
     let fd = std.sys.Fs.open(path, .Read)?
     let done = try std.sys.Fs.read_at(fd, 0, 64, mut head)
@@ -218,13 +239,16 @@ priv fn assemble(move data: Vec<u8>, output: str, o: wasm.Options, whole: bool, 
         }
         if std.sys.Fs.stat(at)?.len == 0 { return .Some(wasm.NO_BASE.clone()) }
         if !arm {
-            let base = std.bytes.Bytes.from_vec(std.sys.Fs.read(at)?)
-            let places = wasm.finish_program(mut base, d)?
+            let (first, places) = if whole {
+                let base = std.bytes.Bytes.from_vec(std.sys.Fs.read(at)?)
+                let places = wasm.finish_program(mut base, d)?
+                (base, places)
+            } else { wasm.map_blob(d) }
             let b = d.blob
-            write_program(output, [(0, base.view_of()), (places[0], b.state.view_of()), (places[1], b.pool.view_of()), (places[2], b.code.view_of())])?
+            write_program(output, [(0, first.view_of()), (places[0], b.state.view_of()), (places[1], b.pool.view_of()), (places[2], b.head.view_of())], places[2], b.pieces)?
         } else {
             let out = if whole { wasm.append_blob(std.sys.Fs.read(at)?, d) } else { wasm.finish_blob(d) }
-            write_program(output, [(0, out.view_of())])?
+            write_program(output, [(0, out.view_of())], 0, [])?
         }
         .None
     } catch { wasm.Error.Unsupported(why) => .Some(why.clone()), _ => ? }
@@ -268,14 +292,13 @@ priv fn ready(path: str, o: wasm.Options, background: bool) -> (str, str) needs 
 }
 
 priv fn options() -> wasm.Options needs { std.sys.Env } {
-    let env = std.sys.Env.snapshot()
     wasm.Options {
-        clang: env.get("BLOOD_CC") ?? "clang"
-        cpu: env.get("BLOOD_WASM_CPU") ?? "native"
-        level: env.get("BLOOD_WASM_OPT") ?? "3"
-        strict: env.get("BLOOD_WASM_STRICT") is .Some(_)
-        flags: std.text.split_whitespace(env.get("BLOOD_WASM_CFLAGS") ?? "")
-        chunk: std.text.parse_u64(env.get("BLOOD_WASM_CHUNK") ?? "80000") ?? 80000
+        clang: std.sys.Env.var("BLOOD_CC") ?? "clang"
+        cpu: std.sys.Env.var("BLOOD_WASM_CPU") ?? "native"
+        level: std.sys.Env.var("BLOOD_WASM_OPT") ?? "3"
+        strict: std.sys.Env.var("BLOOD_WASM_STRICT") is .Some(_)
+        flags: std.text.split_whitespace(std.sys.Env.var("BLOOD_WASM_CFLAGS") ?? "")
+        chunk: std.text.parse_u64(std.sys.Env.var("BLOOD_WASM_CHUNK") ?? "80000") ?? 80000
     }
 }
 

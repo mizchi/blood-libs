@@ -137,11 +137,20 @@ priv fn put_memory(mut c: std.bytes.Bytes, head: (u64, u64), reg: u64, m: Mem) {
     }
     let small = disp < 128 || disp >= 0xffffff80
     let mode: u64 = if disp == 0 && m.base & 7 != 5 { 0 } else if small { 0x40 } else { 0x80 }
+    let rest = mode | r | m.base & 7
+    let size: u64 = 1
     if m.index != NOREG || m.base & 7 == 4 {
         let sib = m.scale << 6 | (if m.index == NOREG { 4u64 } else { m.index & 7 }) << 3 | m.base & 7
-        put_bytes(mut c, bits | (mode | r | 4 | sib << 8) << n, n / 8 + 2)
-    } else { put_bytes(mut c, bits | (mode | r | m.base & 7) << n, n / 8 + 1) }
-    if mode == 0x40 { c.push_byte((disp & 255).to_u8()) } else if mode == 0x80 { c.push_u32_le(disp) }
+        rest = mode | r | 4 | sib << 8
+        size = 2
+    }
+    // 先頭は 5 バイトまでなので、1 バイトの変位までは 8 バイトに収まる。
+    if mode == 0x40 {
+        rest |= (disp & 255).to_u64() << size * 8
+        size += 1
+    }
+    put_bytes(mut c, bits | rest << n, n / 8 + size)
+    if mode == 0x80 { c.push_u32_le(disp) }
 }
 
 @inline(always)

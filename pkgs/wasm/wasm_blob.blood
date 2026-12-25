@@ -20,11 +20,18 @@ priv const H_CONVERT: u64 = 16
 // SIMD の命令番号に足す。
 priv const H_SIMD: u64 = 64
 
+/// コードの一部。at は、コードの先頭からの位置。
+pub struct CodePiece { at: u64, bytes: std.bytes.Bytes }
+
 pub struct Blob {
     target: Target
     state: std.bytes.Bytes
     pool: std.bytes.Bytes
-    code: std.bytes.Bytes
+    // コードは、入口など短いものを集めた head と、分けて変換したままの pieces からなる。つなぐと写すだけで時間がかかる。
+    head: std.bytes.Bytes
+    pieces: Vec<CodePiece>
+    // コード全体の長さ。
+    size: u64
     plan: Plan
     // 関数とインスタンスの初期化の番地。
     entries: Vec<u64>
@@ -77,6 +84,9 @@ priv fn make_plan(at: Target, p: Program, n: Census, mut pool: std.bytes.Bytes) 
         for x in [base, t.type_of.limits.min, table_cap(t.type_of), value_bits(t.init, plan.refs).0] { s.push_u64_le(x) }
     }
     head.push(at.state + s.len())
+    let bytes: u64 = 0
+    for d in l.datas { bytes += d.len + 16 }
+    pool.reserve(bytes)
     for d in l.datas {
         plan.datas.push(at.state + s.len())
         s.push_u64_le(at.pool + pool.len())
@@ -247,6 +257,8 @@ priv struct Batch {
     // jobs のうち、受け持つ範囲。
     first: u64
     end: u64
+    // 受け持つ関数の、Wasm での大きさ。
+    bytes: u64 = 0
     facts: Vec<Facts> = []
     life: Life = Life {}
     census: Census = Census {}
@@ -255,6 +267,8 @@ priv struct Batch {
     pool_at: u64 = 0
     room: u64 = 0
     made: Option<Fast> = .None
+    // できたコード。made から抜き出しておく。
+    code: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 // 回数を置く場所の先頭の番地と、置ける個数。C の FAST_COUNTERS と合わせる。
@@ -264,6 +278,8 @@ priv const COUNTERS: u64 = 0x2000000
 // まとまりの大きさの下限（バイト）と、個数の目安。
 priv const BATCH_BYTES: u64 = 16384
 priv const BATCHES: u64 = 16
+// 全体がこれより小さければ、ほかのコアを起こして待つより、1 本で済ませたほうが早い。
+priv const SOLO_BYTES: u64 = 65536
 
 priv fn split_jobs(p: Program, mut jobs: Vec<Job>) -> Vec<Batch> {
     let total: u64 = 0
@@ -272,7 +288,7 @@ priv fn split_jobs(p: Program, mut jobs: Vec<Job>) -> Vec<Batch> {
         for c in m.codes { total += c.end - c.start }
         for index in m.imported_funcs..m.funcs.len() { jobs.push(Job { instance: i, index }) }
     }
-    let size = std.num.max(BATCH_BYTES, total / BATCHES)
+    let size = if total < SOLO_BYTES { SOLO_BYTES } else { std.num.max(BATCH_BYTES, total / BATCHES) }
     let out: Vec<Batch> = []
     let first: u64 = 0
     let bytes: u64 = 0
@@ -281,7 +297,7 @@ priv fn split_jobs(p: Program, mut jobs: Vec<Job>) -> Vec<Batch> {
         let c = m.codes[jobs[k].index - m.imported_funcs]
         bytes += c.end - c.start
         if bytes < size && k + 1 < jobs.len() { continue }
-        out.push(Batch { first, end: k + 1 })
+        out.push(Batch { first, end: k + 1, bytes })
         first = k + 1
         bytes = 0
     }
@@ -291,6 +307,13 @@ priv fn split_jobs(p: Program, mut jobs: Vec<Job>) -> Vec<Batch> {
 priv fn check_batch(mut b: Batch, p: Program, jobs: Vec<Job>) {
     b.census = Census { accesses: Vec.filled<u64>(p.layout.memories.len(), 0), lookups: Vec.filled<u64>(p.layout.tables.len(), 0) }
     let c = Check {}
+    let longest: u64 = 0
+    for k in b.first..b.end {
+        let m = p.modules[p.layout.instances[jobs[k].instance].module]
+        let code = m.codes[jobs[k].index - m.imported_funcs]
+        longest = std.num.max(longest, code.end - code.start)
+    }
+    c.events.reserve(longest / 2)
     for k in b.first..b.end {
         let inst = p.layout.instances[jobs[k].instance]
         let m = p.modules[inst.module]
@@ -312,6 +335,9 @@ priv fn check_batch(mut b: Batch, p: Program, jobs: Vec<Job>) {
 priv fn translate_batch(mut b: Batch, base: Fast, p: Program, jobs: Vec<Job>) {
     let f = Fast { target: base.target.clone(), plan: base.plan.clone(), traps: base.traps.clone(), stubs: base.stubs.clone(), pool_at: b.pool_at }
     std.mem.swap(mut b.life, mut f.life)
+    std.mem.swap(mut b.census.products, mut f.products)
+    // ほとんどの入力で、機械語は Wasm の 1.5 倍に収まる。伸ばすたびに写さないよう、先に取っておく。
+    f.code.reserve(b.bytes * 2)
     let most: u64 = if f.target.arm { 0x07000000 } else { 0x0f000000 }
     for k in b.first..b.end {
         let inst = p.layout.instances[jobs[k].instance]
@@ -324,6 +350,8 @@ priv fn translate_batch(mut b: Batch, base: Fast, p: Program, jobs: Vec<Job>) {
     }
     // 場所が足りなければ作り直すので、戻しておく。
     std.mem.swap(mut b.life, mut f.life)
+    std.mem.swap(mut b.census.products, mut f.products)
+    std.mem.swap(mut b.code, mut f.code)
     b.made = .Some(f)
 }
 
@@ -332,7 +360,8 @@ priv const POOL_SPARE: u64 = 1024
 
 priv fn pool_used(b: Batch) -> u64 { if b.made is .Some(x) { x.pool.len() } else { 0 } }
 
-priv fn translate_all(mut f: Fast, p: Program, jobs: Vec<Job>, mut batches: Vec<Batch>) needs { std.tasks.Tasks } fails { Error } {
+/// 全関数を変換し、f のコードの後ろに続くものと、コード全体の長さを返す。
+priv fn translate_all(mut f: Fast, p: Program, jobs: Vec<Job>, mut batches: Vec<Batch>) -> (Vec<CodePiece>, u64) needs { std.tasks.Tasks } fails { Error } {
     // 初期値の並びは大きいことがあり、関数の変換には要らないので、配る前に外しておく。
     let state = std.bytes.Bytes.new()
     std.mem.swap(mut state, mut f.plan.state)
@@ -360,16 +389,14 @@ priv fn translate_all(mut f: Fast, p: Program, jobs: Vec<Job>, mut batches: Vec<
     std.mem.swap(mut state, mut f.plan.state)
     let most: u64 = if f.target.arm { 0x07000000 } else { 0x0f000000 }
     let froms: Vec<u64> = []
+    let end = f.code.len()
     for b in batches {
-        align_code(mut f, BATCH_ALIGN)
-        let from = f.code.len()
+        let from = (end + BATCH_ALIGN - 1) & ~(BATCH_ALIGN - 1)
         froms.push(from)
         let .Some(x) = b.made else { continue }
-        if from + x.code.len() > most { fail .Unsupported("program is too large") }
-        f.code.push_bytes(x.code.view_of())
+        end = from + b.code.len()
+        if end > most { fail .Unsupported("program is too large") }
         for s in x.starts { f.entries[s.to] = from + s.at }
-        for c in x.calls { f.calls.push(Fix { at: from + c.at, to: c.to }) }
-        for o in x.outs { patch(mut f, from + o.at, o.to) }
         if f.target.counters != 0 {
             for n in [from, x.record.len() / 16, 0, 0] { f.record.push_u32_le(n.to_u32()) }
             f.record.push_bytes(x.record.view_of())
@@ -385,7 +412,25 @@ priv fn translate_all(mut f: Fast, p: Program, jobs: Vec<Job>, mut batches: Vec<
             for t in x.tables { f.pool.put_u64_le(home + t, std.bytes.load_u64_le(f.pool.view_of(), home + t) + froms[i]) }
         }
     }
+    // 関数の番地がそろったので、まとまりの外へ飛ぶ命令を埋める。
+    let arm = f.target.arm
+    for c in f.calls { patch_code(mut f.code, arm, c.at, f.entries[c.to]) }
+    let pieces: Vec<CodePiece> = []
+    for i in 0..batches.len() {
+        let code = std.bytes.Bytes.new()
+        std.mem.swap(mut code, mut batches[i].code)
+        if batches[i].made is .Some(x) {
+            for c in x.calls { patch_code(mut code, arm, c.at, ahead(f.entries[c.to], froms[i])) }
+            for o in x.outs { patch_code(mut code, arm, o.at, ahead(o.to, froms[i])) }
+        }
+        pieces.push(CodePiece { at: froms[i], bytes: code })
+    }
+    (pieces, end)
 }
+
+/// from を 0 番地とみなしたときの to。前にあれば、2 の 64 乗を法とする負の数になる。
+@overflow(wrap)
+priv fn ahead(to: u64, from: u64) -> u64 { to - from }
 
 /// リンク済みのプログラムの全関数を、検証しながら機械語にする。
 /// entry があれば、初期化に続けてそれを呼ぶ入口も作り、番地を状態の領域の先頭に入れる。
@@ -423,7 +468,6 @@ priv fn machine(p: Program, entry: Option<u64>, move target: Target) -> Blob nee
         f.entries[id] = f.code.len()
         call_direct(mut f, id, true)
     }
-    translate_all(mut f, p, jobs, mut batches)?
     let inits: Vec<u64> = []
     for i in 0..l.instances.len() { inits.push(emit_start(mut f, p, i)) }
     // 入口。スタックの位置は関数の約束事に合わせる。
@@ -433,7 +477,7 @@ priv fn machine(p: Program, entry: Option<u64>, move target: Target) -> Blob nee
         if f.target.arm {
             a64_call(mut f, false)
             let from = f.code.len() - 4
-            a64_patch(mut f, from, at)
+            patch(mut f, from, at)
         } else {
             mov_imm(mut f.code, RAX, at)
             rr(mut f.code, 0, 0xff, 2, RAX)
@@ -441,13 +485,13 @@ priv fn machine(p: Program, entry: Option<u64>, move target: Target) -> Blob nee
     }
     if entry is .Some(id) { call_direct(mut f, id, false) }
     close_stub(mut f)
-    for i in 0..f.calls.len() { patch(mut f, f.calls[i].at, f.entries[f.calls[i].to]) }
+    let (pieces, size) = translate_all(mut f, p, jobs, mut batches)?
     if f.target.counters != 0 {
         // 数えるところの表。実行中に、数えるのを止めたり再開したりするのに使う。
         f.pool.resize((f.pool.len() + 7) & ~7u64, 0)
         f.plan.state.put_u64_le(HEAD_AT + 19 * 8, f.target.pool + f.pool.len())
         f.plan.state.put_u64_le(HEAD_AT + 20 * 8, f.record.len() / 16)
-        f.plan.state.put_u64_le(HEAD_AT + 21 * 8, f.code.len())
+        f.plan.state.put_u64_le(HEAD_AT + 21 * 8, size)
         // 定数の後ろには、すぐコードが来る。
         if f.pool.len() + f.record.len() > f.target.code - f.target.pool { fail .Unsupported("program is too large") }
         f.pool.push_bytes(f.record.view_of())
@@ -458,10 +502,10 @@ priv fn machine(p: Program, entry: Option<u64>, move target: Target) -> Blob nee
         f.pool.put_u64_le(refs + id * 24, f.entries[id])
         f.pool.put_u64_le(refs + id * 24 + 8, l.funcs[id].sig)
     }
-    let b = Blob { target: f.target.clone(), state: std.bytes.Bytes.new(), pool: std.bytes.Bytes.new(), code: std.bytes.Bytes.new(), plan: Plan {}, entries: [], inits }
+    let b = Blob { target: f.target.clone(), state: std.bytes.Bytes.new(), pool: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(), pieces, size, plan: Plan {}, entries: [], inits }
     std.mem.swap(mut b.state, mut f.plan.state)
     std.mem.swap(mut b.pool, mut f.pool)
-    std.mem.swap(mut b.code, mut f.code)
+    std.mem.swap(mut b.head, mut f.code)
     std.mem.swap(mut b.plan, mut f.plan)
     std.mem.swap(mut b.entries, mut f.entries)
     b
@@ -581,7 +625,7 @@ priv fn generate_around(p: Program, b: Blob, blob: str, runtime: Vec<str>, tail:
     }
     emit_hosts(mut out, p, b, "")
     let at: u64 = 0
-    for (name, flags, size) in [("state", "aw", b.state.len()), ("pool", "a", b.pool.len()), ("code", "ax", b.code.len())] {
+    for (name, flags, size) in [("state", "aw", b.state.len()), ("pool", "a", b.pool.len()), ("code", "ax", b.size)] {
         out.push_str("__asm__(\".section .wasm_$name,\\\"$flags\\\"\\n.incbin \\\"$path\\\",$at,$size\\n.text\\n\");\n")
         at += size
     }
@@ -592,17 +636,27 @@ priv fn generate_around(p: Program, b: Blob, blob: str, runtime: Vec<str>, tail:
 // 塊のファイルの先頭の印。FAST の fast_load と合わせる。
 priv const BLOB_MARK: u64 = 0x31626f6c42646f6c
 
-/// 塊をファイルへ書くときの並び。実行時に読み込む CPU では、先頭に印と大きさと台の名前を付ける。
+/// 塊のファイルの先頭に付ける 64 バイト。印と大きさと台の名前。
+priv fn blob_head(b: Blob, name: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for n in [BLOB_MARK, b.state.len(), b.pool.len(), b.size] { out.push_u64_le(n) }
+    out.push_str(name)
+    out.resize(64, 0)
+    out
+}
+
+/// 塊をファイルへ書くときの並び。実行時に読み込む CPU では、先頭に印などを付ける。
 priv fn blob_bytes(b: Blob, name: str) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(64 + b.state.len() + b.pool.len() + b.code.len())
-    if b.target.arm {
-        for n in [BLOB_MARK, b.state.len(), b.pool.len(), b.code.len()] { out.push_u64_le(n) }
-        out.push_str(name)
-        out.resize(64, 0)
-    }
+    let out = std.bytes.Bytes.with_capacity(64 + b.state.len() + b.pool.len() + b.size)
+    if b.target.arm { out.push_bytes(blob_head(b, name).view_of()) }
     out.push_bytes(b.state.view_of())
     out.push_bytes(b.pool.view_of())
-    out.push_bytes(b.code.view_of())
+    let at = out.len()
+    out.push_bytes(b.head.view_of())
+    for x in b.pieces {
+        out.resize(at + x.at, 0)
+        out.push_bytes(x.bytes.view_of())
+    }
     out.into_vec()
 }
 
@@ -613,6 +667,7 @@ priv const FAST: str = r#"
 #define FAST_POOL 0xf040000000ull
 #else
 #define FAST_STATE 0x10000000ull
+#define FAST_POOL 0x18000000ull
 #endif
 #define HEAD ((u64 *)(FAST_STATE + 0x9000))
 typedef struct { u64 base, size, max; } MemoryInfo;
@@ -687,17 +742,18 @@ static const void *const fast_helpers[512] = {
   [64 + 258] = fast_relaxed_f32_u, [64 + 260] = fast_relaxed_f64_u, [64 + 275] = fast_dot8_add,
 };
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#define BLOB_MARK 0x31626f6c42646f6cull
+
 #if defined(__aarch64__)
 SHARED(u64, fast_code,)
 
-#include <fcntl.h>
-#include <sys/stat.h>
 #ifdef __APPLE__
 #include <libkern/OSCacheControl.h>
 #include <mach-o/dyld.h>
 #include <pthread.h>
 #endif
-#define BLOB_MARK 0x31626f6c42646f6cull
 
 COLD LIB void fast_map(u64 at, const u8 *from, u64 size) {
   void *p = mmap((void *)at, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
@@ -770,6 +826,24 @@ COLD LIB void fast_open(void) {
 // ヒープは、いちばん上の区画の後ろに、最大 1 GiB ずらして置かれる。固定番地とぶつからないよう、
 // 使わない区画を遠くに 1 つ置いておく。
 __asm__(".section .wasm_high,\"aw\"\n.fill 16\n.text\n");
+
+// 環境変数 WASM_BLOB が指す塊を、固定番地に写す。ファイルの中もページにそろえてあるので、写像するだけで済む。
+COLD LIB void fast_open(void) {
+  const char *path = getenv("WASM_BLOB");
+  struct stat st;
+  u64 head[8];
+  int fd = path ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+  if (fd < 0 || fstat(fd, &st) || pread(fd, head, 64, 0) != 64 || head[0] != BLOB_MARK) fatal("no program to run");
+  const struct { u64 at; int prot; } places[] = {{FAST_STATE, PROT_READ | PROT_WRITE}, {FAST_POOL, PROT_READ}, {FAST_CODE, PROT_READ | PROT_EXEC}};
+  u64 from = 0;
+  for (int i = 0; i < 3; i++) {
+    u64 size = head[1 + i];
+    from = (from + (i ? head[i] : 64) + 4095) & ~4095ull;
+    if (size > (u64)st.st_size || from > (u64)st.st_size - size) fatal("broken program");
+    if (size && mmap((void *)places[i].at, size, places[i].prot, MAP_PRIVATE | MAP_FIXED, fd, from) != (void *)places[i].at) fatal("cannot reserve program data");
+  }
+  close(fd);
+}
 #endif
 
 #if defined(__x86_64__)

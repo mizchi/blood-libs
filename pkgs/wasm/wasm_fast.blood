@@ -1306,133 +1306,134 @@ priv fn skip_memarg(mut r: Reader) fails { Error } {
     let _ = leb_u(mut r, 64)?
 }
 
-/// 1 命令を機械語にする。関数の最後の end まで来たら false を返す。
-priv fn fast_step(mut f: Fast, l: Layout, m: Module, inst: Instance, mut r: Reader) -> bool fails { Error } {
-    if f.dead {
-        skip_dead(mut f, mut r)?
-        pass_dead(mut f, r.pos)
-    }
-    f.pinned = 0
-    f.at = r.pos
-    let op = u8_of(mut r)?
-    if op >= 0x45 && op <= 0xc4 {
-        look(mut f, r)
-        fast_numeric(mut f, op)
-        return true
-    }
-    if op >= 0x28 && op <= 0x3e {
-        let a = memarg(m, inst, mut r, 3)?
-        look(mut f, r)
-        if op < 0x36 { fast_load(mut f, op, a) } else { fast_store(mut f, op, a) }
-        return true
-    }
-    match op {
-        0x20 => {
-            let i = leb32(mut r)?.to_u64()
-            f.stack.push(Entry { kind: K_LOCAL, t: f.homes[i].t, bits: i })
-            if is_last(mut f, f.at) { give_up(mut f, i) } else if r.data[r.pos] == 0x41 && r.data[r.pos + 2] == 0xfd { rotation(mut f, i, mut r) }
+/// 関数の本体を、最後の end まで機械語にする。
+priv fn fast_body(mut f: Fast, l: Layout, m: Module, inst: Instance, mut r: Reader) fails { Error } {
+    loop {
+        if f.dead {
+            skip_dead(mut f, mut r)?
+            pass_dead(mut f, r.pos)
         }
-        0x21 => local_set(mut f, leb32(mut r)?.to_u64())
-        0x22 => {
-            let i = leb32(mut r)?.to_u64()
-            local_tee(mut f, i)
-            if r.data[r.pos] == 0x41 && r.data[r.pos + 2] == 0xfd { rotation(mut f, i, mut r) }
+        f.pinned = 0
+        f.at = r.pos
+        let op = u8_of(mut r)?
+        if op >= 0x45 && op <= 0xc4 {
+            look(mut f, r)
+            fast_numeric(mut f, op)
+            continue
         }
-        0x41 => push_const(mut f, I32, leb_s(mut r, 32)?.to_u32().to_u64())
-        0x42 => push_const(mut f, I64, leb_s(mut r, 64)?.to_u64())
-        0x43 => push_const(mut f, F32, fixed(mut r, 4)?)
-        0x44 => push_const(mut f, F64, fixed(mut r, 8)?)
-        0x00 => {
-            trap_now(mut f, 0)
-            die(mut f)
+        if op >= 0x28 && op <= 0x3e {
+            let a = memarg(m, inst, mut r, 3)?
+            look(mut f, r)
+            if op < 0x36 { fast_load(mut f, op, a) } else { fast_store(mut f, op, a) }
+            continue
         }
-        0x01 => ()
-        0x02 | 0x03 | 0x04 => {
-            let s = shape(m, mut r)?
-            enter_block(mut f, m, op, s, r.pos)
-        }
-        0x05 => else_block(mut f, m)
-        0x0b => return end_block(mut f, m)
-        0x0c => br(mut f, m, leb32(mut r)?.to_u64())
-        0x0d => br_if(mut f, m, leb32(mut r)?.to_u64())
-        0x0e => br_table_fast(mut f, m, mut r)?
-        0x0f => br(mut f, m, f.blocks.len() - 1)
-        0x10 | 0x12 => {
-            let id = leb32(mut r)?.to_u64()
-            let t = m.types[m.funcs[id].to_u64()]
-            if op == 0x12 { tail_function(mut f, inst.funcs[id], t) } else if product_inline(mut f, m, inst, r.data, id) { } else {
-                pass_values(mut f, t.params)
-                call_direct(mut f, inst.funcs[id], false)
-                take_results(mut f, t.results)
+        match op {
+            0x20 => {
+                let i = leb32(mut r)?.to_u64()
+                f.stack.push(Entry { kind: K_LOCAL, t: f.homes[i].t, bits: i })
+                if is_last(mut f, f.at) { give_up(mut f, i) } else if r.data[r.pos] == 0x41 && r.data[r.pos + 2] == 0xfd { rotation(mut f, i, mut r) }
             }
-        }
-        0x11 | 0x13 => {
-            let i = leb32(mut r)?.to_u64()
-            let (table, _) = table_index(m, inst, mut r)?
-            if op == 0x11 { call_indirect(mut f, table, inst.types[i], m.types[i]) }
-            else { tail_indirect(mut f, table, inst.types[i], m.types[i]) }
-        }
-        0x1a => {
-            let e = taken_entry(mut f)
-            free_entry(mut f, e)
-        }
-        0x1b | 0x1c => {
-            if op == 0x1c { r.pos += 2 }
-            look(mut f, r)
-            fast_select(mut f)
-        }
-        0x23 => {
-            let id = inst.globals[leb32(mut r)?.to_u64()]
-            let def = l.globals[id]
-            look(mut f, r)
-            if def.type_of.mutable { read_global(mut f, def.type_of.value, f.plan.globals[id]) } else { push_value(mut f, def.init) }
-        }
-        0x24 => {
-            let id = inst.globals[leb32(mut r)?.to_u64()]
-            let e = taken_entry(mut f)
-            copy_to(mut f, absolute(f.plan.globals[id]), e)
-            free_entry(mut f, e)
-        }
-        0x25 | 0x26 => {
-            let (table, element) = table_index(m, inst, mut r)?
-            look(mut f, r)
-            let v = if op == 0x26 { loaded(mut f, taken_entry(mut f)) } else { NONE }
-            let index = loaded(mut f, taken_entry(mut f))
-            let i = reg_of(f, index)
-            check_slot(mut f, table, i, 2)
-            if op == 0x26 {
-                table_slot(mut f, table, i, true, reg_of(f, v))
-                free_entry(mut f, v)
-                free_entry(mut f, index)
-            } else {
-                let d = target(mut f, false, index, NONE)
-                table_slot(mut f, table, i, false, d)
-                result(mut f, element, d, index, NONE)
+            0x21 => local_set(mut f, leb32(mut r)?.to_u64())
+            0x22 => {
+                let i = leb32(mut r)?.to_u64()
+                local_tee(mut f, i)
+                if r.data[r.pos] == 0x41 && r.data[r.pos + 2] == 0xfd { rotation(mut f, i, mut r) }
             }
+            0x41 => push_const(mut f, I32, leb_s(mut r, 32)?.to_u32().to_u64())
+            0x42 => push_const(mut f, I64, leb_s(mut r, 64)?.to_u64())
+            0x43 => push_const(mut f, F32, fixed(mut r, 4)?)
+            0x44 => push_const(mut f, F64, fixed(mut r, 8)?)
+            0x00 => {
+                trap_now(mut f, 0)
+                die(mut f)
+            }
+            0x01 => ()
+            0x02 | 0x03 | 0x04 => {
+                let s = shape(m, mut r)?
+                enter_block(mut f, m, op, s, r.pos)
+            }
+            0x05 => else_block(mut f, m)
+            0x0b => { if !end_block(mut f, m) { return } }
+            0x0c => br(mut f, m, leb32(mut r)?.to_u64())
+            0x0d => br_if(mut f, m, leb32(mut r)?.to_u64())
+            0x0e => br_table_fast(mut f, m, mut r)?
+            0x0f => br(mut f, m, f.blocks.len() - 1)
+            0x10 | 0x12 => {
+                let id = leb32(mut r)?.to_u64()
+                let t = m.types[m.funcs[id].to_u64()]
+                if op == 0x12 { tail_function(mut f, inst.funcs[id], t) } else if product_inline(mut f, m, inst, r.data, id) { } else {
+                    pass_values(mut f, t.params)
+                    call_direct(mut f, inst.funcs[id], false)
+                    take_results(mut f, t.results)
+                }
+            }
+            0x11 | 0x13 => {
+                let i = leb32(mut r)?.to_u64()
+                let (table, _) = table_index(m, inst, mut r)?
+                if op == 0x11 { call_indirect(mut f, table, inst.types[i], m.types[i]) }
+                else { tail_indirect(mut f, table, inst.types[i], m.types[i]) }
+            }
+            0x1a => {
+                let e = taken_entry(mut f)
+                free_entry(mut f, e)
+            }
+            0x1b | 0x1c => {
+                if op == 0x1c { r.pos += 2 }
+                look(mut f, r)
+                fast_select(mut f)
+            }
+            0x23 => {
+                let id = inst.globals[leb32(mut r)?.to_u64()]
+                let def = l.globals[id]
+                look(mut f, r)
+                if def.type_of.mutable { read_global(mut f, def.type_of.value, f.plan.globals[id]) } else { push_value(mut f, def.init) }
+            }
+            0x24 => {
+                let id = inst.globals[leb32(mut r)?.to_u64()]
+                let e = taken_entry(mut f)
+                copy_to(mut f, absolute(f.plan.globals[id]), e)
+                free_entry(mut f, e)
+            }
+            0x25 | 0x26 => {
+                let (table, element) = table_index(m, inst, mut r)?
+                look(mut f, r)
+                let v = if op == 0x26 { loaded(mut f, taken_entry(mut f)) } else { NONE }
+                let index = loaded(mut f, taken_entry(mut f))
+                let i = reg_of(f, index)
+                check_slot(mut f, table, i, 2)
+                if op == 0x26 {
+                    table_slot(mut f, table, i, true, reg_of(f, v))
+                    free_entry(mut f, v)
+                    free_entry(mut f, index)
+                } else {
+                    let d = target(mut f, false, index, NONE)
+                    table_slot(mut f, table, i, false, d)
+                    result(mut f, element, d, index, NONE)
+                }
+            }
+            0x3f => {
+                let mem = memory_index(m, inst, mut r)?
+                look(mut f, r)
+                let d = target(mut f, false, NONE, NONE)
+                read_from(mut f, d, absolute(f.plan.memory_sizes[mem]), I64)
+                bytes_to_pages(mut f, d)
+                result(mut f, I32, d, NONE, NONE)
+            }
+            0x40 => {
+                let mem = memory_index(m, inst, mut r)?
+                call_helper(mut f, H_GROW, [mem], [I32], [I32])
+            }
+            0xd0 => push_const(mut f, reference_type(mut r)?, 0)
+            0xd1 => {
+                look(mut f, r)
+                fast_numeric(mut f, 0x50)
+            }
+            0xd2 => push_const(mut f, FUNCREF, f.plan.refs + inst.funcs[leb32(mut r)?.to_u64()] * 24)
+            0xfc => fast_misc(mut f, m, inst, mut r)?
+            0xfd => if f.target.arm { a64_simd(mut f, m, inst, mut r)? } else { x64_simd(mut f, m, inst, mut r)? }
+            _ => fail .Malformed("illegal opcode")
         }
-        0x3f => {
-            let mem = memory_index(m, inst, mut r)?
-            look(mut f, r)
-            let d = target(mut f, false, NONE, NONE)
-            read_from(mut f, d, absolute(f.plan.memory_sizes[mem]), I64)
-            bytes_to_pages(mut f, d)
-            result(mut f, I32, d, NONE, NONE)
-        }
-        0x40 => {
-            let mem = memory_index(m, inst, mut r)?
-            call_helper(mut f, H_GROW, [mem], [I32], [I32])
-        }
-        0xd0 => push_const(mut f, reference_type(mut r)?, 0)
-        0xd1 => {
-            look(mut f, r)
-            fast_numeric(mut f, 0x50)
-        }
-        0xd2 => push_const(mut f, FUNCREF, f.plan.refs + inst.funcs[leb32(mut r)?.to_u64()] * 24)
-        0xfc => fast_misc(mut f, m, inst, mut r)?
-        0xfd => if f.target.arm { a64_simd(mut f, m, inst, mut r)? } else { x64_simd(mut f, m, inst, mut r)? }
-        _ => fail .Malformed("illegal opcode")
     }
-    true
 }
 
 /// ローカル i の値を積んだ直後に呼ぶ。それを左右へずらして合わせる並びが続くなら、レーンごとの回転としてまとめて変換する。
@@ -1630,7 +1631,7 @@ priv fn function_body(mut f: Fast, l: Layout, m: Module, inst: Instance, data: [
     tally(mut f, 0)
     let end = label(mut f)
     f.blocks.push(Block { op: 0, shape: BlockShape { index: .Some(type_index) }, height: 0, start: end, end })
-    while fast_step(mut f, l, m, inst, mut r)? { }
+    fast_body(mut f, l, m, inst, mut r)?
     put_edges(mut f)
     finish_code(mut f)
 }
