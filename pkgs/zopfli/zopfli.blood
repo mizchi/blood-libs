@@ -441,7 +441,7 @@ priv fn tailored(s: Store, from: u64, to: u64) -> Coding {
     smooth(mut even, 0, FAR)
     smooth(mut even, FAR, SYMBOLS)
     let (a, b) = (code_lengths(counts), code_lengths(even))
-    let (size, other) = (smallest_tree(a).size + body_size(counts, a), smallest_tree(b).size + body_size(counts, b))
+    let (size, other) = (smallest_tree(a).0 + body_size(counts, a), smallest_tree(b).0 + body_size(counts, b))
     if other < size { Coding { lengths: b, size: other } } else { Coding { lengths: a, size } }
 }
 
@@ -498,31 +498,45 @@ priv fn limited(counts: [u64], most: u64) -> Vec<u64> {
     used.sort_by_key({ i => counts[i] })
     let n = used.len()
     let levels = std.num.min(n - 1, most)
-    // 段ごとに、葉と、前の段を 2 つずつ組にしたものを、軽い順に混ぜる。葉かどうかだけを覚えておく。
-    let marks: Vec<bool> = []
-    let starts: Vec<u64> = []
-    let below: Vec<u64> = []
-    for _ in 0..levels {
-        starts.push(marks.len())
-        let row: Vec<u64> = []
+    // 段ごとに、葉と、前の段を 2 つずつ組にしたものを、軽い順に混ぜる。葉なら 1 を覚えておく。
+    // どちらかが尽きても比べるだけで済むように、終わりに重いものを置く。
+    let weights: Vec<u64> = Vec.with_capacity(n + 1)
+    for i in used { weights.push(counts[i]) }
+    weights.push(HEAVY)
+    let marks: Vec<u8> = Vec.with_capacity(2 * n * levels)
+    let starts: [u64; 16] = [0; 16]
+    let below: Vec<u64> = [HEAVY, HEAVY]
+    let row: Vec<u64> = []
+    for level in 0..levels {
+        starts[level] = marks.len()
+        row.clear()
+        row.reserve(2 * n + 2)
         let (leaf, pair) = (0u64, 0u64)
-        while leaf < n || pair + 1 < below.len() {
-            let take = pair + 1 >= below.len() || leaf < n && counts[used[leaf]] < below[pair] + below[pair + 1]
-            marks.push(take)
-            if take { row.push(counts[used[leaf]]); leaf += 1 } else { row.push(below[pair] + below[pair + 1]); pair += 2 }
+        for _ in 0..n + (below.len() - 2) / 2 {
+            let (one, two) = (weights[leaf], below[pair] + below[pair + 1])
+            let take = if one < two { 1u64 } else { 0 }
+            marks.push(take.to_u8())
+            row.push(std.num.min(one, two))
+            leaf += take
+            pair += 2 - 2 * take
         }
-        below = row
+        row.push(HEAVY)
+        row.push(HEAVY)
+        std.mem.swap(mut below, mut row)
     }
     let need = 2 * n - 2
     for level in 0..levels {
         let start = starts[levels - 1 - level]
         let leaves = 0u64
-        for mark in marks[start..start + need] { if mark { leaves += 1 } }
+        for mark in marks[start..start + need] { leaves += mark.to_u64() }
         for i in used[0..leaves] { out[i] += 1 }
         need = 2 * (need - leaves)
     }
     out
 }
+
+// どの回数の和よりも大きく、4 つ足してもあふれない。
+priv const HEAVY: u64 = 1 << 61
 
 // 符号の長さの列を、繰り返しをまとめて書いたもの。
 priv struct Tree {
@@ -533,52 +547,95 @@ priv struct Tree {
     lengths: Vec<u64>
     // 書く長さの個数。
     sent: u64
-    size: u64
 }
 
 const ORDER: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 
-priv fn smallest_tree(lengths: [u64]) -> Tree {
-    let best = tree(lengths, 0)
-    for how in 1..8 {
-        let t = tree(lengths, how)
-        if t.size < best.size { best = t }
+// 最も小さいときの大きさと、そのときの how。
+priv fn smallest_tree(lengths: [u64]) -> (u64, u64) {
+    let spans = spans(lengths)
+    let best = (std.u64.MAX, 0u64)
+    let runs: Vec<(u64, u64)> = []
+    for how in 0..8 {
+        runs.clear()
+        push_runs(mut runs, spans, how)
+        let counts = symbol_counts(runs)
+        let size = tree_size(counts, limited(counts, 7))
+        if size < best.0 { best = (size, how) }
     }
     best
 }
 
+priv fn tree_size(counts: [u64], codes: [u64]) -> u64 {
+    let size = 14 + 3 * sent(counts) + 2 * counts[16] + 3 * counts[17] + 7 * counts[18]
+    for k in 0..19 { size += counts[k] * codes[k] }
+    size
+}
+
+priv fn sent(counts: [u64]) -> u64 {
+    let n = 19u64
+    while n > 4 && counts[ORDER[n - 1]] == 0 { n -= 1 }
+    n
+}
+
+priv fn used_literals(lengths: [u64]) -> u64 {
+    let n = 286u64
+    while n > 257 && lengths[n - 1] == 0 { n -= 1 }
+    n
+}
+
+priv fn used_dists(lengths: [u64]) -> u64 {
+    let n = 30u64
+    while n > 1 && lengths[FAR + n - 1] == 0 { n -= 1 }
+    n
+}
+
+// 同じ長さが何個続くか。文字から距離へまたがってもよい。
+priv fn spans(lengths: [u64]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.with_capacity(64)
+    let (now, count) = (lengths[0], 0u64)
+    for part in [lengths[0..used_literals(lengths)], lengths[FAR..FAR + used_dists(lengths)]] {
+        for length in part {
+            if length != now {
+                out.push((now, count))
+                now = length
+                count = 0
+            }
+            count += 1
+        }
+    }
+    out.push((now, count))
+    out
+}
+
 // how の 3 ビットは、16、17、18 の記号を使うかどうか。
-priv fn tree(lengths: [u64], how: u64) -> Tree {
-    let (literals, dists) = (286u64, 30u64)
-    while literals > 257 && lengths[literals - 1] == 0 { literals -= 1 }
-    while dists > 1 && lengths[FAR + dists - 1] == 0 { dists -= 1 }
-    let runs: Vec<(u64, u64)> = []
-    let total = literals + dists
-    let i = 0u64
-    while i < total {
-        let length = lengths[if i < literals { i } else { FAR + i - literals }]
-        let count = 1u64
-        while i + count < total && lengths[if i + count < literals { i + count } else { FAR + i + count - literals }] == length { count += 1 }
-        i += count
+priv fn push_runs(mut out: Vec<(u64, u64)>, spans: [(u64, u64)], how: u64) {
+    for (length, total) in spans {
+        let count = total
         if length == 0 {
-            while how & 4 > 0 && count >= 11 { let n = std.num.min(count, 138); runs.push((18, n - 11)); count -= n }
-            while how & 2 > 0 && count >= 3 { let n = std.num.min(count, 10); runs.push((17, n - 3)); count -= n }
+            while how & 4 > 0 && count >= 11 { let n = std.num.min(count, 138); out.push((18, n - 11)); count -= n }
+            while how & 2 > 0 && count >= 3 { let n = std.num.min(count, 10); out.push((17, n - 3)); count -= n }
         }
         if how & 1 > 0 && count >= 4 {
-            runs.push((length, 0))
+            out.push((length, 0))
             count -= 1
-            while count >= 3 { let n = std.num.min(count, 6); runs.push((16, n - 3)); count -= n }
+            while count >= 3 { let n = std.num.min(count, 6); out.push((16, n - 3)); count -= n }
         }
-        for _ in 0..count { runs.push((length, 0)) }
+        for _ in 0..count { out.push((length, 0)) }
     }
-    let counts: Vec<u64> = Vec.filled(19, 0u64)
+}
+
+priv fn symbol_counts(runs: [(u64, u64)]) -> [u64; 19] {
+    let counts: [u64; 19] = [0; 19]
     for (symbol, _) in runs { counts[symbol] += 1 }
-    let codes = limited(counts, 7)
-    let sent = 19u64
-    while sent > 4 && counts[ORDER[sent - 1]] == 0 { sent -= 1 }
-    let size = 14 + 3 * sent + 2 * counts[16] + 3 * counts[17] + 7 * counts[18]
-    for k in 0..19 { size += counts[k] * codes[k] }
-    Tree { runs, literals, dists, lengths: codes, sent, size }
+    counts
+}
+
+priv fn tree(lengths: [u64], how: u64) -> Tree {
+    let runs: Vec<(u64, u64)> = []
+    push_runs(mut runs, spans(lengths), how)
+    let counts = symbol_counts(runs)
+    Tree { runs, literals: used_literals(lengths), dists: used_dists(lengths), lengths: limited(counts, 7), sent: sent(counts) }
 }
 
 priv fn stored_size(bytes: u64) -> u64 { (bytes + 65534) / 65535 * 40 + bytes * 8 }
@@ -717,7 +774,7 @@ priv fn Bits.block(mut w: Bits, data: [u8], s: Store, from: u64, to: u64, last: 
         return
     }
     w.put(final | 4, 3)
-    let t = smallest_tree(own.lengths)
+    let t = tree(own.lengths, smallest_tree(own.lengths).1)
     w.put(t.literals - 257, 5)
     w.put(t.dists - 1, 5)
     w.put(t.sent - 4, 4)
