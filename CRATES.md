@@ -32,7 +32,7 @@ These were left out:
 
 The ports do not copy the original APIs. They follow Blood conventions, with default arguments, `fails`, slices and closures. The module name is `playground.<file name>`.
 
-[`heck`](crates/heck) is a package of its own, which other projects can add without the rest of this repository. Its module name is `heck`.
+[`heck`](crates/heck) is a package of its own, which other projects can add without the rest of this repository. Its module name is `heck`. The rest cannot be added as a dependency at the moment: Blood 0.0.22 does not find a neighbouring package when the package that needs it is at the root of a Git repository.
 
 ## Ported crates
 
