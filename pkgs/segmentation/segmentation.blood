@@ -20,7 +20,8 @@ priv const MID_NUM_LET_Q: u32 = 1 << 14 | SINGLE_QUOTE
 priv const DOUBLE_QUOTE: u32 = 1 << 16
 priv const REGIONAL: u32 = 1 << 17
 priv const SPACE: u32 = 1 << 18
-priv const PICTOGRAPH: u32 = 1 << 31
+priv const PICTOGRAPH: u32 = 1 << 30
+priv const TEXT: u32 = 1 << 31  // 文字か数字
 
 priv const SEP: u32 = 1 << 3
 priv const SP: u32 = 1 << 6
@@ -40,16 +41,27 @@ priv fn kinds(c: u32) -> u32 {
 }
 priv fn word_kind(c: u32) -> u32 {
     let k = kinds(c)
-    1u32 << (k & 31) | (if k & 32 != 0 { PICTOGRAPH } else { 0 })
+    1u32 << (k & 31) | (k >> 5 & 3) << 30
 }
 priv fn sentence_kind(c: u32) -> u32 { 1u32 << (kinds(c) >> 8) }
 
 priv const WORD_SKIP: u32 = EXTEND | FORMAT | ZWJ
+// WB5 から先の規則に、前か後ろの文字として出てくる種別。
+priv const WORD_INNER: u32 = LETTER | NUMERIC | KATAKANA | EXTEND_NUM_LET | MID_LETTER | MID_NUM | MID_NUM_LET_Q | DOUBLE_QUOTE
+
+priv const ASCII_KINDS: [u32; 128] = make_ascii_kinds()
+priv fn make_ascii_kinds() -> [u32; 128] {
+    let out: [u32; 128] = [0; 128]
+    for c in 0u32..128 { out[c.to_u64()] = word_kind(c) }
+    out
+}
 
 // `at` の文字より後で最初の、読み飛ばさない文字の種別。
 priv fn word_kind_after(s: str, at: u64) -> u32 {
     let first = true
-    for c in s[at..].chars() {
+    // 束縛しないと、残りの文字列を丸ごと写す。
+    let rest: view str = s[at..]
+    for c in rest.chars() {
         let k = word_kind(c)
         if !first && k & WORD_SKIP == 0 { return k }
         first = false
@@ -63,6 +75,7 @@ priv fn word_joins(raw: u32, a: u32, b: u32, k: u32, s: str, at: u64) -> bool {
     if raw & ZWJ != 0 && k & PICTOGRAPH != 0 { return true }  // WB3c
     if raw & SPACE != 0 && k & SPACE != 0 { return true }  // WB3d
     if k & WORD_SKIP != 0 { return true }  // WB4
+    if b & WORD_INNER == 0 || k & WORD_INNER == 0 { return false }
     if b & (LETTER | NUMERIC) != 0 && k & (LETTER | NUMERIC) != 0 { return true }  // WB5, 8, 9, 10
     if b & HEBREW != 0 && k & SINGLE_QUOTE != 0 { return true }  // WB7a
     if b & LETTER != 0 && k & (MID_LETTER | MID_NUM_LET_Q) != 0 && word_kind_after(s, at) & LETTER != 0 { return true }  // WB6
@@ -78,42 +91,55 @@ priv fn word_joins(raw: u32, a: u32, b: u32, k: u32, s: str, at: u64) -> bool {
 
 /// Cuts the text at every word boundary. The pieces include the spaces and punctuation, so they
 /// join back into the text.
-pub fn split_words(s: str) -> Vec<view str> {
+pub fn split_words(s: str) -> Vec<view str> { word_pieces(s, false) }
+
+/// The pieces of `split_words` that hold a letter or a digit.
+pub fn words(s: str) -> Vec<view str> { word_pieces(s, true) }
+
+priv fn word_pieces(s: str, only_text: bool) -> Vec<view str> {
+    let bytes: [u8] = s
     let out: Vec<view str> = []
     let start: u64 = 0
     let raw: u32 = 0
     let a: u32 = 0
     let b: u32 = 0
     let flags: u64 = 0  // 直前まで続く国旗用文字の数(WB15, 16)
-    for (at, c) in s.char_indices() {
-        let k = word_kind(c)
+    let keep = !only_text
+    let at: u64 = 0
+    while at < bytes.len() {
+        let (k, size) = if bytes[at] < 128 { (ASCII_KINDS[bytes[at].to_u64()], 1u64) } else { let c = std.text.decode_char(s, at); (word_kind(c.c), c.len) }
         let paired = b & k & REGIONAL != 0 && flags % 2 == 1
         if at > 0 && !paired && !word_joins(raw, a, b, k, s, at) {
-            let piece: view str = s[start..at]
-            out.push(piece)
+            if keep { let piece: view str = s[start..at]; out.push(piece) }
+            keep = !only_text
             start = at
         }
+        if k & TEXT != 0 { keep = true }
         if k & WORD_SKIP == 0 || raw == 0 || raw & (CR | LF | NEWLINE) != 0 {
             flags = if k & REGIONAL != 0 { flags + 1 } else { 0 }
             a = b
             b = k
         }
         raw = k
+        at += size
+        // 英数字どうしは切れない(WB5, 8, 9, 10)ので、ASCII が続く限りまとめて進める。
+        if k & (LETTER | NUMERIC) != 0 {
+            while at < bytes.len() && bytes[at] < 128 && ASCII_KINDS[bytes[at].to_u64()] & (LETTER | NUMERIC) != 0 {
+                a = b
+                b = ASCII_KINDS[bytes[at].to_u64()]
+                raw = b
+                keep = true
+                at += 1
+            }
+        }
     }
-    if start < s.len() { let piece: view str = s[start..]; out.push(piece) }
+    if start < s.len() && keep { let piece: view str = s[start..]; out.push(piece) }
     out
 }
 
 priv fn has_text(s: str) -> bool {
-    for c in s.chars() { if std.text.is_alphanumeric(c) { return true } }
+    for c in s.chars() { if word_kind(c) & TEXT != 0 { return true } }
     false
-}
-
-/// The pieces of `split_words` that hold a letter or a digit.
-pub fn words(s: str) -> Vec<view str> {
-    let out = split_words(s)
-    out.retain() { piece => has_text(piece) }
-    out
 }
 
 // 文末記号のあとをどこまで読んだか。
@@ -122,7 +148,8 @@ priv enum Ending { No, Term, Close, Space }
 
 // SB8: 略語などの . のあと、大文字や別の文末より先に小文字が来るなら文は続いている。
 priv fn lower_follows(s: str, from: u64) -> bool {
-    for c in s[from..].chars() {
+    let rest: view str = s[from..]
+    for c in rest.chars() {
         let k = sentence_kind(c)
         if k & LOWER != 0 { return true }
         if k & (OTHER_LETTER | UPPER | SEP | CR | LF | TERM) != 0 { return false }
