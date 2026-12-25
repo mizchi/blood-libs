@@ -12,40 +12,88 @@ pub enum Error {
 
 priv const DIGITS: [u8; 85] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#"
 
+priv const VALUES: [u8; 256] = values()
+// 表にない文字の値。
+priv const NONE: u8 = 255
+
+priv fn values() -> [u8; 256] {
+    let out: [u8; 256] = [NONE; 256]
+    for i in 0..85 { out[DIGITS[i].to_u64()] = i.to_u8() }
+    out
+}
+
 /// Data that is not a multiple of 4 bytes ends in a group that starts with one `#` per missing byte, as the Rust
 /// crate writes it; other implementations refuse such data.
 pub fn encode(data: [u8]) -> str {
-    let out: str = ""
-    for at in 0..(data.len() + 3) / 4 {
-        let end = std.num.min(4 * at + 4, data.len())
-        let n: u64 = 0
-        for i in 4 * at..end { n = n << 8 | data[i].to_u64() }
-        let missing = 4 * at + 4 - end
-        let scale: u64 = 52200625
-        for k in 0..5 {
-            out.push_char(std.text.Char(if k < missing { '#' } else { DIGITS[n / scale % 85].to_u32() }))
-            scale /= 85
-        }
+    let groups = data.len / 4
+    // 5 文字を 8 バイトで書き、はみ出した分は次の組が上書きする。
+    let out = Vec.zeroed_u8(5 * groups + 8)
+    for k in 0..groups { put(mut out, 5 * k, std.bytes.load_u32_be(data, 4 * k)) }
+    let missing = 4 * groups + 4 - data.len
+    if missing < 4 {
+        let n: u32 = 0
+        for b in data[4 * groups..data.len] { n = n << 8 | b.to_u32() }
+        put(mut out, 5 * groups, n)
+        for k in 0..missing { out[5 * groups + k] = '#' }
     }
-    out
+    out.truncate(if missing < 4 { 5 * groups + 5 } else { 5 * groups })
+    out.into_str() ?? ""
+}
+
+@inline
+@overflow(wrap)
+priv fn put(mut out: [u8], at: u64, n: u32) {
+    let text: u64 = 0
+    let rest = n
+    for _ in 0..5 {
+        text = text << 8 | DIGITS[(rest % 85).to_u64()].to_u64()
+        rest /= 85
+    }
+    std.bytes.store_u64_le_slice(mut out, at, text)
 }
 
 pub fn decode(s: str) -> Vec<u8> fails { Error } {
     let b: [u8] = s
-    if b.len() % 5 != 0 { fail .Length }
-    let out: Vec<u8> = []
-    for at in 0..b.len() / 5 {
+    if b.len % 5 != 0 { fail .Length }
+    let groups = b.len / 5
+    let out = Vec.zeroed_u8(4 * groups)
+    // # は 84 の桁でもある。# で始まる 5 文字は 32 ビットに収まらないので、端数の印と区別できる。
+    let whole = if groups > 0 && b[b.len - 5] == '#' { groups - 1 } else { groups }
+    for k in 0..whole {
+        let n = take(b, 5 * k)
+        if n >> 32 != 0 { fail reason(b, 5 * k, 5 * k) }
+        std.bytes.store_u32_be_slice(mut out, 4 * k, n.to_u32())
+    }
+    if whole < groups {
+        let at = 5 * whole
         let missing: u64 = 0
-        if 5 * at + 5 == b.len() { while missing < 4 && b[5 * at + missing] == '#' { missing += 1 } }
-        // # は 84 の桁でもある。'#' で始まる 5 文字は 32 ビットに収まらないので、端数の印と区別できる。
-        let n: u64 = 0
-        for i in 5 * at + missing..5 * at + 5 {
-            let v = std.bytes.find_byte(DIGITS, 0, 85, b[i])
-            if v == 85 { fail .Invalid { at: i } }
-            n = n * 85 + v
-        }
-        if missing > 3 || n >> 8 * (4 - missing) != 0 { fail .TooLarge { at: 5 * at } }
+        while missing < 4 && b[at + missing] == '#' { missing += 1 }
+        let last: [u8; 5] = [DIGITS[0]; 5]
+        for i in missing..5 { last[i] = b[at + i] }
+        let n = take(last, 0)
+        if missing > 3 || n >> 8 * (4 - missing) != 0 { fail reason(b, at, at + missing) }
+        out.truncate(4 * whole)
         for k in missing..4 { out.push((n >> 24 - 8 * k & 255).to_u8()) }
     }
     out
+}
+
+// 5 文字の値。表にない文字があれば 32 ビットを超える。
+@inline
+@overflow(wrap)
+priv fn take(b: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    let seen: u8 = 0
+    for c in b[at..at + 5] {
+        let v = VALUES[c.to_u64()]
+        seen |= v
+        n = n * 85 + v.to_u64()
+    }
+    if seen >= 128 { std.u64.MAX } else { n }
+}
+
+@cold
+priv fn reason(b: [u8], group: u64, from: u64) -> Error {
+    for i in from..group + 5 { if VALUES[b[i].to_u64()] == NONE { return .Invalid { at: i } } }
+    .TooLarge { at: group }
 }
