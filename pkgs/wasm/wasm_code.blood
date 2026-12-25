@@ -17,6 +17,13 @@ priv struct Frame {
     entered: bool
     unreachable: bool = false
     used: bool = false
+    // 回数を数える場所の番号と、ここまでに分かった、終わりへ飛んでくる回数。
+    // tabled なら br_table も飛んでくるので、足し合わせずに数えた値を使う。
+    site: u64 = 0
+    tabled: bool = false
+    arrived: u64 = 0
+    // if の条件が成り立たなかった回数。
+    skipped: u64 = 0
 }
 
 /// 生成コードが必要とする宣言。前置きを書くときにまとめて読む。
@@ -64,6 +71,58 @@ priv struct Gen {
     // いまの関数が SIMD を使うか。
     vectors: bool = false
     tail_seen: bool = false
+    // 前に動かしたときの、場所ごとの回数。なければ空。番号の付け方は count_sites を参照。
+    counts: Vec<u64> = []
+    // この関数の最初の番号と、次の番号。
+    first_site: u64 = 1
+    site: u64 = 0
+    // いまの場所を通った回数と、それが変わった位置。
+    now: u64 = 0
+    marks: Vec<Mark> = []
+    // 関数 1 つの、行ごとの回数の合計。
+    weight: u64 = 0
+    // Clang に渡す、いまの関数の行ごとの回数。
+    profile: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+@derive(Copy)
+priv struct Mark { at: u64, count: u64 }
+
+priv fn counted(g: Gen, site: u64) -> u64 { if g.first_site + site < g.counts.len() { g.counts[g.first_site + site] } else { 0 } }
+
+/// ここから先を通った回数を決める。
+priv fn mark(mut g: Gen, count: u64) {
+    g.now = count
+    if !g.counts.is_empty() { g.marks.push(Mark { at: g.out.len(), count }) }
+}
+
+/// depth 段外へ飛んだ回数を、飛び先に足す。
+priv fn arrive(mut g: Gen, depth: u64, count: u64) {
+    let at = g.frames.len() - 1 - depth
+    if g.live { g.frames[at].arrived += count }
+}
+
+/// 関数 1 つの行ごとの回数を書く。0 行目が関数の宣言で、2 行目から本体が始まる。
+priv fn write_profile(mut g: Gen, name: str) {
+    let lines = std.bytes.Bytes.new()
+    let (line, total, m) = (2u64, 0u64, 0u64)
+    let start: u64 = 0
+    let text = g.out.view_of()
+    for i in 0..text.len + 1 {
+        // 最後の行は、改行で終わっていないことがある。
+        let ends = if i < text.len { text[i] == '\n' } else { start < i }
+        if !ends { continue }
+        while m + 1 < g.marks.len() && g.marks[m + 1].at <= start { m += 1 }
+        let n = g.marks[m].count
+        lines.push_str(" $line: $n\n")
+        total += n
+        line += 1
+        start = i + 1
+    }
+    g.weight = total
+    g.profile.clear()
+    g.profile.push_str("$name:$total:${g.marks[0].count}\n")
+    g.profile.push_bytes(lines.view_of())
 }
 
 /// 式が読む変数の集合。番号を 64 で割った余りだけを覚えるので、余分な退避はあっても見落としはない。
@@ -389,8 +448,12 @@ priv fn enter(mut g: Gen, op: u8, t: FuncType) fails { Error } {
     if g.live { for i in g.types.len() - n..g.types.len() { settle(mut g, i) } }
     let label = g.labels
     g.labels += 1
-    if op == 3 { put(mut g, "L$label:;\n") }
-    g.frames.push(Frame { op, params: t.params.clone(), results: t.results.clone(), height: g.types.len() - n, label, entered: g.live })
+    if op == 3 {
+        put(mut g, "L$label:;\n")
+        mark(mut g, g.now + counted(g, g.site))
+    }
+    g.frames.push(Frame { op, params: t.params.clone(), results: t.results.clone(), height: g.types.len() - n, label, entered: g.live, site: g.site })
+    g.site += count_sites(op)
 }
 
 /// フレームの終わりで、結果だけが残っていることを確かめる。
@@ -420,10 +483,12 @@ priv fn otherwise(mut g: Gen) fails { Error } {
     if g.live {
         settle_top(mut g, g.frames[top].results.len())
         g.frames[top].used = true
+        g.frames[top].arrived += g.now
         g.out.push_str("goto L$label;\n")
     }
     g.live = g.frames[top].entered
     put(mut g, "E$label:;\n")
+    mark(mut g, g.frames[top].skipped)
     g.frames[top].op = 5
     g.frames[top].unreachable = false
     restart(mut g, g.frames[top].params.clone(), g.frames[top].height)
@@ -439,6 +504,9 @@ priv fn finish(mut g: Gen) fails { Error } {
     // 合流するときだけ、値を決まった変数へそろえる。
     let joins = g.frames[top].used || op == 4 || op == 5
     if joins { settle_top(mut g, results.len()) }
+    let come = g.frames[top].arrived + if g.live { g.now } else { 0 }
+    if op == 4 { come += g.frames[top].skipped }
+    if g.frames[top].tabled { come = counted(g, g.frames[top].site + if op == 2 { 0 } else { 1 }) }
     if op == 4 && g.frames[top].entered {
         g.live = true
         g.out.push_str("E$label:;\n")
@@ -447,6 +515,7 @@ priv fn finish(mut g: Gen) fails { Error } {
         g.live = true
         g.out.push_str("L$label:;\n")
     }
+    if op != 3 && g.live { mark(mut g, come) }
     let height = g.frames[top].height
     g.frames.truncate(top)
     if joins || !g.live { restart(mut g, results, height) }
@@ -826,6 +895,12 @@ priv fn br_table(mut g: Gen, mut r: Reader) fails { Error } {
             if x != types[arity - 1 - i] && x != ANY { fail mismatch(types[arity - 1 - i], x) }
         }
     }
+    if n == 0 { arrive(mut g, targets[0], g.now) } else {
+        for t in targets {
+            let at = g.frames.len() - 1 - t
+            if g.live && at > 0 { g.frames[at].tabled = true }
+        }
+    }
     if g.live {
         settle_folded(mut g, arity)
         g.out.push_str("switch($index){\n")
@@ -884,6 +959,10 @@ priv fn step(mut g: Gen, l: Layout, m: Module, inst: Instance, mut r: Reader) ->
             // 条件が、これから退避する変数やローカルを指していても、値は変わらない。
             enter(mut g, 4, t)?
             put(mut g, "if(!$c)goto E${g.labels - 1};\n")
+            let top = g.frames.len() - 1
+            let skipped = counted(g, g.frames[top].site)
+            g.frames[top].skipped = skipped
+            mark(mut g, g.now.saturating_sub(skipped))
         }
         0x05 => otherwise(mut g)?
         0x0b => {
@@ -903,6 +982,7 @@ priv fn step(mut g: Gen, l: Layout, m: Module, inst: Instance, mut r: Reader) ->
             check_top(mut g, types)?
             let s = jump(mut g, d)
             put(mut g, "$s\n")
+            arrive(mut g, d, g.now)
             stop(mut g)
         }
         0x0d => {
@@ -913,6 +993,10 @@ priv fn step(mut g: Gen, l: Layout, m: Module, inst: Instance, mut r: Reader) ->
             settle_folded(mut g, types.len())
             let s = jump(mut g, d)
             put(mut g, "if($c){$s}\n")
+            let taken = counted(g, g.site)
+            arrive(mut g, d, taken)
+            mark(mut g, g.now.saturating_sub(taken))
+            g.site += count_sites(op)
         }
         0x0e => br_table(mut g, mut r)?
         0x0f => {
@@ -1072,6 +1156,9 @@ priv fn body(mut g: Gen, l: Layout, m: Module, inst: Instance, data: [u8], index
         for j in 0..n { g.locals.push(ty) }
     }
     g.frames = [Frame { op: 0, params: [], results: t.results.clone(), height: 0, label: 0, entered: true }]
+    g.site = 1
+    g.marks.clear()
+    mark(mut g, counted(g, 0))
     while step(mut g, l, m, inst, mut r)? { }
     if !at_end(r) { fail .Malformed("END opcode expected") }
 }
@@ -1087,6 +1174,7 @@ priv fn function(mut g: Gen, mut code: std.bytes.Bytes, l: Layout, m: Module, in
     if tail { body(mut g, l, m, inst, data, index, true)? }
     if wide_product(m, data, index) is .Some(stores) {
         g.out.clear()
+        g.marks.truncate(1)
         g.slots = []
         g.locals.truncate(5)
         g.out.push_str("u128 t=(u128)l1*l3+((u128)(l1*l4+l2*l3)<<64);\n")
@@ -1128,4 +1216,6 @@ priv fn function(mut g: Gen, mut code: std.bytes.Bytes, l: Layout, m: Module, in
     code.push_bytes(g.out.view_range(0, g.out.len()))
     // すべての経路が戻るか停止するので、ここへ落ちることはない。
     code.push_str("}\n")
+    if !g.counts.is_empty() { write_profile(mut g, "${if tail { "t" } else { "w" }}$id") }
+    g.first_site += g.site
 }

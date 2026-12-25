@@ -39,10 +39,29 @@ priv struct Entry { kind: u8, t: u8, shift: u64 = 0, reg: u64 = 255, bits: u64 =
 priv struct Home { t: u8, reg: u64 = 255, at: u64 = 0 }
 
 @derive(Copy)
-priv struct Block { op: u8, shape: BlockShape, height: u64, start: u64, end: u64, used: bool = false }
+priv struct Block {
+    op: u8
+    shape: BlockShape
+    height: u64
+    start: u64
+    end: u64
+    used: bool = false
+    // 回数を数える場所の番号。tabled なら、br_table が終わりへ飛んでくる。
+    site: u64 = 0
+    tabled: bool = false
+}
 
 @derive(Copy)
 priv struct Fix { at: u64, to: u64 }
+
+/// 回数を数えるところ。stub が 0 なら、at に数える命令がある。also が 0 でなければ、その場所の回数にも含める。
+/// そうでなければ at は分岐の飛び先が書いてある位置で、数える命令は stub のラベルにある。
+@derive(Copy)
+priv struct Tally { at: u64, stub: u64, site: u64, also: u64 }
+
+/// 分岐の途中で経由するところ。table なら br_table の行き先。
+@derive(Copy)
+priv struct Edge { stub: u64, to: u64, site: u64, table: bool = false }
 
 /// 飛び先の表の 1 要素。base は、表の中の値の基準になる位置。
 @derive(Copy)
@@ -95,6 +114,13 @@ priv struct Fast {
     stubs: Vec<u64> = []
 
     // ここから下は、いま変換している関数の状態。
+    // この関数が回数を数える最初の場所の番号と、関数の中で次に数える場所の番号。数えないなら前者は 0。
+    counter: u64 = 0
+    site: u64 = 0
+    tallies: Vec<Tally> = []
+    // 変換し終えた関数の tallies を、C の Tally の形で並べたもの。位置は code の先頭から数える。
+    record: std.bytes.Bytes = std.bytes.Bytes.new()
+    edges: Vec<Edge> = []
     stack: Vec<Entry> = []
     blocks: Vec<Block> = []
     homes: Vec<Home> = []
@@ -441,7 +467,47 @@ priv fn label_of(mut f: Fast, depth: u64) -> u64 {
     f.blocks[i].end
 }
 
+/// 通った回数を数える命令を、その場に置く。
+priv fn tally(mut f: Fast, site: u64) {
+    if f.counter == 0 { return }
+    f.tallies.push(Tally { at: f.code.len(), stub: 0, site: f.counter + site, also: 0 })
+    count_up(mut f, f.target.counters + (f.counter + site) * 8)
+}
+
+/// 条件が成り立てば to へ飛び、その回数を数える。cc が ALWAYS なら必ず飛ぶ。also は、同じ回数を足す場所。
+/// 数える命令は関数の外れに置いて、そこを経由させる。止めている間は直接飛ばすので、元の速さになる。
+priv fn branch_counted(mut f: Fast, cc: u64, to: u64, site: u64, also: u64) {
+    let stub = if f.counter == 0 { to } else { label(mut f) }
+    let from = f.fixes.len()
+    if cc == ALWAYS { jump_to(mut f, stub) } else { branch(mut f, cc, stub) }
+    if f.counter == 0 { return }
+    for i in from..f.fixes.len() {
+        // 比較によっては 2 か所から飛ぶ。足すのは 1 度だけにする。
+        let extra = if i == from && also != NOREG { f.counter + also } else { 0 }
+        f.tallies.push(Tally { at: f.fixes[i].at, stub, site: f.counter + site, also: extra })
+    }
+    f.edges.push(Edge { stub, to, site })
+}
+
+/// この関数の、数える命令を経由するところを作り、数えるところをすべて record に書く。
+priv fn put_edges(mut f: Fast) {
+    for i in 0..f.edges.len() {
+        let e = f.edges[i]
+        bind(mut f, e.stub)
+        if e.table { tally(mut f, e.site) } else { count_up(mut f, f.target.counters + (f.counter + e.site) * 8) }
+        jump_to(mut f, e.to)
+    }
+    for t in f.tallies {
+        f.record.push_u32_le(t.at.to_u32())
+        f.record.push_u32_le(if t.stub == 0 { 0 } else { f.labels[t.stub].to_u32() })
+        f.record.push_u32_le(t.site.to_u32())
+        f.record.push_u32_le(t.also.to_u32())
+    }
+}
+
 priv fn enter_block(mut f: Fast, m: Module, op: u8, s: BlockShape) {
+    let site = f.site
+    f.site += count_sites(op)
     let cc = if op == 4 { condition(mut f) } else { 0 }
     let n = param_count(m, s)
     let height = f.stack.len() - n
@@ -457,9 +523,9 @@ priv fn enter_block(mut f: Fast, m: Module, op: u8, s: BlockShape) {
     }
     let start = label(mut f)
     let end = label(mut f)
-    f.blocks.push(Block { op, shape: s, height, start, end })
+    f.blocks.push(Block { op, shape: s, height, start, end, site })
     if op == 3 { bind(mut f, start) }
-    if op == 4 { branch(mut f, cc ^ 1, start) }
+    if op == 4 { branch_counted(mut f, cc ^ 1, start, site, NOREG) }
 }
 
 priv fn else_block(mut f: Fast, m: Module) {
@@ -486,6 +552,7 @@ priv fn end_block(mut f: Fast, m: Module) -> bool {
             // else がなく、値も運ばない。
             bind(mut f, b.start)
             bind(mut f, b.end)
+            if b.tabled { tally(mut f, b.site + 1) }
             drop_above(mut f, b.height)
             f.blocks.truncate(top)
             f.dead = false
@@ -498,6 +565,7 @@ priv fn end_block(mut f: Fast, m: Module) -> bool {
     if b.used {
         if !f.dead { deliver(mut f, b, n) }
         bind(mut f, b.end)
+        if b.tabled { tally(mut f, if b.op == 2 { b.site } else { b.site + 1 }) }
         receive(mut f, m, b, n, false)
         f.dead = false
     } else if top == 0 && !f.dead { deliver(mut f, b, n) }
@@ -518,19 +586,22 @@ priv fn br(mut f: Fast, m: Module, depth: u64) {
     deliver(mut f, b, block_labels(m, b))
     if i == 0 { epilogue(mut f) } else {
         let to = label_of(mut f, depth)
-        jump_to(mut f, to)
+        if b.op == 3 { branch_counted(mut f, ALWAYS, to, b.site, NOREG) } else { jump_to(mut f, to) }
     }
     die(mut f)
 }
 
 priv fn br_if(mut f: Fast, m: Module, depth: u64) {
+    let site = f.site
+    f.site += count_sites(0x0d)
     let cc = condition(mut f)
     let b = f.blocks[f.blocks.len() - 1 - depth]
     let n = block_labels(m, b)
+    let also = if b.op == 3 { b.site } else { NOREG }
     if n == 0 || n == 1 && b.op != 3 {
         deliver(mut f, b, n)
         let to = label_of(mut f, depth)
-        branch(mut f, cc, to)
+        branch_counted(mut f, cc, to, site, also)
         return
     }
     // 飛ばないときに値を壊さないよう、飛ぶ側だけで写す。
@@ -539,7 +610,7 @@ priv fn br_if(mut f: Fast, m: Module, depth: u64) {
     branch(mut f, cc ^ 1, over)
     copy_values(mut f, b, n)
     let to = label_of(mut f, depth)
-    jump_to(mut f, to)
+    branch_counted(mut f, ALWAYS, to, site, also)
     bind(mut f, over)
     f.fresh = fresh
 }
@@ -569,7 +640,18 @@ priv fn br_table_fast(mut f: Fast, m: Module, mut r: Reader) fails { Error } {
     if simple && arity == 1 { top_to_result(mut f) }
     let targets: Vec<u64> = []
     for d in depths {
-        if simple { targets.push(label_of(mut f, d)) } else {
+        let to = f.blocks.len() - 1 - d
+        // 関数の終わりの回数は、使い道がない。
+        if to > 0 && f.blocks[to].op != 3 { f.blocks[to].tabled = true }
+        if simple {
+            let end = label_of(mut f, d)
+            if f.counter != 0 && f.blocks[to].op == 3 {
+                let stub = label(mut f)
+                f.edges.push(Edge { stub, to: end, site: f.blocks[to].site, table: true })
+                end = stub
+            }
+            targets.push(end)
+        } else {
             let known = NOREG
             for x in relays { if x.at == d { known = x.to } }
             if known == NOREG {
@@ -589,7 +671,7 @@ priv fn br_table_fast(mut f: Fast, m: Module, mut r: Reader) fails { Error } {
             put_in(mut f, home_of_result(e.t), e)
         } else { copy_values(mut f, b, arity) }
         let to = label_of(mut f, x.at)
-        jump_to(mut f, to)
+        if b.op == 3 { branch_counted(mut f, ALWAYS, to, b.site, NOREG) } else { jump_to(mut f, to) }
     }
     die(mut f)
 }
@@ -876,12 +958,13 @@ priv fn prologue(mut f: Fast, facts: Facts, params: u64) {
 // ---- 命令 ----
 
 /// 到達しない区間を読み飛ばす。対応する else か end で止まり、その命令は読まない。
-priv fn skip_dead(mut r: Reader) fails { Error } {
+priv fn skip_dead(mut f: Fast, mut r: Reader) fails { Error } {
     let nest: u64 = 0
     loop {
         let op = peek(r)?
         if nest == 0 && (op == 0x05 || op == 0x0b) { return }
         r.pos += 1
+        f.site += count_sites(op)
         match op {
             0x02 | 0x03 | 0x04 => {
                 let b = peek(r)?
@@ -938,7 +1021,7 @@ priv fn skip_memarg(mut r: Reader) fails { Error } {
 
 /// 1 命令を機械語にする。関数の最後の end まで来たら false を返す。
 priv fn fast_step(mut f: Fast, l: Layout, m: Module, inst: Instance, mut r: Reader) -> bool fails { Error } {
-    if f.dead { skip_dead(mut r)? }
+    if f.dead { skip_dead(mut f, mut r)? }
     let op = u8_of(mut r)?
     if op >= 0x45 && op <= 0xc4 {
         look(mut f, r)
@@ -1163,9 +1246,12 @@ priv fn function_body(mut f: Fast, l: Layout, m: Module, inst: Instance, data: [
     assign_homes(mut f, facts, t.params.len())
     lay_frame(mut f, facts)
     prologue(mut f, facts, t.params.len())
+    f.site = 1
+    tally(mut f, 0)
     let end = label(mut f)
     f.blocks.push(Block { op: 0, shape: BlockShape { index: .Some(type_index) }, height: 0, start: end, end })
     while fast_step(mut f, l, m, inst, mut r)? { }
+    put_edges(mut f)
     finish_code(mut f)
 }
 
@@ -1176,6 +1262,8 @@ priv fn begin_code(mut f: Fast) {
     f.colds.clear()
     f.literals.clear()
     f.relays.clear()
+    f.edges.clear()
+    f.tallies.clear()
 }
 
 @overflow(wrap)

@@ -16,6 +16,7 @@ parser.add_argument("--out", type=pathlib.Path, help="生成した C を残す�
 parser.add_argument("--opt", default="1")
 parser.add_argument("--ordered", action="store_true", help="定数の表を使う経路を試す")
 parser.add_argument("--fast", action="store_true", help="C を経ずに機械語を作る経路を試す")
+parser.add_argument("--count", action="store_true", help="--fast で実行回数も数え、数えるのを頻繁に止めたり再開したりする")
 parser.add_argument("--arm", action="store_true", help="AArch64 の Linux 向けに作り、qemu-aarch64-static で動かす")
 parser.add_argument("--strict", action="store_true", help="結果を使わない読み込みも必ず停止させる")
 parser.add_argument("--jobs", type=int, default=os.cpu_count())
@@ -48,12 +49,15 @@ elif ARM:
 else:
     FLAGS += ["-march=native", "-fno-pie", "-no-pie"]
 RUNNER = ["qemu-aarch64-static"] if args.arm else []
+if args.count:
+    args.fast = True
+    FLAGS += ["-DCOUNT_US=20", "-DCOUNT_GROWTH=1", "-DCOUNT_OFTEN=1"]
 if args.fast:
     # 機械語が前提にするレジスタを空けるか、固定番地に塊を置く。どちらも wasm_first.blood の台と同じ。
     FLAGS += ["-DNULL_ENTRY"] + (["-ffixed-x27", "-ffixed-x28"] if ARM else [
         "-Wl,--section-start=.wasm_state=0x10000000,--section-start=.wasm_pool=0x18000000,"
         "--section-start=.wasm_code=0x20000000,--section-start=.wasm_high=0x100000000000"])
-MODE = ["ordered"] if args.ordered else ["arm" if ARM else "fast"] if args.fast else []
+MODE = ["ordered"] if args.ordered else ["arm" if ARM else "count" if args.count else "fast"] if args.fast else []
 
 
 def run(command, **options):

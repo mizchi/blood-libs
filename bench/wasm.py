@@ -4,6 +4,7 @@
 wasm.py [PATTERN]
     PATTERN（正規表現）に合うベンチマークを、blood 版と PATH にあるランタイムで順に走らせる。
     --first なら、初めて見る .wasm を渡してからプログラムが終わるまでの時間を、Wasmtime と比べる。
+    --recorded なら、初回の実行の記録に合わせて最適化した版も並べる。
 
 ../bytecodealliance/sightglass を clone し、clang、wasm-tools、wasm-merge（binaryen）を PATH に入れておく。
 計測区間は .wasm 自身が bench.start と bench.end で決める。どちらも同じ時計を先に合成しておくので、
@@ -26,7 +27,7 @@ FIRST = {
     "wasmtime": "wasmtime run -C cache=n --dir . {in}",
     "winch": "wasmtime run -C cache=n -C compiler=winch --dir . {in}",
 }
-COMPONENTS = {"blood", "wasmtime"}
+COMPONENTS = {"blood", "recorded", "wasmtime"}
 RANDOM = "長さや反復回数を乱数で決めるので、実行ごとに仕事量が変わる"
 SKIP = {
     "noop": "何もしない",
@@ -43,6 +44,7 @@ parser.add_argument("pattern", nargs="?", default="^shootout-")
 parser.add_argument("--sightglass", type=pathlib.Path, default=ROOT.parent / "bytecodealliance" / "sightglass")
 parser.add_argument("--only", action="append", help="比べるランタイム。既定は見つかったものすべて")
 parser.add_argument("--first", action="store_true", help="初回の実行にかかる時間を測る")
+parser.add_argument("--recorded", action="store_true", help="初回の実行の記録に合わせて最適化した版も測る")
 parser.add_argument("--runs", type=int, default=9)
 parser.add_argument("--jobs", type=int, default=2, help="並列にコンパイルする数。実行は常に 1 つずつ")
 parser.add_argument("--work", type=pathlib.Path, default=ROOT / "dist" / "wasm-bench", help="変換とコンパイルの結果を残す場所")
@@ -99,6 +101,12 @@ def build(job):
         return job, {"error": "コンポーネント非対応"}
     start = time.perf_counter()
     try:
+        if runtime == "recorded":
+            # 作るのにかかった時間には、記録を取る実行も入る。
+            count, record, source = out.with_name(name + ".count"), out.with_name(name + ".counts"), args.work / "input" / f"{name}.wasm"
+            call([engine, "compile", source, count], env={**os.environ, "BLOOD_WASM_TIER": "count"})
+            run(name, [count], WASM_COUNTS=str(record))
+            call([engine, "compile", source, out, record], timeout=1800)
         for command in runtimes[runtime][0]:
             call(fill(command, name, runtime), timeout=1800)
     except (RuntimeError, subprocess.TimeoutExpired) as e:
@@ -176,15 +184,17 @@ if args.first:
     first_runs()
     sys.exit()
 runtimes = {"blood": ([f"{engine} compile {{in}} {{out}}"], "{out}")}
+if args.recorded:
+    runtimes["recorded"] = ([], "{out}")
 runtimes |= {k: v for k, v in KNOWN.items() if all(shutil.which(c.split()[0]) for c in [*v[0], v[1]])}
 if args.only:
     runtimes = {k: v for k, v in runtimes.items() if k in args.only}
 for directory in ["input", *runtimes]:
     (args.work / directory).mkdir(exist_ok=True)
 # エンジンは変わりやすいので毎回コンパイルする。ほかのランタイムの結果は残す。
-if "blood" in runtimes:
-    shutil.rmtree(args.work / "blood")
-    (args.work / "blood").mkdir()
+for mine in {"blood", "recorded"} & {*runtimes}:
+    shutil.rmtree(args.work / mine)
+    (args.work / mine).mkdir()
 
 for name, source in sources.items():
     prepare(name, source)

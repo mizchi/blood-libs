@@ -3,6 +3,7 @@
 
 コアとコンポーネントを 1 つずつ、初回用の版、裏で最適化した版、単体の実行ファイルで動かす。
 初回の変換に対応した環境では、Clang での作り直しに逃げていないことも確かめる。
+x86-64 では、初回の実行回数の記録が、最適化した版を作るのに使われることも確かめる。
 clang と wasm-tools を PATH に入れておく。
 """
 import argparse, os, pathlib, platform, subprocess, sys, tempfile, time
@@ -42,12 +43,26 @@ with tempfile.TemporaryDirectory() as scratch:
     cache = work / "cache"
     (work / "core.wat").write_text(CORE)
 
-    def check(label, command, want, notice="", tier=""):
-        """notice は、標準エラーに出てよい唯一の文。"""
+    # 記録を渡されたかどうかを残してから、本物の Clang に任せる。
+    mark, compiler = work / "profiled", work / "cc"
+    compiler.write_text(f"""#!/bin/sh
+case "$*" in *-fprofile-sample-use=*) : > '{mark}';; esac
+exec clang "$@"
+""")
+    compiler.chmod(0o755)
+
+    def used_profile(label):
         global failed
-        env = {**os.environ, "BLOOD_WASM_CACHE": str(cache), "BLOOD_WASM_TIER": tier}
+        if platform.system() == "Linux" and not arm:
+            failed += not mark.exists()
+            print(f"{label}: " + ("passed" if mark.exists() else "記録が使われていない"), flush=True)
+        mark.unlink(missing_ok=True)
+
+    def check(label, command, want, tier="", **extra):
+        global failed
+        env = {**os.environ, "BLOOD_WASM_CACHE": str(cache), "BLOOD_WASM_TIER": tier, "BLOOD_CC": str(compiler), **extra}
         done = subprocess.run([str(c) for c in command], capture_output=True, text=True, errors="replace", timeout=300, env=env)
-        good = (done.returncode, done.stdout, done.stderr.strip()) == (0, want, notice)
+        good = (done.returncode, done.stdout, done.stderr.strip()) == (0, want, "")
         failed += not good
         print(f"{label}: " + ("passed" if good else f"exit {done.returncode} {done.stdout[-300:]!r} {done.stderr[-2000:]}"), flush=True)
 
@@ -64,12 +79,26 @@ with tempfile.TemporaryDirectory() as scratch:
         while not (best := [p for p in set(cache.iterdir()) - before if len(p.name) == 64]) and time.monotonic() < limit:
             time.sleep(0.2)
         if best:
+            used_profile(f"{name} 初回の記録")
             check(f"{name} 最適化した版", [tool, "run", wasm], want)
+            while (left := [p.name for p in cache.iterdir() if p.suffix in (".lock", ".counts")]) and time.monotonic() < limit:
+                time.sleep(0.2)
+            failed += bool(left)
+            if left:
+                print(f"{name} 後始末: {left} が残っている")
         else:
             failed += 1
             print(f"{name} 最適化した版: 120 秒待ってもできない")
         for tier, label in (("quick", "初回用の実行ファイル"), ("", "最適化した実行ファイル")):
             out = work / f"{name}{tier}"
-            check(f"{name} {label}を作る", [tool, "compile", wasm, out], "", "", tier)
+            check(f"{name} {label}を作る", [tool, "compile", wasm, out], "", tier=tier)
             check(f"{name} {label}", [out], want)
+        if platform.system() == "Linux" and not arm:
+            out, counts = work / f"{name}-count", work / f"{name}.counts"
+            check(f"{name} 実行回数を数える実行ファイルを作る", [tool, "compile", wasm, out], "", tier="count")
+            check(f"{name} 実行回数を数える実行ファイル", [out], want, WASM_COUNTS=str(counts))
+            mark.unlink(missing_ok=True)
+            check(f"{name} 記録に合わせた実行ファイルを作る", [tool, "compile", wasm, out, counts], "")
+            used_profile(f"{name} 渡した記録")
+            check(f"{name} 記録に合わせた実行ファイル", [out], want)
 sys.exit(bool(failed))

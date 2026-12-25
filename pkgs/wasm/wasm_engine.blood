@@ -88,8 +88,15 @@ priv fn wide_masks() -> bool needs { std.sys.Fs } {
     if (try std.sys.Fs.read("/proc/cpuinfo")) is .Ok(data) { std.text.contains(data.to_str() ?? "", "avx512") } else { false }
 }
 
+priv fn add_all(mut c: std.sys.Command, args: Vec<str>) { for a in args { std.sys.arg(mut c, a) } }
+
+// 前に動かしたとき、通らなかった関数の最適化。-O3 の半分の時間で済み、全体をこれで作っても 1 割しか遅くならない。
+// Wasm になる前に一度最適化されているので、展開をやり直しても得るものは少ない。
+priv const LIGHT: [str; 4] = ["-O1", "-fno-inline", "-mllvm", "-fast-isel"]
+
 /// C の翻訳単位を実行ファイルにする。分割した翻訳単位は、コアの数だけ同時にコンパイルする。
-pub fn native(source: str, parts: u64, simd: bool, output: str, o: Options) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero } {
+/// full 番目からの分割は、前に動かなかった関数なので軽く最適化する。profile は行ごとの実行回数のファイル。
+pub fn native(source: str, parts: u64, full: u64, simd: bool, profile: str, output: str, o: Options) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero } {
     // 固定番地と静的リンクで、番地の計算と起動時の再配置をなくす。
     let linux = std.os.target() is .Linux
     // SIMD の組み込みは最適化しないと桁違いに遅い。使う関数だけを最適化し、残りは CALM で省く。
@@ -102,12 +109,16 @@ pub fn native(source: str, parts: u64, simd: bool, output: str, o: Options) need
     if linux && wide_masks() { for f in ["-mllvm", "-disable-x86-domain-reassignment"] { compile.push(f.clone()) } }
     if o.quick { compile.push("-DQUICK") }
     if o.strict { compile.push("-DSTRICT") }
-    for f in o.flags { compile.push(f.clone()) }
     if linux { compile.push("-fno-pie") }
+    // 記録があると Clang は、割り算をしないと回数が分からないループまで展開する。短いループでは遅くなるので止める。
+    let tuned: Vec<str> = if profile == "" { [] } else { ["-fprofile-sample-use=$profile", "-mllvm", "-unroll-runtime=false"] }
+    let light = LIGHT.to_vec()
     let link: Vec<str> = if linux { ["-no-pie", "-static", "-lm"] } else { ["-lm"] }
     if parts == 1 {
         let c = std.sys.command(o.clang)
-        for a in compile { std.sys.arg(mut c, a) }
+        add_all(mut c, compile)
+        add_all(mut c, tuned)
+        add_all(mut c, o.flags)
         for a in [source.clone(), "-o", output.clone()] { std.sys.arg(mut c, a) }
         for a in link { std.sys.arg(mut c, a) }
         let _ = std.sys.Process.run(c)?
@@ -117,7 +128,9 @@ pub fn native(source: str, parts: u64, simd: bool, output: str, o: Options) need
     let objects: Vec<str> = []
     for k in 0..parts {
         let c = std.sys.command(o.clang)
-        for a in compile { std.sys.arg(mut c, a) }
+        add_all(mut c, compile)
+        if k < full { add_all(mut c, tuned) } else { add_all(mut c, light) }
+        add_all(mut c, o.flags)
         let object = "$output.$k.o"
         for a in ["-DPART=$k", "-c", source.clone(), "-o", object.clone()] { std.sys.arg(mut c, a) }
         commands.push(c)

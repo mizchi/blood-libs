@@ -209,6 +209,9 @@ wasm-rt-test:
     esac
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --fast --opt 0
     python3 tests/wasm/wasi.py --wasm "$tools/wasm" $first
+    [ "$first" = --quick ] || exit 0
+    python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --count --opt 0
+    python3 tests/wasm/wasi.py --wasm "$tools/wasm" --count
 
 # x86-64 の Linux で、AArch64 の機械語をエミュレーターで試す
 wasm-rt-test-arm:

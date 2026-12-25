@@ -22,6 +22,19 @@ priv struct Facts {
     code: u64 = 0
     // 定数と飛び先の表に要る、おおよそのバイト数。
     pool: u64 = 0
+    // 回数を数える場所の個数。番号の付け方は count_sites を参照。
+    sites: u64 = 1
+}
+
+/// 実行回数を数える場所。関数の入口が 0 番で、続きは、到達しないものも含めた命令の並びの順に番号を取る。
+/// loop は中から先頭へ戻った回数、if は条件が成り立たなかった回数、br_if は飛んだ回数を数える。block と if の最後の 1 つは、
+/// br_table が飛んでくる終わりを数える。ほかの場所の回数は、これらの足し引きで決まる。
+priv fn count_sites(op: u8) -> u64 {
+    match op {
+        0x02 | 0x03 | 0x0d => 1
+        0x04 => 2
+        _ => 0
+    }
 }
 
 /// プログラム全体で数えるもの。
@@ -341,8 +354,12 @@ priv fn check_step(mut c: Check, mut n: Census, l: Layout, m: Module, inst: Inst
         }
         0x00 => dead_end(mut c)
         0x01 => ()
-        0x02 | 0x03 => open_scope(mut c, m, op, shape(m, mut r)?)?
+        0x02 | 0x03 => {
+            c.facts.sites += count_sites(op)
+            open_scope(mut c, m, op, shape(m, mut r)?)?
+        }
         0x04 => {
+            c.facts.sites += count_sites(op)
             let s = shape(m, mut r)?
             let _ = want(mut c, I32)?
             open_scope(mut c, m, 4, s)?
@@ -373,6 +390,7 @@ priv fn check_step(mut c: Check, mut n: Census, l: Layout, m: Module, inst: Inst
             dead_end(mut c)
         }
         0x0d => {
+            c.facts.sites += count_sites(op)
             let s = scope_at(c, leb32(mut r)?)?
             let _ = want(mut c, I32)?
             check_label(mut c, m, s)?

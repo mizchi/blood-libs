@@ -240,7 +240,8 @@ priv fn emit_start(mut f: Fast, p: Program, instance: u64) -> u64 {
 // 分け方は入力だけで決めるので、コアの数が違っても同じ機械語になる。
 
 @derive(Copy)
-priv struct Job { instance: u64, index: u64 }
+// counter は、回数を数える場所のうち、この関数が使う最初の番号。数えないなら 0。
+priv struct Job { instance: u64, index: u64, counter: u64 = 0 }
 
 priv struct Batch {
     // jobs のうち、受け持つ範囲。
@@ -254,6 +255,10 @@ priv struct Batch {
     room: u64 = 0
     made: Option<Fast> = .None
 }
+
+// 回数を置く場所の先頭の番地と、置ける個数。C の FAST_COUNTERS と合わせる。
+priv const COUNTERS_AT: u64 = 0x30000000
+priv const COUNTERS: u64 = 0x2000000
 
 // まとまりの大きさの下限（バイト）と、個数の目安。
 priv const BATCH_BYTES: u64 = 16384
@@ -307,6 +312,7 @@ priv fn translate_batch(mut b: Batch, base: Fast, p: Program, jobs: Vec<Job>) {
     for k in b.first..b.end {
         let inst = p.layout.instances[jobs[k].instance]
         let m = p.modules[inst.module]
+        f.counter = jobs[k].counter
         let done = try fast_function(mut f, p.layout, m, inst, p.files[m.file].view_of(), jobs[k].index, b.facts[k - b.first])
         if done is .Err(e) { b.error = .Some(e) }
         if f.code.len() > most || f.pool_at - f.target.pool + f.pool.len() > 0x7f00000 { b.error = .Some(.Unsupported("program is too large")) }
@@ -358,6 +364,10 @@ priv fn translate_all(mut f: Fast, p: Program, jobs: Vec<Job>, mut batches: Vec<
         for s in x.starts { f.entries[s.to] = from + s.at }
         for c in x.calls { f.calls.push(Fix { at: from + c.at, to: c.to }) }
         for o in x.outs { patch(mut f, from + o.at, o.to) }
+        if f.target.counters != 0 {
+            for n in [from, x.record.len() / 16, 0, 0] { f.record.push_u32_le(n.to_u32()) }
+            f.record.push_bytes(x.record.view_of())
+        }
     }
     for again in [false, true] {
         for i in 0..batches.len() {
@@ -386,6 +396,18 @@ priv fn machine(p: Program, entry: Option<u64>, move target: Target) -> Blob nee
     }
     let f = Fast { pool_at: target.pool, target }
     f.plan = make_plan(f.target, p, n, mut f.pool)?
+    if f.target.counters != 0 {
+        // 0 番は使わない。
+        let sites: u64 = 1
+        for b in batches {
+            for k in b.first..b.end {
+                jobs[k].counter = sites
+                sites += b.facts[k - b.first].sites
+            }
+        }
+        if sites > COUNTERS { fail .Unsupported("program is too large") }
+        f.plan.state.put_u64_le(HEAD_AT + 18 * 8, sites)
+    }
     f.entries = Vec.filled<u64>(l.funcs.len(), 0)
     if f.target.arm { a64_stubs(mut f) } else { x64_stubs(mut f) }
     for id in 0..l.funcs.len() {
@@ -413,6 +435,14 @@ priv fn machine(p: Program, entry: Option<u64>, move target: Target) -> Blob nee
     if entry is .Some(id) { call_direct(mut f, id, false) }
     close_stub(mut f)
     for i in 0..f.calls.len() { patch(mut f, f.calls[i].at, f.entries[f.calls[i].to]) }
+    if f.target.counters != 0 {
+        // 数えるところの表。実行中に、数えるのを止めたり再開したりするのに使う。
+        f.pool.resize((f.pool.len() + 7) & ~7u64, 0)
+        f.plan.state.put_u64_le(HEAD_AT + 19 * 8, f.target.pool + f.pool.len())
+        f.plan.state.put_u64_le(HEAD_AT + 20 * 8, f.record.len() / 16)
+        f.plan.state.put_u64_le(HEAD_AT + 21 * 8, f.code.len())
+        f.pool.push_bytes(f.record.view_of())
+    }
     let refs = f.plan.refs - f.target.pool
     for id in 0..l.funcs.len() {
         f.entries[id] += f.target.code
@@ -585,6 +615,8 @@ typedef struct { const void *at; u64 len; } Segment;
 #define ELEMS ((Segment *)HEAD[6])
 #define CODES ((const Code *)HEAD[16])
 #define PAYLOADS ((const Payload *)HEAD[17])
+#define FAST_COUNTERS 0x30000000ull
+#define FAST_CODE 0x20000000ull
 #define MEMORY_AT(i) MEMORIES[i].base
 #define MEMORY_SIZE(i) (&MEMORIES[i].size)
 
@@ -731,7 +763,112 @@ COLD LIB void fast_open(void) {
 __asm__(".section .wasm_high,\"aw\"\n.fill 16\n.text\n");
 #endif
 
+#if defined(__x86_64__)
+// 短い間だけ数えて、残りは元の速さで動かす。途中で様子が変わることもあるので、間を空けて数え直す。
+// 休む間に止めるのは、何度も通る場所だけ。ほかは数えたままにしておき、数えていた時間の割合で減らして釣り合わせる。
+// 止めるときは、分岐なら数える命令を経由せず直接飛ばし、その場で数える命令は同じ長さの何もしない命令にする。
+// コードを書き換えるのは、それを実行しているスレッド自身。
+#ifndef COUNT_US
+#define COUNT_US 200
+#define COUNT_GROWTH 3
+#define COUNT_OFTEN 16
+#endif
+#define COUNT_CODE 0x2504ff48u
+#define SKIP_CODE 0x00841f0fu
+// 止めることにした場所の印。回数の最上位のビットに付ける。
+#define PAUSES (1ull << 63)
+// まとまりごとに、at がまとまりの先頭の位置、stub が続く個数を表すものが先に立つ。ほかの位置は、まとまりの先頭から数える。
+typedef struct { u32 at, stub, site, also; } Tally;
+
+static int counts_file = -1, resting;
+// 始めた時刻、最後に切り替えた時刻、数えていた時間の合計。
+static u64 count_from, count_since, count_time;
+
+LIB u64 micros(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (u64)t.tv_sec * 1000000 + (u64)t.tv_nsec / 1000;
+}
+
+LIB u64 fair_count(u64 n, double share) { return n & PAUSES ? n & ~PAUSES : n ? (u64)((double)n * share) + 1 : 0; }
+
+// 数えた結果をファイルに書く。ファイルに直接数えるより、ページごとの手間が省ける。
+COLD LIB void save_counts(void) {
+  u64 now = micros(), size = HEAD[18] * 8, *from = (u64 *)FAST_COUNTERS;
+  double share = (double)(count_time + (resting ? 0 : now - count_since) + 1) / (double)(now - count_from + 1);
+  u64 *to = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_POPULATE, -1, 0);
+  if (to == MAP_FAILED) return;
+  for (u64 i = 0; i < HEAD[18]; i++) to[i] = fair_count(from[i], share);
+  for (const Tally *t = (const Tally *)HEAD[19], *next = t, *end = t + HEAD[20]; t < end; t++) {
+    if (t == next) next = t + 1 + t->stub;
+    else if (t->also) to[t->also] += fair_count(from[t->site], share);
+  }
+  ssize_t n = pwrite(counts_file, to, size, 0);
+  (void)n;
+  munmap(to, size);
+}
+
+COLD LIB void wait_tick(u32 us) {
+  struct itimerval t = {.it_value = {us / 1000000, us % 1000000}};
+  setitimer(ITIMER_REAL, &t, 0);
+}
+
+COLD LIB void on_tick(int sig) {
+  static u32 rest;
+  int saved = errno;
+  if (!rest && mprotect((void *)FAST_CODE, HEAD[21], PROT_READ | PROT_WRITE | PROT_EXEC)) { errno = saved; return; }
+  u64 now = micros();
+  if (!resting) count_time += now - count_since;
+  count_since = now;
+  resting = !resting;
+  if (resting) rest = !rest ? 5 * COUNT_US : rest < 1000000 ? COUNT_GROWTH * rest : rest;
+  double share = (double)(count_time + 1) / (double)(now - count_from + 1);
+  const u8 *group = 0;
+  for (const Tally *t = (const Tally *)HEAD[19], *next = t, *end = t + HEAD[20]; t < end; t++) {
+    if (t == next) {
+      group = (const u8 *)FAST_CODE + t->at;
+      next = t + 1 + t->stub;
+      continue;
+    }
+    u64 *count = (u64 *)FAST_COUNTERS + t->site;
+    if (!(*count & PAUSES)) {
+      if (!resting || *count < COUNT_OFTEN) continue;
+      *count = fair_count(*count, share) | PAUSES;
+    }
+    u32a *code = (u32a *)(group + t->at);
+    if (!t->stub) *code = resting ? SKIP_CODE : COUNT_CODE;
+    else {
+      // 数える命令の次にある、元の飛び先への分岐から、直接飛ぶときの値を求める。
+      const u8 *p = group + t->stub + 8;
+      *code = resting ? (u32)(u64)(p + 5) + *(const u32a *)(p + 1) - (u32)(u64)(code + 1) : t->stub - (t->at + 4);
+    }
+  }
+  // 長く動くときは、終わるのを待たずに使われる。
+  if (counts_file >= 0 && resting && rest > 100000) save_counts();
+  wait_tick(resting ? rest : COUNT_US);
+  errno = saved;
+}
+#endif
+
+// 実行回数を置く場所を作り、数え始める。結果は環境変数 WASM_COUNTS のファイルに残す。
+COLD LIB void fast_counters(void) {
+#if defined(__x86_64__)
+  if (!HEAD[18]) return;
+  void *p = mmap((void *)FAST_COUNTERS, HEAD[18] * 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_POPULATE, -1, 0);
+  if (p != (void *)FAST_COUNTERS) fatal("cannot reserve counters");
+  const char *path = getenv("WASM_COUNTS");
+  // 閉じずに持っておくので、使い終えて消されたあとに書いても、ファイルは残らない。
+  if (path && *path) counts_file = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (counts_file >= 0) at_leave = save_counts;
+  struct sigaction sa = {.sa_handler = on_tick, .sa_flags = SA_ONSTACK | SA_RESTART};
+  sigaction(SIGALRM, &sa, 0);
+  count_from = count_since = micros();
+  wait_tick(COUNT_US);
+#endif
+}
+
 COLD LIB void fast_start(void) {
+  fast_counters();
   memcpy((void *)FAST_STATE, fast_helpers, sizeof fast_helpers);
   for (u64 i = 0; i < HEAD[1]; i++) memory_new(MEMORIES[i].base, MEMORIES[i].size);
   for (u64 i = 0; i < HEAD[3]; i++) {

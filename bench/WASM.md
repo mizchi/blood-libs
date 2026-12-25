@@ -2,13 +2,14 @@
 
 ```sh
 just wasm-rt-bench '^shootout-'            # compare the runtimes on PATH with the same .wasm
+just wasm-rt-bench --recorded --runs 101   # add the version tuned to the record of a first run
 just wasm-rt-bench --first '^shootout-'    # compare the time of the first run with Wasmtime
 just wasm-rt-bench-async                   # compare async calls and streams with Wasmtime
 ```
 
-The `.wasm` files of [Sightglass](https://github.com/bytecodealliance/sightglass) (f0d2040) were used as they are. For the run time of the 97 core programs and 5 components, the Blood version has the shortest geometric mean in every group. It beat Wasmtime and Wasmer in all of them, and WasmEdge, WAMR and WAVM in all but 4–8. The first run also finishes in about 1/3 of the time of Wasmtime for core programs and about 1/6 for components. What is slow is building the optimised version.
+The `.wasm` files of [Sightglass](https://github.com/bytecodealliance/sightglass) (f0d2040) were used as they are. For the run time of the 97 core programs and 5 components, the Blood version has the shortest geometric mean in every group. It beat Wasmtime and Wasmer in all of them, and WasmEdge, WAMR and WAVM in all but 4–8. The first run also finishes in less than 1/3 of the time of Wasmtime for core programs and about 1/6 for components. What is slow is building the optimised version.
 
-Measured on an Intel Xeon 2.10 GHz (Sapphire Rapids, virtual machine with 4 cores) with Linux 6.18, Blood 0.0.22 and Clang 18.1.3 on 24 December 2026 (the first run on the 25th). **These are results from this one machine only. AArch64 and macOS were not measured.** The first-run version for AArch64 was only checked to work, in an emulator.
+Measured on an Intel Xeon 2.10 GHz (Sapphire Rapids, virtual machine with 4 cores) with Linux 6.18, Blood 0.0.22 and Clang 18.1.3 on 24 December 2026 (the first run on the 25th). **These are results from this one machine only. AArch64 and macOS were not measured.** There it was only checked that the tests pass.
 
 | Compared with | Version | Settings |
 | --- | --- | --- |
@@ -20,7 +21,7 @@ Measured on an Intel Xeon 2.10 GHz (Sapphire Rapids, virtual machine with 4 core
 
 ## Run time
 
-Geometric mean of the time taken, with the Blood version as 1. Above 1, the Blood version is faster. In parentheses is the number of programs in which the other was faster. The `.wasm` itself decides what is measured, and compiling and starting are not included. The runtimes were run in turns 9 times (5 for libsodium, 11 for components), and the minimum was taken.
+Geometric mean of the time taken, with the Blood version as 1. Above 1, the Blood version is faster. In parentheses is the number of programs in which the other was faster. The `.wasm` itself decides what is measured, and compiling and starting are not included. The Blood version here is what `compile` makes without a record of a first run. The runtimes were run in turns 9 times (5 for libsodium, 11 for components), and the minimum was taken.
 
 | Group | Programs | Wasmtime | Wasmer | WasmEdge | WAMR | WAVM |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -104,35 +105,52 @@ Some of libsodium.
 
 17 of the shootout programs were compiled directly with `-O3` of the same Clang, and compared with the faster of the builds with and without `-march=native`. The Blood version took 1.06 times as long in the geometric mean. It is slower in `ed25519` (1.74 times), `ctype` (1.62), `matrix` (1.40) and `seqhash` (1.23), and faster in `gimli` (0.57 times) and `minicsv` (0.79). The difference that remains in `ed25519` is because the results of the products go through Wasm memory.
 
+### After a first run
+
+On x86-64, `run` records which way the branches went in the first run and tunes the optimised version to it. Ratio of the time taken to the same version without a record (geometric mean). The two were run in turns 101 times, and the minimum was taken.
+
+| Group | Programs | Ratio | Best | Worst |
+| --- | ---: | ---: | ---: | ---: |
+| Components | 5 | 0.93 | 0.88 | 1.00 |
+| shootout | 17 | 0.99 | 0.86 | 1.08 |
+| Applications | 14 | 0.94 | 0.77 | 1.04 |
+| `blind-sig`, `meshoptimizer`, `pulldown-cmark` | 3 | 1.03 | 0.97 | 1.15 |
+
+It helps programs with many branches: `tinygo-json` takes 0.77 times as long, `rust-html-rewriter` 0.83, `rust-wasmprinter` 0.88 and `sqlite3` 0.91. Most small loops do not change. `blind-sig` became 15% slower, and the cause was not found. For 15 programs of libsodium the ratio was 0.99.
+
+Each program was recorded and measured with the same input, so this is the best case. With another input, the record fits less well.
+
 ## The first run
 
-Time from being given a new `.wasm` until the program ends (ms). Minimum of 5 runs (3 for Winch). "Before" is the version that built the first run with `-O0` of Clang as well. Wasmtime compiles on 4 cores and does not use its cache. Winch is a compiler in Wasmtime that is made to translate quickly.
+Time from being given a new `.wasm` until the program ends (ms). Minimum of 11 runs, in turns. The first column is what `run` does by default: it records the run and starts the background work. The background Clang was made to fail at once, so that it does not disturb the next measurement. Wasmtime compiles on 4 cores and does not use its cache. Winch is a compiler in Wasmtime that is made to translate quickly.
 
-| Program | Before | blood | Wasmtime | Wasmtime (Winch) |
+| Program | blood | Without recording | Wasmtime | Wasmtime (Winch) |
 | --- | ---: | ---: | ---: | ---: |
-| shootout-switch | 186 | 8 | 33 | 19 |
-| shootout-fib2 | 192 | 13 | 39 | 27 |
-| shootout-random | 266 | 93 | 87 | 102 |
-| rust-json | 269 | 21 | 89 | 51 |
-| rust-protobuf | 242 | 32 | 78 | 62 |
-| regex | 583 | 26 | 212 | 76 |
-| tinygo-json | 671 | 28 | 272 | 60 |
-| sqlite3 | 1,126 | 61 | 428 | 199 |
-| blake3-simd | 676 | 20 | 41 | 33 |
-| **Total of 37** | 14,034 | 1,114 | 3,733 | 2,050 |
+| shootout-switch | 9 | 8 | 39 | 16 |
+| shootout-fib2 | 16 | 13 | 44 | 26 |
+| shootout-random | 96 | 96 | 94 | 102 |
+| rust-json | 26 | 26 | 110 | 59 |
+| rust-protobuf | 32 | 34 | 91 | 67 |
+| regex | 22 | 22 | 248 | 81 |
+| tinygo-json | 27 | 23 | 305 | 60 |
+| sqlite3 | 58 | 50 | 506 | 209 |
+| blake3-simd | 19 | 20 | 45 | 32 |
+| **Total of 37** | 1,160 | 1,113 | 4,211 | 2,143 |
 
-It is faster than Cranelift in 36 of the 37 programs, and faster than Winch in all 37. `shootout-random`, where it lost to Cranelift, computes for a long time, so the speed of the resulting code matters more than the speed of translating. Even the smallest program takes about 8 ms.
+It is faster than Cranelift in 36 of the 37 programs, and faster than Winch in all 37. `shootout-random`, where it lost to Cranelift, computes for a long time, so the speed of the resulting code matters more than the speed of translating. Recording makes the first run about 6% longer. `sqlite3`, the largest, takes 5–8 ms longer.
 
-For components it is faster than Wasmtime in all 5. Minimum of 10 runs. "Before" is the version that wrote only the functions for passing values in C and ran Clang once on the first run.
+For components it is faster than Wasmtime in all 5.
 
-| Components | Before | blood | Wasmtime |
+| Components | blood | Without recording | Wasmtime |
 | --- | ---: | ---: | ---: |
-| cm-online-stats | 117 | 16 | 37 |
-| rust-template | 154 | 36 | 275 |
-| rust-wasmprinter | 147 | 30 | 187 |
-| rust-wat | 137 | 28 | 228 |
-| wat-bytecode-interp | 63 | 12 | 21 |
-| **Total of 5** | 617 | 122 | 748 |
+| cm-online-stats | 18 | 17 | 37 |
+| rust-template | 32 | 27 | 285 |
+| rust-wasmprinter | 26 | 26 | 209 |
+| rust-wat | 27 | 23 | 212 |
+| wat-bytecode-interp | 13 | 12 | 19 |
+| **Total of 5** | 115 | 104 | 762 |
+
+An earlier version built the first run with `-O0` of Clang. It took 14,034 ms for the 37 programs.
 
 These tables do not include the time to build the base. When there is no base, that is, once right after installing or after updating Clang or the translator, it takes 0.7–0.9 seconds for core programs and 1.1–1.3 seconds for components.
 
@@ -162,6 +180,8 @@ Total seconds to build the optimised versions. The programs were compiled one at
 | Applications | 50.3 | 1.8 | 2.0 | 143.5 | 176.3 | 146.4 |
 | SIMD | 8.7 | 0.4 | 0.4 | 19.5 | 24.1 | 20.7 |
 | libsodium | 58.4 | 2.4 | 2.7 | 99.8 | 117.2 | 101.1 |
+
+With the record of a first run, the CPU time for 39 of these programs went from 319 to 301 seconds, and the time until they were ready did not change (123 and 124 seconds).
 
 Splitting the work and running it in parallel brought the Blood version down to about half. There is less optimisation across the split, which made `tinygo-json` 7% slower. The others are within 3%.
 

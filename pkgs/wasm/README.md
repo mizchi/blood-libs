@@ -21,6 +21,7 @@ just wasm-rt run app.wasm one two                 # run with arguments
 just wasm-rt run --dir . --env LANG app.wasm      # show it the current directory and the environment variable LANG
 just wasm-rt run --dir data::/ --env MODE=fast app.wasm
 just wasm-rt compile app.wasm app                 # make a standalone executable
+just wasm-rt compile app.wasm app app.counts      # the same, tuned to a recorded run (see "Settings")
 just wasm-rt emit app.wasm > app.c                # look at the generated C
 
 wasm-tools parse examples/shout.wat -o shout.wasm # an example with 2 components
@@ -29,7 +30,7 @@ just wasm-rt run shout.wasm                       # HELLO, COMPONENT MODEL!
 
 Running needs Clang (confirmed with 18). Whether the input is a module or a component is told from its contents.
 
-When `run` sees an input for the first time, it translates it straight to machine code, runs it at once, and builds the optimised version in the background. From then on it uses the optimised version and only has to start it. A program whose first run takes long also runs to the end in the first-run version, so set `BLOOD_WASM_TIER=best` if you want full speed from the start. Both versions are kept in `~/.cache/blood-wasm` and are reused as long as the input, Clang and the settings are the same.
+When `run` sees an input for the first time, it translates it straight to machine code, runs it at once, and builds the optimised version in the background. On x86-64 the first run also records which branches were taken, and the optimised version is built around what it saw. From then on it uses the optimised version and only has to start it. A program whose first run takes long also runs to the end in the first-run version, so set `BLOOD_WASM_TIER=best` if you want full speed from the start. Both versions are kept in `~/.cache/blood-wasm` and are reused as long as the input, Clang and the settings are the same.
 
 Translating straight to machine code is used in the environments below. Elsewhere the first run is also built with Clang (`-O0`), which took 0.2–1.1 seconds on the machine used for the measurements.
 
@@ -37,7 +38,7 @@ Translating straight to machine code is used in the environments below. Elsewher
 | --- | --- | --- |
 | x86-64 (`x86-64-v3` or later, with AVX2 and BMI2) | Linux | All tests on real hardware |
 | AArch64 (with dot product instructions, which every Apple silicon model has) | Linux | All tests under QEMU emulation |
-| AArch64 | macOS | **Not run.** It was only checked that the generated C compiles with the macOS headers |
+| AArch64 | macOS | The tests listed below on Apple silicon in GitHub Actions. No speed was measured |
 
 [The measurements](../../bench/WASM.md) compare it with Wasmtime, Wasmer, WasmEdge, WAMR and WAVM.
 
@@ -59,18 +60,26 @@ For components, types are checked only as far as linking and translating need. I
 
 ```text
 .wasm ─ parse and validate ─ assemble if a component ─┬─ machine code ─ combine with the base ─ first run
-                                                      └─ C ─ clang -O3 ──────────────────────── executable for later runs
+                                                      │                                            │ how often each branch was taken
+                                                      └─ C ─ clang -O3 ◀───────────────────────────┘
+                                                                 └─ executable for later runs
 ```
 
 **Memory.** Each linear memory gets 8 GiB of address space, and only the valid part of it can be read and written. The sum of a 32-bit address and a 32-bit offset always falls inside this, so the MMU catches references out of range and no instructions are needed to check bounds. The start address is a constant, so no register has to hold the base of the memory. The exception is the first-run machine code on AArch64: a 64-bit constant cannot be written in one instruction there, so the start address stays in a register.
 
-**The first translation.** Machine code is written directly [while reading the function body once from the start](wasm_fast.blood). A value on the stack is remembered as a register, a constant or a local variable, and becomes an instruction only when it is used. Local variables that are used often are counted beforehand, when the function is validated in one pass, and stay in registers. A branch right after a comparison, and adding a constant to an address, are merged into a single instruction. Everything up to register allocation is shared between x86-64 and AArch64, and only [what comes after choosing instructions](wasm_target.blood) is written for each CPU.
+**The first translation.** Machine code is written directly [while reading the function body once from the start](wasm_fast.blood). A value on the stack is remembered as a register, a constant or a local variable, and becomes an instruction only when it is used. Local variables that are used often are counted beforehand, when the function is validated in one pass, and stay in registers. A branch right after a comparison, and adding a constant to an address, are merged into a single instruction. Functions are gathered into batches that are translated on all cores at once; how they are gathered depends only on the input, so the result does not depend on the number of cores. Everything up to register allocation is shared between x86-64 and AArch64, and only [what comes after choosing instructions](wasm_target.blood) is written for each CPU.
 
 **The base.** The environment a program runs in, such as WASI, does not depend on the input, so it is built with Clang only once, as [an executable with empty sections at fixed addresses](wasm_first.blood). From the second program on, it is enough to add machine code to a copy of the base and rewrite the ELF header, without running Clang or a linker. The base for components holds, besides WASI, the functions that deal with tables of handles and with waiting.
 
 On AArch64 the base is not copied. The machine code is put in a separate file, which the base loads on start. This is because on macOS a signed executable no longer starts once it has been changed, and low addresses cannot be used. The address of the code is not known until it runs, so inside the code only relative branches are used, and the start address is added to values that point to functions when they are loaded.
 
 **The optimising compilation.** The C is split into parts of about equal size, which are compiled at the same time on all cores. Short functions are made visible to every part, so that they can be inlined across the split.
+
+**Recording the first run.** Knowing which way branches go lets Clang keep the common path straight, inline what is called often and leave alone what is not. The first-run code on x86-64 counts this for itself, for one way out of each branch and for each function entry; [the counts of all other places follow by adding and subtracting](wasm_code.blood). They reach Clang as a sample profile, which is a text file and needs none of its runtime libraries.
+
+Counting everything all the time made the first run up to 1.8 times slower. So [counting is on for only 0.2 ms at a time](wasm_blob.blood), with pauses in between that start at 1 ms and triple each time. Only the places that are passed often are paused. The rest keep counting, and their counts are scaled by the share of time the others were on. The counting instruction for a branch is kept out of line; pausing it means rewriting the branch to jump straight to its target, so the code then runs at its original speed. Only a function entry and a target of `br_table` keep an instruction that does nothing.
+
+With a record, the functions that make up 99.9% of the run are optimised with the counts, and the busiest of them are gathered into one part, where they can be inlined into each other. Functions that never ran are compiled lightly (`-O1` without inlining), which saves time. A record that does not belong to the input is ignored. The background work starts when the first run ends, or after 1 second.
 
 **128-bit multiplication.** Wasm has no instruction that gives the upper 64 bits of a product, so C and Rust compilers call a function named `__multi3`. The translator [finds this function](wasm_wide.blood) and replaces it with a form that uses a single multiply instruction of the CPU. It does not rely on the name or on the sequence of instructions: it computes with polynomials to confirm that the value written is equal to the product modulo 2^128. If that cannot be confirmed, the function is translated as it is. The first translation does not do this.
 
@@ -99,7 +108,7 @@ On AArch64 the base is not copied. The machine code is put in a separate file, w
 | --- | --- | --- |
 | `BLOOD_CC` | `clang` | The Clang to use |
 | `BLOOD_WASM_CPU` | `native` | The value of `-march` (`-mcpu` on AArch64). For an executable to run on another machine, give `x86-64-v3` or the like |
-| `BLOOD_WASM_TIER` | None | With `best`, the first run also waits until optimising is done. With `quick`, no optimised version is made, and `compile` produces the first-run version too |
+| `BLOOD_WASM_TIER` | None | With `best`, the first run also waits until optimising is done, without a record. With `quick`, no optimised version is made, and `compile` produces the first-run version too. With `count`, `compile` produces a first-run version that records (x86-64 only) |
 | `BLOOD_WASM_OPT` | `3` | Optimisation level. `1` compiles faster |
 | `BLOOD_WASM_STRICT` | None | If set, loads whose result is unused are always carried out |
 | `BLOOD_WASM_CHUNK` | `80000` | Size of the parts compiled in parallel (in bytes of generated C). With `0` it is not split |
@@ -108,7 +117,13 @@ On AArch64 the base is not copied. The machine code is put in a separate file, w
 
 The first-run version does not leave out loads whose result is unused. In the optimised version, Clang may remove them. If a removed load was out of range, the program goes past a point where the specification says it should trap. To match the specification on whether it traps as well, use `BLOOD_WASM_STRICT=1`. With either setting, memory out of range is never touched.
 
-What `compile` produces reads `WASM_DIRS` (`host::guest`, separated by newlines) and `WASM_ENV` (the names of the environment variables to show the guest, separated by commas) on start.
+What `compile` produces reads `WASM_DIRS` (`host::guest`, separated by newlines) and `WASM_ENV` (the names of the environment variables to show the guest, separated by commas) on start. To tune a standalone executable to a typical run, make one that records, run it, and pass the record on:
+
+```sh
+BLOOD_WASM_TIER=count just wasm-rt compile app.wasm app-count
+WASM_COUNTS=app.counts ./app-count
+just wasm-rt compile app.wasm app app.counts
+```
 
 ## Tests
 
