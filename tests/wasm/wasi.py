@@ -7,7 +7,7 @@ wasip2.rs を wasm32-wasip2 とネイティブの両方でビルドし、出力�
 0.3 はさらに、wasip3/ のプログラムで量の多い読み書きと同時実行を調べる。
 ../webassembly/wasi-testsuite（prod/testsuite-base ブランチ）、clang、rustc、cargo を使う。
 """
-import argparse, concurrent.futures, json, os, pathlib, select, shutil, subprocess, sys, tempfile
+import argparse, concurrent.futures, json, os, pathlib, select, shlex, shutil, subprocess, sys, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SUITE = ROOT.parent / "webassembly" / "wasi-testsuite" / "tests"
@@ -16,6 +16,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--wasm", required=True, type=pathlib.Path, help="ビルド済みの playground.wasm.cli.main")
 parser.add_argument("--only", default="", help="名前にこの文字列を含むテストだけを実行する")
 parser.add_argument("--quick", action="store_true", help="C を経ずに機械語を作る段だけを試す")
+parser.add_argument("--run", action="store_true", help="compile の代わりに run を使う。初回用の段だけを試す")
 parser.add_argument("--jobs", type=int, default=os.cpu_count())
 args = parser.parse_args()
 tool = args.wasm.resolve()
@@ -29,6 +30,17 @@ def run(command, **options):
 
 def compile(source, binary, **env):
     """失敗したら、その理由を返す。"""
+    if args.run:
+        # 実行ファイルの代わりに、環境変数で受け取った設定を引数に直して run を呼ぶものを置く。
+        keep = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "QEMU_LD_PREFIX") or k.startswith("BLOOD_")}
+        lines = [f"export {k}={shlex.quote(v)}" for k, v in {**keep, "BLOOD_WASM_TIER": "quick"}.items()]
+        binary.write_text("\n".join([
+            "#!/bin/sh", f'set -- {shlex.quote(str(source))} "$@"',
+            'if [ -n "$WASM_DIRS" ]; then set -- --dir "$WASM_DIRS" "$@"; fi',
+            "IFS=,", 'for name in $WASM_ENV; do set -- --env "$name" "$@"; done', *lines,
+            f'exec {shlex.quote(str(tool))} run "$@"', ""]))
+        binary.chmod(0o755)
+        return None
     built = run([tool, "compile", source, binary], env={**os.environ, **env, "BLOOD_WASM_TIER": "quick" if args.quick else ""})
     # 速い段が対象外と判断すると Clang だけで作り直すので、試したことにならない。
     if built.returncode or args.quick and built.stderr:

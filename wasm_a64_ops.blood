@@ -1,0 +1,676 @@
+namespace playground.wasm
+
+// 数値、メモリ、変換の命令ごとの AArch64 コード。演算はどれも、2 つの元と別の行き先を取れる。
+
+/// 1 命令で済む演算の行き先。元のどちらかが作業用なら、そこを使い回す。
+priv fn a64_target_of(mut f: Fast, fp: bool, a: Entry, b: Entry) -> u64 {
+    target(mut f, fp, if a.kind == K_REG && a.reg >= FP == fp { a } else { b }, NONE)
+}
+
+/// 整数の値を載せる。定数の 0 には、常に 0 のレジスタを使う。
+priv fn a64_operand(mut f: Fast, e: Entry) -> (Entry, u64) {
+    if e.kind == K_CONST && e.bits == 0 && !is_fp(e.t) { return (e, XZR) }
+    let x = loaded(mut f, e)
+    (x, reg_of(f, x))
+}
+
+// ---- メモリ ----
+
+/// 番地の元になる値を用意する。定数なら、そのままにしておく。
+priv fn a64_base(mut f: Fast) -> Entry {
+    let e = taken_entry(mut f)
+    if e.kind == K_CONST { e } else { loaded(mut f, e) }
+}
+
+/// 番地を組み立てる。x16 に作ることがあるので、行き先のレジスタを決めた後で、読み書きの直前に呼ぶ。
+/// width は読み書きの幅（2 の何乗か）。変位が命令に収まるかを決める。
+priv fn a64_address(mut f: Fast, a: Access, base: Entry, width: u64) -> Mem {
+    let memory = f.plan.memories[a.memory]
+    let first = memory == f.target.memory
+    if base.kind == K_CONST {
+        let at = a.offset + base.bits
+        if first && at < 0xfff000 { return Mem { base: PIN_MEMORY, disp: at } }
+        a64_imm(mut f, X16, memory + at)
+        return Mem { base: X16 }
+    }
+    let r = reg_of(f, base)
+    if first {
+        if a.offset == 0 { return Mem { base: PIN_MEMORY, index: r } }
+        if a.offset & ((1 << width) - 1) == 0 && a.offset >> width < 4096 {
+            op3(mut f, 0x8b000000, X16, PIN_MEMORY, r)
+            return Mem { base: X16, disp: a.offset }
+        }
+        if imm12(a.offset) is .Some(i) {
+            word(mut f, 0x91000000 | i | r << 5 | X16)
+            return Mem { base: PIN_MEMORY, index: X16 }
+        }
+    }
+    a64_imm(mut f, X16, memory + a.offset)
+    Mem { base: X16, index: r }
+}
+
+/// 番地を 1 つのレジスタにまとめる。変位を取れない命令のため。
+priv fn a64_flat(mut f: Fast, m: Mem) -> u64 {
+    if m.index != NOREG {
+        op3(mut f, 0x8b000000, X16, m.base, m.index)
+        return X16
+    }
+    if m.disp == 0 { return m.base }
+    a64_adjust(mut f, false, X16, m.base, m.disp)
+    X16
+}
+
+priv fn a64_load(mut f: Fast, op: u8, a: Access) {
+    let (code, width): (u64, u64) = match op {
+        0x28 | 0x35 => (LDR_W, 2)
+        0x29 => (LDR_X, 3)
+        0x2a => (LDR_S, 2)
+        0x2b => (LDR_D, 3)
+        0x2c => (0x39c00000, 0)
+        0x2d | 0x31 => (LDRB, 0)
+        0x2e => (0x79c00000, 1)
+        0x2f | 0x33 => (LDRH, 1)
+        0x30 => (0x39800000, 0)
+        0x32 => (0x79800000, 1)
+        _ => (0xb9800000, 2)
+    }
+    let (_, t) = memory_type(op)
+    let base = a64_base(mut f)
+    let d = target(mut f, is_fp(t), base, NONE)
+    let at = a64_address(mut f, a, base, width)
+    a64_mem(mut f, code, d, at)
+    result(mut f, t, d, base, NONE)
+}
+
+priv fn a64_store(mut f: Fast, op: u8, a: Access) {
+    let (code, width): (u64, u64) = match op {
+        0x36 | 0x3e => (STR_W, 2)
+        0x37 => (STR_X, 3)
+        0x38 => (STR_S, 2)
+        0x39 => (STR_D, 3)
+        0x3a | 0x3c => (STRB, 0)
+        _ => (STRH, 1)
+    }
+    let v = taken_entry(mut f)
+    let b = a64_base(mut f)
+    let (x, r) = a64_operand(mut f, v)
+    let at = a64_address(mut f, a, b, width)
+    a64_mem(mut f, code, r, at)
+    free_entry(mut f, x)
+    free_entry(mut f, b)
+}
+
+// ---- 整数 ----
+
+/// 次の命令が条件をそのまま使えるなら積んでおき、使えないなら 0 か 1 にする。
+priv fn a64_push_condition(mut f: Fast, cc: u64) {
+    if f.next == 0x45 || f.next == 0x0d || f.next == 0x04 || f.next == 0x1b || f.next == 0x1c {
+        f.stack.push(Entry { kind: K_FLAGS, t: I32, bits: cc })
+        return
+    }
+    let d = target(mut f, false, NONE, NONE)
+    word(mut f, 0x1a9f07e0 | (cc ^ 1) << 12 | d)
+    result(mut f, I32, d, NONE, NONE)
+}
+
+/// 加減算と論理演算。k は 0=add、1=sub、7=and、8=or、9=xor。
+@overflow(wrap)
+priv fn a64_arithmetic(mut f: Fast, w: u64, k: u8) {
+    let t = if w == 0 { I32 } else { I64 }
+    let sf = w << 31
+    let b = taken_entry(mut f)
+    let a = taken_entry(mut f)
+    if k != 1 && a.kind == K_CONST && b.kind != K_CONST && b.shift == 0 {
+        let x = a
+        a = b
+        b = x
+    }
+    let whole = if w == 0 { 0xffffffffu64 } else { 0xffffffffffffffff }
+    // 結果を条件としてしか使わないなら、行き先は要らない。
+    let flags_only = k == 7 && (f.next == 0x45 && w == 0 || f.next == 0x50 && w == 1 || f.next == 0x0d || f.next == 0x04)
+    let x = loaded(mut f, a)
+    let ra = reg_of(f, x)
+    let immediate: Option<u64> = .None
+    if b.kind == K_CONST {
+        let v = b.bits & whole
+        if k <= 1 {
+            let add = if k == 0 { v } else { 0 - v & whole }
+            if imm12(add) is .Some(i) { immediate = .Some(0x11000000 | i) } else if imm12(0 - add & whole) is .Some(i) { immediate = .Some(0x51000000 | i) }
+        } else if logical(if w == 0 { v | v << 32 } else { v }) is .Some(i) {
+            immediate = .Some((if flags_only { 0x72000000u64 } else if k == 7 { 0x12000000 } else if k == 8 { 0x32000000 } else { 0x52000000 }) | if w == 0 { i & 0x3fffff } else { i })
+        }
+    }
+    let (y, rb) = if immediate is .None { a64_operand(mut f, b) } else { (b, XZR) }
+    let code: u64 = match k {
+        0 => 0x0b000000
+        1 => 0x4b000000
+        7 => if flags_only { 0x6a000000 } else { 0x0a000000 }
+        8 => 0x2a000000
+        _ => 0x4a000000
+    }
+    let d = if flags_only { XZR } else { a64_target_of(mut f, false, x, y) }
+    if immediate is .Some(i) { op2(mut f, sf | i, d, ra) } else { op3(mut f, sf | code | b.shift << 10, d, ra, rb) }
+    if flags_only {
+        free_entry(mut f, x)
+        free_entry(mut f, y)
+        f.stack.push(Entry { kind: K_FLAGS, t, bits: A_NE })
+    } else { result(mut f, t, d, x, y) }
+}
+
+priv fn a64_multiply(mut f: Fast, w: u64) {
+    let t = if w == 0 { I32 } else { I64 }
+    let b = taken_entry(mut f)
+    let a = taken_entry(mut f)
+    if a.kind == K_CONST {
+        let x = a
+        a = b
+        b = x
+    }
+    if b.kind == K_CONST && b.bits != 0 && b.bits & (b.bits - 1) == 0 {
+        f.stack.push(a)
+        push_const(mut f, t, b.bits.trailing_zeros())
+        a64_shift(mut f, w, 0)
+        return
+    }
+    let x = loaded(mut f, a)
+    let (y, rb) = a64_operand(mut f, b)
+    let d = a64_target_of(mut f, false, x, y)
+    op3(mut f, w << 31 | 0x1b007c00, d, reg_of(f, x), rb)
+    result(mut f, t, d, x, y)
+}
+
+/// 量が定数のシフト。kind は 0=shl、1=shr_s、2=shr_u。
+priv fn a64_shift_by(mut f: Fast, w: u64, kind: u64, d: u64, a: u64, n: u64) {
+    let top: u64 = if w == 0 { 31 } else { 63 }
+    let op: u64 = (if kind == 1 { 0x13000000u64 } else { 0x53000000 }) | if w == 0 { 0 } else { 0x80400000 }
+    if kind == 0 { op2(mut f, op | ((top + 1 - n) & top) << 16 | (top - n) << 10, d, a) } else { op2(mut f, op | n << 16 | top << 10, d, a) }
+}
+
+priv fn a64_shift(mut f: Fast, w: u64, kind: u64) {
+    let t = if w == 0 { I32 } else { I64 }
+    let b = taken_entry(mut f)
+    let a = loaded(mut f, taken_entry(mut f))
+    if b.kind == K_CONST {
+        let n = b.bits & if w == 0 { 31 } else { 63 }
+        if n == 0 {
+            a.t = t
+            f.stack.push(a)
+            return
+        }
+        // 続く加減算や論理演算は、ずらした値をそのまま受け取れる。
+        let k = f.next.wrapping_sub(if w == 0 { 0x6a } else { 0x7c })
+        if kind == 0 && (k <= 1 || k >= 7 && k <= 9) {
+            a.shift = n
+            a.t = t
+            f.stack.push(a)
+            return
+        }
+        let d = target(mut f, false, a, NONE)
+        a64_shift_by(mut f, w, kind, d, reg_of(f, a), n)
+        result(mut f, t, d, a, NONE)
+        return
+    }
+    b = loaded(mut f, b)
+    let d = a64_target_of(mut f, false, a, b)
+    op3(mut f, w << 31 | (if kind == 0 { 0x1ac02000u64 } else if kind == 1 { 0x1ac02800 } else { 0x1ac02400 }), d, reg_of(f, a), reg_of(f, b))
+    result(mut f, t, d, a, b)
+}
+
+priv fn a64_rotate(mut f: Fast, w: u64, left: bool) {
+    let t = if w == 0 { I32 } else { I64 }
+    let bits: u64 = if w == 0 { 32 } else { 64 }
+    let b = taken_entry(mut f)
+    let a = loaded(mut f, taken_entry(mut f))
+    let ra = reg_of(f, a)
+    if b.kind == K_CONST {
+        let n = b.bits & (bits - 1)
+        if left { n = (bits - n) & (bits - 1) }
+        let d = target(mut f, false, a, NONE)
+        op3(mut f, (if w == 0 { 0x13800000u64 } else { 0x93c00000 }) | n << 10, d, ra, ra)
+        result(mut f, t, d, a, NONE)
+        return
+    }
+    b = loaded(mut f, b)
+    let rb = reg_of(f, b)
+    let d = a64_target_of(mut f, false, a, b)
+    if left {
+        op3(mut f, 0x4b000000, X17, XZR, rb)
+        rb = X17
+    }
+    op3(mut f, w << 31 | 0x1ac02c00, d, ra, rb)
+    result(mut f, t, d, a, b)
+}
+
+/// 整数の除算。kind は 0=div_s、1=div_u、2=rem_s、3=rem_u。0 除算は命令では止まらず、答えが 0 になる。
+priv fn a64_divide(mut f: Fast, w: u64, kind: u64) {
+    let t = if w == 0 { I32 } else { I64 }
+    let sf = w << 31
+    let b = taken_entry(mut f)
+    let a = taken_entry(mut f)
+    let signed = kind & 1 == 0
+    let v = if b.kind == K_CONST { b.bits } else { 0 }
+    if !signed && v != 0 && v & (v - 1) == 0 {
+        // 2 の累乗で割る。
+        f.stack.push(a)
+        push_const(mut f, t, if kind == 1 { v.trailing_zeros() } else { v - 1 })
+        if kind == 1 { a64_shift(mut f, w, 2) } else { a64_arithmetic(mut f, w, 7) }
+        return
+    }
+    let x = loaded(mut f, a)
+    let y = loaded(mut f, b)
+    let (ra, rb) = (reg_of(f, x), reg_of(f, y))
+    if kind == 1 && w == 0 && v != 0 {
+        // 逆数を掛けて桁を落とす。誤差 m * v - 2^(32+s) が 2^s 以下なら、32 ビットの積だけで済む。
+        let s = 31 - v.to_u32().leading_zeros().to_u64()
+        let m = ((1u64 << (32 + s)) + v - 1) / v
+        if m <= 0xffffffff && m * v - (1u64 << (32 + s)) <= 1u64 << s {
+            // 割る数は使わなかったが、載せたレジスタは行き先に使える。
+            let d = a64_target_of(mut f, false, x, y)
+            a64_imm(mut f, X17, m)
+            op3(mut f, 0x9ba07c00, d, ra, X17)
+            a64_shift_by(mut f, 1, 2, d, d, 32 + s)
+            result(mut f, t, d, x, y)
+            return
+        }
+    }
+    let minus_one = if w == 0 { 0xffffffffu64 } else { 0xffffffffffffffff }
+    if v == 0 {
+        op2(mut f, sf | 0x7100001f, XZR, rb)
+        a64_trap_if(mut f, A_EQ, 6)
+    }
+    if kind == 0 && (v == 0 || v == minus_one) {
+        // 割る数が -1 のときだけ、a - 1 の桁あふれを見る。あふれるのは a が最小値のときだけ。
+        op2(mut f, sf | 0x31000400, XZR, rb)
+        op2(mut f, sf | 0x7a400800 | 1 << 16, 0, ra)
+        a64_trap_if(mut f, A_VS, 7)
+    }
+    let op = sf | if signed { 0x1ac00c00u64 } else { 0x1ac00800 }
+    let d = a64_target_of(mut f, false, x, y)
+    if kind < 2 { op3(mut f, op, d, ra, rb) } else {
+        op3(mut f, op, X17, ra, rb)
+        op3(mut f, sf | 0x1b008000 | ra << 10, d, X17, rb)
+    }
+    result(mut f, t, d, x, y)
+}
+
+/// 被演算子を入れ替えたときの条件。
+priv fn a64_swapped(cc: u64) -> u64 {
+    match cc {
+        2 => A_LS
+        9 => A_HS
+        3 => A_HI
+        8 => A_LO
+        10 => A_LE
+        13 => A_GE
+        11 => A_GT
+        12 => A_LT
+        _ => cc
+    }
+}
+
+@overflow(wrap)
+priv fn a64_compare(mut f: Fast, w: u64, asked: u64) {
+    let cc = asked
+    let sf = w << 31
+    let b = taken_entry(mut f)
+    let a = taken_entry(mut f)
+    if a.kind == K_CONST && b.kind != K_CONST {
+        let x = a
+        a = b
+        b = x
+        cc = a64_swapped(cc)
+    }
+    a = loaded(mut f, a)
+    let ra = reg_of(f, a)
+    let whole = if w == 0 { 0xffffffffu64 } else { 0xffffffffffffffff }
+    let immediate: Option<u64> = .None
+    if b.kind == K_CONST {
+        let v = b.bits & whole
+        if imm12(v) is .Some(i) { immediate = .Some(0x71000000 | i) } else if imm12(0 - v & whole) is .Some(i) { immediate = .Some(0x31000000 | i) }
+    }
+    if immediate is .Some(i) { op2(mut f, sf | i, XZR, ra) } else {
+        b = loaded(mut f, b)
+        op3(mut f, sf | 0x6b000000, XZR, ra, reg_of(f, b))
+    }
+    free_entry(mut f, a)
+    free_entry(mut f, b)
+    a64_push_condition(mut f, cc)
+}
+
+priv fn a64_compare_zero(mut f: Fast, w: u64) {
+    let a = taken_entry(mut f)
+    if a.kind == K_FLAGS {
+        a64_push_condition(mut f, a.bits ^ 1)
+        return
+    }
+    f.stack.push(a)
+    push_const(mut f, if w == 0 { I32 } else { I64 }, 0)
+    a64_compare(mut f, w, A_EQ)
+}
+
+/// 1 命令で済む 1 項の演算。種類の違うレジスタの間の変換にも使う。
+priv fn a64_unary(mut f: Fast, op: u64, to: u8) {
+    let a = loaded(mut f, taken_entry(mut f))
+    let d = target(mut f, is_fp(to), a, NONE)
+    op2(mut f, op, d, reg_of(f, a))
+    result(mut f, to, d, a, NONE)
+}
+
+priv fn a64_count(mut f: Fast, w: u64, k: u8) {
+    let t = if w == 0 { I32 } else { I64 }
+    let sf = w << 31
+    let a = loaded(mut f, taken_entry(mut f))
+    let ra = reg_of(f, a)
+    let d = target(mut f, false, a, NONE)
+    match k {
+        0 => op2(mut f, sf | 0x5ac01000, d, ra)
+        1 => {
+            op2(mut f, sf | 0x5ac00000, d, ra)
+            op2(mut f, sf | 0x5ac01000, d, d)
+        }
+        _ => {
+            // i32 の上位は 0 なので、いつも 64 ビットで数えてよい。
+            op2(mut f, 0x9e670000, V31, ra)
+            op2(mut f, 0x0e205800, V31, V31)
+            op2(mut f, 0x0e31b800, V31, V31)
+            op2(mut f, 0x1e260000, d, V31)
+        }
+    }
+    result(mut f, t, d, a, NONE)
+}
+
+// ---- 浮動小数点 ----
+
+@inline(always)
+priv fn precision(t: u8) -> u64 { if t == F64 { DOUBLE } else { 0 } }
+
+/// NaN があるときは、NE と、否定した比較だけが成り立つ。
+priv fn a64_compare_float(mut f: Fast, t: u8, kind: u64) {
+    let b = taken_entry(mut f)
+    let a = loaded(mut f, taken_entry(mut f))
+    if b.kind == K_CONST && b.bits == 0 { op2(mut f, 0x1e202008 | precision(t), 0, reg_of(f, a)) } else {
+        b = loaded(mut f, b)
+        op3(mut f, 0x1e202000 | precision(t), 0, reg_of(f, a), reg_of(f, b))
+    }
+    free_entry(mut f, a)
+    free_entry(mut f, b)
+    a64_push_condition(mut f, match kind {
+        0 => A_EQ
+        1 => A_NE
+        2 => A_MI
+        3 => A_GT
+        4 => A_LS
+        _ => A_GE
+    })
+}
+
+priv fn a64_binary_float(mut f: Fast, t: u8, op: u64) {
+    let b = loaded(mut f, taken_entry(mut f))
+    let a = loaded(mut f, taken_entry(mut f))
+    let d = a64_target_of(mut f, true, a, b)
+    op3(mut f, op | precision(t), d, reg_of(f, a), reg_of(f, b))
+    result(mut f, t, d, a, b)
+}
+
+/// abs、neg、ceil、floor、trunc、nearest、sqrt、add、sub、mul、div、min、max、copysign の順。
+priv fn a64_float(mut f: Fast, t: u8, k: u8) {
+    let p = precision(t)
+    match k {
+        0 => a64_unary(mut f, 0x1e20c000 | p, t)
+        1 => a64_unary(mut f, 0x1e214000 | p, t)
+        2 => a64_unary(mut f, 0x1e24c000 | p, t)
+        3 => a64_unary(mut f, 0x1e254000 | p, t)
+        4 => a64_unary(mut f, 0x1e25c000 | p, t)
+        5 => a64_unary(mut f, 0x1e244000 | p, t)
+        6 => a64_unary(mut f, 0x1e21c000 | p, t)
+        7 => a64_binary_float(mut f, t, 0x1e202800)
+        8 => a64_binary_float(mut f, t, 0x1e203800)
+        9 => a64_binary_float(mut f, t, 0x1e200800)
+        10 => a64_binary_float(mut f, t, 0x1e201800)
+        11 => a64_binary_float(mut f, t, 0x1e205800)
+        12 => a64_binary_float(mut f, t, 0x1e204800)
+        _ => {
+            // 符号のビットだけを b から取る。
+            let b = loaded(mut f, taken_entry(mut f))
+            let a = loaded(mut f, taken_entry(mut f))
+            if t == F32 { word(mut f, 0x0f000400 | 3 << 13 | split8(0x80) | V30 & 31) } else {
+                word(mut f, 0x6f00e400 | V30 & 31)
+                op2(mut f, 0x6ee0f800, V30, V30)
+            }
+            let (ra, rb) = (reg_of(f, a), reg_of(f, b))
+            // 選ぶ側の印を結果で上書きする命令を使う。
+            op3(mut f, 0x6e601c00, V30, rb, ra)
+            let d = a64_target_of(mut f, true, a, b)
+            move_reg(mut f, d, V30)
+            result(mut f, t, d, a, b)
+        }
+    }
+}
+
+/// 浮動小数点から整数への変換。命令は範囲外の値を端に丸めるので、範囲は別に調べる。
+priv fn a64_truncate(mut f: Fast, from: u8, w: u64, unsigned: bool) {
+    let a = loaded(mut f, taken_entry(mut f))
+    let ra = reg_of(f, a)
+    let d = target(mut f, false, NONE, NONE)
+    let p = precision(from)
+    let cold = label(mut f)
+    if w == 0 {
+        // 64 ビットで変換し、32 ビットに収まるかを見る。NaN は 0 になるので、自分自身との比較で見分ける。
+        op2(mut f, 0x9e380000 | p, d, ra)
+        op3(mut f, 0xeb200000 | if unsigned { 0x4000 } else { 0xc000 }, XZR, d, d)
+        word(mut f, 0x1e200401 | p | (ra & 31) << 16 | (ra & 31) << 5)
+        a64_branch(mut f, A_VS, cold)
+        if !unsigned { op3(mut f, 0x2a000000, d, XZR, d) }
+    } else {
+        // 下限より大きく、上限より小さいこと。どちらかでも外れるか NaN なら、負の印が付かない。
+        put_const(mut f, V31, from, match (from == F32, unsigned) {
+            (true, false) => 0x5f000000
+            (true, true) => 0x5f800000
+            (false, false) => 0x43e0000000000000
+            (false, true) => 0x43f0000000000000
+        })
+        if unsigned { put_const(mut f, V30, from, if from == F32 { 0xbf800000 } else { 0xbff0000000000000 }) } else { op2(mut f, 0x1e214000 | p, V30, V31) }
+        op3(mut f, 0x1e202000 | p, 0, ra, V30)
+        word(mut f, 0x1e200400 | p | (V31 & 31) << 16 | (if unsigned { A_GT } else { A_GE }) << 12 | (ra & 31) << 5)
+        a64_branch(mut f, A_PL, cold)
+        op2(mut f, (if unsigned { 0x9e390000u64 } else { 0x9e380000 }) | p, d, ra)
+    }
+    f.colds.push(Cold { from: cold, back: 0, stub: p, source: ra, to: 0 })
+    result(mut f, if w == 0 { I32 } else { I64 }, d, a, NONE)
+}
+
+/// 変換できなかった理由を見分けて停止する。
+priv fn a64_cold(mut f: Fast, x: Cold) {
+    f.labels[x.from] = f.code.len()
+    op3(mut f, 0x1e202000 | x.stub, 0, x.source, x.source)
+    a64_trap_if(mut f, A_VS, 8)
+    a64_trap(mut f, 7)
+}
+
+priv fn a64_saturate(mut f: Fast, k: u64) {
+    a64_unary(mut f, (if k & 1 == 1 { 0x1e390000u64 } else { 0x1e380000 }) | (if k & 2 == 0 { 0 } else { DOUBLE }) | (if k < 4 { 0 } else { SF }),
+        if k < 4 { I32 } else { I64 })
+}
+
+/// 整数から浮動小数点への変換。
+priv fn a64_convert(mut f: Fast, w: u64, to: u8, unsigned: bool) {
+    a64_unary(mut f, (if unsigned { 0x1e230000u64 } else { 0x1e220000 }) | w << 31 | precision(to), to)
+}
+
+priv fn a64_reinterpret(mut f: Fast, to: u8) {
+    let a = taken_entry(mut f)
+    if a.kind == K_CONST {
+        push_const(mut f, to, a.bits)
+        return
+    }
+    let r = reg_of(f, a)
+    let d = target(mut f, is_fp(to), NONE, NONE)
+    if r == NOREG {
+        // フレームの値はどちらの種類のレジスタにも直接載る。
+        let m = place_of(f, a)
+        if to == I32 { a64_read_narrow(mut f, d, m) } else { a64_read(mut f, d, m, to) }
+    } else {
+        op2(mut f, match to {
+            0x7f => 0x1e260000
+            0x7e => 0x9e660000
+            0x7d => 0x1e270000
+            _ => 0x9e670000
+        }, d, r)
+    }
+    result(mut f, to, d, a, NONE)
+}
+
+priv fn a64_numeric(mut f: Fast, op: u8) {
+    match op {
+        0x45 => a64_compare_zero(mut f, 0)
+        0x50 => a64_compare_zero(mut f, 1)
+        n if n >= 0x46 && n <= 0x4f => a64_compare(mut f, 0, a64_condition(op - 0x46))
+        n if n >= 0x51 && n <= 0x5a => a64_compare(mut f, 1, a64_condition(op - 0x51))
+        n if n >= 0x5b && n <= 0x60 => a64_compare_float(mut f, F32, (op - 0x5b).to_u64())
+        n if n >= 0x61 && n <= 0x66 => a64_compare_float(mut f, F64, (op - 0x61).to_u64())
+        n if n >= 0x67 && n <= 0x69 => a64_count(mut f, 0, op - 0x67)
+        n if n >= 0x79 && n <= 0x7b => a64_count(mut f, 1, op - 0x79)
+        n if n >= 0x6a && n <= 0x78 => a64_integer(mut f, 0, op - 0x6a)
+        n if n >= 0x7c && n <= 0x8a => a64_integer(mut f, 1, op - 0x7c)
+        n if n >= 0x8b && n <= 0x98 => a64_float(mut f, F32, op - 0x8b)
+        n if n >= 0x99 && n <= 0xa6 => a64_float(mut f, F64, op - 0x99)
+        0xa7 => a64_wrap(mut f)
+        0xa8 => a64_truncate(mut f, F32, 0, false)
+        0xa9 => a64_truncate(mut f, F32, 0, true)
+        0xaa => a64_truncate(mut f, F64, 0, false)
+        0xab => a64_truncate(mut f, F64, 0, true)
+        0xac => a64_unary(mut f, 0x93407c00, I64)
+        0xad => {
+            // 上位は常に 0 なので、型を読み替えるだけでよい。
+            let a = taken_entry(mut f)
+            a.t = I64
+            f.stack.push(a)
+        }
+        0xae => a64_truncate(mut f, F32, 1, false)
+        0xaf => a64_truncate(mut f, F32, 1, true)
+        0xb0 => a64_truncate(mut f, F64, 1, false)
+        0xb1 => a64_truncate(mut f, F64, 1, true)
+        n if n >= 0xb2 && n <= 0xb5 => a64_convert(mut f, if n < 0xb4 { 0 } else { 1 }, F32, n & 1 == 1)
+        0xb6 => a64_unary(mut f, 0x1e624000, F32)
+        n if n >= 0xb7 && n <= 0xba => a64_convert(mut f, if n < 0xb9 { 0 } else { 1 }, F64, n & 1 == 0)
+        0xbb => a64_unary(mut f, 0x1e22c000, F64)
+        0xbc => a64_reinterpret(mut f, I32)
+        0xbd => a64_reinterpret(mut f, I64)
+        0xbe => a64_reinterpret(mut f, F32)
+        0xbf => a64_reinterpret(mut f, F64)
+        0xc0 => a64_unary(mut f, 0x13001c00, I32)
+        0xc1 => a64_unary(mut f, 0x13003c00, I32)
+        0xc2 => a64_unary(mut f, 0x93401c00, I64)
+        0xc3 => a64_unary(mut f, 0x93403c00, I64)
+        _ => a64_unary(mut f, 0x93407c00, I64)
+    }
+}
+
+priv fn a64_wrap(mut f: Fast) {
+    let a = taken_entry(mut f)
+    if a.kind == K_CONST {
+        push_const(mut f, I32, a.bits & 0xffffffff)
+        return
+    }
+    let r = reg_of(f, a)
+    let d = target(mut f, false, a, NONE)
+    if r == NOREG { a64_read_narrow(mut f, d, place_of(f, a)) } else { op3(mut f, 0x2a000000, d, XZR, r) }
+    result(mut f, I32, d, a, NONE)
+}
+
+/// eq、ne、lt_s、lt_u、gt_s、gt_u、le_s、le_u、ge_s、ge_u の順。
+priv fn a64_condition(k: u8) -> u64 {
+    match k {
+        0 => A_EQ
+        1 => A_NE
+        2 => A_LT
+        3 => A_LO
+        4 => A_GT
+        5 => A_HI
+        6 => A_LE
+        7 => A_LS
+        8 => A_GE
+        _ => A_HS
+    }
+}
+
+/// add、sub、mul、div_s、div_u、rem_s、rem_u、and、or、xor、shl、shr_s、shr_u、rotl、rotr の順。
+priv fn a64_integer(mut f: Fast, w: u64, k: u8) {
+    match k {
+        2 => a64_multiply(mut f, w)
+        n if n >= 3 && n <= 6 => a64_divide(mut f, w, (n - 3).to_u64())
+        n if n >= 10 && n <= 12 => a64_shift(mut f, w, (n - 10).to_u64())
+        13 => a64_rotate(mut f, w, true)
+        14 => a64_rotate(mut f, w, false)
+        _ => a64_arithmetic(mut f, w, k)
+    }
+}
+
+/// c ? a : b。
+priv fn a64_select(mut f: Fast) {
+    let cc = condition(mut f)
+    let b = taken_entry(mut f)
+    let a = taken_entry(mut f)
+    let t = a.t
+    if t == V128 {
+        let over = label(mut f)
+        let d = target(mut f, true, a, b)
+        put_in(mut f, d, a)
+        let fresh = f.fresh
+        a64_branch(mut f, cc, over)
+        put_in(mut f, d, b)
+        f.labels[over] = f.code.len()
+        f.fresh = fresh
+        result(mut f, t, d, a, b)
+        return
+    }
+    if is_fp(t) {
+        let x = loaded(mut f, a)
+        let y = loaded(mut f, b)
+        let d = a64_target_of(mut f, true, x, y)
+        op3(mut f, 0x1e200c00 | precision(t) | cc << 12, d, reg_of(f, x), reg_of(f, y))
+        result(mut f, t, d, x, y)
+        return
+    }
+    let (x, rx) = a64_operand(mut f, a)
+    let (y, ry) = a64_operand(mut f, b)
+    let d = a64_target_of(mut f, false, x, y)
+    op3(mut f, 0x9a800000 | cc << 12, d, rx, ry)
+    result(mut f, t, d, x, y)
+}
+
+/// 128 ビットの加減算と、64 ビットどうしの積。
+priv fn a64_wide(mut f: Fast, op: u64) {
+    if op >= 21 {
+        let b = loaded(mut f, taken_entry(mut f))
+        let a = loaded(mut f, taken_entry(mut f))
+        let (ra, rb) = (reg_of(f, a), reg_of(f, b))
+        op3(mut f, 0x9b007c00, X17, ra, rb)
+        let d = alloc(mut f, false)
+        op3(mut f, if op == 21 { 0x9b407c00 } else { 0x9bc07c00 }, d, ra, rb)
+        free_entry(mut f, a)
+        free_entry(mut f, b)
+        let low = alloc(mut f, false)
+        move_reg(mut f, low, X17)
+        f.stack.push(Entry { kind: K_REG, t: I64, reg: low })
+        f.stack.push(Entry { kind: K_REG, t: I64, reg: d })
+        return
+    }
+    let bh = loaded(mut f, taken_entry(mut f))
+    let bl = loaded(mut f, taken_entry(mut f))
+    let ah = loaded(mut f, taken_entry(mut f))
+    let al = loaded(mut f, taken_entry(mut f))
+    op3(mut f, if op == 19 { 0xab000000 } else { 0xeb000000 }, X17, reg_of(f, al), reg_of(f, bl))
+    // 桁上がりは、値の移動では消えない。
+    free_entry(mut f, al)
+    free_entry(mut f, bl)
+    let low = alloc(mut f, false)
+    move_reg(mut f, low, X17)
+    op3(mut f, if op == 19 { 0x9a000000 } else { 0xda000000 }, X17, reg_of(f, ah), reg_of(f, bh))
+    free_entry(mut f, ah)
+    free_entry(mut f, bh)
+    let high = alloc(mut f, false)
+    move_reg(mut f, high, X17)
+    f.stack.push(Entry { kind: K_REG, t: I64, reg: low })
+    f.stack.push(Entry { kind: K_REG, t: I64, reg: high })
+}

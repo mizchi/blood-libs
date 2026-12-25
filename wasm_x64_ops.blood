@@ -13,12 +13,12 @@ priv fn address_of(mut f: Fast, a: Access, base: Entry) -> (Mem, Entry) {
     }
     let b = loaded(mut f, base)
     let r = reg_of(f, b)
-    if from < 0x80000000 { return (Mem { base: r, disp: from.to_u32() }, b) }
+    if from < 0x80000000 { return (Mem { base: r, disp: from }, b) }
     mov_imm(mut f.code, R11, from)
     (Mem { base: R11, index: r }, b)
 }
 
-priv fn fast_load(mut f: Fast, op: u8, a: Access) {
+priv fn x64_load(mut f: Fast, op: u8, a: Access) {
     let (at, base) = address_of(mut f, a, taken_entry(mut f))
     let (_, t) = memory_type(op)
     let d = target(mut f, is_fp(t), base, NONE)
@@ -37,7 +37,7 @@ priv fn fast_load(mut f: Fast, op: u8, a: Access) {
     result(mut f, t, d, base, NONE)
 }
 
-priv fn fast_store(mut f: Fast, op: u8, a: Access) {
+priv fn x64_store(mut f: Fast, op: u8, a: Access) {
     let v = taken_entry(mut f)
     let base = taken_entry(mut f)
     let (_, t) = memory_type(op)
@@ -135,7 +135,7 @@ priv fn fast_arithmetic(mut f: Fast, w: u64, op: u64, digit: u64, commutes: bool
     if op == 0x03 && ra != NOREG && (ra != d || b.shift != 0) {
         // 3 つのレジスタを使う加算は lea で書く。
         if immediate {
-            rmem(mut f.code, w, 0x8d, d, Mem { base: ra, disp: (v & 0xffffffff).to_u32() })
+            rmem(mut f.code, w, 0x8d, d, Mem { base: ra, disp: v })
             result(mut f, t, d, a, b)
             return
         }
@@ -519,7 +519,7 @@ priv fn truncate(mut f: Fast, from: u8, w: u64, unsigned: bool, stub: u64) {
     result(mut f, if w == 0 { I32 } else { I64 }, d, a, NONE)
 }
 
-priv fn fast_saturate(mut f: Fast, k: u64) {
+priv fn x64_saturate(mut f: Fast, k: u64) {
     truncate(mut f, if k & 2 == 0 { F32 } else { F64 }, if k < 4 { 0 } else { 1 }, k & 1 == 1, 8 + k)
 }
 
@@ -542,7 +542,7 @@ priv fn convert(mut f: Fast, w: u64, to: u8, unsigned: bool) {
     result(mut f, to, d, a, NONE)
 }
 
-priv fn emit_cold(mut f: Fast, x: Cold) {
+priv fn x64_cold(mut f: Fast, x: Cold) {
     f.labels[x.from] = f.code.len()
     if x.stub >= 100 {
         // 2^63 以上の整数。半分にして変換し、2 倍に戻す。落とす桁は最下位に残して丸めを正しくする。
@@ -583,7 +583,7 @@ priv fn reinterpret(mut f: Fast, from: u8, to: u8) {
     result(mut f, to, d, a, NONE)
 }
 
-priv fn fast_numeric(mut f: Fast, op: u8) {
+priv fn x64_numeric(mut f: Fast, op: u8) {
     match op {
         0x45 => compare_zero(mut f, 0)
         0x50 => compare_zero(mut f, 1)
@@ -703,7 +703,7 @@ priv fn fast_float(mut f: Fast, t: u8, k: u8) {
 }
 
 /// c ? a : b。
-priv fn fast_select(mut f: Fast) {
+priv fn x64_select(mut f: Fast) {
     let cc = condition(mut f)
     let b = taken_entry(mut f)
     let a = taken_entry(mut f)
@@ -741,7 +741,7 @@ priv fn fast_select(mut f: Fast) {
 }
 
 /// 128 ビットの加減算と、64 ビットどうしの積。
-priv fn fast_wide(mut f: Fast, op: u64) {
+priv fn x64_wide(mut f: Fast, op: u64) {
     if op >= 21 {
         let b = taken_entry(mut f)
         put_in(mut f, R11, b)

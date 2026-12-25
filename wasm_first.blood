@@ -5,28 +5,41 @@ namespace playground.wasm
 // WASI などの実行環境は入力によらない。空の区画を固定番地に置いた実行ファイル（台）として一度だけ
 // コンパイルしておき、入力ごとには、台の写しに機械語を足してヘッダを書き換えるだけにする。
 // core module なら Clang は要らない。component のアダプタだけは C なので、1 回だけ Clang を呼ぶ。
+//
+// AArch64 では台を写さない。macOS は、低い番地に区画を置くことも、署名した実行ファイルを書き換えることも
+// 許さず、新しい実行ファイルを最初に起動するときの検査にも時間がかかる。そこで、機械語は別のファイル（塊）に置き、
+// 台が起動時に読み込む。アダプタは共有ライブラリにして、台がそれを開く。Linux でも同じ形にそろえる。
 
-// 固定番地に置く区画。番地は STATE_BASE、POOL_BASE、CODE_BASE、GLUE_BASE、GLUE_DATA と同じ。
+// x86-64 で、固定番地に置く区画。番地は x64_target、GLUE_BASE、GLUE_DATA と同じ。
 priv const SECTIONS: str = "-Wl,--section-start=.wasm_state=0x10000000,--section-start=.wasm_pool=0x18000000,--section-start=.wasm_code=0x20000000,--section-start=.wasm_glue=0x30000000,--section-start=.wasm_data=0x38000000,--section-start=.wasm_high=0x100000000000"
 
 // 生成するコードが前提にする命令。
 priv const NEEDS: str = r#"
-#if !defined(__AVX2__) || !defined(__BMI2__) || !defined(__LZCNT__) || !defined(__POPCNT__) || !defined(__FMA__)
-#error first tier needs x86-64-v3
+#if defined(__aarch64__)
+#if !defined(__ARM_FEATURE_DOTPROD)
+#error this CPU is too old for the first tier
+#endif
+#elif !defined(__AVX2__) || !defined(__BMI2__) || !defined(__LZCNT__) || !defined(__POPCNT__) || !defined(__FMA__)
+#error this CPU is too old for the first tier
 #endif
 #define NULL_ENTRY 1
 "#
 
 /// 台が使えない CPU だったときの、Clang のエラーに含まれる文。
-pub const NO_BASE: str = "first tier needs x86-64-v3"
+pub const NO_BASE: str = "this CPU is too old for the first tier"
 
 priv const EMPTY_SECTIONS: str = r#"
+#if defined(__x86_64__)
 __asm__(".section .wasm_state,\"aw\"\n.fill 16\n.section .wasm_pool,\"a\"\n.fill 16\n.section .wasm_code,\"ax\"\n.fill 16\n"
         ".section .wasm_glue,\"ax\"\n.fill 16\n.section .wasm_data,\"aw\"\n.fill 16\n.text\n");
+#endif
 "#
 
 priv const CORE_MAIN: str = r#"
 int main(int argc, char **argv) {
+#if defined(__aarch64__)
+  fast_open();
+#endif
   runtime_start();
   wasi_start(argc, argv);
   p1_start();
@@ -34,12 +47,24 @@ int main(int argc, char **argv) {
   for (u64 i = 0; i < HEAD[7]; i++) cells[i] = hosts[(u64)cells[i]];
   fast_start();
   ((void (*)(void))HEAD[0])();
-  return 0;
+  // 機械語のために固定したレジスタは、main の呼び出し元のものだった。戻らずに終える。
+  exit(0);
 }
 "#
 
 // 静的にリンクした libc では、この関数たちの実体が起動時に選ばれる。番地が決まっている包みを用意する。
 priv const COMPONENT_MAIN: str = r#"
+#if defined(__aarch64__)
+int main(int argc, char **argv) {
+  const char *path = fast_open();
+  char name[4096];
+  if (!path || (u64)snprintf(name, sizeof name, "%s.so", path) >= sizeof name) fatal("no adapters to run");
+  void *lib = dlopen(name, RTLD_NOW);
+  int (*go)(int, char **) = lib ? (int (*)(int, char **))dlsym(lib, "glue_main") : 0;
+  if (!go) fatal(dlerror());
+  exit(go(argc, argv));
+}
+#else
 void *rt_memcpy(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
 void *rt_memmove(void *d, const void *s, size_t n) { return memmove(d, s, n); }
 void *rt_memset(void *d, int c, size_t n) { return memset(d, c, n); }
@@ -47,6 +72,7 @@ int rt_memcmp(const void *a, const void *b, size_t n) { return memcmp(a, b, n); 
 void *rt_memchr(const void *a, int c, size_t n) { return memchr(a, c, n); }
 size_t rt_strlen(const char *s) { return strlen(s); }
 int main(int argc, char **argv) { return ((int (*)(int, char **))HEAD[0])(argc, argv); }
+#endif
 "#
 
 /// 速い段の材料。
@@ -58,17 +84,38 @@ pub struct Draft {
     blob: Blob
 }
 
-/// 速い段を使えるか。いまは Linux の x86-64 だけ。
-pub fn has_first_tier() -> bool needs { std.sys.Env } { std.os.target() is .Linux && std.os.host_arch() == .Some(std.os.CpuArch.X86_64) }
-
-/// どの C を作るにも使う Clang の引数。
-pub fn base_flags(cpu: str) -> Vec<str> {
-    ["-std=gnu11", "-w", "-ffp-contract=off", "-fwrapv", "-fno-math-errno", "-fno-stack-protector", "-fno-asynchronous-unwind-tables",
-        "-fno-ident", "-march=$cpu", "-fno-pie"]
+/// 速い段の対象。x86-64 の Linux と、AArch64 の Linux と macOS。
+pub fn first_target() -> Option<Target> needs { std.sys.Env } {
+    let (linux, mac) = (std.os.target() is .Linux, std.os.target() is .MacOs)
+    match std.os.host_arch() {
+        .Some(std.os.CpuArch.X86_64) if linux => .Some(x64_target())
+        .Some(std.os.CpuArch.Aarch64) if linux || mac => .Some(a64_target())
+        _ => .None
+    }
 }
 
-/// 台をリンクするときの引数。
-pub fn base_link() -> Vec<str> { ["-O2", "-no-pie", "-static", SECTIONS.clone(), "-lm"] }
+/// どの C を作るにも使う Clang の引数。
+pub fn base_flags(at: Target, cpu: str) -> Vec<str> {
+    let out: Vec<str> = ["-std=gnu11", "-w", "-ffp-contract=off", "-fwrapv", "-fno-math-errno", "-fno-stack-protector",
+        "-fno-asynchronous-unwind-tables", "-fno-ident"]
+    let rest: Vec<str> = if at.arm { ["-mcpu=$cpu", "-fPIC", "-ffixed-x27", "-ffixed-x28"] } else { ["-march=$cpu", "-fno-pie"] }
+    for a in rest { out.push(a.clone()) }
+    out
+}
+
+/// 台をリンクするときの引数。アダプタのある AArch64 の台は、関数を共有ライブラリから見えるようにする。
+pub fn base_link(d: Draft) -> Vec<str> {
+    let out: Vec<str> = ["-O2", "-lm"]
+    let rest: Vec<str> = if !d.blob.target.arm { ["-no-pie", "-static", SECTIONS.clone()] } else if std.os.target() is .MacOs { [] }
+        else if d.parts is .None { ["-static"] } else { ["-rdynamic", "-ldl"] }
+    for a in rest { out.push(a.clone()) }
+    out
+}
+
+/// AArch64 で、アダプタを台から開く共有ライブラリにするときの引数。
+pub fn library_link(base: str) -> Vec<str> {
+    if std.os.target() is .MacOs { ["-bundle", "-bundle_loader", base.clone()] } else { ["-shared"] }
+}
 
 /// preview1 の全関数。並び順の番号で呼び分ける。
 priv fn core_hosts() -> (Layout, Vec<str>) {
@@ -95,7 +142,7 @@ pub fn base_name(d: Draft) -> str {
 pub fn base_sources(d: Draft) -> (std.bytes.Bytes, std.bytes.Bytes) {
     let base = std.bytes.Bytes.new()
     let prefix = std.bytes.Bytes.new()
-    let .Some(p) = d.parts else { return (core_base(), prefix) }
+    let .Some(p) = d.parts else { return (core_base(d.blob.target), prefix) }
     let library = component_library(p, "#define HM HEAD[9]\n#define HN (*(u64*)HEAD[10])\n#define HOST_GROW(n) (u32)fast_grow(HEAD[11],n)\n")
     base.push_str("#define LIBRARY 1\n")
     prefix.push_str("#define GLUE 1\n")
@@ -112,7 +159,7 @@ pub fn base_sources(d: Draft) -> (std.bytes.Bytes, std.bytes.Bytes) {
 }
 
 /// core module の台。WASI の関数は、読み書きするメモリを状態の領域から知る。
-priv fn core_base() -> std.bytes.Bytes {
+priv fn core_base(at: Target) -> std.bytes.Bytes {
     let (l, _) = core_hosts()
     let out = std.bytes.Bytes.new()
     for text in [NEEDS, RUNTIME, "#define PUBLIC static\n", SIMD] { out.push_str(text) }
@@ -123,7 +170,7 @@ priv fn core_base() -> std.bytes.Bytes {
     for i in 0..l.funcs.len() {
         if l.funcs[i].origin is .Host { body } {
             out.push_str("static ${prototype(l, i)}{$body}\n")
-            emit_exit(mut out, l.sigs[l.funcs[i].sig], i, "w$i")
+            emit_exit(mut out, at, l.sigs[l.funcs[i].sig], i, "w$i")
             table.push("h$i,")
         }
     }
@@ -133,58 +180,78 @@ priv fn core_base() -> std.bytes.Bytes {
 
 /// 状態の領域に、host 関数が読み書きするメモリを書いておく。
 priv fn point_hosts(mut b: Blob, memory: Option<u64>) {
-    let at = HEAD_AT - STATE_BASE + 72
+    let at = HEAD_AT + 72
     if memory is .Some(id) {
         b.state.put_u64_le(at, b.plan.memories[id])
         b.state.put_u64_le(at + 8, b.plan.memory_sizes[id])
         b.state.put_u64_le(at + 16, id)
-    } else { b.state.put_u64_le(at + 8, HEAD_AT + 96) }
+    } else { b.state.put_u64_le(at + 8, b.target.state + HEAD_AT + 96) }
 }
 
 /// 入力を検証し、機械語と、必要なら C を作る。
-pub fn draft(move data: Vec<u8>) -> Draft fails { Error } {
-    if data.len() >= 8 && data[4] == 0x0d && data[6] == 1 { return draft_component(move data)? }
+pub fn draft(move data: Vec<u8>, move at: Target) -> Draft fails { Error } {
+    if data.len() >= 8 && data[4] == 0x0d && data[6] == 1 { return draft_component(move data, move at)? }
     let linked = link_core(move data, "")?
     let p = linked.program
-    let b = machine(p, linked.entry)?
+    let b = machine(p, linked.entry, move at)?
     let (_, names) = core_hosts()
     for id in 0..p.layout.funcs.len() {
         if p.layout.funcs[id].origin is .Host { body } {
             let number = names.len()
             for i in 0..names.len() { if std.text.contains(body, "${names[i]}(") { number = i } }
             if number == names.len() { fail .Unsupported("host function") }
-            b.state.put_u64_le(b.plan.hosts[id] - STATE_BASE, number)
+            b.state.put_u64_le(b.plan.hosts[id] - b.target.state, number)
         }
     }
     point_hosts(mut b, linked.memory)
     Draft { parts: .None, glue: std.bytes.Bytes.new(), blob: b }
 }
 
-priv fn draft_component(move data: Vec<u8>) -> Draft fails { Error } {
+priv fn draft_component(move data: Vec<u8>, move at: Target) -> Draft fails { Error } {
     let (k, main) = link_component(move data, "")?
-    let b = machine(k.p, .None)?
+    let b = machine(k.p, .None, move at)?
     let side: Option<u64> = if k.host.side is .Some(s) { s.memory } else { .None }
     point_hosts(mut b, side)
     let glue = std.bytes.Bytes.new()
     emit_names(mut glue, k.p, b)
     glue.push_str(component_state(k)?)
-    emit_hosts(mut glue, k.p, b)
+    emit_hosts(mut glue, k.p, b, "")
     glue.push_str("#define main glue_main\n")
     glue.push_str(main)
     Draft { parts: .Some(parts_of(k)), glue, blob: b }
 }
 
+/// 台が起動時に読み込む塊のファイル。
+pub fn finish_blob(d: Draft) -> Vec<u8> { blob_bytes(d.blob, base_name(d)) }
+
+/// 塊のファイルの先頭 64 バイトから、使う台の名前を読む。塊でなければ None。
+pub fn blob_base(head: [u8]) -> Option<str> {
+    if head.len < 64 || std.bytes.load_u64_le(head, 0) != BLOB_MARK { return .None }
+    .Some(name_at(head[0..64], 32))
+}
+
+/// 台の写しの後ろに塊を付けて、1 つの実行ファイルにする。
+pub fn append_blob(move base: Vec<u8>, d: Draft) -> Vec<u8> {
+    let out = std.bytes.Bytes.from_vec(move base)
+    out.resize((out.len() + 15) / 16 * 16, 0)
+    let at = out.len()
+    out.push_bytes(finish_blob(d).view_of())
+    out.push_u64_le(at)
+    out.push_u64_le(BLOB_MARK)
+    out.into_vec()
+}
+
 /// core module の実行ファイル。
 pub fn finish_core(base: [u8], d: Draft) -> Vec<u8> fails { Error } {
     let b = d.blob
-    attach(base, [(STATE_BASE, b.state.view_of()), (POOL_BASE, b.pool.view_of()), (CODE_BASE, b.code.view_of())])?
+    attach(base, [(b.target.state, b.state.view_of()), (b.target.pool, b.pool.view_of()), (b.target.code, b.code.view_of())])?
 }
 
 /// component の実行ファイル。object は glue をコンパイルしたもの。
 pub fn finish_component(base: [u8], object: [u8], mut d: Draft) -> Vec<u8> fails { Error } {
     let placed = place(object, symbols_of(base)?, "glue_main")?
-    d.blob.state.put_u64_le(HEAD_AT - STATE_BASE, placed.main)
+    d.blob.state.put_u64_le(HEAD_AT, placed.main)
     let b = d.blob
-    attach(base, [(STATE_BASE, b.state.view_of()), (POOL_BASE, b.pool.view_of()), (CODE_BASE, b.code.view_of()),
+    attach(base, [(b.target.state, b.state.view_of()), (b.target.pool, b.pool.view_of()), (b.target.code, b.code.view_of()),
         (GLUE_BASE, placed.code.view_of()), (GLUE_DATA, placed.data.view_of())])?
 }

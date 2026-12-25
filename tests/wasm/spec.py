@@ -16,6 +16,7 @@ parser.add_argument("--out", type=pathlib.Path, help="生成した C を残す�
 parser.add_argument("--opt", default="1")
 parser.add_argument("--ordered", action="store_true", help="定数の表を使う経路を試す")
 parser.add_argument("--fast", action="store_true", help="C を経ずに機械語を作る経路を試す")
+parser.add_argument("--arm", action="store_true", help="AArch64 の Linux 向けに作り、qemu-aarch64-static で動かす")
 parser.add_argument("--strict", action="store_true", help="結果を使わない読み込みも必ず停止させる")
 parser.add_argument("--jobs", type=int, default=os.cpu_count())
 parser.add_argument("--quiet", action="store_true")
@@ -40,7 +41,13 @@ if not args.tool:
 FLAGS = ["-x", "c", "-std=gnu11", "-w", "-ffp-contract=off", "-fwrapv", "-fno-math-errno", "-march=native",
          "-mllvm", "-slp-max-reg-size=128", "-fno-pie", "-no-pie", "-DHARNESS", "-fno-optimize-sibling-calls"]
 
-if args.fast:
+RUNNER = []
+if args.arm:
+    FLAGS = [f for f in FLAGS if f != "-march=native"] + ["--target=aarch64-linux-gnu", "-mcpu=apple-m1", "-static"]
+    RUNNER = ["qemu-aarch64-static"]
+    if args.fast:
+        FLAGS += ["-DNULL_ENTRY", "-ffixed-x27", "-ffixed-x28"]
+if args.fast and not args.arm:
     # 固定番地に置く塊。番地は wasm_fast.blood の STATE_BASE などと同じ。
     FLAGS += ["-DNULL_ENTRY", "-Wl,--section-start=.wasm_state=0x10000000,--section-start=.wasm_pool=0x18000000,"
               "--section-start=.wasm_code=0x20000000,--section-start=.wasm_high=0x100000000000"]
@@ -58,7 +65,7 @@ def test(path):
     done = run(["wasm-tools", "json-from-wast", path.resolve(), "-o", json, "--wasm-dir", work])
     if done.returncode:
         return path.stem, 0, 0, 0, "wasm-tools: " + done.stderr.strip().splitlines()[0]
-    done = run([args.tool, json, work, work / "script.c"] + (["ordered"] if args.ordered else ["fast"] if args.fast else []))
+    done = run([args.tool, json, work, work / "script.c"] + (["ordered"] if args.ordered else ["arm" if args.arm else "fast"] if args.fast else []))
     if done.returncode:
         return path.stem, 0, 1, 0, "translate: " + (done.stderr or done.stdout).strip()[-400:]
     passed, failed, skipped = map(int, re.findall(r"static: (\d+) passed, (\d+) failed, (\d+) skipped", done.stdout)[0])
@@ -68,7 +75,7 @@ def test(path):
     if built.returncode:
         return path.stem, passed, failed + 1, skipped, "clang: " + "\n".join(built.stderr.splitlines()[:6])
     try:
-        ran = run([work / "script"], timeout=60)
+        ran = run([*RUNNER, work / "script"], timeout=60)
     except subprocess.TimeoutExpired:
         return path.stem, passed, failed + 1, skipped, "timeout"
     tally = re.findall(r"(\d+) passed, (\d+) failed", ran.stdout)

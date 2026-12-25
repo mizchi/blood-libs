@@ -21,6 +21,7 @@ priv const H_CONVERT: u64 = 16
 priv const H_SIMD: u64 = 64
 
 pub struct Blob {
+    target: Target
     state: std.bytes.Bytes
     pool: std.bytes.Bytes
     code: std.bytes.Bytes
@@ -46,67 +47,70 @@ priv fn table_cap(t: TableType) -> u64 {
 }
 
 /// 状態の領域に、グローバルやメモリの大きさなどの置き場所を割り当て、初期値を書く。
-priv fn make_plan(p: Program, n: Census, mut pool: std.bytes.Bytes) -> Plan fails { Error } {
+priv fn make_plan(at: Target, p: Program, n: Census, mut pool: std.bytes.Bytes) -> Plan fails { Error } {
     let l = p.layout
     let plan = Plan {}
     let s = std.bytes.Bytes.zeroed(STATE_FIXED)
-    plan.refs = POOL_BASE + pool.len()
+    plan.refs = at.pool + pool.len()
     pool.resize(pool.len() + l.funcs.len() * 24, 0)
     let head: Vec<u64> = [0]
     head.push(l.memories.len())
-    head.push(STATE_BASE + s.len())
+    head.push(at.state + s.len())
     let slots = busiest(n.accesses)
     for i in 0..l.memories.len() {
         let limits = l.memories[i].limits
-        let base = MEMORY_BASE + slots[i] * MEMORY_SPAN
+        let base = at.memory + slots[i] * MEMORY_SPAN
         plan.memories.push(base)
-        plan.memory_sizes.push(STATE_BASE + s.len() + 8)
+        plan.memory_sizes.push(at.state + s.len() + 8)
         for x in [base, limits.min * 65536, limits.max ?? 65536] { s.push_u64_le(x) }
     }
     head.push(l.tables.len())
-    head.push(STATE_BASE + s.len())
+    head.push(at.state + s.len())
     let places = busiest(n.lookups)
     for i in 0..l.tables.len() {
         let t = l.tables[i]
-        let base = if places[i] == 0 { TABLE_BASE } else { HIGH_TABLES + places[i] * TABLE_SPAN }
+        let base = if places[i] == 0 { at.table } else { at.tables + places[i] * TABLE_SPAN }
         if t.type_of.limits.min > TABLE_SPAN / 16 { fail .Unsupported("table is too large") }
+        if base < at.memory && base + TABLE_SPAN > at.memory && at.tables < at.memory { fail .Unsupported("too many tables") }
         plan.tables.push(base)
-        plan.table_sizes.push(STATE_BASE + s.len() + 8)
+        plan.table_sizes.push(at.state + s.len() + 8)
         for x in [base, t.type_of.limits.min, table_cap(t.type_of), value_bits(t.init, plan.refs).0] { s.push_u64_le(x) }
     }
-    head.push(STATE_BASE + s.len())
+    head.push(at.state + s.len())
     for d in l.datas {
-        plan.datas.push(STATE_BASE + s.len())
-        s.push_u64_le(POOL_BASE + pool.len())
+        plan.datas.push(at.state + s.len())
+        s.push_u64_le(at.pool + pool.len())
         s.push_u64_le(d.len)
         pool.push_bytes(p.files[d.file][d.start..d.start + d.len])
         while pool.len() & 15 != 0 { pool.push_byte(0) }
     }
-    head.push(STATE_BASE + s.len())
+    head.push(at.state + s.len())
     for e in l.elems {
-        plan.elems.push(STATE_BASE + s.len())
-        s.push_u64_le(POOL_BASE + pool.len())
+        plan.elems.push(at.state + s.len())
+        s.push_u64_le(at.pool + pool.len())
         s.push_u64_le(e.items.len())
         for v in e.items { pool.push_u64_le(value_bits(v, plan.refs).0) }
     }
     while s.len() & 15 != 0 { s.push_byte(0) }
     for g in l.globals {
-        plan.globals.push(STATE_BASE + s.len())
+        plan.globals.push(at.state + s.len())
         let (lo, hi) = value_bits(g.init, plan.refs)
         s.push_u64_le(lo)
         s.push_u64_le(hi)
     }
-    let hosts = STATE_BASE + s.len()
+    let hosts = at.state + s.len()
     for f in l.funcs {
         if f.origin is .Host { .. } {
-            plan.hosts.push(STATE_BASE + s.len())
+            plan.hosts.push(at.state + s.len())
             plan.host_count += 1
             s.push_u64_le(0)
         } else { plan.hosts.push(0) }
     }
     head.push(plan.host_count)
     head.push(hosts)
-    for i in 0..head.len() { s.put_u64_le(HEAD_AT - STATE_BASE + i * 8, head[i]) }
+    for i in 0..head.len() { s.put_u64_le(HEAD_AT + i * 8, head[i]) }
+    s.put_u64_le(HEAD_AT + 13 * 8, plan.refs)
+    s.put_u64_le(HEAD_AT + 14 * 8, l.funcs.len())
     if pool.len() > 0x7000000 { fail .Unsupported("data segments are too large") }
     plan.state = s
     plan
@@ -122,12 +126,12 @@ priv fn busiest(counts: Vec<u64>) -> Vec<u64> {
 }
 
 /// 停止と、変換の後始末。どの関数からも飛んでこられるよう、コードの先頭に置く。
-priv fn emit_stubs(mut f: Fast) {
+priv fn x64_stubs(mut f: Fast) {
     for kind in 0..15 {
         f.traps.push(f.code.len())
         alu_imm(mut f.code, 1, 4, Rm { reg: RSP }, 0xfffffffffffffff0)
         mov_imm(mut f.code, RDI, kind)
-        call_cell(mut f.code, HELPERS_AT + H_TRAP * 8)
+        call_cell(mut f, f.target.state + HELPERS_AT + H_TRAP * 8, false)
     }
     // 引数は XMM15、結果は R11。ほかのレジスタはすべて保つ。
     let kept: Vec<u64> = [RAX, RCX, RDX, RSI, RDI, 8, 9, 10]
@@ -138,13 +142,13 @@ priv fn emit_stubs(mut f: Fast) {
         mov(mut f.code, RBP, RSP)
         alu_imm(mut f.code, 1, 5, Rm { reg: RSP }, 336)
         alu_imm(mut f.code, 1, 4, Rm { reg: RSP }, 0xfffffffffffffff0)
-        for i in 0..8 { rmem(mut f.code, 1, 0x89, kept[i], Mem { base: RSP, disp: (i * 8).to_u32() }) }
-        for i in 0..15 { fstore(mut f.code, V128, Mem { base: RSP, disp: (64 + i * 16).to_u32() }, 16 + i) }
-        fmov(mut f.code, 16, X15)
-        call_cell(mut f.code, HELPERS_AT + (H_CONVERT + k) * 8)
+        for i in 0..8 { rmem(mut f.code, 1, 0x89, kept[i], Mem { base: RSP, disp: i * 8 }) }
+        for i in 0..15 { fstore(mut f.code, V128, Mem { base: RSP, disp: 64 + i * 16 }, FP + i) }
+        fmov(mut f.code, FP, X15)
+        call_cell(mut f, f.target.state + HELPERS_AT + (H_CONVERT + k) * 8, false)
         mov(mut f.code, R11, RAX)
-        for i in 0..8 { rmem(mut f.code, 1, 0x8b, kept[i], Mem { base: RSP, disp: (i * 8).to_u32() }) }
-        for i in 0..15 { fload(mut f.code, V128, 16 + i, Mem { base: RSP, disp: (64 + i * 16).to_u32() }) }
+        for i in 0..8 { rmem(mut f.code, 1, 0x8b, kept[i], Mem { base: RSP, disp: i * 8 }) }
+        for i in 0..15 { fload(mut f.code, V128, FP + i, Mem { base: RSP, disp: 64 + i * 16 }) }
         mov(mut f.code, RSP, RBP)
         pop_reg(mut f.code, RBP)
         f.code.push_byte(0xc3)
@@ -152,49 +156,71 @@ priv fn emit_stubs(mut f: Fast) {
 }
 
 priv fn call_with(mut f: Fast, helper: u64, args: [u64]) {
-    for i in 0..args.len() { mov_imm(mut f.code, ARGUMENTS[i], args[i]) }
-    call_cell(mut f.code, HELPERS_AT + helper * 8)
+    for i in 0..args.len() { put_const(mut f, f.target.arguments[i], I64, args[i]) }
+    call_cell(mut f, f.target.state + HELPERS_AT + helper * 8, false)
+}
+
+/// C から引数なしで呼ばれ、ほかの関数を呼ぶコードの出入り。
+priv fn open_stub(mut f: Fast) { if f.target.arm { a64_push_link(mut f) } else { push_reg(mut f.code, RAX) } }
+priv fn close_stub(mut f: Fast) {
+    if f.target.arm { a64_pop_link(mut f) } else {
+        pop_reg(mut f.code, RAX)
+        f.code.push_byte(0xc3)
+    }
+}
+
+/// 状態の領域の値が least より小さければ停止する。
+priv fn check_least(mut f: Fast, cell: u64, least: u64) {
+    if f.target.arm { a64_check_least(mut f, cell, least) } else {
+        mov_imm(mut f.code, RAX, least)
+        rmem(mut f.code, 1, 0x39, RAX, absolute(cell))
+        x64_trap_if(mut f, CC_B, 14)
+    }
 }
 
 /// インスタンスの初期化。表、データ、起動関数の順は仕様で決まっている。
 priv fn emit_start(mut f: Fast, p: Program, instance: u64) -> u64 {
     let l = p.layout
     let inst = l.instances[instance]
-    while f.code.len() & 15 != 0 { f.code.push_byte(0xcc) }
+    align_code(mut f)
+    begin_code(mut f)
     let at = f.code.len()
-    push_reg(mut f.code, RAX)
+    open_stub(mut f)
     for g in l.grown {
         if g.instance != instance { continue }
-        let (cell, least) = if g.item.kind == 2 { (f.plan.memory_sizes[g.item.id], g.min * 65536) } else { (f.plan.table_sizes[g.item.id], g.min) }
-        mov_imm(mut f.code, RAX, least)
-        rmem(mut f.code, 1, 0x39, RAX, absolute(cell))
-        trap_if(mut f, CC_B, 14)
+        if g.item.kind == 2 {
+            let cell = f.plan.memory_sizes[g.item.id]
+            check_least(mut f, cell, g.min * 65536)
+        } else {
+            let cell = f.plan.table_sizes[g.item.id]
+            check_least(mut f, cell, g.min)
+        }
     }
     for id in inst.elems {
         let e = l.elems[id]
         if e.mode is .Active(t) { call_with(mut f, H_TABLE_INIT, [t.to_u64(), id, e.offset, 0, e.items.len()]) }
         if e.mode != .Passive {
-            rmem(mut f.code, 1, 0xc7, 0, absolute(f.plan.elems[id] + 8))
-            imm32(mut f.code, 0)
+            let cell = f.plan.elems[id] + 8
+            clear_cell(mut f, cell)
         }
     }
     for id in inst.datas {
         let d = l.datas[id]
         if d.mode is .Active(mem) {
             call_with(mut f, H_MEM_INIT, [mem.to_u64(), id, d.offset, 0, d.len])
-            rmem(mut f.code, 1, 0xc7, 0, absolute(f.plan.datas[id] + 8))
-            imm32(mut f.code, 0)
+            let cell = f.plan.datas[id] + 8
+            clear_cell(mut f, cell)
         }
     }
-    if p.modules[inst.module].start is .Some(k) { call_function(mut f, inst.funcs[k.to_u64()]) }
-    pop_reg(mut f.code, RAX)
-    f.code.push_byte(0xc3)
-    CODE_BASE + at
+    if p.modules[inst.module].start is .Some(k) { call_direct(mut f, inst.funcs[k.to_u64()], false) }
+    close_stub(mut f)
+    finish_code(mut f)
+    f.target.code + at
 }
 
 /// リンク済みのプログラムの全関数を、検証しながら機械語にする。
 /// entry があれば、初期化に続けてそれを呼ぶ入口も作り、番地を状態の領域の先頭に入れる。
-priv fn machine(p: Program, entry: Option<u64>) -> Blob fails { Error } {
+priv fn machine(p: Program, entry: Option<u64>, move target: Target) -> Blob fails { Error } {
     let l = p.layout
     let n = Census { accesses: Vec.filled<u64>(l.memories.len(), 0), lookups: Vec.filled<u64>(l.tables.len(), 0) }
     let facts: Vec<Facts> = []
@@ -202,45 +228,51 @@ priv fn machine(p: Program, entry: Option<u64>) -> Blob fails { Error } {
         let m = p.modules[inst.module]
         for i in m.imported_funcs..m.funcs.len() { facts.push(check_function(mut n, l, m, inst, p.files[m.file].view_of(), i)?) }
     }
-    let f = Fast {}
-    f.plan = make_plan(p, n, mut f.pool)?
+    let f = Fast { target }
+    f.plan = make_plan(f.target, p, n, mut f.pool)?
     f.entries = Vec.filled<u64>(l.funcs.len(), 0)
-    emit_stubs(mut f)
+    if f.target.arm { a64_stubs(mut f) } else { x64_stubs(mut f) }
     for id in 0..l.funcs.len() {
         if f.plan.hosts[id] == 0 { continue }
         // 参照から呼ばれたときの入口。
         f.entries[id] = f.code.len()
-        rmem(mut f.code, 0, 0xff, 4, absolute(f.plan.hosts[id]))
+        call_direct(mut f, id, true)
     }
+    let most: u64 = if f.target.arm { 0x07000000 } else { 0x0f000000 }
     let k: u64 = 0
     for inst in l.instances {
         let m = p.modules[inst.module]
         for i in m.imported_funcs..m.funcs.len() {
             fast_function(mut f, l, m, inst, p.files[m.file].view_of(), i, facts[k])?
-            if f.code.len() > 0x0f000000 || f.pool.len() > 0x7f00000 { fail .Unsupported("program is too large") }
+            if f.code.len() > most || f.pool.len() > 0x7f00000 { fail .Unsupported("program is too large") }
             k += 1
         }
     }
     let inits: Vec<u64> = []
     for i in 0..l.instances.len() { inits.push(emit_start(mut f, p, i)) }
     // 入口。スタックの位置は関数の約束事に合わせる。
-    f.plan.state.put_u64_le(HEAD_AT - STATE_BASE, CODE_BASE + f.code.len())
-    push_reg(mut f.code, RAX)
+    f.plan.state.put_u64_le(HEAD_AT, f.target.code + f.code.len())
+    open_stub(mut f)
     for at in inits {
-        mov_imm(mut f.code, RAX, at)
-        rr(mut f.code, 0, 0xff, 2, RAX)
+        if f.target.arm {
+            a64_call(mut f, false)
+            let from = f.code.len() - 4
+            a64_patch(mut f, from, at)
+        } else {
+            mov_imm(mut f.code, RAX, at)
+            rr(mut f.code, 0, 0xff, 2, RAX)
+        }
     }
-    if entry is .Some(id) { call_function(mut f, id) }
-    pop_reg(mut f.code, RAX)
-    f.code.push_byte(0xc3)
-    for x in f.calls { f.code.put_u32_le(x.at, relative(x.at, f.entries[x.to])) }
-    let refs = f.plan.refs - POOL_BASE
+    if entry is .Some(id) { call_direct(mut f, id, false) }
+    close_stub(mut f)
+    for i in 0..f.calls.len() { patch(mut f, f.calls[i].at, f.entries[f.calls[i].to]) }
+    let refs = f.plan.refs - f.target.pool
     for id in 0..l.funcs.len() {
-        f.entries[id] += CODE_BASE
+        f.entries[id] += f.target.code
         f.pool.put_u64_le(refs + id * 24, f.entries[id])
         f.pool.put_u64_le(refs + id * 24 + 8, l.funcs[id].sig)
     }
-    let b = Blob { state: std.bytes.Bytes.new(), pool: std.bytes.Bytes.new(), code: std.bytes.Bytes.new(), plan: Plan {}, entries: [], inits }
+    let b = Blob { target: f.target.clone(), state: std.bytes.Bytes.new(), pool: std.bytes.Bytes.new(), code: std.bytes.Bytes.new(), plan: Plan {}, entries: [], inits }
     std.mem.swap(mut b.state, mut f.plan.state)
     std.mem.swap(mut b.pool, mut f.pool)
     std.mem.swap(mut b.code, mut f.code)
@@ -252,23 +284,26 @@ priv fn machine(p: Program, entry: Option<u64>) -> Blob fails { Error } {
 // ---- C とのつなぎ ----
 
 /// 引数のうち、固定の領域で渡すものの番地。レジスタで渡すものは 0。
-priv fn passed_at(params: Vec<u8>) -> Vec<u64> {
+priv fn passed_at(target: Target, params: Vec<u8>) -> Vec<u64> {
     let p = Passing {}
     let out: Vec<u64> = []
-    for t in params { out.push(pass(mut p, t).1) }
+    for t in params { out.push(pass(target, mut p, t).1) }
     out
 }
 
 // i32 は上位を 0 にした 64 ビットで渡す。
 priv fn wide_type(t: u8) -> str { if t == I32 { "u64" } else { c_type(t) } }
 
+/// コードの番地を表す C の式。
+priv fn code_address(target: Target, at: u64) -> str { if target.code == 0 { "(fast_code+${at}ull)" } else { "${at}ull" } }
+
 /// C から Wasm の関数を呼ぶ包み。
-priv fn emit_entry(mut out: std.bytes.Bytes, l: Layout, id: u64, at: u64) {
+priv fn emit_entry(mut out: std.bytes.Bytes, l: Layout, id: u64, target: Target, at: u64) {
     let t = l.sigs[l.funcs[id].sig]
     out.push_str("static ${prototype(l, id)}{")
     let types: Vec<str> = []
     let args: Vec<str> = []
-    let places = passed_at(t.params)
+    let places = passed_at(target, t.params)
     for i in 0..t.params.len() {
         if places[i] == 0 {
             types.push(wide_type(t.params[i]))
@@ -277,20 +312,20 @@ priv fn emit_entry(mut out: std.bytes.Bytes, l: Layout, id: u64, at: u64) {
     }
     let back = if t.results.len() == 1 { c_type(t.results[0]) } else { "void" }
     let list = if types.is_empty() { "void" } else { join(types) }
-    out.push_str("${if t.results.len() == 1 { "return " } else { "" }}(($back(*)($list))${at}ull)(${join(args)});")
+    out.push_str("${if t.results.len() == 1 { "return " } else { "" }}(($back(*)($list))${code_address(target, at)})(${join(args)});")
     if t.results.len() > 1 {
         let values: Vec<str> = []
-        for i in 0..t.results.len() { values.push("*(${c_type(t.results[i])}*)${RESULTS_AT + i * 16}ull") }
+        for i in 0..t.results.len() { values.push("*(${c_type(t.results[i])}*)${target.state + RESULTS_AT + i * 16}ull") }
         out.push_str("return (${result_type(t.results)}){${join(values)}};")
     }
     out.push_str("}\n")
 }
 
 /// Wasm から C の関数 call を呼ぶ包み。名前は h に番号を付けたもの。
-priv fn emit_exit(mut out: std.bytes.Bytes, t: FuncType, id: u64, call: str) {
+priv fn emit_exit(mut out: std.bytes.Bytes, target: Target, t: FuncType, id: u64, call: str) {
     let types: Vec<str> = []
     let args: Vec<str> = []
-    let places = passed_at(t.params)
+    let places = passed_at(target, t.params)
     for i in 0..t.params.len() {
         if places[i] == 0 {
             types.push("${wide_type(t.params[i])} a$i")
@@ -305,7 +340,7 @@ priv fn emit_exit(mut out: std.bytes.Bytes, t: FuncType, id: u64, call: str) {
         1 => out.push_str("return ($back)$call(${join(args)});")
         _ => {
             out.push_str("${result_type(t.results)} r=$call(${join(args)});")
-            for i in 0..t.results.len() { out.push_str("*(${wide_type(t.results[i])}*)${RESULTS_AT + i * 16}ull=r.a$i;") }
+            for i in 0..t.results.len() { out.push_str("*(${wide_type(t.results[i])}*)${target.state + RESULTS_AT + i * 16}ull=r.a$i;") }
             out.push_str("return 0;")
         }
     }
@@ -322,24 +357,24 @@ priv fn emit_names(mut out: std.bytes.Bytes, p: Program, b: Blob) {
     }
     for i in 0..l.tables.len() { out.push_str("#define T$i ((ref*)${b.plan.tables[i]}ull)\n#define TN$i (*(u64*)${b.plan.table_sizes[i]}ull)\n") }
     for i in 0..l.globals.len() { out.push_str("#define G$i (*(${c_type(l.globals[i].type_of.value)}*)${b.plan.globals[i]}ull)\n") }
-    for i in 0..b.inits.len() { out.push_str("#define init$i ((void(*)(void))${b.inits[i]}ull)\n") }
+    for i in 0..b.inits.len() { out.push_str("#define init$i ((void(*)(void))${code_address(b.target, b.inits[i])})\n") }
     out.push_str("#define F(i) (((Fn*)${b.plan.refs}ull)[i])\n")
     for i in 0..l.funcs.len() {
-        if l.funcs[i].origin is .Host { .. } { out.push_str("static ${prototype(l, i)};\n") } else { emit_entry(mut out, l, i, b.entries[i]) }
+        if l.funcs[i].origin is .Host { .. } { out.push_str("static ${prototype(l, i)};\n") } else { emit_entry(mut out, l, i, b.target, b.entries[i]) }
         out.push_str("#define F$i F($i)\n")
     }
 }
 
-/// C で書いた関数と、Wasm から呼ぶための包み。program_start で番地を塊に教える。
-priv fn emit_hosts(mut out: std.bytes.Bytes, p: Program, b: Blob) {
+/// C で書いた関数と、Wasm から呼ぶための包み。program_start で番地を塊に教える。first はその前に済ませること。
+priv fn emit_hosts(mut out: std.bytes.Bytes, p: Program, b: Blob, first: str) {
     let l = p.layout
     for i in 0..l.funcs.len() {
         if l.funcs[i].origin is .Host { body } {
             out.push_str("static ${prototype(l, i)}{$body}\n")
-            emit_exit(mut out, l.sigs[l.funcs[i].sig], i, "w$i")
+            emit_exit(mut out, b.target, l.sigs[l.funcs[i].sig], i, "w$i")
         }
     }
-    out.push_str("COLD static void program_start(void){\n")
+    out.push_str("COLD static void program_start(void){\n$first")
     for i in 0..l.funcs.len() { if b.plan.hosts[i] != 0 { out.push_str("*(const void**)${b.plan.hosts[i]}ull=h$i;\n") } }
     out.push_str("fast_start();\n}\n")
 }
@@ -350,8 +385,14 @@ priv fn generate_around(p: Program, b: Blob, blob: str, runtime: Vec<str>, tail:
     for text in [RUNTIME, "#define PUBLIC static\n", SIMD, FAST] { out.push_str(text) }
     emit_names(mut out, p, b)
     for text in runtime { out.push_str(text) }
-    emit_hosts(mut out, p, b)
     let path = escape_c(escape_c(blob))
+    if b.target.arm {
+        out.push_str("extern const u8 fast_blob[];\n__asm__(\".section .rodata\\n.balign 16\\nfast_blob:\\n.incbin \\\"$path\\\"\\n.text\\n\");\n")
+        emit_hosts(mut out, p, b, "fast_load(fast_blob);\n")
+        out.push_str(tail)
+        return out
+    }
+    emit_hosts(mut out, p, b, "")
     let at: u64 = 0
     for (name, flags, size) in [("state", "aw", b.state.len()), ("pool", "a", b.pool.len()), ("code", "ax", b.code.len())] {
         out.push_str("__asm__(\".section .wasm_$name,\\\"$flags\\\"\\n.incbin \\\"$path\\\",$at,$size\\n.text\\n\");\n")
@@ -361,9 +402,17 @@ priv fn generate_around(p: Program, b: Blob, blob: str, runtime: Vec<str>, tail:
     out
 }
 
-/// 塊をファイルへ書くときの並び。
-priv fn blob_bytes(b: Blob) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(b.state.len() + b.pool.len() + b.code.len())
+// 塊のファイルの先頭の印。FAST の fast_load と合わせる。
+priv const BLOB_MARK: u64 = 0x31626f6c42646f6c
+
+/// 塊をファイルへ書くときの並び。実行時に読み込む CPU では、先頭に印と大きさと台の名前を付ける。
+priv fn blob_bytes(b: Blob, name: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64 + b.state.len() + b.pool.len() + b.code.len())
+    if b.target.arm {
+        for n in [BLOB_MARK, b.state.len(), b.pool.len(), b.code.len()] { out.push_u64_le(n) }
+        out.push_str(name)
+        out.resize(64, 0)
+    }
     out.push_bytes(b.state.view_of())
     out.push_bytes(b.pool.view_of())
     out.push_bytes(b.code.view_of())
@@ -372,7 +421,13 @@ priv fn blob_bytes(b: Blob) -> Vec<u8> {
 
 /// 塊を使うプログラムに共通の C。補助関数の表を埋め、メモリと表を用意する。
 priv const FAST: str = r#"
-#define HEAD ((u64 *)0x10009000ull)
+#if defined(__aarch64__)
+#define FAST_STATE 0xf000000000ull
+#define FAST_POOL 0xf040000000ull
+#else
+#define FAST_STATE 0x10000000ull
+#endif
+#define HEAD ((u64 *)(FAST_STATE + 0x9000))
 typedef struct { u64 base, size, max; } MemoryInfo;
 typedef struct { ref *base; u64 size, cap; ref init; } TableInfo;
 typedef struct { const void *at; u64 len; } Segment;
@@ -439,14 +494,95 @@ static const void *const fast_helpers[512] = {
   [64 + 258] = fast_relaxed_f32_u, [64 + 260] = fast_relaxed_f64_u, [64 + 275] = fast_dot8_add,
 };
 
+#if defined(__aarch64__)
+SHARED(u64, fast_code,)
+
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#ifdef __APPLE__
+#include <libkern/OSCacheControl.h>
+#include <mach-o/dyld.h>
+#include <pthread.h>
+#endif
+#define BLOB_MARK 0x31626f6c42646f6cull
+
+COLD LIB void fast_map(u64 at, const u8 *from, u64 size) {
+  void *p = mmap((void *)at, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+  if (p != (void *)at) fatal("cannot reserve program data");
+  memcpy(p, from, size);
+}
+
+// 塊を読み込む。コードの番地は実行するまで決まらないので、コードを指す値には、ここで先頭の番地を足す。
+COLD LIB void fast_load(const u8 *blob) {
+  const u64 *head = (const u64 *)blob;
+  if (head[0] != BLOB_MARK) fatal("broken program");
+  const u8 *from = blob + 64;
+  fast_map(FAST_STATE, from, head[1]);
+  fast_map(FAST_POOL, from + head[1], head[2] + 1);
+  from += head[1] + head[2];
+  u64 size = head[3];
+#ifdef __APPLE__
+  // 書き込みと実行を同時には許さない領域。スレッドごとに切り替える。
+  void *code = mmap(0, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+  if (code == MAP_FAILED) fatal("cannot reserve program code");
+  pthread_jit_write_protect_np(0);
+  memcpy(code, from, size);
+  pthread_jit_write_protect_np(1);
+  sys_icache_invalidate(code, size);
+#else
+  void *code = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (code == MAP_FAILED) fatal("cannot reserve program code");
+  memcpy(code, from, size);
+  if (mprotect(code, size, PROT_READ | PROT_EXEC)) fatal("cannot make program code executable");
+  __builtin___clear_cache((char *)code, (char *)code + size);
+#endif
+  fast_code = (u64)code;
+  HEAD[0] += fast_code;
+  Fn *refs = (Fn *)HEAD[13];
+  for (u64 i = 0; i < HEAD[14]; i++) refs[i].fn = (const u8 *)refs[i].fn + fast_code;
+}
+
+// ファイルの中の塊。tail なら、末尾の 16 バイトに位置と印がある。
+COLD LIB int fast_read(const char *path, int tail) {
+  struct stat st;
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) return 0;
+  u64 end[2] = {0, BLOB_MARK};
+  int ok = !fstat(fd, &st) && st.st_size > 64;
+  if (ok && tail) ok = pread(fd, end, 16, st.st_size - 16) == 16 && end[1] == BLOB_MARK && end[0] < (u64)st.st_size - 64;
+  const u8 *p = ok ? mmap(0, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+  close(fd);
+  if (p == MAP_FAILED) return 0;
+  const u64 *head = (const u64 *)(p + end[0]);
+  if (head[1] + head[2] + head[3] > (u64)st.st_size - end[0] - 64) fatal("broken program");
+  fast_load((const u8 *)head);
+  munmap((void *)p, st.st_size);
+  return 1;
+}
+
+// 塊は、この実行ファイルの末尾か、環境変数 WASM_BLOB が指すファイルにある。後者なら、その名前を返す。
+COLD LIB const char *fast_open(void) {
+#ifdef __APPLE__
+  char self[4096];
+  u32 size = sizeof self;
+  int own = !_NSGetExecutablePath(self, &size) && fast_read(self, 1);
+#else
+  int own = fast_read("/proc/self/exe", 1);
+#endif
+  if (own) return 0;
+  const char *path = getenv("WASM_BLOB");
+  if (!path || !fast_read(path, 0)) fatal("no program to run");
+  return path;
+}
+#elif !defined(GLUE)
 // ヒープは、いちばん上の区画の後ろに、最大 1 GiB ずらして置かれる。固定番地とぶつからないよう、
 // 使わない区画を遠くに 1 つ置いておく。
-#ifndef GLUE
 __asm__(".section .wasm_high,\"aw\"\n.fill 16\n.text\n");
 #endif
 
 COLD LIB void fast_start(void) {
-  memcpy((void *)0x10000000ull, fast_helpers, sizeof fast_helpers);
+  memcpy((void *)FAST_STATE, fast_helpers, sizeof fast_helpers);
   for (u64 i = 0; i < HEAD[1]; i++) memory_new(MEMORIES[i].base, MEMORIES[i].size);
   for (u64 i = 0; i < HEAD[3]; i++) {
     TableInfo *t = &TABLES[i];
@@ -454,5 +590,10 @@ COLD LIB void fast_start(void) {
     if (p != (void *)t->base) fatal("cannot reserve table");
     if (t->init) for (u64 k = 0; k < t->size; k++) t->base[k] = t->init;
   }
+#if defined(__aarch64__)
+  // 機械語が前提にする 2 つのレジスタ。C の側は -ffixed-x27 と -ffixed-x28 で使わないようにしてある。
+  // 書き換えることを宣言すると、この関数の出口で元に戻されてしまう。
+  __asm__ volatile("mov x27,%0\n\tmov x28,%1" : : "r"((u64)MEMORY_BASE), "r"(HEAD));
+#endif
 }
 "#
