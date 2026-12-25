@@ -7,9 +7,9 @@ just wasm-rt-bench --first '^shootout-'    # compare the time of the first run w
 just wasm-rt-bench-async                   # compare async calls and streams with Wasmtime
 ```
 
-The `.wasm` files of [Sightglass](https://github.com/bytecodealliance/sightglass) (f0d2040) were used as they are. For the run time of the 97 core programs and 5 components, the Blood version has the shortest geometric mean in every group. It beat Wasmtime and Wasmer in all of them, and WasmEdge, WAMR and WAVM in all but 4–8. The first run also finishes in less than 1/3 of the time of Wasmtime for core programs and about 1/6 for components. What is slow is building the optimised version.
+The `.wasm` files of [Sightglass](https://github.com/bytecodealliance/sightglass) (f0d2040) were used as they are. For the run time of the 97 core programs and 5 components, the Blood version has the shortest geometric mean in every group. It beat Wasmtime and Wasmer in all of them, and WasmEdge, WAMR and WAVM in all but 4–8. The first run also finishes in less than 1/3 of the time of Wasmtime for core programs and about 1/7 for components. What is slow is building the optimised version.
 
-Measured on an Intel Xeon 2.10 GHz (Sapphire Rapids, virtual machine with 4 cores) with Linux 6.18, Blood 0.0.22 and Clang 18.1.3 on 24 December 2026 (the first run on the 25th). **These are results from this one machine only. AArch64 and macOS were not measured.** There it was only checked that the tests pass.
+Measured on an Intel Xeon 2.10 GHz (Sapphire Rapids, virtual machine with 4 cores) with Linux 6.18, Blood 0.0.22 and Clang 18.1.3 on 24 December 2026 (the first run on the 25th, and its total time below with Blood 0.0.23). **These are results from this one machine only. AArch64 and macOS were not measured.** There it was only checked that the tests pass.
 
 | Compared with | Version | Settings |
 | --- | --- | --- |
@@ -122,33 +122,35 @@ Each program was recorded and measured with the same input, so this is the best 
 
 ## The first run
 
-Time from being given a new `.wasm` until the program ends (ms). Minimum of 11 runs, in turns. The first column is what `run` does by default: it records the run and starts the background work. The background Clang was made to fail at once, so that it does not disturb the next measurement. Wasmtime compiles on 4 cores and does not use its cache. Winch is a compiler in Wasmtime that is made to translate quickly.
+Time from being given a new `.wasm` until the program ends (ms). Minimum of 33 runs, in turns, in three rounds a few minutes apart. The first column is what `run` does by default: it records the run and starts the background work. The background Clang was made to fail at once, so that it does not disturb the next measurement. Wasmtime compiles on 4 cores and does not use its cache. Winch is a compiler in Wasmtime that is made to translate quickly.
 
 | Program | blood | Without recording | Wasmtime | Wasmtime (Winch) |
 | --- | ---: | ---: | ---: | ---: |
-| shootout-switch | 8 | 7 | 33 | 13 |
-| shootout-fib2 | 13 | 12 | 36 | 25 |
-| shootout-random | 62 | 61 | 89 | 98 |
-| rust-json | 19 | 19 | 90 | 47 |
-| rust-protobuf | 31 | 30 | 78 | 59 |
-| regex | 21 | 19 | 195 | 67 |
-| tinygo-json | 23 | 20 | 251 | 45 |
-| sqlite3 | 51 | 44 | 406 | 178 |
-| blake3-simd | 17 | 17 | 43 | 31 |
-| **Total of 37** | 1,009 | 960 | 3,569 | 1,874 |
+| shootout-switch | 7 | 6 | 32 | 14 |
+| shootout-fib2 | 13 | 11 | 40 | 25 |
+| shootout-random | 61 | 60 | 88 | 99 |
+| rust-json | 24 | 21 | 98 | 51 |
+| rust-protobuf | 34 | 33 | 87 | 70 |
+| regex | 21 | 19 | 204 | 70 |
+| tinygo-json | 23 | 19 | 258 | 51 |
+| sqlite3 | 47 | 45 | 425 | 180 |
+| blake3-simd | 18 | 17 | 44 | 35 |
+| **Total of 37** | 1,024 | 977 | 3,761 | 2,003 |
 
-It is faster than Cranelift and Winch in all 37 programs. The difference is smallest where a program computes for a long time, because the speed of the resulting code then matters more than the speed of translating. Recording makes the first run about 5% longer. `sqlite3`, the largest, takes 7 ms longer.
+It is faster than Cranelift and Winch in all 37 programs. The difference is smallest where a program computes for a long time, because the speed of the resulting code then matters more than the speed of translating. Recording makes the first run about 5% longer. `sqlite3`, the largest, takes 3 ms longer.
 
 For components it is faster than Wasmtime in all 5.
 
 | Components | blood | Without recording | Wasmtime |
 | --- | ---: | ---: | ---: |
-| cm-online-stats | 16 | 15 | 30 |
-| rust-template | 27 | 25 | 234 |
-| rust-wasmprinter | 24 | 23 | 170 |
-| rust-wat | 24 | 22 | 204 |
-| wat-bytecode-interp | 11 | 10 | 19 |
-| **Total of 5** | 104 | 95 | 658 |
+| cm-online-stats | 16 | 15 | 34 |
+| rust-template | 27 | 25 | 255 |
+| rust-wasmprinter | 27 | 24 | 183 |
+| rust-wat | 23 | 22 | 214 |
+| wat-bytecode-interp | 11 | 10 | 20 |
+| **Total of 5** | 103 | 95 | 707 |
+
+Mapping the machine code from its file instead of copying it, hashing large inputs on all cores and taking fewer steps to translate shortened the time before the program starts. The version before this took 1,079 ms for the 37 programs and 109 ms for the 5 components in the same rounds, so the first run now takes about 5% less. Most of the total is spent running the programs, which did not change.
 
 An earlier version built the first run with `-O0` of Clang. It took 14,034 ms for the 37 programs.
 
