@@ -16,6 +16,9 @@ pub struct Sketch {
     // 桶の境目の比。値の対数をこの対数で割ったものが桶の番号になる。
     priv ratio: f64,
     priv ln: f64,
+    // ln の逆数。桶の真ん中から sure より近ければ、粗く求めた番号も正しい。
+    priv per: f64,
+    priv sure: f64,
     priv limit: u64,
     priv above: Bins,
     priv below: Bins,
@@ -38,8 +41,9 @@ pub fn Sketch.new(accuracy: f64, limit: u64) -> Sketch requires accuracy > 0.0 &
 pub fn Sketch.default() -> Sketch { Sketch.new(0.01, 2048) }
 
 priv fn with_ratio(ratio: f64, limit: u64) -> Sketch {
+    let ln = ratio.ln()
     Sketch {
-        ratio, ln: ratio.ln(), limit, zeros: 0, total: 0.0,
+        ratio, ln, per: 1.0 / ln, sure: 0.5 - 0.0000014 / ln, limit, zeros: 0, total: 0.0,
         above: Bins { counts: [], low: 0, high: 0, count: 0 }, below: Bins { counts: [], low: 0, high: 0, count: 0 },
         least: std.f64.INFINITY, most: 0.0 - std.f64.INFINITY,
     }
@@ -50,9 +54,9 @@ pub fn Sketch.add(mut s: Sketch, x: f64) { s.add_many(x, 1) }
 pub fn Sketch.add_many(mut s: Sketch, x: f64, times: u64) {
     if times == 0 { return }
     if x > TINY {
-        s.above.add((x.ln() / s.ln).floor().to_i64(), times, s.limit)
+        s.above.add(s.key(x), times, s.limit)
     } else if x < 0.0 - TINY {
-        s.below.add(((0.0 - x).ln() / s.ln).floor().to_i64(), times, s.limit)
+        s.below.add(s.key(0.0 - x), times, s.limit)
     } else {
         s.zeros += times
     }
@@ -60,6 +64,25 @@ pub fn Sketch.add_many(mut s: Sketch, x: f64, times: u64) {
     if x > s.most { s.most = x }
     s.total += x * times.to_f64()
 }
+
+// 桶の番号。正しい対数は高いので、まず粗く求め、桶の境目に近くて決まらないときだけ正しく求める。
+@inline @overflow(wrap)
+priv fn Sketch.key(s: Sketch, x: f64) -> i64 {
+    // x = m * 2^e と分ける。m は √½ から √2 まで。
+    let bits = x.to_bits()
+    let e = (bits - ROOT_HALF).to_i64() >> 52
+    let m = std.f64.from_bits(bits - (e.to_u64() << 52))
+    // ln m = 2 atanh z の級数を 3 項で切る。残りは 0.0000013 より小さい。
+    let z = (m - 1.0) / (m + 1.0)
+    let w = z * z
+    let rough = (e.to_f64() * LN_2 + 2.0 * z * (1.0 + w * (1.0 / 3.0 + w * 0.2))) * s.per
+    let key = rough.floor()
+    if (rough - key - 0.5).abs() < s.sure && x < std.f64.INFINITY { return key.to_i64() }
+    (x.ln() / s.ln).floor().to_i64()
+}
+
+priv const ROOT_HALF: u64 = 0x3fe6a09e667f3bcd
+priv const LN_2: f64 = 0.6931471805599453
 
 pub fn Sketch.count(s: Sketch) -> u64 { s.above.count + s.zeros + s.below.count }
 pub fn Sketch.sum(s: Sketch) -> f64 { s.total }
@@ -92,7 +115,20 @@ pub fn Sketch.merge(mut s: Sketch, other: Sketch) fails { Error } {
     s.total += other.total
 }
 
+@inline
 priv fn Bins.add(mut b: Bins, key: i64, times: u64, limit: u64) {
+    let at = key.wrapping_sub(b.low)
+    if at >= 0 && at.to_u64() < b.counts.len() {
+        b.counts[at.to_u64()] += times
+        b.count += times
+    } else {
+        b.stretch(key, times, limit)
+    }
+}
+
+// 今ある桶の外へ足す。桶を足し、上限を超えた分は下の端へまとめる。
+@cold
+priv fn Bins.stretch(mut b: Bins, key: i64, times: u64, limit: u64) {
     if b.counts.is_empty() {
         b.low = key
         b.high = key
@@ -224,8 +260,11 @@ pub fn decode(data: [u8]) -> Sketch fails { Error } {
                 let ratio = take_f64(mut r)?
                 let _ = take_f64(mut r)?
                 if !(ratio > 1.0) || !ratio.is_finite() { fail .Corrupt }
+                let blank = with_ratio(ratio, s.limit)
                 s.ratio = ratio
-                s.ln = ratio.ln()
+                s.ln = blank.ln
+                s.per = blank.per
+                s.sure = blank.sure
             }
             1 => s.above = take_bins(mut r, flag >> 2)?
             3 => s.below = take_bins(mut r, flag >> 2)?
