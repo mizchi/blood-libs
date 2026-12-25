@@ -154,7 +154,8 @@ priv fn read_text(mut s: xml.Scanner, start: xml.Token, name: str) -> str fails 
     if start.kind is .EmptyTag { return out }
     loop {
         let t = read_token(mut s)? ?? fail .End
-        let content = std.text.from_utf8_lossy(t.content(s.buffer())).replace("\r\n", "\n").replace("\r", "\n")
+        let content = std.text.from_utf8_lossy(t.content(s.buffer()))
+        if std.bytes.find_byte(content, 0, content.len(), '\r') < content.len() { content = content.replace("\r\n", "\n").replace("\r", "\n") }
         match t.kind {
             .Cdata => out.push(content)
             .Text => {
@@ -241,9 +242,17 @@ priv fn parse_binary(b: [u8]) -> Value fails { Error } {
 priv fn is_width(n: u64) -> bool { n > 0 && n < 5 || n == 8 }
 
 priv fn read_be(b: [u8], at: u64, width: u64) -> u64 {
-    let out: u64 = 0
-    for x in b[at..at + width] { out = out << 8 | x.to_u64() }
-    out
+    match width {
+        1 => b[at].to_u64()
+        2 => std.bytes.load_u16_be(b, at).to_u64()
+        4 => std.bytes.load_u32_be(b, at).to_u64()
+        8 => std.bytes.load_u64_be(b, at)
+        _ => {
+            let out: u64 = 0
+            for x in b[at..at + width] { out = out << 8 | x.to_u64() }
+            out
+        }
+    }
 }
 
 // from は、この番号が書いてあった位置。
@@ -282,7 +291,7 @@ priv fn read_object(b: [u8], t: Table, id: u64, from: u64, depth: u64, mut budge
         }
         5 => {
             let (start, size) = read_size(b, t, at, 1, mut budget)?
-            .Str { value: std.text.from_utf8(b[start..start + size].to_vec()) ?? fail .Content { at } }
+            .Str { value: std.bytes.to_str(b[start..start + size]) ?? fail .Content { at } }
         }
         6 => {
             let (start, size) = read_size(b, t, at, 2, mut budget)?
@@ -410,71 +419,98 @@ priv fn write_text(name: str, text: str, mut out: str) fails { Error } {
 
 /// Equal numbers, strings and other single values are stored once.
 pub fn to_binary(v: Value) -> Vec<u8> {
-    let w = Writer { ids: Map.new(), next: 0, objects: [], done: Map.new() }
-    let root = w.number(encode(v))
+    let w = Writer { ids: Map.new(), slots: [], order: [], singles: [], refs: [], scratch: [] }
+    let root = w.number(v)
     w.plan(v, root)
-    let out: Vec<u8> = MAGIC.to_vec()
-    let width = width_of(w.next)
-    let offsets: Vec<u64> = std.Vec.filled(w.next, 0)
-    for o in w.objects {
-        offsets[o.id] = out.len()
-        out.append_copy(o.head)
-        for id in o.refs { push_be(mut out, id, width) }
+    let out: Vec<u8> = Vec.with_capacity(w.singles.len() + 4 * w.refs.len() + 64)
+    out.push_bytes(MAGIC)
+    let width = width_of(w.slots.len())
+    let offsets: Vec<u64> = std.Vec.filled(w.slots.len(), 0)
+    for id in w.order {
+        offsets[id] = out.len()
+        let o: view Slot = w.slots[id]
+        if o.kind == 0 { out.push_bytes(w.singles[o.from..o.to]); continue }
+        let count = o.to - o.from
+        push_header(mut out, o.kind, if o.kind == DICT { count / 2 } else { count })
+        for i in o.from..o.to { push_be(mut out, w.refs[i], width) }
     }
     let table = out.len()
     for at in offsets { push_be(mut out, at, width_of(table)) }
     push_be(mut out, width_of(table) << 8 | width, 8)
-    push_be(mut out, w.next, 8)
+    push_be(mut out, w.slots.len(), 8)
     push_be(mut out, 0, 8)
     push_be(mut out, table, 8)
     out
 }
 
-priv struct Object { id: u64, head: Vec<u8>, refs: Vec<u64> }
+priv const LIST: u8 = 0xa0
+priv const DICT: u8 = 0xd0
 
-// ids は、値ひとつのオブジェクトの番号を、書いたときのバイト列から引く。done は objects に入れ終えた番号。
-priv struct Writer { ids: Map<Vec<u8>, u64>, next: u64, objects: Vec<Object>, done: Map<u64, bool> }
+// 番号ひとつぶん。from と to は、値ひとつ(kind は 0)なら singles の、入れ物なら refs の範囲。
+priv struct Slot { kind: u8, from: u64, to: u64, placed: bool }
+
+// ids は、値ひとつのオブジェクトの番号を、書いたときのバイト列から引く。order は書き出す順の番号。
+priv struct Writer { ids: Map<Vec<u8>, u64>, slots: Vec<Slot>, order: Vec<u64>, singles: Vec<u8>, refs: Vec<u64>, scratch: Vec<u8> }
 
 // 入れ物はいつも新しい番号になる。
-priv fn Writer.number(mut w: Writer, single: Option<Vec<u8>>) -> u64 {
-    let id = w.next
-    if single is .Some(bytes) {
-        if w.ids.lookup(bytes) is .Some(known) { return known }
-        w.ids.insert(bytes.clone(), id)
+priv fn Writer.number(mut w: Writer, v: Value) -> u64 {
+    let kind: u8 = match v { .List { .. } => LIST, .Dict { .. } => DICT, _ => 0 }
+    if kind > 0 {
+        w.slots.push(Slot { kind, from: 0, to: 0, placed: false })
+        return w.slots.len() - 1
     }
-    w.next += 1
+    w.scratch.clear()
+    push_single(mut w.scratch, v)
+    w.known()
+}
+
+priv fn Writer.number_text(mut w: Writer, text: str) -> u64 {
+    w.scratch.clear()
+    push_text(mut w.scratch, text)
+    w.known()
+}
+
+// scratch に書いた値の番号。初めて見るものなら、新しく付ける。
+priv fn Writer.known(mut w: Writer) -> u64 {
+    if w.ids.lookup(w.scratch) is .Some(id) { return id }
+    let (id, from) = (w.slots.len(), w.singles.len())
+    w.singles.push_bytes(w.scratch)
+    w.slots.push(Slot { kind: 0, from, to: w.singles.len(), placed: false })
+    w.ids.insert(w.scratch.clone(), id)
     id
 }
 
-priv fn Writer.put(mut w: Writer, id: u64, move head: Vec<u8>, move refs: Vec<u64>) {
-    if w.done.contains(id) { return }
-    w.done.insert(id, true)
-    w.objects.push(Object { id, head, refs })
+priv fn Writer.place(mut w: Writer, id: u64) {
+    if w.slots[id].placed { return }
+    w.slots[id].placed = true
+    w.order.push(id)
 }
 
 // 番号は、入れ物の中身すべてに付けてから、中身を順にたどる。
 priv fn Writer.plan(mut w: Writer, v: Value, id: u64) {
+    w.place(id)
+    let from = w.refs.len()
     match v {
         .List { items } => {
-            let refs = [w.number(encode(x)) for x in items]
-            w.put(id, header(0xa0, items.len()), refs.clone())
-            for i in 0..items.len() { w.plan(items[i], refs[i]) }
+            for x in items { let n = w.number(x); w.refs.push(n) }
+            w.slots[id].from = from
+            w.slots[id].to = w.refs.len()
+            for i in 0..items.len() { w.plan(items[i], w.refs[from + i]) }
         }
         .Dict { entries } => {
-            let names = [encode_text(key) for key in entries.keys_view()]
-            let refs = [w.number(.Some(name.clone())) for name in names]
-            for x in entries.values_view() { refs.push(w.number(encode(x))) }
-            w.put(id, header(0xd0, names.len()), refs.clone())
-            for i in 0..names.len() { w.put(refs[i], names[i].clone(), []) }
-            for i in 0..names.len() { w.plan(entries.values_view()[i], refs[names.len() + i]) }
+            let (keys, values) = (entries.keys_view(), entries.values_view())
+            for key in keys { let n = w.number_text(key); w.refs.push(n) }
+            for x in values { let n = w.number(x); w.refs.push(n) }
+            w.slots[id].from = from
+            w.slots[id].to = w.refs.len()
+            for i in 0..keys.len() { w.place(w.refs[from + i]) }
+            for i in 0..keys.len() { w.plan(values[i], w.refs[from + keys.len() + i]) }
         }
-        _ => w.put(id, encode(v) ?? [], [])
+        _ => {}
     }
 }
 
-// 入れ物なら .None。
-priv fn encode(v: Value) -> Option<Vec<u8>> {
-    let out: Vec<u8> = []
+priv fn push_single(mut out: Vec<u8>, v: Value) {
     match v {
         .Bool { value } => out.push(if value { 9 } else { 8 })
         .Int { negative, size } => {
@@ -492,30 +528,27 @@ priv fn encode(v: Value) -> Option<Vec<u8>> {
         .Real { value } => { out.push(0x23); push_be(mut out, value.to_bits(), 8) }
         .Date { at } => { out.push(0x33); push_be(mut out, at.to_bits(), 8) }
         .Data { bytes } => {
-            out = header(0x40, bytes.len())
-            out.append_copy(bytes)
+            push_header(mut out, 0x40, bytes.len())
+            out.push_bytes(bytes)
         }
-        .Str { value } => out = encode_text(value)
+        .Str { value } => push_text(mut out, value)
         .Uid { id } => { out.push(0x7f + width_of(id).to_u8()); push_be(mut out, id, width_of(id)) }
-        .List { .. } | .Dict { .. } => return .None
+        .List { .. } | .Dict { .. } => {}
     }
-    .Some(out)
 }
 
-priv fn encode_text(text: str) -> Vec<u8> {
+priv fn push_text(mut out: Vec<u8>, text: str) {
     if std.text.is_ascii(text) {
-        let out = header(0x50, text.len())
-        out.append_copy(std.bytes.of_str(text))
-        return out
+        push_header(mut out, 0x50, text.len())
+        out.push_bytes(text)
+        return
     }
     let units = std.utf16.utf8_to_utf16(text)
-    let out = header(0x60, units.len())
-    for u in units { push_be(mut out, u.to_u64(), 2) }
-    out
+    push_header(mut out, 0x60, units.len())
+    for u in units { out.push_u16_be(u) }
 }
 
-priv fn header(kind: u8, count: u64) -> Vec<u8> {
-    let out: Vec<u8> = []
+priv fn push_header(mut out: Vec<u8>, kind: u8, count: u64) {
     if count < 15 {
         out.push(kind | count.to_u8())
     } else {
@@ -523,12 +556,16 @@ priv fn header(kind: u8, count: u64) -> Vec<u8> {
         out.push(0x10 | width_of(count).trailing_zeros().to_u8())
         push_be(mut out, count, width_of(count))
     }
-    out
 }
 
 // 1, 2, 4, 8 のうち、n が入る最小のバイト数。
 priv fn width_of(n: u64) -> u64 { if n < 1 << 8 { 1 } else if n < 1 << 16 { 2 } else if n < 1 << 32 { 4 } else { 8 } }
 
 priv fn push_be(mut out: Vec<u8>, n: u64, width: u64) {
-    for i in 0..width { out.push((n >> 8 * (width - 1 - i).to_u32() & 255).to_u8()) }
+    match width {
+        1 => out.push(n.to_u8())
+        2 => out.push_u16_be(n.to_u16())
+        4 => out.push_u32_be(n.to_u32())
+        _ => out.push_u64_be(n)
+    }
 }
