@@ -15,6 +15,7 @@ parser.add_argument("--tool", type=pathlib.Path, help="ビルド済みの playgr
 parser.add_argument("--out", type=pathlib.Path, help="生成した C を残す場所")
 parser.add_argument("--opt", default="1")
 parser.add_argument("--ordered", action="store_true", help="定数の表を使う経路を試す")
+parser.add_argument("--fast", action="store_true", help="C を経ずに機械語を作る経路を試す")
 parser.add_argument("--strict", action="store_true", help="結果を使わない読み込みも必ず停止させる")
 parser.add_argument("--jobs", type=int, default=os.cpu_count())
 parser.add_argument("--quiet", action="store_true")
@@ -39,6 +40,11 @@ if not args.tool:
 FLAGS = ["-x", "c", "-std=gnu11", "-w", "-ffp-contract=off", "-fwrapv", "-fno-math-errno", "-march=native",
          "-mllvm", "-slp-max-reg-size=128", "-fno-pie", "-no-pie", "-DHARNESS", "-fno-optimize-sibling-calls"]
 
+if args.fast:
+    # 固定番地に置く塊。番地は wasm_fast.blood の STATE_BASE などと同じ。
+    FLAGS += ["-DNULL_ENTRY", "-Wl,--section-start=.wasm_state=0x10000000,--section-start=.wasm_pool=0x18000000,"
+              "--section-start=.wasm_code=0x20000000"]
+
 
 def run(command, **options):
     return subprocess.run([str(c) for c in command], capture_output=True, text=True, errors="replace", **options)
@@ -52,7 +58,7 @@ def test(path):
     done = run(["wasm-tools", "json-from-wast", path.resolve(), "-o", json, "--wasm-dir", work])
     if done.returncode:
         return path.stem, 0, 0, 0, "wasm-tools: " + done.stderr.strip().splitlines()[0]
-    done = run([args.tool, json, work, work / "script.c"] + (["ordered"] if args.ordered else []))
+    done = run([args.tool, json, work, work / "script.c"] + (["ordered"] if args.ordered else ["fast"] if args.fast else []))
     if done.returncode:
         return path.stem, 0, 1, 0, "translate: " + (done.stderr or done.stdout).strip()[-400:]
     passed, failed, skipped = map(int, re.findall(r"static: (\d+) passed, (\d+) failed, (\d+) skipped", done.stdout)[0])

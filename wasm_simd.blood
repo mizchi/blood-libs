@@ -93,26 +93,53 @@ priv fn simd_memory(mut g: Gen, m: Module, inst: Instance, mut r: Reader, op: u6
             } else { put(mut g, "ST(u${bits}a,$at,((u${bits}x${128 / bits})$v)[$i]);\n") }
         }
         _ => {
-            let (natural, name): (u64, str) = match op {
-                1 => (3, "load8x8_s")
-                2 => (3, "load8x8_u")
-                3 => (3, "load16x4_s")
-                4 => (3, "load16x4_u")
-                5 => (3, "load32x2_s")
-                6 => (3, "load32x2_u")
-                7 => (0, "load8_splat")
-                8 => (1, "load16_splat")
-                9 => (2, "load32_splat")
-                10 => (3, "load64_splat")
-                92 => (2, "load32_zero")
-                _ => (3, "load64_zero")
+            let name = match op {
+                1 => "load8x8_s"
+                2 => "load8x8_u"
+                3 => "load16x4_s"
+                4 => "load16x4_u"
+                5 => "load32x2_s"
+                6 => "load32x2_u"
+                7 => "load8_splat"
+                8 => "load16_splat"
+                9 => "load32_splat"
+                10 => "load64_splat"
+                92 => "load32_zero"
+                _ => "load64_zero"
             }
-            let a = memarg(m, inst, mut r, natural)?
+            let a = memarg(m, inst, mut r, simd_alignment(op))?
             let base = pop(mut g, I32)?
             let x = push(mut g, V128)
             let at = address(mut g, a, base)
             put(mut g, "$x=$name($at);\n")
         }
+    }
+}
+
+/// 名前で引ける命令の、引数の数、引数の型、結果の型。数が 4 なら、2 番目の引数がシフトの量（i32）になる。
+priv fn simd_type(op: u64) -> (u8, u8, u8) {
+    match op {
+        15 | 16 | 17 => (1, I32, V128)
+        18 => (1, I64, V128)
+        19 => (1, F32, V128)
+        20 => (1, F64, V128)
+        83 | 99 | 100 | 131 | 132 | 163 | 164 | 195 | 196 => (1, V128, I32)
+        n if n >= 107 && n <= 109 || n >= 139 && n <= 141 || n >= 171 && n <= 173 || n >= 203 && n <= 205 => (4, V128, V128)
+        n if n == 77 || n >= 94 && n <= 98 || n >= 103 && n <= 106 || n == 116 || n == 117 || n == 122 || n >= 124 && n <= 129 || n >= 135 && n <= 138 || n == 148 => (1, V128, V128)
+        n if n == 160 || n == 161 || n >= 167 && n <= 170 || n == 192 || n == 193 || n >= 199 && n <= 202 || n >= 224 && n <= 227 || n >= 236 && n <= 239 || n >= 248 && n <= 255 || n >= 257 && n <= 260 => (1, V128, V128)
+        n if n == 82 || n >= 261 && n <= 268 || n == 275 => (3, V128, V128)
+        _ => (2, V128, V128)
+    }
+}
+
+/// 読み込みの自然な整列（2 の何乗か）。
+priv fn simd_alignment(op: u64) -> u64 {
+    match op {
+        0 | 11 => 4
+        7 => 0
+        8 => 1
+        9 | 92 => 2
+        _ => 3
     }
 }
 
@@ -155,18 +182,9 @@ priv fn simd(mut g: Gen, m: Module, inst: Instance, mut r: Reader) fails { Error
             let name = if op < SIMD_NAMES.len() { SIMD_NAMES[op] } else { "" }
             if name.is_empty() { fail .Malformed("illegal opcode fd $op") }
             if op == 95 { g.promotes = true }
-            let (params, result): (Vec<u8>, u8) = match op {
-                15 | 16 | 17 => ([I32], V128)
-                18 => ([I64], V128)
-                19 => ([F32], V128)
-                20 => ([F64], V128)
-                83 | 99 | 100 | 131 | 132 | 163 | 164 | 195 | 196 => ([V128], I32)
-                n if n >= 107 && n <= 109 || n >= 139 && n <= 141 || n >= 171 && n <= 173 || n >= 203 && n <= 205 => ([V128, I32], V128)
-                n if n == 77 || n >= 94 && n <= 98 || n >= 103 && n <= 106 || n == 116 || n == 117 || n == 122 || n >= 124 && n <= 129 || n >= 135 && n <= 138 || n == 148 => ([V128], V128)
-                n if n == 160 || n == 161 || n >= 167 && n <= 170 || n == 192 || n == 193 || n >= 199 && n <= 202 || n >= 224 && n <= 227 || n >= 236 && n <= 239 || n >= 248 && n <= 255 || n >= 257 && n <= 260 => ([V128], V128)
-                n if n == 82 || n >= 261 && n <= 268 || n == 275 => ([V128, V128, V128], V128)
-                _ => ([V128, V128], V128)
-            }
+            let (how, from, result) = simd_type(op)
+            let params: Vec<u8> = [from]
+            if how == 4 { params.push(I32) } else { for _ in 1..how { params.push(from) } }
             let args = pop_args(mut g, params)?
             if simd_float(op) {
                 for i in 0..args.len() { if unit_vector(args[i]) { args[i] = "HV(${args[i]})" } }

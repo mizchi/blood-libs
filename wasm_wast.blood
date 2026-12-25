@@ -412,9 +412,9 @@ static void record(int line, int good, const char *what) {
 "#
 
 /// JSON を処理し、(集計, 実行する C プログラム) を返す。
-pub fn script(json: str, dir: str, ordered: bool) -> (str, std.bytes.Bytes) needs { std.sys.Fs } fails { Error, std.sys.IoError, std.json.Bad } {
+pub fn script(json: str, dir: str, mode: str, blob: str) -> (str, std.bytes.Bytes) needs { std.sys.Fs } fails { Error, std.sys.IoError, std.json.Bad } {
     let s = Script {}
-    s.k.p.ordered = ordered
+    s.k.p.ordered = mode == "ordered"
     spectest(mut s)
     let doc = std.json.Value.parse(json)?
     if doc.get_view("commands") is .Some(commands) {
@@ -428,6 +428,10 @@ pub fn script(json: str, dir: str, ordered: bool) -> (str, std.bytes.Bytes) need
     main.push_str("int main(int argc,char**argv){\nruntime_start();wasi_start(argc,argv);program_start();START();\n")
     main.push_bytes(s.steps.view_range(0, s.steps.len()))
     main.push_str("printf(\"%d passed, %d failed\\n\",passes,fails);return fails!=0;}\n")
-    let c = generate(s.k.p, component_runtime(s.k)?, main.to_str() ?? "", Split {})?.text
+    let c = if mode == "fast" {
+        let b = machine(s.k.p)?
+        std.sys.Fs.write(blob, blob_bytes(b))?
+        generate_around(s.k.p, b, blob, component_runtime(s.k)?, main.to_str() ?? "")
+    } else { generate(s.k.p, component_runtime(s.k)?, main.to_str() ?? "", Split {})?.text }
     ("${s.report}static: ${s.passed} passed, ${s.failed} failed, ${s.skipped} skipped\n", c)
 }

@@ -1,0 +1,212 @@
+namespace playground.wasm
+
+// x86-64 の命令の組み立て。対象は x86-64-v3（AVX2、BMI2、LZCNT）以降。
+//
+// 命令は 1 つの整数で表す。下から順に、命令コード（8 ビット）、表の番号（1 は 0F、2 は 0F38、3 は 0F3A）、
+// 必須の前置バイト、付加情報。VEX 形式の命令も同じ表し方をする。
+
+priv const RAX: u64 = 0
+priv const RCX: u64 = 1
+priv const RDX: u64 = 2
+priv const RSP: u64 = 4
+priv const RBP: u64 = 5
+priv const RSI: u64 = 6
+priv const RDI: u64 = 7
+// 番号は 0 から 15 が汎用、16 から 31 が XMM。次の 3 つは割り当ての対象にせず、命令 1 つの中だけで使う。
+priv const R11: u64 = 11
+priv const X14: u64 = 30
+priv const X15: u64 = 31
+priv const NOREG: u64 = 255
+
+/// バイト単位のレジスタを使う命令。4 番から 7 番を選ぶには REX が要る。
+priv const BYTE: u64 = 0x1000000
+/// VEX の W ビット。
+priv const WIDE: u64 = 0x2000000
+
+/// base + index * 2^scale + disp。base と index がなければ絶対番地になる。
+@derive(Copy)
+priv struct Mem { base: u64 = 255, index: u64 = 255, scale: u64 = 0, disp: u32 = 0 }
+
+/// レジスタまたはメモリ。
+@derive(Copy)
+priv struct Rm { reg: u64 = 255, mem: Mem = Mem {} }
+
+// 条件。0 から 15 は条件分岐の命令コードの下 4 ビットで、最下位ビットを反転すると逆の条件になる。
+priv const CC_O: u64 = 0
+priv const CC_B: u64 = 2
+priv const CC_AE: u64 = 3
+priv const CC_E: u64 = 4
+priv const CC_NE: u64 = 5
+priv const CC_BE: u64 = 6
+priv const CC_A: u64 = 7
+priv const CC_S: u64 = 8
+priv const CC_NS: u64 = 9
+priv const CC_P: u64 = 10
+priv const CC_NP: u64 = 11
+priv const CC_L: u64 = 12
+priv const CC_GE: u64 = 13
+priv const CC_LE: u64 = 14
+priv const CC_G: u64 = 15
+// 浮動小数点の一致と不一致。NaN を見分けるため、2 つのフラグを合わせて見る。
+priv const CC_FEQ: u64 = 16
+priv const CC_FNE: u64 = 17
+
+// 8 バイトまでをまとめて書く。
+@inline(always)
+priv fn put_bytes(mut c: std.bytes.Bytes, bits: u64, n: u64) {
+    c.push_u64_le(bits)
+    c.truncate(c.len() - 8 + n)
+}
+
+/// 前置バイト、REX、命令コードまで。(ビット列, バイト数) を返す。
+@inline(always)
+priv fn legacy(w: u64, op: u64, reg: u64, index: u64, base: u64) -> (u64, u64) {
+    let bits: u64 = 0
+    let n: u64 = 0
+    let prefix = (op >> 16) & 255
+    if prefix != 0 {
+        bits = prefix
+        n = 8
+    }
+    let rex = 0x40 | w << 3 | (reg & 8) >> 1 | (index & 8) >> 2 | (base & 8) >> 3
+    if rex != 0x40 || op & BYTE != 0 && (reg >= 4 || base >= 4) {
+        bits = bits | rex << n
+        n += 8
+    }
+    let map = (op >> 8) & 3
+    if map != 0 {
+        bits = bits | 0x0f << n
+        n += 8
+        if map != 1 {
+            bits = bits | (if map == 2 { 0x38u64 } else { 0x3au64 }) << n
+            n += 8
+        }
+    }
+    (bits | (op & 255) << n, n + 8)
+}
+
+@inline(always)
+priv fn vex(op: u64, reg: u64, v: u64, index: u64, base: u64) -> (u64, u64) {
+    let pp = match (op >> 16) & 255 {
+        0 => 0u64
+        0x66 => 1
+        0xf3 => 2
+        _ => 3
+    }
+    let map = (op >> 8) & 3
+    let low = ((v & 15) ^ 15) << 3 | pp
+    if map == 1 && op & WIDE == 0 && index & 8 == 0 && base & 8 == 0 {
+        return (0xc5 | (low | ((reg & 8) ^ 8) << 4) << 8 | (op & 255) << 16, 24)
+    }
+    let first = ((reg & 8) ^ 8) << 4 | ((index & 8) ^ 8) << 3 | ((base & 8) ^ 8) << 2 | map
+    let wide = if op & WIDE != 0 { 128u64 } else { 0u64 }
+    (0xc4 | first << 8 | (low | wide) << 16 | (op & 255) << 24, 32)
+}
+
+priv fn put_memory(mut c: std.bytes.Bytes, head: (u64, u64), reg: u64, m: Mem) {
+    let (bits, n) = head
+    let r = (reg & 7) << 3
+    if m.base == NOREG {
+        let sib = m.scale << 6 | (if m.index == NOREG { 4u64 } else { m.index & 7 }) << 3 | 5
+        put_bytes(mut c, bits | (r | 4 | sib << 8) << n, n / 8 + 2)
+        c.push_u32_le(m.disp)
+        return
+    }
+    let small = m.disp < 128 || m.disp >= 0xffffff80
+    let mode: u64 = if m.disp == 0 && m.base & 7 != 5 { 0 } else if small { 0x40 } else { 0x80 }
+    if m.index != NOREG || m.base & 7 == 4 {
+        let sib = m.scale << 6 | (if m.index == NOREG { 4u64 } else { m.index & 7 }) << 3 | m.base & 7
+        put_bytes(mut c, bits | (mode | r | 4 | sib << 8) << n, n / 8 + 2)
+    } else { put_bytes(mut c, bits | (mode | r | m.base & 7) << n, n / 8 + 1) }
+    if mode == 0x40 { c.push_byte((m.disp & 255).to_u8()) } else if mode == 0x80 { c.push_u32_le(m.disp) }
+}
+
+@inline(always)
+priv fn index_bits(m: Mem) -> u64 { if m.index == NOREG { 0 } else { m.index } }
+@inline(always)
+priv fn base_bits(m: Mem) -> u64 { if m.base == NOREG { 0 } else { m.base } }
+
+/// w は 1 なら 64 ビットの演算。
+priv fn rr(mut c: std.bytes.Bytes, w: u64, op: u64, reg: u64, rm: u64) {
+    let (bits, n) = legacy(w, op, reg, 0, rm)
+    put_bytes(mut c, bits | (0xc0 | (reg & 7) << 3 | rm & 7) << n, n / 8 + 1)
+}
+priv fn rmem(mut c: std.bytes.Bytes, w: u64, op: u64, reg: u64, m: Mem) {
+    // REX の要否はバイト命令の reg だけで決まる。番地のレジスタは関係ない。
+    let head = legacy(w, if reg < 4 { op & 0xffffff } else { op }, reg, index_bits(m), base_bits(m))
+    put_memory(mut c, head, reg, m)
+}
+priv fn rrm(mut c: std.bytes.Bytes, w: u64, op: u64, reg: u64, rm: Rm) {
+    if rm.reg == NOREG { rmem(mut c, w, op, reg, rm.mem) } else { rr(mut c, w, op, reg, rm.reg) }
+}
+
+/// reg = op(v, rm)。v を使わない命令では 0 を渡す。
+priv fn vrr(mut c: std.bytes.Bytes, op: u64, reg: u64, v: u64, rm: u64) {
+    let (bits, n) = vex(op, reg, v, 0, rm)
+    put_bytes(mut c, bits | (0xc0 | (reg & 7) << 3 | rm & 7) << n, n / 8 + 1)
+}
+priv fn vmem(mut c: std.bytes.Bytes, op: u64, reg: u64, v: u64, m: Mem) {
+    put_memory(mut c, vex(op, reg, v, index_bits(m), base_bits(m)), reg, m)
+}
+priv fn vrm(mut c: std.bytes.Bytes, op: u64, reg: u64, v: u64, rm: Rm) {
+    if rm.reg == NOREG { vmem(mut c, op, reg, v, rm.mem) } else { vrr(mut c, op, reg, v, rm.reg) }
+}
+
+@inline(always)
+priv fn imm8(mut c: std.bytes.Bytes, v: u64) { c.push_byte((v & 255).to_u8()) }
+@inline(always)
+priv fn imm32(mut c: std.bytes.Bytes, v: u64) { c.push_u32_le((v & 0xffffffff).to_u32()) }
+
+/// 32 ビットの符号付き即値として書けるか。
+@inline(always)
+priv fn fits32(w: u64, v: u64) -> bool { w == 0 || v < 0x80000000 || v >= 0xffffffff80000000 }
+
+/// 即値との演算。digit は命令の番号（0=add、1=or、4=and、5=sub、6=xor、7=cmp）。
+priv fn alu_imm(mut c: std.bytes.Bytes, w: u64, digit: u64, rm: Rm, v: u64) {
+    let low = v & 0xffffffff
+    if low < 128 || low >= 0xffffff80 {
+        rrm(mut c, w, 0x83, digit, rm)
+        imm8(mut c, v)
+    } else {
+        rrm(mut c, w, 0x81, digit, rm)
+        imm32(mut c, v)
+    }
+}
+
+priv fn mov(mut c: std.bytes.Bytes, to: u64, from: u64) { if to != from { rr(mut c, 1, 0x8b, to, from) } }
+
+/// 定数を載せる。フラグは変えない。
+priv fn mov_imm(mut c: std.bytes.Bytes, to: u64, v: u64) {
+    if v <= 0xffffffff {
+        put_bytes(mut c, if to >= 8 { 0x41 | (0xb8 | to & 7) << 8 } else { 0xb8 | to }, if to >= 8 { 2 } else { 1 })
+        imm32(mut c, v)
+    } else if v >= 0xffffffff80000000 {
+        rr(mut c, 1, 0xc7, 0, to)
+        imm32(mut c, v)
+    } else {
+        put_bytes(mut c, 0x48 | to >> 3 | (0xb8 | to & 7) << 8, 2)
+        c.push_u64_le(v)
+    }
+}
+
+priv fn fmov(mut c: std.bytes.Bytes, to: u64, from: u64) { if to != from { vrr(mut c, 0x128, to, 0, from) } }
+priv fn fzero(mut c: std.bytes.Bytes, to: u64) { vrr(mut c, 0x157, to, to, to) }
+
+priv fn load_code(t: u8) -> u64 {
+    match t {
+        0x7d => 0xf30110
+        0x7c => 0xf20110
+        _ => 0x110
+    }
+}
+priv fn fload(mut c: std.bytes.Bytes, t: u8, to: u64, m: Mem) { vmem(mut c, load_code(t), to, 0, m) }
+priv fn fstore(mut c: std.bytes.Bytes, t: u8, m: Mem, from: u64) { vmem(mut c, load_code(t) + 1, from, 0, m) }
+
+/// 絶対番地にあるポインタの先を呼ぶ。
+priv fn call_cell(mut c: std.bytes.Bytes, cell: u64) { rmem(mut c, 0, 0xff, 2, absolute(cell)) }
+
+@inline(always)
+priv fn absolute(at: u64) -> Mem { Mem { disp: at.to_u32() } }
+
+priv fn push_reg(mut c: std.bytes.Bytes, r: u64) { put_bytes(mut c, if r >= 8 { 0x41 | (0x50 | r & 7) << 8 } else { 0x50 | r }, if r >= 8 { 2 } else { 1 }) }
+priv fn pop_reg(mut c: std.bytes.Bytes, r: u64) { put_bytes(mut c, if r >= 8 { 0x41 | (0x58 | r & 7) << 8 } else { 0x58 | r }, if r >= 8 { 2 } else { 1 }) }
