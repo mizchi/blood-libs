@@ -87,34 +87,23 @@ priv fn base_path(name: str, o: playground.wasm.Options) -> str needs { std.sys.
     "${cache_dir()}/base-$name-${hex(h.finish())}"
 }
 
-priv fn clang(o: playground.wasm.Options, d: playground.wasm.Draft, groups: [[str]]) -> std.sys.Command {
+/// 台を Clang で作る。CPU が対象外なら、空のファイルを置いて次から試さない。
+priv fn build_base(path: str, d: playground.wasm.Draft, o: playground.wasm.Options) needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let temp = "$path.${std.sys.Process.pid()}"
+    std.sys.Fs.write("$temp.c", playground.wasm.base_source(d).into_vec())?
+    defer { let _ = try std.sys.Fs.remove("$temp.c") }
     let c = std.sys.command(o.clang)
     for a in playground.wasm.base_flags(d.blob.target, o.cpu) { std.sys.arg(mut c, a) }
-    for g in groups { for a in g { std.sys.arg(mut c, a) } }
-    c
-}
-
-/// 台を Clang で作る。component の台には、アダプタの前に読む C を解析した結果（.h.pch）も添える。
-/// CPU が対象外なら、空のファイルを置いて次から試さない。
-priv fn build_base(path: str, d: playground.wasm.Draft, o: playground.wasm.Options) needs { std.sys.Fs, std.sys.Process, std.os.Libc }
-    fails { std.sys.IoError, std.sys.Nonzero } {
-    let (base, prefix) = playground.wasm.base_sources(d)
-    let temp = "$path.${std.sys.Process.pid()}"
-    std.sys.Fs.write("$temp.c", base.into_vec())?
-    defer { let _ = try std.sys.Fs.remove("$temp.c") }
-    let commands: Vec<std.sys.Command> = [clang(o, d, [["-x", "c", "$temp.c", "-o", temp.clone()], playground.wasm.base_link(d)])]
-    if prefix.len() > 0 {
-        std.sys.Fs.write("$path.h", prefix.into_vec())?
-        commands.push(clang(o, d, [["-O0", "-x", "c-header", "-Xclang", "-fno-pch-timestamp", "$path.h", "-o", "$temp.pch"]]))
+    for a in ["$temp.c", "-o", temp.clone()] { std.sys.arg(mut c, a) }
+    for a in playground.wasm.base_link(d.blob.target) { std.sys.arg(mut c, a) }
+    try { let _ = std.sys.Process.run(c)? } catch {
+        std.sys.Nonzero { output } if std.text.contains(output.stderr, playground.wasm.NO_BASE) => {
+            std.sys.Fs.write(path, [])?
+            return
+        }
+        _ => ?
     }
-    defer { let _ = try std.sys.Fs.remove("$temp.pch") }
-    for r in std.sys.run_batch(commands, std.os.cpu_count())? {
-        if r.status is .Code { code: 0 } { continue }
-        if !std.text.contains(r.stderr, playground.wasm.NO_BASE) { fail std.sys.Nonzero { output: r.clone() } }
-        std.sys.Fs.write(path, [])?
-        return
-    }
-    if d.glue.len() > 0 { std.sys.Fs.rename("$temp.pch", "$path.h.pch")? }
     std.sys.Fs.rename(temp, path)?
 }
 
@@ -139,37 +128,14 @@ priv fn assemble(path: str, output: str, o: playground.wasm.Options, whole: bool
     try {
         let arm = target.arm
         let d = playground.wasm.draft(std.sys.Fs.read(path)?, move target)?
-        if arm && whole && d.glue.len() > 0 { return .Some("adapters cannot be put in one file on AArch64") }
         let at = base_path(playground.wasm.base_name(d), o)?
-        let fresh = !(std.sys.Fs.exists(at)?)
-        if fresh {
+        if !(std.sys.Fs.exists(at)?) {
             std.sys.Fs.make_dir_all(cache_dir())?
             build_base(at, d, o)?
         }
         if std.sys.Fs.stat(at)?.len == 0 { return .Some(playground.wasm.NO_BASE.clone()) }
-        if d.glue.len() == 0 {
-            write_program(output, if !arm { playground.wasm.finish_core(std.sys.Fs.read(at)?, d)? }
-                else if whole { playground.wasm.append_blob(std.sys.Fs.read(at)?, d) } else { playground.wasm.finish_blob(d) })?
-            return .None
-        }
-        let temp = "$output.${std.sys.Process.pid()}"
-        std.sys.Fs.write("$temp.c", d.glue.clone().into_vec())?
-        defer { let _ = try std.sys.Fs.remove("$temp.c") }
-        defer { let _ = try std.sys.Fs.remove("$temp.o") }
-        let object: Vec<str> = ["-O0", "-include-pch", "$at.h.pch", "-x", "c", "$temp.c", "-o", "$temp.o"]
-        if arm { for a in playground.wasm.library_link(at) { object.push(a.clone()) } } else { object.push("-c") }
-        let first: Option<std.sys.Output> = try std.sys.Process.run(clang(o, d, [object]))
-        if first is .None {
-            // Clang が更新されると、前の版で解析した結果は読めない。台ごと作り直して、もう一度だけ試す。
-            if !fresh { build_base(at, d, o)? }
-            let _ = std.sys.Process.run(clang(o, d, [object]))?
-        }
-        if arm {
-            std.sys.Fs.rename("$temp.o", "$output.so")?
-            write_program(output, playground.wasm.finish_blob(d))?
-            return .None
-        }
-        write_program(output, playground.wasm.finish_component(std.sys.Fs.read(at)?, std.sys.Fs.read("$temp.o")?, mut d)?)?
+        write_program(output, if !arm { playground.wasm.finish_program(std.sys.Fs.read(at)?, d)? }
+            else if whole { playground.wasm.append_blob(std.sys.Fs.read(at)?, d) } else { playground.wasm.finish_blob(d) })?
         .None
     } catch { playground.wasm.Error.Unsupported(why) => .Some(why.clone()), _ => ? }
 }

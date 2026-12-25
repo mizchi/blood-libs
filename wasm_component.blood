@@ -4,7 +4,7 @@ namespace playground.wasm
 //
 // コンポーネントの組み立てには条件分岐がないので、どのインスタンスがどの関数を呼ぶかは起動前にすべて
 // 決まる。そこで、バイナリの定義列を上から順に「実行」して core module の配置まで済ませ、境界を越える
-// 呼び出しは、両側のメモリを直接触る C の関数（wasm_adapter.blood）に置き換える。型は、リソースを含めて
+// 呼び出しは、両側のメモリを直接触る関数（wasm_adapter.blood）に置き換える。型は、リソースを含めて
 // 実体化のたびに解決する。
 
 /// 値型。tuple は Record に、option・result・enum は Variant にまとめる。
@@ -114,12 +114,11 @@ priv struct Linker {
     payloads: Vec<Payload> = []
     // 構造の異なる結果の型。task.return の型を実行時に照合するのに使う。
     results: Vec<u64> = []
-    // realloc と、それを持つインスタンス。
-    reallocs: Map<u64, u64> = Map.new()
     // 非同期の機能を使うか。使わなければ、そのための実行環境は含めない。
     concurrent: bool = false
-    // 非同期の呼び出しごとに作る C の関数。
-    tasks: str = ""
+    pieces: Pieces = Pieces {}
+    // 番号だけ決めてあり、すべてがつながってから本体を作る関数。
+    later: Vec<(u64, Later)> = []
 }
 
 /// ホスト側の受け渡し場所。使うときに初めて割り当てる。
@@ -220,6 +219,11 @@ priv fn new_linker(wasi: bool) -> Linker {
     // 0x73 から 0x7f までの基本型は、番号 = 0x7f - 符号 で引けるよう最初に並べておく。
     for i in 0..13 { let _ = add_type(mut k, .Prim((0x7f - i).to_u8()), []) }
     k.resources.push(Resource { owner: 0, dtor: .None })
+    for i in 0..k.pieces.helpers.len() {
+        let name = k.pieces.helpers[i].name.clone()
+        k.pieces.names.insert(name, i)
+    }
+    k.pieces.locks.push(0)
     k
 }
 
@@ -325,7 +329,7 @@ priv fn defined_value(mut k: Linker, s: u64, mut r: Reader, op: u8) -> u64 fails
         0x66 | 0x65 => {
             let t = optional(mut k, s, mut r)?
             if t is .Some(x) {
-                if any_shape(k.types, x, BORROWED) { fail .Invalid("stream and future types cannot contain a borrow") }
+                if any_shape(k, x, .Borrowed) { fail .Invalid("stream and future types cannot contain a borrow") }
                 if op == 0x66 && k.types[x].shape is .Prim(0x74) { fail .Invalid("`stream<char>` is not valid") }
             }
             let id = payload(mut k, t)
@@ -358,7 +362,7 @@ priv fn function_type(mut k: Linker, s: u64, mut r: Reader, concurrent: bool) ->
         }
         _ => fail .Malformed("invalid result list")
     }
-    if result is .Some(t) { if any_shape(k.types, t, BORROWED) { fail .Invalid("function result cannot contain a `borrow` type") } }
+    if result is .Some(t) { if any_shape(k, t, .Borrowed) { fail .Invalid("function result cannot contain a `borrow` type") } }
     k.signatures.push(Signature { params, result, concurrent })
     k.signatures.len() - 1
 }
@@ -818,6 +822,8 @@ priv fn same_signature(k: Linker, a: u64, b: u64) -> bool {
 priv fn elaborate(mut k: Linker, files: Vec<Vec<u8>>, c: Closure, args: Map<str, Entity>, root: bool) -> u64 fails { Error } {
     let owner = k.owners
     k.owners += 1
+    k.pieces.locks.push(k.p.layout.globals.len())
+    k.p.layout.globals.push(GlobalDef { type_of: GlobalType { value: I32, mutable: true }, init: .I32(0) })
     let s = new_scope(mut k, if c.scope == NO_SCOPE { .None } else { .Some(c.scope) }, owner)
     let out: Map<str, Entity> = Map.new()
     let data = files[c.file].view_of()
@@ -899,7 +905,6 @@ priv fn canon_options(mut k: Linker, s: u64, mut r: Reader) -> CanonOptions fail
             4 => {
                 let f = core_func(k, s, leb32(mut r)?)?
                 if sig_key(k.p.layout.sigs[k.p.layout.funcs[f].sig]) != "iiii_i" { fail .Invalid("canonical option `realloc` uses a core function with an incorrect signature") }
-                k.reallocs.insert(f, o.side.owner)
                 o.side.realloc = .Some(f)
             }
             5 => o.post = .Some(core_func(k, s, leb32(mut r)?)?)
@@ -953,7 +958,7 @@ priv fn canon(mut k: Linker, s: u64, mut r: Reader) fails { Error } {
             let o = canon_options(mut k, s, mut r)?
             if o.post is .Some(_) { fail .Invalid("canonical option `post-return` cannot be specified for lowerings") }
             if o.callback is .Some(_) { fail .Invalid("canonical option `callback` cannot be specified for lowerings") }
-            let id = lower(mut k, f, o.side, o.concurrent)?
+            let id = lower(mut k, f, o.side, o.concurrent)
             k.scopes[s].core_funcs.push(id)
         }
         2 | 3 | 4 => {
@@ -970,14 +975,13 @@ priv fn canon(mut k: Linker, s: u64, mut r: Reader) fails { Error } {
 }
 
 priv fn resource_builtin(mut k: Linker, op: u8, rid: u64, owner: u64) -> u64 {
-    let gate = "if(unlikely(C$owner.locked))trap(T_LEAVE);"
     match op {
-        2 => host(mut k.p.layout, [I32], [I32], "${gate}return handle_add(&C$owner,$rid,a0,0);").id
-        4 => host(mut k.p.layout, [I32], [I32], "return handle_get(&C$owner,$rid,a0)->rep;").id
+        2 => forward(mut k, owner, "handle_add", [owner, rid], [I32], [I32])
+        4 => forward(mut k, 0, "handle_rep", [owner, rid], [I32], [I32])
         _ => {
-            let r = k.resources[rid]
-            let drop = if r.dtor is .Some(d) { if r.owner == 0 { "else w$d(h.rep);" } else { "else CALL_IN(&C${r.owner},w$d(h.rep));" } } else { "" }
-            host(mut k.p.layout, [I32], [], "${gate}Handle h=handle_remove(&C$owner,$rid,a0);if(h.scope)--*h.scope;$drop").id
+            let id = declare(mut k.p.layout, [I32], [])
+            k.later.push((id, .Drop { resource: rid, owner }))
+            id
         }
     }
 }

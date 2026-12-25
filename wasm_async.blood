@@ -9,79 +9,79 @@ namespace playground.wasm
 // 関数の途中で待つには、専用の組み込み関数が要る。それを 1 つも取り込んでいないインスタンス（direct）の関数は、
 // 必ず戻ってくるので、非同期型でも専用のスタックを使わず、呼び出し側のスタックの上で走らせる。
 
-/// 組み込み関数の本体を作る。a は core 引数の型。
+/// 組み込み関数を作る。
 priv fn async_builtin(mut k: Linker, s: u64, op: u8, mut r: Reader) -> u64 fails { Error } {
-    let c = "&C${k.scopes[s].owner}"
-    let (params, results, body): (Vec<u8>, Vec<u8>, str) = match op {
-        0x24 => ([], [], "backpressure($c,1);")
-        0x25 => ([], [], "backpressure($c,-1);")
+    let owner = k.scopes[s].owner
+    // 自分の引数の前に、決まった値として渡すもの。
+    let (name, first, params, results): (str, Vec<u64>, Vec<u8>, Vec<u8>) = match op {
+        0x24 => ("backpressure", [1], [], [])
+        0x25 => ("backpressure", [0xffffffff], [], [])
         0x09 => return task_return(mut k, s, mut r)?
-        0x05 => ([], [], "task_cancel($c);")
+        0x05 => ("task_cancel", [], [], [])
         0x0a | 0x0b => {
             if u8_of(mut r)? != I32 { fail .Unsupported("64-bit context slots") }
-            let i = leb32(mut r)?
+            let i = leb32(mut r)?.to_u64()
             if i > 1 { fail .Invalid("invalid context slot") }
-            if op == 0x0a { ([], [I32], "return (u32)self->storage[$i];") } else { ([I32], [], "self->storage[$i]=a0;") }
+            k.concurrent = true
+            return if op == 0x0a { forward(mut k, 0, "context_get", [i], [], [I32]) } else { forward(mut k, 0, "context_set", [i], [I32], []) }
         }
         0x0c => {
             zero_byte(mut r)?
-            blocks(mut k, k.scopes[s].owner)
-            ([], [I32], "leave_check($c);thread_wait(W_YIELD,0);return 0;")
+            blocks(mut k, owner)
+            k.concurrent = true
+            return forward(mut k, owner, "thread_yield", [], [], [I32])
         }
-        0x06 => ([I32], [I32], "return subtask_cancel($c,a0,${concurrent_flag(mut k, s, mut r)?});")
-        0x0d => ([I32], [], "subtask_drop($c,a0);")
-        0x1f => ([], [I32], "return set_new($c);")
+        0x06 => ("subtask_cancel", [concurrent_flag(mut k, s, mut r)?], [I32], [I32])
+        0x0d => ("subtask_drop", [], [I32], [])
+        0x1f => ("set_new", [], [], [I32])
         0x20 | 0x21 => {
             zero_byte(mut r)?
             let m = memory_at(k, s, leb32(mut r)?)?
-            if op == 0x20 { blocks(mut k, k.scopes[s].owner) }
-            ([I32, I32], [I32], "return set_${if op == 0x20 { "wait" } else { "poll" }}($c,M$m,&N$m,a0,a1);")
+            if op == 0x20 { blocks(mut k, owner) }
+            (if op == 0x20 { "set_wait" } else { "set_poll" }, [m], [I32, I32], [I32])
         }
-        0x22 => ([I32], [], "set_drop($c,a0);")
-        0x23 => ([I32, I32], [], "waitable_join($c,a0,a1);")
-        0x0e | 0x15 => {
-            let p = payload_at(k, s, mut r, op == 0x15)?
-            ([], [I64], "return end_new($c,&PL$p,${if op == 0x15 { "1" } else { "0" }});")
-        }
+        0x22 => ("set_drop", [], [I32], [])
+        0x23 => ("waitable_join", [], [I32, I32], [])
+        0x0e | 0x15 => ("end_new", [payload_at(k, s, mut r, op == 0x15)?, if op == 0x15 { 1 } else { 0 }], [], [I64])
         0x0f | 0x10 | 0x16 | 0x17 => return copy_builtin(mut k, s, op, mut r)?
         0x11 | 0x12 | 0x18 | 0x19 => {
             let p = payload_at(k, s, mut r, op >= 0x18)?
-            ([I32], [I32], "return end_cancel($c,${end_kind(op)},&PL$p,a0,${concurrent_flag(mut k, s, mut r)?});")
+            ("end_cancel", [p, end_kind(op), concurrent_flag(mut k, s, mut r)?], [I32], [I32])
         }
-        0x13 | 0x14 | 0x1a | 0x1b => ([I32], [], "end_close($c,${end_kind(op)},&PL${payload_at(k, s, mut r, op >= 0x1a)?},a0);")
-        0x2e | 0x2f => ([I32, I32], [], "end_forward($c,${if op == 0x2f { "1" } else { "0" }},&PL${payload_at(k, s, mut r, op == 0x2f)?},a0,a1);")
+        0x13 | 0x14 | 0x1a | 0x1b => ("end_close", [payload_at(k, s, mut r, op >= 0x1a)?, end_kind(op)], [I32], [])
+        0x2e | 0x2f => ("end_forward", [payload_at(k, s, mut r, op == 0x2f)?, if op == 0x2f { 1 } else { 0 }], [I32, I32], [])
         0x1c | 0x1d | 0x1e => fail .Unsupported("component-model error-context")
         n if n >= 0x26 && n <= 0x2d || n >= 0x40 && n <= 0x42 => fail .Unsupported("component-model threads")
         _ => fail .Malformed("invalid canonical function")
     }
     k.concurrent = true
-    host(mut k.p.layout, params, results, body).id
+    let values: Vec<u64> = [owner]
+    for x in first { values.push(x) }
+    // backpressure の増減だけは、いつ呼んでもよい。
+    forward(mut k, if name == "backpressure" { 0 } else { owner }, name, values, params, results)
 }
 
-priv fn end_kind(op: u8) -> str {
+priv fn end_kind(op: u8) -> u64 {
     match op {
-        0x0f | 0x11 | 0x13 => "STREAM_READ"
-        0x10 | 0x12 | 0x14 => "STREAM_WRITE"
-        0x16 | 0x18 | 0x1a => "FUTURE_READ"
-        _ => "FUTURE_WRITE"
+        0x0f | 0x11 | 0x13 => STREAM_READ
+        0x10 | 0x12 | 0x14 => STREAM_WRITE
+        0x16 | 0x18 | 0x1a => FUTURE_READ
+        _ => FUTURE_WRITE
     }
 }
 
 priv fn zero_byte(mut r: Reader) fails { Error } { if u8_of(mut r)? != 0 { fail .Unsupported("component-model shared or cancellable built-ins") } }
 
-priv fn flag(mut r: Reader) -> str fails { Error } {
+/// 待たずに戻るなら 1。この印がなければ、終わるまで待つ。
+priv fn concurrent_flag(mut k: Linker, s: u64, mut r: Reader) -> u64 fails { Error } {
     match u8_of(mut r)? {
-        0 => "0"
-        1 => "1"
+        0 => {
+            blocks(mut k, k.scopes[s].owner)
+            0
+        }
+        1 => 1
         _ => fail .Malformed("invalid boolean value")
     }
-}
-
-/// この印がなければ、終わるまで待つ。
-priv fn concurrent_flag(mut k: Linker, s: u64, mut r: Reader) -> str fails { Error } {
-    let f = flag(mut r)?
-    if f == "0" { blocks(mut k, k.scopes[s].owner) }
-    f
 }
 
 /// このインスタンスの関数は、途中で待つことがある。
@@ -110,22 +110,32 @@ priv fn copy_builtin(mut k: Linker, s: u64, op: u8, mut r: Reader) -> u64 fails 
     let reads = op == 0x0f || op == 0x16
     let p = payload_at(k, s, mut r, future)?
     let o = canon_options(mut k, s, mut r)?
-    let (memory, size) = ("0", "~0ull")
-    if o.side.memory is .Some(m) {
-        memory = "M$m"
-        size = "N$m"
-    } else if k.payloads[p].type_of is .Some(_) { fail .Invalid("canonical option `memory` is required") }
     if k.payloads[p].type_of is .Some(t) {
-        if reads && any_shape(k.types, t, POINTER) && o.side.realloc is .None { fail .Invalid("canonical option `realloc` is required") }
+        if o.side.memory is .None { fail .Invalid("canonical option `memory` is required") }
+        if reads && any_shape(k, t, .Pointer) && o.side.realloc is .None { fail .Invalid("canonical option `realloc` is required") }
     }
     // 書く側は realloc を使わない。
     if !reads { o.side.realloc = .None }
     let side = side_index(mut k, p, o.side)
     k.concurrent = true
     if !o.concurrent { blocks(mut k, o.side.owner) }
-    let params: Vec<u8> = if future { [I32, I32] } else { [I32, I32, I32] }
-    let body = "return end_copy(&C${o.side.owner},${end_kind(op)},&PL$p,a0,(Buffer){$memory,a1,${if future { "1" } else { "a2" }},0,$side},$size,${if o.concurrent { "1" } else { "0" }});"
-    host(mut k.p.layout, params, [I32], body).id
+    let how = end_kind(op) | (if o.concurrent { 16 } else { 0 }) | side << 16 | (o.side.memory ?? 0) << 32
+    let name = if o.side.memory is .Some(_) { "end_copy" } else { "end_copy_none" }
+    let owner = o.side.owner
+    if !future { return forward(mut k, owner, name, [owner, p, how], [I32, I32, I32], [I32]) }
+    // future は、いつも 1 つだけ読み書きする。
+    let f = Fuse { params: 2 }
+    gate(mut f, k, owner)
+    const32(mut f, owner)
+    const32(mut f, p)
+    const64(mut f, how)
+    get(mut f, 0)
+    get(mut f, 1)
+    const32(mut f, 1)
+    help(mut f, k, name)
+    let id = declare(mut k.p.layout, [I32, I32], [I32])
+    finish_piece(mut k, id, mut f)
+    id
 }
 
 priv fn task_return(mut k: Linker, s: u64, mut r: Reader) -> u64 fails { Error } {
@@ -141,44 +151,62 @@ priv fn task_return(mut k: Linker, s: u64, mut r: Reader) -> u64 fails { Error }
     if o.side.realloc is .Some(_) || o.concurrent || o.post is .Some(_) { fail .Invalid("canonical option is not allowed for `task.return`") }
     let params: Vec<u8> = []
     if result is .Some(t) {
-        if any_shape(k.types, t, BORROWED) { fail .Invalid("`task.return` result cannot contain a `borrow` type") }
+        if any_shape(k, t, .Borrowed) { fail .Invalid("`task.return` result cannot contain a `borrow` type") }
         params = k.types[t].flat.clone()
         if params.len() > MAX_FLAT { params = [I32] }
     }
-    let values = ""
-    for i in 0..params.len() { values.push("${pack(params[i], "a$i")},") }
     k.concurrent = true
     let class = result_class(mut k, result)
-    host(mut k.p.layout, params, [], "task_return(&C${o.side.owner},${class}u,${options_key(o.side)},(u64[]){${values}0});").id
+    forward(mut k, o.side.owner, "task_return${params.len()}", [o.side.owner, class, place_key(o.side)], params, [])
 }
 
-/// 要素 1 種類分の、大きさと写し方。詰め物も変換もない要素は、バイト列のまま写す。
-priv fn payload_moves(k: Linker, i: u64) -> str fails { Error } {
-    let p = k.payloads[i]
-    let .Some(t) = p.type_of else { return "static const Payload PL$i={0,1,1,0,0};\n" }
+/// ストリームと future の要素 1 種類分の、大きさと写し方。ASYNC の Payload と同じ並びで書き出す。
+@derive(Copy)
+priv struct PayloadCode { move_to: Option<u64> = .None, size: u64 = 0, align: u64 = 1, number: bool = true, host: u64 = 0 }
+
+/// 詰め物も変換もない要素は、バイト列のまま写せるので、関数を作らない。
+priv fn payload_moves(mut k: Linker, i: u64) fails { Error } {
+    let p = k.payloads[i].clone()
+    let .Some(t) = p.type_of else {
+        k.p.payloads.push(PayloadCode {})
+        return
+    }
     let ty = k.types[t]
     let number = if ty.shape is .Prim(c) { c >= 0x75 && c <= 0x7e } else { false }
-    let host_index: u64 = 0
-    for j in 0..p.sides.len() { if p.sides[j].owner == 0 { host_index = j } }
-    let name = "0"
-    let s = ""
+    let code = PayloadCode { size: ty.size, align: ty.align, number }
+    for j in 0..p.sides.len() { if p.sides[j].owner == 0 { code.host = j } }
     if !plain(k.types, t) {
-        name = "move$i"
-        s.push("static void move$i(u32 from,u32 to,u32 p,u32 q,u32 n){switch(from<<16|to){\n")
+        // 引数は、書く側と読む側の番号、それぞれの位置、個数。
+        let f = Fuse { params: 5 }
+        let key = local(mut f, I32)
+        get(mut f, 0)
+        const32(mut f, 16)
+        op(mut f, 0x74)
+        get(mut f, 1)
+        op(mut f, 0x72)
+        set(mut f, key)
         for a in 0..p.sides.len() {
             for b in 0..p.sides.len() {
                 // 受け手になれるのは、読む組み込みで使われた組み合わせだけ。
                 if p.sides[a].memory is .None || p.sides[b].memory is .None { continue }
-                if any_shape(k.types, t, POINTER) && p.sides[b].realloc is .None { continue }
-                let f = Fuse { from: p.sides[a], to: p.sides[b] }
-                elements(mut f, k, t, "p", "q", "n")?
-                let c = "C${p.sides[b].owner}.locked"
-                s.push("case ${a << 16 | b}u:{$c=1;${f.out}$c=0;break;}\n")
+                if any_shape(k, t, .Pointer) && p.sides[b].realloc is .None { continue }
+                f.from = p.sides[a]
+                f.to = p.sides[b]
+                get(mut f, key)
+                const32(mut f, a << 16 | b)
+                op(mut f, 0x46)
+                when(mut f)
+                if f.to.owner != 0 { lock(mut f, k, p.sides[b].owner, true) }
+                elements(mut f, k, t, (2, 0), (3, 0), .Local(4))?
+                if f.to.owner != 0 { lock(mut f, k, p.sides[b].owner, false) }
+                op(mut f, 0x0b)
             }
         }
-        s.push("}}\n")
+        let id = declare(mut k.p.layout, [I32, I32, I32, I32, I32], [])
+        finish_piece(mut k, id, mut f)
+        code.move_to = .Some(id)
     }
-    "${s}static const Payload PL$i={${ty.size},${ty.align},${if number { "1" } else { "0" }},$host_index,$name};\n"
+    k.p.payloads.push(code)
 }
 
 priv const ASYNC: str = r#"
@@ -225,17 +253,6 @@ LIB Stack *stack_take(void) {
   return (Stack *)(p + STACK_SIZE - 64);
 }
 
-// 短い間だけ使うものは、使い終わったら取っておく。空いている間は、先頭を次を指すのに使う。
-typedef union Spare { union Spare *next; } __attribute__((may_alias)) Spare;
-COLD LIB void *spare_make(u64 size) { void *p = malloc(size); if (!p) fatal("out of memory"); return p; }
-INLINE void *spare_take(Spare **list, u64 size) {
-  Spare *p = *list;
-  if (unlikely(p == 0)) return spare_make(size);
-  *list = p->next;
-  return p;
-}
-INLINE void spare_give(Spare **list, void *p) { ((Spare *)p)->next = *list; *list = p; }
-
 // ---- スレッドとタスク ----
 
 typedef struct Thread Thread;
@@ -255,15 +272,19 @@ struct Thread {
   u64 storage[2];
   u8 wait, sync, entered;
 };
-// 呼び出し先 1 つと呼び出し側 1 つの組ごとに決まること。
+// 呼び出し先 1 つと呼び出し側 1 つの組ごとに決まること。TaskCode と同じ並び。
 typedef struct {
-  u32 (*start)(Task *);                  // 引数を渡して本体を呼ぶ
-  void (*resolve)(Task *, const u64 *);  // 結果を呼び出し側へ書く
-  u32 (*callback)(u32, u32, u32);
-  Component *inst;
-  u32 result, encoding, memory;
-  u8 exclusive, direct;
+  ref start;     // 引数を渡して本体を呼ぶ
+  ref resolve;   // 結果を呼び出し側へ書く
+  ref callback;
+  u32 owner, result, place, exclusive, direct, unused;
 } Code;
+#define CODE(i) (&CODES[i])
+INLINE u32 code_start(const Code *code, Task *k, const u64 *args) { return CALL_REF(u32, code->start, (u64, u64))((u64)k, (u64)args); }
+INLINE void code_resolve(const Code *code, Task *k, const u64 *v, const u64 *args) {
+  CALL_REF(void, code->resolve, (u64, u64, u64))((u64)k, (u64)v, (u64)args);
+}
+INLINE u32 code_callback(const Code *code, u32 kind, u32 a, u32 b) { return CALL_REF(u32, code->callback, (Word, Word, Word))(kind, a, b); }
 enum { INITIAL, STARTED_TASK, PENDING_CANCEL, CANCEL_DELIVERED, RESOLVED };
 struct Task { Thread thread; const Code *code; Subtask *sub; u32 borrows; u8 state; u64 args[17]; };
 
@@ -273,16 +294,15 @@ SHARED(void *, resumer,)         // 今のスレッドを動かした側のス�
 SHARED(Thread *, resumed_by,)    // 今のスレッドを動かした側
 SHARED(Link, runnable, = {&runnable, &runnable})
 SHARED(Task *, first_task,)      // main から始めたタスク
-SHARED(Spare *, spare_tasks,) SHARED(Spare *, spare_subtasks,) SHARED(Spare *, spare_sets,)
+SHARED(Spare *, spare_tasks,) SHARED(Spare *, spare_subtasks,) SHARED(Spare *, spare_sets,) SHARED(Spare *, spare_threads,)
 
-INLINE void sync_enter(Thread *t, Component *c) {
+INLINE void sync_enter(Component *c) {
+  Thread *t = spare_take(&spare_threads, sizeof *t);
   t->inst = c; t->task = 0; t->outer = self; t->storage[0] = t->storage[1] = 0;
   t->wait = W_NONE; t->sync = 1; t->entered = 1;
   self = t;
 }
-#define SYNC_ENTER(c) Thread t_; sync_enter(&t_, c)
-#define SYNC_LEAVE() (self = t_.outer)
-#define CALL_IN(c, call) do { SYNC_ENTER(c); call; SYNC_LEAVE(); } while (0)
+INLINE void sync_leave(void) { Thread *t = self; self = t->outer; spare_give(&spare_threads, t); }
 
 // ---- 待ち合わせの対象 ----
 
@@ -302,7 +322,6 @@ struct Subtask { Waitable w; Task *task; Lent *lent; u64 value; Op op; u8 state,
 enum { EXIT, YIELD, WAIT };
 #define BLOCKED 0xffffffffu
 
-INLINE void leave_check(Component *c) { if (unlikely(c->locked)) trap(T_LEAVE); }
 LIB u32 object_put(Component *c, u32 kind, void *p) { u32 i = handle_put(c, OBJECT(kind), 0, 0); c->at[i].object = p; return i; }
 INLINE void *object_get(Component *c, u32 kind, u32 i) { return handle_get(c, OBJECT(kind), i)->object; }
 
@@ -428,7 +447,6 @@ LIB void set_take(WaitSet *set, u32 *e) {
 }
 
 LIB u32 set_new(Component *c) {
-  leave_check(c);
   WaitSet *s = spare_take(&spare_sets, sizeof *s);
   link_init(&s->ready); link_init(&s->idle); link_init(&s->waiters);
   return object_put(c, SET, s);
@@ -440,7 +458,6 @@ LIB u32 event_store(u64 base, u64 size, u32 at, const u32 *e) {
   return e[0];
 }
 LIB u32 set_wait(Component *c, u64 base, const u64 *size, u32 i, u32 at) {
-  leave_check(c);
   WaitSet *s = object_get(c, SET, i);
   link_push(&s->waiters, &self->peer);
   thread_wait(W_SET, s);
@@ -450,7 +467,6 @@ LIB u32 set_wait(Component *c, u64 base, const u64 *size, u32 i, u32 at) {
   return event_store(base, *size, at, e);
 }
 LIB u32 set_poll(Component *c, u64 base, const u64 *size, u32 i, u32 at) {
-  leave_check(c);
   WaitSet *s = object_get(c, SET, i);
   u32 e[3] = {0};
   if (link_empty(&s->ready)) host_poll(0);
@@ -458,14 +474,12 @@ LIB u32 set_poll(Component *c, u64 base, const u64 *size, u32 i, u32 at) {
   return event_store(base, *size, at, e);
 }
 LIB void set_drop(Component *c, u32 i) {
-  leave_check(c);
   WaitSet *s = handle_remove(c, OBJECT(SET), i).object;
   if (!link_empty(&s->ready) || !link_empty(&s->idle) || !link_empty(&s->waiters)) trap(T_SET);
   spare_give(&spare_sets, s);
 }
 LIB void waitable_unset(Waitable *w) { if (w->set) { link_remove(&w->link); w->set = 0; } }
 LIB void waitable_join(Component *c, u32 i, u32 to) {
-  leave_check(c);
   if (i >= c->length || !c->at[i].type) trap(T_INDEX);
   u32 kind = c->at[i].type - 1 - OBJECT(0);
   if (kind < SUBTASK || kind > FUTURE_WRITE) trap(T_KIND);
@@ -498,18 +512,16 @@ LIB void task_resolve(Task *k, u8 state) {
   s->state = state;
   subtask_progress(s);
 }
-// memory は、使わないなら 0（指定なし）でもよい。
-LIB void task_return(Component *c, u32 result, u32 encoding, u32 memory, const u64 *v) {
-  leave_check(c);
+// place のうちメモリの部分は、使わないなら 0（指定なし）でもよい。
+INLINE void task_return(Component *c, u32 result, u32 place, const u64 *v) {
   Task *k = self->task;
-  if (!k || !k->code->resolve || k->state == RESOLVED || k->code->result != result || k->code->encoding != encoding ||
-      (memory && k->code->memory != memory)) trap(T_TASK);
+  if (!k || !k->code->resolve || k->state == RESOLVED || k->code->result != result ||
+      (place >> 2 ? k->code->place != place : (k->code->place & 3) != place)) trap(T_TASK);
   if (k->borrows) trap(T_BORROWED);
-  k->code->resolve(k, v);
+  code_resolve(k->code, k, v, k->args);
   task_resolve(k, RETURNED);
 }
 LIB void task_cancel(Component *c) {
-  leave_check(c);
   Task *k = self->task;
   if (!k || !k->code->resolve) trap(T_TASK);
   if (k->state != CANCEL_DELIVERED) trap(T_CANCEL);
@@ -527,7 +539,7 @@ LIB u32 task_event(Task *k) {
   else if (t->wait == W_TASK_SET) set_take(t->on, e);
   t->wait = W_NONE;
   t->inst->exclusive = t;
-  return k->code->callback(e[0], e[1], e[2]);
+  return code_callback(k->code, e[0], e[1], e[2]);
 }
 INLINE void task_enter(Task *k) {
   Thread *t = &k->thread;
@@ -553,7 +565,7 @@ LIB void task_park(Task *k, u32 next) {
   Component *c = t->inst;
   while (k->state == PENDING_CANCEL) {
     k->state = CANCEL_DELIVERED;
-    next = k->code->callback(TASK_CANCELLED, 0, 0);
+    next = code_callback(k->code, TASK_CANCELLED, 0, 0);
     if (!(next & 15)) { task_settle(k, 0); return; }
   }
   if ((next & 15) > WAIT) trap(T_CALLBACK);
@@ -580,7 +592,7 @@ LIB void task_run(Task *k) {
   }
   task_enter(k);
   subtask_progress(k->sub);
-  task_settle(k, k->code->start(k));
+  task_settle(k, code_start(k->code, k, k->args));
 }
 LIB void fiber_main(void) {
   Stack *s = self->stack;
@@ -595,7 +607,7 @@ LIB void fiber_main(void) {
 INLINE void task_start(const Code *code, Subtask *s, const u64 *v, u32 n) {
   Task *k = spare_take(&spare_tasks, sizeof *k);
   Thread *t = &k->thread;
-  *t = (Thread){.inst = code->inst, .task = k};
+  *t = (Thread){.inst = COMP(code->owner), .task = k};
   link_init(&t->link);
   k->code = code; k->sub = s; k->borrows = 0; k->state = INITIAL;
   for (u32 i = 0; i < n; i++) k->args[i] = v[i];
@@ -607,7 +619,7 @@ INLINE void task_start(const Code *code, Subtask *s, const u64 *v, u32 n) {
     Thread *caller = self;
     self = t;
     task_enter(k);
-    task_settle(k, code->start(k));
+    task_settle(k, code_start(code, k, k->args));
     self = caller;
   } else thread_resume(t);
 }
@@ -640,7 +652,6 @@ INLINE u64 call_sync(const Code *code, const u64 *v, u32 n) {
 }
 
 LIB u32 subtask_cancel(Component *c, u32 i, int async) {
-  leave_check(c);
   Subtask *s = object_get(c, SUBTASK, i);
   if (s->delivered || s->cancelled) trap(T_IDLE);
   if (s->w.set) trap(T_JOINED);
@@ -667,7 +678,6 @@ LIB u32 subtask_cancel(Component *c, u32 i, int async) {
   return event_take(&s->w);
 }
 LIB void subtask_drop(Component *c, u32 i) {
-  leave_check(c);
   Subtask *s = handle_remove(c, OBJECT(SUBTASK), i).object;
   if (!s->delivered) trap(T_SUBTASK);
   waitable_unset(&s->w);
@@ -676,7 +686,10 @@ LIB void subtask_drop(Component *c, u32 i) {
 
 // ---- ストリームと future ----
 
-typedef struct { u32 size, align; u8 number, host; void (*move)(u32, u32, u32, u32, u32); } Payload;
+// PayloadCode と同じ並び。
+typedef struct { ref move; u32 size, align, number, host; } Payload;
+#define PAYLOAD(i) (&PAYLOADS[i])
+INLINE void payload_call(const Payload *p, u32 from, u32 to, u32 a, u32 b, u32 n) { CALL_REF(void, p->move, (Word, Word, Word, Word, Word))(from, to, a, b, n); }
 typedef struct { u64 base; u32 at, length, progress, side; } Buffer;
 enum { IDLE, COPYING, CANCELLING, DONE };
 typedef struct End End;
@@ -746,7 +759,7 @@ LIB void end_drop(End *e) {
 LIB void payload_move(End *from, End *to, u32 n) {
   const Payload *p = from->payload;
   Buffer *a = &from->buffer, *b = &to->buffer;
-  if (p->move) p->move(a->side, b->side, a->at, b->at, n);
+  if (p->move) payload_call(p, a->side, b->side, a->at, b->at, n);
   else if (p->size) memmove((void *)(b->base + b->at), (void *)(a->base + a->at), (u64)n * p->size);
   a->at += n * p->size; a->progress += n;
   b->at += n * p->size; b->progress += n;
@@ -772,7 +785,6 @@ LIB void end_start(End *e) {
 }
 
 LIB u64 end_new(Component *c, const Payload *p, int future) {
-  leave_check(c);
   End *r = end_pair(p, future), *w = r->other;
   r->owner = w->owner = c;
   r->w.index = object_put(c, r->w.kind, r);
@@ -795,7 +807,6 @@ LIB u32 end_wait(End *e, int async) {
   return event_take(&e->w);
 }
 LIB u32 end_copy(Component *c, u32 kind, const Payload *p, u32 i, Buffer b, u64 size, int async) {
-  leave_check(c);
   End *e = end_get(c, kind, p, i);
   end_idle(e);
   if (e->w.set && !async) trap(T_JOINED);
@@ -806,7 +817,6 @@ LIB u32 end_copy(Component *c, u32 kind, const Payload *p, u32 i, Buffer b, u64 
   return end_wait(e, async);
 }
 LIB u32 end_cancel(Component *c, u32 kind, const Payload *p, u32 i, int async) {
-  leave_check(c);
   End *e = end_get(c, kind, p, i);
   if (e->state != COPYING) trap(T_IDLE);
   if (e->w.waiter) trap(T_BUSY);
@@ -820,7 +830,6 @@ LIB u32 end_cancel(Component *c, u32 kind, const Payload *p, u32 i, int async) {
   return end_wait(e, async);
 }
 LIB void end_close(Component *c, u32 kind, const Payload *p, u32 i) {
-  leave_check(c);
   End *e = end_get(c, kind, p, i);
   if (e->state == COPYING || e->state == CANCELLING) trap(T_BUSY);
   if (kind == FUTURE_WRITE && e->state != DONE) trap(T_UNWRITTEN);
@@ -846,7 +855,6 @@ LIB u32 end_give(Component *c, u32 kind, const Payload *p, u32 id) {
   return e->w.index = object_put(c, kind, e);
 }
 LIB void end_forward(Component *c, int future, const Payload *p, u32 ri, u32 wi) {
-  leave_check(c);
   End *r = end_at(end_take(c, future ? FUTURE_READ : STREAM_READ, p, ri));
   End *w = end_at(end_take(c, future ? FUTURE_WRITE : STREAM_WRITE, p, wi));
   End *from = r->other, *to = w->other;
@@ -935,10 +943,9 @@ LIB void timer_wait(u64 at) {
   subtask_wait(&s);
 }
 
-SHARED(Component, C0, = NEW_COMPONENT(C0))
 COLD LIB void async_start(void) {
   // 初期化の間は、待つことを許さない。
-  root = (Thread){.inst = &C0, .sync = 1, .entered = 1};
+  root = (Thread){.inst = COMP(0), .sync = 1, .entered = 1};
   self = &root;
   link_init(&root.link);
   link_init(&runnable);

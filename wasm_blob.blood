@@ -111,9 +111,25 @@ priv fn make_plan(at: Target, p: Program, n: Census, mut pool: std.bytes.Bytes) 
     for i in 0..head.len() { s.put_u64_le(HEAD_AT + i * 8, head[i]) }
     s.put_u64_le(HEAD_AT + 13 * 8, plan.refs)
     s.put_u64_le(HEAD_AT + 14 * 8, l.funcs.len())
+    s.put_u64_le(HEAD_AT + 15 * 8, p.owners)
+    put_joints(mut s, at.state, plan.refs, p)
     if pool.len() > 0x7000000 { fail .Unsupported("data segments are too large") }
     plan.state = s
     plan
+}
+
+/// 境界の関数が番号で引く表。並びは ASYNC の Code と Payload に合わせる。
+priv fn put_joints(mut s: std.bytes.Bytes, state: u64, refs: u64, p: Program) {
+    s.put_u64_le(HEAD_AT + 16 * 8, state + s.len())
+    for t in p.tasks {
+        for f in [Option.Some(t.start), t.resolve, t.callback] { s.push_u64_le(if f is .Some(id) { refs + id * 24 } else { 0 }) }
+        for n in [t.owner, t.result, t.place, if t.exclusive { 1 } else { 0 }, if t.direct { 1 } else { 0 }, 0] { s.push_u32_le(n.to_u32()) }
+    }
+    s.put_u64_le(HEAD_AT + 17 * 8, state + s.len())
+    for t in p.payloads {
+        s.push_u64_le(if t.move_to is .Some(id) { refs + id * 24 } else { 0 })
+        for n in [t.size, t.align, if t.number { 1 } else { 0 }, t.host] { s.push_u32_le(n.to_u32()) }
+    }
 }
 
 /// 使用回数の最も多いものを 0 番の置き場所にする。番地が命令の中に収まるのは、そこだけ。
@@ -436,6 +452,10 @@ typedef struct { const void *at; u64 len; } Segment;
 #define TABLES ((TableInfo *)HEAD[4])
 #define DATAS ((Segment *)HEAD[5])
 #define ELEMS ((Segment *)HEAD[6])
+#define CODES ((const Code *)HEAD[16])
+#define PAYLOADS ((const Payload *)HEAD[17])
+#define MEMORY_AT(i) MEMORIES[i].base
+#define MEMORY_SIZE(i) (&MEMORIES[i].size)
 
 LIB u64 fast_trap(u64 kind) { trap((int)kind); }
 LIB u64 fast_grow(u64 k, u64 n) {
@@ -498,7 +518,6 @@ static const void *const fast_helpers[512] = {
 #if defined(__aarch64__)
 SHARED(u64, fast_code,)
 
-#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #ifdef __APPLE__
@@ -562,8 +581,8 @@ COLD LIB int fast_read(const char *path, int tail) {
   return 1;
 }
 
-// 塊は、この実行ファイルの末尾か、環境変数 WASM_BLOB が指すファイルにある。後者なら、その名前を返す。
-COLD LIB const char *fast_open(void) {
+// 塊は、この実行ファイルの末尾か、環境変数 WASM_BLOB が指すファイルにある。
+COLD LIB void fast_open(void) {
 #ifdef __APPLE__
   char self[4096];
   u32 size = sizeof self;
@@ -571,12 +590,11 @@ COLD LIB const char *fast_open(void) {
 #else
   int own = fast_read("/proc/self/exe", 1);
 #endif
-  if (own) return 0;
+  if (own) return;
   const char *path = getenv("WASM_BLOB");
   if (!path || !fast_read(path, 0)) fatal("no program to run");
-  return path;
 }
-#elif !defined(GLUE)
+#else
 // ヒープは、いちばん上の区画の後ろに、最大 1 GiB ずらして置かれる。固定番地とぶつからないよう、
 // 使わない区画を遠くに 1 つ置いておく。
 __asm__(".section .wasm_high,\"aw\"\n.fill 16\n.text\n");

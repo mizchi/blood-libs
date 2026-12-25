@@ -10,6 +10,12 @@ priv struct Program {
     layout: Layout = Layout {}
     // 起動関数より前に、表の中身が確定していると見なしてよいか。
     ordered: bool = false
+    // ここから先は、コンポーネントのときだけ使う。境界の関数をまとめたインスタンス。
+    joints: Option<u64> = .None
+    // コンポーネントインスタンスの数。0 なら core module。
+    owners: u64 = 0
+    tasks: Vec<TaskCode> = []
+    payloads: Vec<PayloadCode> = []
 }
 
 priv const MAX_TABLE: u64 = 10000000
@@ -19,8 +25,28 @@ priv fn prototype(l: Layout, id: u64) -> str {
     "${result_type(t.results)} w$id(${params_text(t.params)})"
 }
 
+priv fn reference(f: Option<u64>) -> str { if f is .Some(id) { "&F$id" } else { "0" } }
+
+/// 境界の関数が番号で引く表。中身は決まっているので、呼び出しごとに展開すると跡形なく消える。
+priv fn emit_joints(mut out: std.bytes.Bytes, p: Program) {
+    if p.owners == 0 { return }
+    out.push_str("static const struct{u64 base;u64*size;}MEMORIES[]={")
+    for i in 0..p.layout.memories.len() { out.push_str("{M$i,&N$i},") }
+    out.push_str("};\n#define MEMORY_AT(i) MEMORIES[i].base\n#define MEMORY_SIZE(i) MEMORIES[i].size\n")
+    if p.tasks.len() > 0 {
+        out.push_str("static const Code CODES[]={")
+        for t in p.tasks { out.push_str("{${reference(.Some(t.start))},${reference(t.resolve)},${reference(t.callback)},${t.owner},${t.result},${t.place},${if t.exclusive { "1" } else { "0" }},${if t.direct { "1" } else { "0" }}},") }
+        out.push_str("};\n")
+    }
+    if p.payloads.len() > 0 {
+        out.push_str("static const Payload PAYLOADS[]={")
+        for t in p.payloads { out.push_str("{${reference(t.move_to)},${t.size},${t.align},${if t.number { "1" } else { "0" }},${t.host}},") }
+        out.push_str("};\n")
+    }
+}
+
 /// 変換した関数 1 つ。code の from から end までが本体。
-priv struct Chunk { id: u64, from: u64, end: u64, part: u64, calls: Vec<u64>, vectors: bool = false }
+priv struct Chunk { id: u64, from: u64, end: u64, part: u64, calls: Vec<u64>, vectors: bool = false, joint: bool = false }
 
 /// 翻訳単位の分け方。分けると並列にコンパイルでき、分けないと全体をまたいで最適化できる。
 @derive(Copy)
@@ -33,7 +59,10 @@ pub struct Split {
     small: u64 = 600
 }
 
-priv fn collect_refs(l: Layout, mut u: Uses) {
+priv fn collect_refs(p: Program, mut u: Uses) {
+    let l = p.layout
+    for t in p.tasks { for f in [Option.Some(t.start), t.resolve, t.callback] { if f is .Some(id) { u.refs.insert(id, true) } } }
+    for t in p.payloads { if t.move_to is .Some(id) { u.refs.insert(id, true) } }
     for g in l.globals { if g.init is .Func(f) { u.refs.insert(f, true) } }
     for t in l.tables { if t.init is .Func(f) { u.refs.insert(f, true) } }
     for e in l.elems {
@@ -346,20 +375,23 @@ priv fn generate(p: Program, runtime: Vec<str>, tail: str, how: Split) -> Transl
     let g = Gen {}
     let code = std.bytes.Bytes.new()
     let chunks: Vec<Chunk> = []
-    for inst in l.instances {
+    for n in 0..l.instances.len() {
+        let inst = l.instances[n]
         let m = p.modules[inst.module]
         for i in m.imported_funcs..m.funcs.len() {
             let from = code.len()
             function(mut g, mut code, l, m, inst, p.files[m.file].view_of(), i)?
             let calls: Vec<u64> = []
             for f in g.calls.keys_view() { calls.push(f) }
-            chunks.push(Chunk { id: inst.funcs[i], from, end: code.len(), part: 0, calls, vectors: g.vectors })
+            chunks.push(Chunk { id: inst.funcs[i], from, end: code.len(), part: 0, calls, vectors: g.vectors, joint: p.joints == .Some(n) })
         }
     }
     let parts = assign_parts(mut chunks, how)
+    // 境界の関数は、展開したい C の関数と同じところに置く。
+    for c in mut chunks { if c.joint { c.part = 0 } }
     let out = std.bytes.Bytes.new()
     let init = std.bytes.Bytes.new()
-    collect_refs(l, mut g.uses)
+    collect_refs(p, mut g.uses)
     let split = parts > 1
     let public = public_functions(p, g.uses, chunks)
     // 末尾呼び出しの入口が必要な関数。間接の場合は、参照される関数すべてが候補になる。
@@ -403,6 +435,7 @@ priv fn generate(p: Program, runtime: Vec<str>, tail: str, how: Split) -> Transl
     emit_segments(mut out, p)
     emit_tables(mut out, mut init, p, g.uses)
     if split { out.push_str("#if PART==0\n") }
+    emit_joints(mut out, p)
     for i in 0..l.funcs.len() {
         if l.funcs[i].origin is .Host { body } { out.push_str("PUBLIC ${prototype(l, i)}{$body}\n") }
     }
@@ -441,7 +474,7 @@ priv fn emit_parts(mut out: std.bytes.Bytes, l: Layout, code: std.bytes.Bytes, c
         for i in 0..chunks.len() {
             let c = chunks[i]
             if c.part != k { continue }
-            let small = public.contains(c.id) && c.end - c.from <= small_size
+            let small = public.contains(c.id) && !c.joint && c.end - c.from <= small_size
             for f in c.calls { small = small && (public.contains(f) || l.funcs[f].origin is .Host { .. }) }
             if !small {
                 hidden.push(i)

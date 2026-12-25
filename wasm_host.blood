@@ -9,17 +9,16 @@ priv fn host_side(mut k: Linker) -> Side {
     let id = k.p.layout.memories.len()
     k.p.layout.memories.push(MemoryDef { limits: Limits { min: 16, max: .None } })
     let realloc = host(mut k.p.layout, [I32, I32, I32, I32], [I32], "return host_realloc(a0,a1,a2,a3);").id
-    k.reallocs.insert(realloc, 0)
     let s = Side { memory: .Some(id), realloc: .Some(realloc) }
     k.host.side = .Some(s)
     s
 }
 
 /// 実行環境のうち、コンポーネントに必要な部分。generate に渡す。
-priv fn component_runtime(k: Linker) -> Vec<str> fails { Error } {
+priv fn component_runtime(k: Linker) -> Vec<str> {
     let id = if k.host.side is .Some(s) { s.memory ?? 0 } else { 0 }
-    let out = component_library(parts_of(k), "#define HM M$id\n#define HN N$id\n#define HOST_GROW grow$id\n")
-    out.push(component_state(k)?)
+    let out: Vec<str> = ["#ifndef FAST_STATE\n#define OWNERS ${k.owners}\n#endif\n"]
+    for text in component_library(parts_of(k), "#define HM M$id\n#define HN N$id\n#define HOST_GROW grow$id\n") { out.push(text.clone()) }
     out
 }
 
@@ -84,10 +83,8 @@ priv fn host_function(mut k: Linker, interface: str, label: str, sig: u64) -> u6
     for (have, want) in [("bench_start", "_"), ("bench_end", "_")] { if have == name { known = .Some(want.clone()) } }
     for (have, want) in WASI_P2_FUNCTIONS { if have == name { known = .Some(want.clone()) } }
     for (have, want) in WASI_P3_FUNCTIONS { if have == name { known = .Some(want.clone()) } }
-    let body = "fatal(${quote("$interface $label is not implemented")});"
     if known is .Some(want) {
         if want != sig_key(t) { fail .Unlinkable("import `$interface` has an unexpected type for `$label`") }
-        body = "${if t.results.is_empty() { "" } else { "return " }}h_$name(${args_text(t.params.len())});"
         if name.starts_with("p3_") {
             k.host.p3 = true
             k.concurrent = true
@@ -96,9 +93,31 @@ priv fn host_function(mut k: Linker, interface: str, label: str, sig: u64) -> u6
     let params = k.signatures[sig].params.clone()
     for p in params { host_payloads(mut k, p, side) }
     if k.signatures[sig].result is .Some(r) { host_payloads(mut k, r, side) }
-    g.core = host(mut k.p.layout, t.params, t.results, body).id
+    g.core = if known is .Some(_) { wasi_function(mut k.p.layout, name, t) } else { missing_function(mut k, "$interface $label is not implemented", t) }
     k.functions.push(g)
     k.functions.len() - 1
+}
+
+/// h_ に名前を続けた C の関数を呼ぶ。
+priv fn wasi_function(mut l: Layout, name: str, t: FuncType) -> u64 {
+    host(mut l, t.params, t.results, "${if t.results.is_empty() { "" } else { "return " }}h_$name(${args_text(t.params.len())});").id
+}
+
+/// 呼ばれたら、理由を示して終わる関数。文は 8 文字ずつ、数値の定数として渡す。
+priv fn missing_function(mut k: Linker, why: str, t: FuncType) -> u64 {
+    let f = Fuse { params: t.params.len() }
+    let text = std.bytes.of_str(why)
+    for i in 0..(text.len() + 7) / 8 {
+        let word: u64 = 0
+        for j in 0..std.num.min(8, text.len() - i * 8) { word = word | text[i * 8 + j].to_u64() << (j * 8) }
+        const64(mut f, word)
+        help(mut f, k, "say")
+    }
+    help(mut f, k, "missing")
+    op(mut f, 0x00)
+    let id = declare(mut k.p.layout, t.params, t.results)
+    finish_piece(mut k, id, mut f)
+    id
 }
 
 /// ホストが読み書きするストリームと future の要素に、ホストのメモリを相手として加える。
@@ -134,8 +153,8 @@ LIB void h_bench_start(void) { bench_start(); }
 LIB void h_bench_end(void) { bench_end(); }
 "#
 
-/// コンポーネントを組み立て、wasi:cli/run を呼ぶ main を作る。
-priv fn link_component(move data: Vec<u8>, path: str) -> (Linker, str) fails { Error } {
+/// コンポーネントを組み立て、wasi:cli/run を呼んで終わる関数の番号を返す。
+priv fn link_component(move data: Vec<u8>, path: str) -> (Linker, u64) fails { Error } {
     let k = new_linker(true)
     let end = data.len()
     let files: Vec<Vec<u8>> = [data]
@@ -149,12 +168,25 @@ priv fn link_component(move data: Vec<u8>, path: str) -> (Linker, str) fails { E
     let sig = k.functions[run].sig
     if lowered_type(k, sig, false) != (FuncType { params: [], results: [I32] }) { fail .Unlinkable("wasi:cli/run has an unexpected type") }
     let _ = host_side(mut k)
-    let id = lower(mut k, run, Side {}, false)?
-    let main = "int main(int argc,char**argv){runtime_start();wasi_start(argc,argv);program_start();"
-    if k.concurrent { main.push("async_start();") }
-    for i in 0..k.p.layout.instances.len() { main.push("init$i();") }
-    main.push(if k.concurrent { "root.sync=0;u32 failed=w$id();async_finish();return failed?1:0;}\n" } else { "return w$id()?1:0;}\n" })
+    let id = lower(mut k, run, Side {}, false)
+    let f = Fuse {}
+    if k.concurrent { help(mut f, k, "async_main") }
+    call_id(mut f, id)
+    if k.concurrent { help(mut f, k, "async_finish") }
+    help(mut f, k, "finish")
+    let main = declare(mut k.p.layout, [], [])
+    finish_piece(mut k, main, mut f)
+    seal(mut k)?
     (k, main)
+}
+
+/// 最適化する段の main。
+priv fn component_main(k: Linker, main: u64) -> str {
+    let s = "int main(int argc,char**argv){runtime_start();wasi_start(argc,argv);program_start();component_start();"
+    if k.concurrent { s.push("async_start();") }
+    for i in 0..k.p.layout.instances.len() { s.push("init$i();") }
+    s.push("w$main();return 0;}\n")
+    s
 }
 
 priv fn exported_run(k: Linker, bundle: u64, prefix: str) -> Option<u64> {
