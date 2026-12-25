@@ -1,45 +1,45 @@
-# Wasm ランタイムの計測
+# Measuring the Wasm runtime
 
 ```sh
-just wasm-rt-bench '^shootout-'            # PATH にあるランタイムと、同じ .wasm で比べる
-just wasm-rt-bench --first '^shootout-'    # 初回の実行にかかる時間を Wasmtime と比べる
-just wasm-rt-bench-async                   # 非同期の呼び出しとストリームを Wasmtime と比べる
+just wasm-rt-bench '^shootout-'            # compare the runtimes on PATH with the same .wasm
+just wasm-rt-bench --first '^shootout-'    # compare the time of the first run with Wasmtime
+just wasm-rt-bench-async                   # compare async calls and streams with Wasmtime
 ```
 
-[Sightglass](https://github.com/bytecodealliance/sightglass)（f0d2040）の `.wasm` をそのまま使った。コア 97 本とコンポーネント 5 本の実行時間は、どの組も幾何平均で blood 版が最も短い。Wasmtime と Wasmer には全数で、WasmEdge・WAMR・WAVM には 4〜8 本を除いて勝った。初回の実行も、コアでは Wasmtime の約 3 分の 1、コンポーネントでは約 6 分の 1 の時間で終わる。遅いのは、最適化した版を作る時間。
+The `.wasm` files of [Sightglass](https://github.com/bytecodealliance/sightglass) (f0d2040) were used as they are. For the run time of the 97 core programs and 5 components, the Blood version has the shortest geometric mean in every group. It beat Wasmtime and Wasmer in all of them, and WasmEdge, WAMR and WAVM in all but 4–8. The first run also finishes in about 1/3 of the time of Wasmtime for core programs and about 1/6 for components. What is slow is building the optimised version.
 
-Intel Xeon 2.10 GHz（Sapphire Rapids、4 コアの仮想マシン）、Linux 6.18、Blood 0.0.22、Clang 18.1.3 で 2026 年 12 月 24 日に測った（初回の実行は 25 日）。**この 1 台だけの結果で、AArch64 と macOS では測っていない。** AArch64 の初回用の版は、エミュレーターで動作だけを確かめた。
+Measured on an Intel Xeon 2.10 GHz (Sapphire Rapids, virtual machine with 4 cores) with Linux 6.18, Blood 0.0.22 and Clang 18.1.3 on 24 December 2026 (the first run on the 25th). **These are results from this one machine only. AArch64 and macOS were not measured.** The first-run version for AArch64 was only checked to work, in an emulator.
 
-| 相手 | 版 | 設定 |
+| Compared with | Version | Settings |
 | --- | --- | --- |
-| Wasmtime | 52.0.1 | Cranelift、`opt-level=2`、事前コンパイル |
-| Wasmer | 7.1.0 | Cranelift。LLVM 版は測っていない |
-| WasmEdge | 0.17.0 | LLVM の AOT、`--optimize 3` |
-| WAMR | 2.4.4 | LLVM の AOT、`--opt-level=3` |
-| WAVM | nightly | LLVM、事前コンパイル |
+| Wasmtime | 52.0.1 | Cranelift, `opt-level=2`, compiled in advance |
+| Wasmer | 7.1.0 | Cranelift. The LLVM version was not measured |
+| WasmEdge | 0.17.0 | LLVM AOT, `--optimize 3` |
+| WAMR | 2.4.4 | LLVM AOT, `--opt-level=3` |
+| WAVM | nightly | LLVM, compiled in advance |
 
-## 実行時間
+## Run time
 
-blood 版を 1 としたときの所要時間の幾何平均。1 より大きければ blood 版が速い。括弧内は、相手のほうが速かった本数。計測区間は `.wasm` 自身が決め、コンパイルと起動は含まない。9 回（libsodium は 5 回、コンポーネントは 11 回）を交互に走らせ、最小値を取った。
+Geometric mean of the time taken, with the Blood version as 1. Above 1, the Blood version is faster. In parentheses is the number of programs in which the other was faster. The `.wasm` itself decides what is measured, and compiling and starting are not included. The runtimes were run in turns 9 times (5 for libsodium, 11 for components), and the minimum was taken.
 
-| まとまり | 本数 | Wasmtime | Wasmer | WasmEdge | WAMR | WAVM |
+| Group | Programs | Wasmtime | Wasmer | WasmEdge | WAMR | WAVM |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| コンポーネント | 5 | 1.61（0/5） | — | — | — | — |
-| shootout | 17 | 1.52（0/17） | 1.50（0/17） | 1.28（3/17） | 1.15（4/17） | 1.15（5/17） |
-| アプリケーション | 14 | 1.33（0/14） | 1.41（0/14） | 1.46（0/14） | 1.09（2/14） | 1.11（2/14） |
-| SIMD | 6 | 1.57（0/6） | 1.59（0/6） | 1.30（1/6） | 1.32（0/6） | 1.19（1/6） |
-| libsodium | 60 | 2.00（0/60） | 1.97（0/60） | 1.70（0/60） | 1.49（0/60） | 1.46（0/60） |
-| コア全体 | 97 | 1.77（0/97） | 1.77（0/97） | 1.56（4/97） | 1.35（6/97） | 1.33（8/97） |
+| Components | 5 | 1.61 (0/5) | — | — | — | — |
+| shootout | 17 | 1.52 (0/17) | 1.50 (0/17) | 1.28 (3/17) | 1.15 (4/17) | 1.15 (5/17) |
+| Applications | 14 | 1.33 (0/14) | 1.41 (0/14) | 1.46 (0/14) | 1.09 (2/14) | 1.11 (2/14) |
+| SIMD | 6 | 1.57 (0/6) | 1.59 (0/6) | 1.30 (1/6) | 1.32 (0/6) | 1.19 (1/6) |
+| libsodium | 60 | 2.00 (0/60) | 1.97 (0/60) | 1.70 (0/60) | 1.49 (0/60) | 1.46 (0/60) |
+| All core programs | 97 | 1.77 (0/97) | 1.77 (0/97) | 1.56 (4/97) | 1.35 (6/97) | 1.33 (8/97) |
 
-Component Model に対応した相手は Wasmtime だけだった。
+Wasmtime was the only one of the others that supports the Component Model.
 
-LLVM を使う 3 つとの差は、暗号を除くと小さい。アプリケーション 14 本で WAMR と WAVM に対して 1.1 倍前後で、1 本ごとの差には計測のばらつきと区別できないものもある。
+Leaving out cryptography, the difference from the 3 that use LLVM is small. For the 14 applications it is around 1.1 times against WAMR and WAVM, and for some single programs the difference cannot be told apart from the noise.
 
-libsodium の公開鍵暗号と `ed25519`、`blind-sig` の大きな差は、128 ビットの掛け算を見つけて CPU の命令 1 つに置き換えることによる。同じコードに Wasm の wide arithmetic を使えば、対応するランタイムでは差が縮む。
+The large differences in the public-key cryptography of libsodium, in `ed25519` and in `blind-sig` come from finding 128-bit multiplications and replacing them with a single instruction of the CPU. If the same code used wide arithmetic of Wasm, the difference would shrink in runtimes that support it.
 
-<details><summary>1 本ごとの結果（ms と、相手の所要時間の比）</summary>
+<details><summary>Results for each program (ms, and the time taken by the others as a ratio)</summary>
 
-| ベンチマーク | blood ms | Wasmtime | Wasmer | WasmEdge | WAMR | WAVM |
+| Benchmark | blood ms | Wasmtime | Wasmer | WasmEdge | WAMR | WAVM |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | cm-online-stats | 9.95 | 1.43 | — | — | — | — |
 | rust-template | 7.00 | 1.67 | — | — | — | — |
@@ -84,9 +84,9 @@ libsodium の公開鍵暗号と `ed25519`、`blind-sig` の大きな差は、128
 | meshoptimizer | 5.12 | 1.12 | 1.16 | 1.08 | 1.07 | 1.04 |
 | pulldown-cmark | 8.20 | 1.31 | 1.31 | 1.33 | 1.14 | 1.11 |
 
-libsodium の抜粋。
+Some of libsodium.
 
-| ベンチマーク | blood ms | Wasmtime | Wasmer | WasmEdge | WAMR | WAVM |
+| Benchmark | blood ms | Wasmtime | Wasmer | WasmEdge | WAMR | WAVM |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | box_easy | 1.22 | 4.28 | 4.21 | 2.46 | 2.90 | 2.39 |
 | scalarmult | 1.37 | 4.15 | 4.14 | 2.48 | 2.81 | 2.32 |
@@ -100,15 +100,15 @@ libsodium の抜粋。
 
 </details>
 
-### ネイティブの C との差
+### Compared with native C
 
-shootout のうち 17 本を同じ Clang の `-O3` で直接コンパイルし、`-march=native` の有無の速いほうと比べた。blood 版の所要時間は幾何平均で 1.06 倍。遅いのは `ed25519` 1.74 倍、`ctype` 1.62 倍、`matrix` 1.40 倍、`seqhash` 1.23 倍で、`gimli` は 0.57 倍、`minicsv` は 0.79 倍と逆に速い。`ed25519` に残る差は、積の結果が Wasm のメモリを経由することによる。
+17 of the shootout programs were compiled directly with `-O3` of the same Clang, and compared with the faster of the builds with and without `-march=native`. The Blood version took 1.06 times as long in the geometric mean. It is slower in `ed25519` (1.74 times), `ctype` (1.62), `matrix` (1.40) and `seqhash` (1.23), and faster in `gimli` (0.57 times) and `minicsv` (0.79). The difference that remains in `ed25519` is because the results of the products go through Wasm memory.
 
-## 初回の実行
+## The first run
 
-初めての `.wasm` を渡してから、プログラムが終わるまでの時間（ms）。5 回（Winch は 3 回）の最小値。「変更前」は、初回も Clang の `-O0` で作っていた版。Wasmtime は 4 コアでコンパイルし、キャッシュは使わない。Winch は Wasmtime が持つ、速く変換するためのコンパイラ。
+Time from being given a new `.wasm` until the program ends (ms). Minimum of 5 runs (3 for Winch). "Before" is the version that built the first run with `-O0` of Clang as well. Wasmtime compiles on 4 cores and does not use its cache. Winch is a compiler in Wasmtime that is made to translate quickly.
 
-| プログラム | 変更前 | blood | Wasmtime | Wasmtime（Winch） |
+| Program | Before | blood | Wasmtime | Wasmtime (Winch) |
 | --- | ---: | ---: | ---: | ---: |
 | shootout-switch | 186 | 8 | 33 | 19 |
 | shootout-fib2 | 192 | 13 | 39 | 27 |
@@ -119,70 +119,70 @@ shootout のうち 17 本を同じ Clang の `-O3` で直接コンパイルし�
 | tinygo-json | 671 | 28 | 272 | 60 |
 | sqlite3 | 1,126 | 61 | 428 | 199 |
 | blake3-simd | 676 | 20 | 41 | 33 |
-| **37 本の合計** | 14,034 | 1,114 | 3,733 | 2,050 |
+| **Total of 37** | 14,034 | 1,114 | 3,733 | 2,050 |
 
-37 本のうち 36 本で Cranelift より、37 本で Winch より速い。Cranelift に負けた `shootout-random` は計算が長く、変換の速さより、できたコードの速さが効く。最も小さなプログラムでも 8 ms ほどかかる。
+It is faster than Cranelift in 36 of the 37 programs, and faster than Winch in all 37. `shootout-random`, where it lost to Cranelift, computes for a long time, so the speed of the resulting code matters more than the speed of translating. Even the smallest program takes about 8 ms.
 
-コンポーネントは、5 本すべてで Wasmtime より速い。10 回の最小値。「変更前」は、受け渡しの関数だけを C で書き、初回に Clang を 1 回動かしていた版。
+For components it is faster than Wasmtime in all 5. Minimum of 10 runs. "Before" is the version that wrote only the functions for passing values in C and ran Clang once on the first run.
 
-| コンポーネント | 変更前 | blood | Wasmtime |
+| Components | Before | blood | Wasmtime |
 | --- | ---: | ---: | ---: |
 | cm-online-stats | 117 | 16 | 37 |
 | rust-template | 154 | 36 | 275 |
 | rust-wasmprinter | 147 | 30 | 187 |
 | rust-wat | 137 | 28 | 228 |
 | wat-bytecode-interp | 63 | 12 | 21 |
-| **5 本の合計** | 617 | 122 | 748 |
+| **Total of 5** | 617 | 122 | 748 |
 
-この表には、台を作る時間を含めていない。台がないとき、つまりインストール直後や Clang か変換器を更新した直後の 1 回は、コアで 0.7〜0.9 秒、コンポーネントで 1.1〜1.3 秒かかる。
+These tables do not include the time to build the base. When there is no base, that is, once right after installing or after updating Clang or the translator, it takes 0.7–0.9 seconds for core programs and 1.1–1.3 seconds for components.
 
-### 初回用のコードの速さ
+### Speed of the first-run code
 
-計測区間だけを比べた所要時間の比（幾何平均）。7 回ずつ交互に走らせた最小値。
+Ratio of the time taken, comparing only the measured part (geometric mean). Minimum of 7 runs each, in turns.
 
-| まとまり | 最適化した版との比 | 最大 | Wasmtime との比 |
+| Group | Ratio to the optimised version | Largest | Ratio to Wasmtime |
 | --- | ---: | ---: | ---: |
 | shootout | 1.35 | 3.83 | 0.88 |
-| アプリケーション | 1.17 | 1.47 | 0.89 |
+| Applications | 1.17 | 1.47 | 0.89 |
 | SIMD | 1.42 | 3.18 | 0.97 |
-| コンポーネント | 1.36 | 1.60 | 0.84 |
+| Components | 1.36 | 1.60 | 0.84 |
 
-最適化の段を持たない変換だが、Cranelift で最適化したコードとほぼ同じ速さで動く。差が最大になるのは、最適化した版だけが 128 ビットの掛け算を置き換える `ed25519`。
+This translation has no optimising stage, yet the code runs about as fast as code optimised by Cranelift. The largest difference is in `ed25519`, where only the optimised version replaces 128-bit multiplications.
 
-2 回目からは最適化した版を使う。計測区間を除いた時間は、blood 版が 1.3 ms、Wasmtime が 5.3 ms、WasmEdge が 6.0 ms、Wasmer が 7.1 ms、WAMR が 11.3 ms、WAVM が 44.6 ms（事前コンパイル済みの同じプログラムでの最小値）。
+From the second run on, the optimised version is used. The time outside the measured part is 1.3 ms for the Blood version, 5.3 ms for Wasmtime, 6.0 ms for WasmEdge, 7.1 ms for Wasmer, 11.3 ms for WAMR and 44.6 ms for WAVM (minimum for the same precompiled program).
 
-## コンパイル時間
+## Compile time
 
-最適化した版を作る秒数の合計。1 本ずつコンパイルした。blood 版は 1 本の中で 4 コアを使う。
+Total seconds to build the optimised versions. The programs were compiled one at a time. The Blood version uses 4 cores within one program.
 
-| まとまり | blood | Wasmtime | Wasmer | WasmEdge | WAMR | WAVM |
+| Group | blood | Wasmtime | Wasmer | WasmEdge | WAMR | WAVM |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| コンポーネント | 26.4 | 0.6 | — | — | — | — |
+| Components | 26.4 | 0.6 | — | — | — | — |
 | shootout | 16.2 | 0.5 | 0.7 | 19.8 | 22.2 | 17.6 |
-| アプリケーション | 50.3 | 1.8 | 2.0 | 143.5 | 176.3 | 146.4 |
+| Applications | 50.3 | 1.8 | 2.0 | 143.5 | 176.3 | 146.4 |
 | SIMD | 8.7 | 0.4 | 0.4 | 19.5 | 24.1 | 20.7 |
 | libsodium | 58.4 | 2.4 | 2.7 | 99.8 | 117.2 | 101.1 |
 
-blood 版は分割して並列にしたことで約半分になった。分割をまたぐ最適化が減るため `tinygo-json` は 7% 遅くなり、ほかは 3% 以内。
+Splitting the work and running it in parallel brought the Blood version down to about half. There is less optimisation across the split, which made `tinygo-json` 7% slower. The others are within 3%.
 
-## 非同期の呼び出し
+## Async calls
 
-2 つのコンポーネントの間で、1 回あたりの時間（ns）。
+Time per call between two components (ns).
 
-| 操作 | 変更前 | blood | Wasmtime | 比 |
+| Operation | Before | blood | Wasmtime | Ratio |
 | --- | ---: | ---: | ---: | ---: |
-| `async` 関数を呼び、相手がその場で返す | 86 | 13 | 2,071 | 160 |
-| 相手が一度譲ってから返す | 205 | 47 | 3,706 | 79 |
-| `stream<u8>` で 64 KiB を渡す | 1,507 | 1,439 | 2,685 | 1.9 |
+| Call an `async` function that returns on the spot | 86 | 13 | 2,071 | 160 |
+| The callee yields once, then returns | 205 | 47 | 3,706 | 79 |
+| Pass 64 KiB through a `stream<u8>` | 1,507 | 1,439 | 2,685 | 1.9 |
 
-途中で待てない相手は呼び出し側のスタックでそのまま走らせ、作業用の領域は使い回す。引数と結果が数値だけの同期呼び出しは、Clang が展開して消える。ストリームの時間はほとんどがメモリの複写で、縮める余地は小さい。
+A callee that cannot wait on the way runs directly on the stack of the caller, and its working area is reused. Synchronous calls whose arguments and results are only numbers are inlined by Clang and disappear. Almost all of the time for streams is copying memory, which leaves little to gain.
 
-## 除いたもの
+## What was left out
 
-- `noop`、`shootout-nestedloop`、`shootout-ackermann` は、最適化で仕事がなくなるか、まとめられる。
-- libsodium のうち 11 本は、長さや反復回数を乱数で決めるので仕事量が毎回変わる。
-- `libsodium-box8` は、数百回に 1 回、テスト自身が失敗する。暗号文の 1 バイトを乱数で壊すとき、元と同じ値になることがある。乱数を固定すると、Wasmtime でも同じ種で失敗した。
-- GC や例外を使うもの（`hoot`、`splay`、`dart-deltablue` など）と、`wasi-nn` を使う `image-classification` は変換できない。
-- `spidermonkey` の `json` 以外、StarlingMonkey、Tract は測っていない。最適化したコンパイルが重く、StarlingMonkey では 1 本に約 4 分かかった。
+- In `noop`, `shootout-nestedloop` and `shootout-ackermann`, optimisation removes the work or folds it together.
+- 11 programs of libsodium choose lengths and numbers of repetitions at random, so the amount of work changes every time.
+- In `libsodium-box8`, the test itself fails once in several hundred runs. When it corrupts 1 byte of the ciphertext at random, the byte can come out the same as before. With the random numbers fixed, Wasmtime failed with the same seed too.
+- Programs that use GC or exceptions (such as `hoot`, `splay` and `dart-deltablue`), and `image-classification`, which uses `wasi-nn`, cannot be translated.
+- `spidermonkey` other than `json`, StarlingMonkey and Tract were not measured. The optimising compilation is heavy: for StarlingMonkey, one program took about 4 minutes.
 
-[2026 年の比較記事](https://00f.net/2026/06/23/webassembly-runtimes-2026/) は libsodium で各ランタイムを比べている。機械も版も違うので、上の表と数値を直接は比べられない。
+[A comparison article from 2026](https://00f.net/2026/06/23/webassembly-runtimes-2026/) compares the runtimes with libsodium. The machine and the versions are different, so its numbers cannot be compared directly with the tables above.
