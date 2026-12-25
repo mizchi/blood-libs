@@ -90,28 +90,36 @@ priv fn wide_masks() -> bool needs { std.sys.Fs } {
 
 priv fn add_all(mut c: std.sys.Command, args: Vec<str>) { for a in args { std.sys.arg(mut c, a) } }
 
-// 前に動かしたとき、通らなかった関数の最適化。-O3 の半分の時間で済み、全体をこれで作っても 1 割しか遅くならない。
-// Wasm になる前に一度最適化されているので、展開をやり直しても得るものは少ない。
-priv const LIGHT: [str; 4] = ["-O1", "-fno-inline", "-mllvm", "-fast-isel"]
+// 前に動かしたとき、ほとんど通らなかった関数の最適化。-O3 の半分の時間で済む。
+// 9 本のプログラムの全体をこれで作ると、平均で 1.12 倍、最悪で 1.5 倍の時間がかかった。別の入力でよく動くようになったときの、遅れの目安になる。
+priv const LIGHT: [str; 5] = ["-O1", "-fno-inline", "-mllvm", "-fast-isel", "-DLIGHT"]
 
 /// C の翻訳単位を実行ファイルにする。分割した翻訳単位は、コアの数だけ同時にコンパイルする。
-/// full 番目からの分割は、前に動かなかった関数なので軽く最適化する。profile は行ごとの実行回数のファイル。
+/// full 番目からの分割は、前にほとんど動かなかった関数なので軽く最適化する。profile は行ごとの実行回数のファイル。
 pub fn native(source: str, parts: u64, full: u64, simd: bool, profile: str, output: str, o: Options) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero } {
     // 固定番地と静的リンクで、番地の計算と起動時の再配置をなくす。
     let linux = std.os.target() is .Linux
+    let arm = std.os.host_arch() == .Some(std.os.CpuArch.Aarch64)
     // SIMD の組み込みは最適化しないと桁違いに遅い。使う関数だけを最適化し、残りは CALM で省く。
     let level = if !o.quick { o.level.clone() } else if simd { "1" } else { "0" }
     let compile: Vec<str> = ["-x", "c", "-std=gnu11", "-w", "-O$level", "-ffp-contract=off", "-fwrapv", "-fno-math-errno",
         "-fno-stack-protector", "-fomit-frame-pointer", "-fno-asynchronous-unwind-tables", "-fno-ident",
-        "${if std.os.host_arch() == .Some(std.os.CpuArch.Aarch64) { "-mcpu" } else { "-march" }}=${o.cpu}",
+        "${if arm { "-mcpu" } else { "-march" }}=${o.cpu}",
         // 直線的なコードを 256 ビットに詰め込むと、並べ替えが増えて遅くなることが多い（gimli で 2.9 倍）。
-        "-mllvm", "-slp-max-reg-size=128"]
+        "-mllvm", "-slp-max-reg-size=128",
+        // 回数の決まったループを丸ごと展開するのは 8 回まで。大きな関数の中で何重にも展開すると、
+        // 1 つの関数に 10 秒以上かかることがある（rust-wat）。Wasm になる前に展開済みなので、上限を下げても遅くならない。
+        "-mllvm", "-unroll-full-max-count=8"]
     if linux && wide_masks() { for f in ["-mllvm", "-disable-x86-domain-reassignment"] { compile.push(f.clone()) } }
     if o.quick { compile.push("-DQUICK") }
     if o.strict { compile.push("-DSTRICT") }
     if linux { compile.push("-fno-pie") }
+    // しっかり最適化する分割にだけ渡す引数。
+    let tuned: Vec<str> = []
+    // 短いループが 64 バイトの境界をまたぐと、x86-64 では同じ命令列でも 2 倍以上遅くなることがある。
+    if !arm && !o.quick { tuned.push("-falign-loops=64") }
     // 記録があると Clang は、割り算をしないと回数が分からないループまで展開する。短いループでは遅くなるので止める。
-    let tuned: Vec<str> = if profile == "" { [] } else { ["-fprofile-sample-use=$profile", "-mllvm", "-unroll-runtime=false"] }
+    if profile != "" { for f in ["-fprofile-sample-use=$profile", "-mllvm", "-unroll-runtime=false"] { tuned.push(f.clone()) } }
     let light = LIGHT.to_vec()
     let link: Vec<str> = if linux { ["-no-pie", "-static", "-lm"] } else { ["-lm"] }
     if parts == 1 {

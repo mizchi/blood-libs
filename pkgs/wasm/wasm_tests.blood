@@ -126,7 +126,7 @@ test "Wasm host names drop the package version but not the minor series" {
 test "Wasm splits a large program into contiguous parts" {
     let chunks: Vec<Chunk> = []
     for i in 0..10 { chunks.push(Chunk { id: i, from: i * 100, end: i * 100 + 100, part: 0, calls: [] }) }
-    let same = Vec.filled<u64>(10, 1)
+    let same = Vec.filled<u64>(10, 2)
     assert assign_parts(mut chunks, Split {}, same) == (1, 1)
     assert assign_parts(mut chunks, Split { size: 1000, parts: 8 }, same) == (1, 1)
     assert assign_parts(mut chunks, Split { size: 100, parts: 3 }, same) == (3, 3)
@@ -137,20 +137,39 @@ test "Wasm splits a large program into contiguous parts" {
 }
 
 test "Wasm optimizes the functions that a recorded run used and gathers the hottest" {
-    // 5 番は、動きはしたが、実行の 1000 分の 1 にも満たない。
-    let weights: [u64; 10] = [0, 0, 5000, 0, 0, 1, 200, 100000, 0, 0]
+    // 5 番は、動きはしたが、実行の 200 分の 1 にも満たない。
+    let weights: [u64; 10] = [0, 0, 5000, 0, 0, 1, 2000, 100000, 0, 0]
     let chunks: Vec<Chunk> = []
     for i in 0..10 { chunks.push(Chunk { id: i, from: i * 100, end: i * 100 + 100, part: 0, calls: [], weight: weights[i] }) }
     let ranks = rank_chunks(chunks, Split { size: 100 })
-    assert ranks == [3, 3, 0, 3, 3, 2, 1, 0, 3, 3]
+    assert ranks == [3, 3, 0, 3, 3, 3, 2, 0, 3, 3]
     assert assign_parts(mut chunks, Split { size: 200, parts: 4 }, ranks) == (4, 2)
     let parts: Vec<u64> = []
     for c in chunks { parts.push(c.part) }
-    assert parts == [2, 2, 0, 2, 3, 1, 1, 0, 3, 3]
+    assert parts == [2, 2, 0, 2, 2, 3, 1, 0, 3, 3]
     // 分割の数は、上限を超えない。
     for most in 2..12 { assert assign_parts(mut chunks, Split { size: 80, parts: most }, ranks).0 == most }
     assert assign_parts(mut chunks, Split { size: 200, parts: 2 }, ranks) == (2, 1)
     assert assign_parts(mut chunks, Split { size: 200, parts: 3 }, ranks) == (3, 2)
+}
+
+test "Wasm compiles very large hot functions in parts of their own" {
+    let sizes: [u64; 10] = [100, 600, 100, 900, 100, 100, 100, 100, 100, 100]
+    let weights: [u64; 10] = [800, 900, 700, 1000, 0, 0, 0, 0, 0, 0]
+    let chunks: Vec<Chunk> = []
+    let from: u64 = 0
+    for i in 0..10 {
+        chunks.push(Chunk { id: i, from, end: from + sizes[i], part: 0, calls: [], weight: weights[i] })
+        from += sizes[i]
+    }
+    let split = Split { size: 600, parts: 4 }
+    let ranks = rank_chunks(chunks, split)
+    assert ranks == [0, 1, 0, 1, 3, 3, 3, 3, 3, 3]
+    // 大きいものから並び、その分だけ分割の数が増える。
+    assert assign_parts(mut chunks, split, ranks) == (6, 3)
+    let parts: Vec<u64> = []
+    for c in chunks { parts.push(c.part) }
+    assert parts == [0, 2, 0, 1, 3, 3, 4, 4, 5, 5]
 }
 
 // 引数を 0 まで減らしながら、偶奇で分岐し、4 で割った余りで br_table から飛ぶ。

@@ -9,7 +9,7 @@ just wasm-rt-bench-async                   # compare async calls and streams wit
 
 The `.wasm` files of [Sightglass](https://github.com/bytecodealliance/sightglass) (f0d2040) were used as they are. For the run time of the 97 core programs and 5 components, the Blood version has the shortest geometric mean in every group. It beat Wasmtime and Wasmer in all of them, and WasmEdge, WAMR and WAVM in all but 4–8. The first run also finishes in less than 1/3 of the time of Wasmtime for core programs and about 1/7 for components. What is slow is building the optimised version.
 
-Measured on an Intel Xeon 2.10 GHz (Sapphire Rapids, virtual machine with 4 cores) with Linux 6.18, Blood 0.0.22 and Clang 18.1.3 on 24 December 2026 (the first run on the 25th, and its total time below with Blood 0.0.23). **These are results from this one machine only. AArch64 and macOS were not measured.** There it was only checked that the tests pass.
+Measured on an Intel Xeon 2.10 GHz (Sapphire Rapids, virtual machine with 4 cores) with Linux 6.18, Blood 0.0.22 and Clang 18.1.3 on 24 December 2026 (the first run, the versions tuned to a record and the time to build them on the 25th, with Blood 0.0.23). **These are results from this one machine only. AArch64 and macOS were not measured.** There it was only checked that the tests pass.
 
 | Compared with | Version | Settings |
 | --- | --- | --- |
@@ -107,16 +107,16 @@ Some of libsodium.
 
 ### After a first run
 
-On x86-64, `run` records which way the branches went in the first run and tunes the optimised version to it. Ratio of the time taken to the same version without a record (geometric mean). The two were run in turns 101 times, and the minimum was taken.
+On x86-64, `run` records which way the branches went in the first run and tunes the optimised version to it. Ratio of the time taken to the same version without a record (geometric mean). The two were run in turns 40 times (9 for `shootout-memmove`), and the minimum was taken.
 
 | Group | Programs | Ratio | Best | Worst |
 | --- | ---: | ---: | ---: | ---: |
-| Components | 5 | 0.93 | 0.88 | 1.00 |
-| shootout | 17 | 0.99 | 0.86 | 1.08 |
-| Applications | 14 | 0.94 | 0.77 | 1.04 |
-| `blind-sig`, `meshoptimizer`, `pulldown-cmark` | 3 | 1.03 | 0.97 | 1.15 |
+| Components | 5 | 0.91 | 0.82 | 1.00 |
+| shootout | 17 | 1.01 | 0.96 | 1.09 |
+| Applications | 14 | 0.93 | 0.75 | 1.02 |
+| SIMD | 6 | 1.01 | 0.95 | 1.13 |
 
-It helps programs with many branches: `tinygo-json` takes 0.77 times as long, `rust-html-rewriter` 0.83, `rust-wasmprinter` 0.88 and `sqlite3` 0.91. Most small loops do not change. `blind-sig` became 15% slower, and the cause was not found. For 15 programs of libsodium the ratio was 0.99.
+It helps programs with many branches: `tinygo-json` takes 0.75 times as long, `rust-wasmprinter` 0.82, `rust-html-rewriter` 0.85 and `tinygo-regex` 0.87. Most small loops do not change. `blind-sig` is 13% slower and `shootout-minicsv` 9%, and the cause was not found. For 15 programs of libsodium the ratio was 0.99 with an earlier version.
 
 Each program was recorded and measured with the same input, so this is the best case. With another input, the record fits less well.
 
@@ -185,7 +185,19 @@ Total seconds to build the optimised versions. The programs were compiled one at
 | SIMD | 8.7 | 0.4 | 0.4 | 19.5 | 24.1 | 20.7 |
 | libsodium | 58.4 | 2.4 | 2.7 | 99.8 | 117.2 | 101.1 |
 
-With the record of a first run, the CPU time for 39 of these programs went from 319 to 301 seconds, and the time until they were ready did not change (123 and 124 seconds).
+`run` builds the optimised version in the background with the record of the first run. That takes less time, because functions that hardly ran are compiled lightly. Total seconds, the shorter of two builds, in turns with the version before it.
+
+| Group | Programs | Without a record | With a record | With a record, before |
+| --- | ---: | ---: | ---: | ---: |
+| Components | 5 | 18.6 | 11.8 | 49.6 |
+| shootout | 17 | 15.7 | 12.0 | 20.0 |
+| Applications | 14 | 48.9 | 35.4 | 46.6 |
+| SIMD | 6 | 8.5 | 6.4 | 8.1 |
+| **Total** | 42 | 91.8 | 65.6 | 124.3 |
+
+The CPU time with a record went from 271 to 186 seconds. Most of the gain comes from compiling very large functions apart from the others, compiling the functions that make up the last 0.5% of the run lightly, where before only functions that never ran were, and splitting small programs too. A single program accounts for 33 of the 59 seconds saved: `rust-wat`, where loops were unrolled again and again inside one function. Without it, the total went from 88 to 62 seconds. `rust-wat` also got faster to build without a record, which took the Components from 25.8 to 18.6 seconds; the first table was measured before that.
+
+The versions built this way run as fast as before: the geometric mean of the 42 programs is 0.99 times that of the version before, both with and without a record. Aligning the heads of loops to 64 bytes made `shootout-fib2`, `shootout-minicsv` and `shootout-sieve` about 10% faster without a record. Without the alignment, `rust-json` would have become about 10% slower with a record, only because its code landed at other addresses. With a record, `rust-html-rewriter` and `shootout-heapsort` got 4% slower.
 
 Splitting the work and running it in parallel brought the Blood version down to about half. There is less optimisation across the split, which made `tinygo-json` 7% slower. The others are within 3%.
 
