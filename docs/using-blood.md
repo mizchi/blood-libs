@@ -204,13 +204,22 @@ priv fn fill(mut v: Vec<u64>, n: u64) {
 | `if c { n += 1 }` in a hot loop | `n += if c { 1 } else { 0 }`: the overflow check keeps the first one a jump | Counting | 264 → 212 µs |
 | Error texts with `"${…}"` inside a hot function | A `@cold` function that makes the text | A parser | 109 → 91 µs |
 | `std.f64.is_finite`, `std.text.is_ascii_alnum` for every element | The comparison itself, or a table. These are calls | Numbers | 34 → 14 µs |
+| `x.min(y)` and `x.max(y)` on `f64` | `if y < x { y } else { x }`, which is one instruction. The methods call `is_nan` | `rtree` | A third of the time |
+| `let node = nodes[n]` on a large struct of plain values | Pass `nodes[n]` as a parameter. The `let` copies all of it, 712 bytes here | `rtree` | Part of 0.08 → over 2 times the speed of the crate |
+| An exact `ln` for each value | A short series, and the exact one only near an edge | `ddsketch` | 0.5 → 1.1 times the speed of the crate |
+| A heap to merge sorted lists | A tournament, with one comparison a level | `itertools` | 0.4 → 0.9 times the speed of the crate |
+| Going through text one character at a time to count | `std.simd` masks, 32 bytes at a time | `rope` | 0.07 → 2 times the speed of the crate |
 | A new `Vec` for each part, then appended | Write into the output, and fill in the length afterwards | `rlp` | 0.8 → 2.5 times the speed of the crate |
+
+**A closure is only free when it is inlined.** Passed to a generic function that is used in two places of the program, it becomes a call through a pointer: 1.5–2 ns per element, against less than 0.5 ns. The same happens when a closure is called from inside another closure.
 
 **A recursive function keeps the closures it is given as calls.** `smawk` handed a function that computes a cell down through its recursion, and each cell cost two calls. As a loop with its own stack of levels, the compiler could put everything in one place, and it went from 0.63 to 0.84 times the speed of the crate. `@inline(always)` is no way out, because it is refused for a function that calls a closure in several places.
 
 **A `mut` argument stays in memory.** As long as a function that isn't inlined takes `mut x`, every change to `x` is written back. Return the new value, or make the helper `@inline(always)`. For AES in modes where each block depends on the one before, that alone was 6 times as fast.
 
 **A `match` on a number inside a loop is decided again in every round.** `ripemd` picked its function and its tables by the round, 80 times per block. Five calls of an `@inline(always)` function with a constant for the round are twice as fast.
+
+**A branch that depends on the data comes back.** Even when both sides are cheap, the compiler may turn `if a < b { x } else { y }` in a hot loop into a jump, and with random data half of those are guessed wrong. In `itertools.kmerge`, passing the result of the comparison through `black_box` and using it as a mask took 335 → 260 µs. This is a last resort. `@cold` on the rare side is the first thing to try: it gave 120 → 92 µs in `ddsketch`.
 
 **`@inline(always)` can also make things slower.** On the helper that grows a buffer it did, because the rare case then sits in the middle of the loop.
 
