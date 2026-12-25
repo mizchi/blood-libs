@@ -5,7 +5,7 @@ Reads the headers, MIME tree, bodies, dates and address lists of emails.
 A port of the Rust crate [`mailparse`](https://crates.io/crates/mailparse) 0.19.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@mail-v0.1.0 --path pkgs/mail
+blood pkg add github:mizchi/blood_libs@mail-v0.1.1 --path pkgs/mail
 ```
 
 ```blood
@@ -27,7 +27,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | Text and an attachment, 100 KiB | `mailparse` 0.19.0 | 1.35 |
+| `parse` | Text and an attachment, 100 KiB | `mailparse` 0.19.0 | 1.34 |
 <!-- /speed -->
 
 ## Differences from the crate

@@ -5,7 +5,7 @@ Parsers for a syntax, built by combining small ones.
 A port of the Rust crates [`winnow`](https://crates.io/crates/winnow) 1.0.5 and [`nom`](https://crates.io/crates/nom) 8.0.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@winnow-v0.1.0 --path pkgs/winnow
+blood pkg add github:mizchi/blood_libs@winnow-v0.1.1 --path pkgs/winnow
 ```
 
 ```blood
@@ -27,7 +27,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `sum` | Evaluate 16 KiB of nested sums | `winnow` 1.0.5 | 1.06 |
+| `sum` | Evaluate 16 KiB of nested sums | `winnow` 1.0.5 | 1.05 |
 <!-- /speed -->
 
 ## Differences from the crates

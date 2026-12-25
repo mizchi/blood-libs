@@ -5,7 +5,7 @@
 A port of the Rust crate [`ulid`](https://crates.io/crates/ulid) 3.0.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@ulid-v0.1.0 --path pkgs/ulid
+blood pkg add github:mizchi/blood_libs@ulid-v0.1.1 --path pkgs/ulid
 ```
 
 ```blood
@@ -20,8 +20,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `format` | 1,000 identifiers | `ulid` 3.0.0 | 1.24 |
-| `parse` | 1,000 identifiers | `ulid` 3.0.0 | 1.11 |
+| `format` | 1,000 identifiers | `ulid` 3.0.0 | 1.23 |
+| `parse` | 1,000 identifiers | `ulid` 3.0.0 | 1.10 |
 <!-- /speed -->
 
 ## Differences from the crate

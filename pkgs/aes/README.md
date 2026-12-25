@@ -7,7 +7,7 @@ No memory is read at a place that depends on the key or the data, so timing show
 A port of the Rust crate [`aes`](https://crates.io/crates/aes) 0.9.4. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@aes-v0.1.0 --path pkgs/aes
+blood pkg add github:mizchi/blood_libs@aes-v0.1.1 --path pkgs/aes
 ```
 
 ```blood

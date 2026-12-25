@@ -6,7 +6,7 @@
 Ports of the Rust crates [`ixdtf`](https://crates.io/crates/ixdtf) 0.6.7 and [`iso8601`](https://crates.io/crates/iso8601) 0.6.6. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@iso8601-v0.1.0 --path pkgs/iso8601
+blood pkg add github:mizchi/blood_libs@iso8601-v0.1.1 --path pkgs/iso8601
 ```
 
 ## iso8601
@@ -39,7 +39,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | 1,000 moments | `ixdtf` 0.6.7 | 0.97 |
+| `parse` | 1,000 moments | `ixdtf` 0.6.7 | 0.96 |
 <!-- /speed -->
 
 ## Licence

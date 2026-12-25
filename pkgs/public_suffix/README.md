@@ -5,7 +5,7 @@ Where the part of a domain that anyone can register under ends. Used for the sco
 A port of the Rust crate [`publicsuffix`](https://crates.io/crates/publicsuffix) 2.3.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@public_suffix-v0.1.0 --path pkgs/public_suffix
+blood pkg add github:mizchi/blood_libs@public_suffix-v0.1.1 --path pkgs/public_suffix
 ```
 
 ```blood
@@ -22,8 +22,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `domain` | 1,000 names | `publicsuffix` 2.3.0 | 0.74 |
-| `parse` | 1,700 rules | `publicsuffix` 2.3.0 | 1.69 |
+| `domain` | 1,000 names | `publicsuffix` 2.3.0 | 0.75 |
+| `parse` | 1,700 rules | `publicsuffix` 2.3.0 | 1.70 |
 <!-- /speed -->
 
 ## Differences from the crate

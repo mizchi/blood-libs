@@ -5,7 +5,7 @@ Estimates quantiles in little memory. The error is relative to the value.
 A port of the Rust crate [`sketches-ddsketch`](https://crates.io/crates/sketches-ddsketch) 0.4.2. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@ddsketch-v0.1.0 --path pkgs/ddsketch
+blood pkg add github:mizchi/blood_libs@ddsketch-v0.1.1 --path pkgs/ddsketch
 ```
 
 ```blood
@@ -22,7 +22,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `add` | Add 10,000 numbers, read 4 quantiles | `sketches-ddsketch` 0.4.2 | 1.11 |
+| `add` | Add 10,000 numbers, read 4 quantiles | `sketches-ddsketch` 0.4.2 | 1.10 |
 <!-- /speed -->
 
 ## Differences from the crate

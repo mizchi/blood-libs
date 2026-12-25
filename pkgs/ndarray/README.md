@@ -21,8 +21,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `dot` | Multiply 64 x 64 matrices | `ndarray` 0.17.2 | 1.02 |
-| `fold_axis` | Sum the columns of a 256 x 256 array | `ndarray` 0.17.2 | 0.98 |
+| `dot` | Multiply 64 x 64 matrices | `ndarray` 0.17.2 | 1.09 |
+| `fold_axis` | Sum the columns of a 256 x 256 array | `ndarray` 0.17.2 | 0.77 |
 <!-- /speed -->
 
 ## Differences from the crate

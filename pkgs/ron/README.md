@@ -5,7 +5,7 @@ Reads and writes RON, the notation for Rust data, as a tree of named values.
 A port of the Rust crate [`ron`](https://crates.io/crates/ron) 0.12.3. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@ron-v0.1.0 --path pkgs/ron
+blood pkg add github:mizchi/blood_libs@ron-v0.1.1 --path pkgs/ron
 ```
 
 ```blood
@@ -21,8 +21,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | 300 records | `ron` 0.12.3 | 3.50 |
-| `print` | 300 records | `ron` 0.12.3 | 2.16 |
+| `parse` | 300 records | `ron` 0.12.3 | 3.48 |
+| `print` | 300 records | `ron` 0.12.3 | 2.19 |
 <!-- /speed -->
 
 ## Differences from the crate

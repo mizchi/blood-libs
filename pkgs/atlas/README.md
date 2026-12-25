@@ -5,7 +5,7 @@ Allocates small rectangles inside a large area, in shelves. Used to gather glyph
 A port of the Rust crate [`etagere`](https://crates.io/crates/etagere) 0.3.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@atlas-v0.1.0 --path pkgs/atlas
+blood pkg add github:mizchi/blood_libs@atlas-v0.1.1 --path pkgs/atlas
 ```
 
 ```blood
@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `allocate` | Place 500 rectangles in 1024 x 1024 | `etagere` 0.3.1 | 1.23 |
+| `allocate` | Place 500 rectangles in 1024 x 1024 | `etagere` 0.3.1 | 1.19 |
 <!-- /speed -->
 
 ## Differences from the crate

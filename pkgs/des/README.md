@@ -5,7 +5,7 @@ DES and 3DES.
 A port of the Rust crate [`des`](https://crates.io/crates/des) 0.9.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@des-v0.1.0 --path pkgs/des
+blood pkg add github:mizchi/blood_libs@des-v0.1.1 --path pkgs/des
 ```
 
 ```blood

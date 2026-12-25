@@ -5,7 +5,7 @@ Adjacent items, combinations, permutations and handling of duplicates.
 A port of the Rust crate [`itertools`](https://crates.io/crates/itertools) 0.14.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@itertools-v0.1.0 --path pkgs/itertools
+blood pkg add github:mizchi/blood_libs@itertools-v0.1.1 --path pkgs/itertools
 ```
 
 ```blood
@@ -24,9 +24,9 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `combinations` | 4 out of 24 items, 10,626 combinations | `itertools` 0.14.0 | 2.48 |
+| `combinations` | 4 out of 24 items, 10,626 combinations | `itertools` 0.14.0 | 2.49 |
 | `kmerge` | Merge 64 sorted lists of 128 numbers | `itertools` 0.14.0 | 0.93 |
-| `unique` | Unique values of 10,000 numbers | `itertools` 0.14.0 | 2.01 |
+| `unique` | Unique values of 10,000 numbers | `itertools` 0.14.0 | 1.99 |
 <!-- /speed -->
 
 ## Differences from the crate

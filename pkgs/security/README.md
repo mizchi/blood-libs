@@ -5,7 +5,7 @@ Finds identifiers that cannot be told apart by eye (UTS #39).
 A port of the Rust crate [`unicode-security`](https://crates.io/crates/unicode-security) 0.1.3. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@security-v0.1.0 --path pkgs/security
+blood pkg add github:mizchi/blood_libs@security-v0.1.1 --path pkgs/security
 ```
 
 ```blood
@@ -21,8 +21,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `level` | 500 names | `unicode-security` 0.1.3 | 1.17 |
-| `skeleton` | 32 KiB in many scripts | `unicode-security` 0.1.3 | 1.69 |
+| `level` | 500 names | `unicode-security` 0.1.3 | 1.19 |
+| `skeleton` | 32 KiB in many scripts | `unicode-security` 0.1.3 | 1.71 |
 <!-- /speed -->
 
 ## Licence

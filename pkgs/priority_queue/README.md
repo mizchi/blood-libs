@@ -5,7 +5,7 @@ A priority queue whose waiting items can be found by key, given another priority
 A port of the Rust crate [`priority-queue`](https://crates.io/crates/priority-queue) 2.7.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@priority_queue-v0.1.0 --path pkgs/priority_queue
+blood pkg add github:mizchi/blood_libs@priority_queue-v0.1.1 --path pkgs/priority_queue
 ```
 
 ```blood
@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `push_pop` | Push 5,000 items, raise each, pop them all | `priority-queue` 2.7.0 | 1.11 |
+| `push_pop` | Push 5,000 items, raise each, pop them all | `priority-queue` 2.7.0 | 1.10 |
 <!-- /speed -->
 
 ## Differences from the crate

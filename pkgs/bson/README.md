@@ -5,7 +5,7 @@ The documents of MongoDB. Reads and writes every type, including those no longer
 A port of the Rust crate [`bson`](https://crates.io/crates/bson) 3.1.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@bson-v0.1.0 --path pkgs/bson
+blood pkg add github:mizchi/blood_libs@bson-v0.1.1 --path pkgs/bson
 ```
 
 ```blood
@@ -21,8 +21,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `decode` | 300 records | `bson` 3.1.0 | 2.50 |
-| `encode` | 300 records | `bson` 3.1.0 | 1.06 |
+| `decode` | 300 records | `bson` 3.1.0 | 2.54 |
+| `encode` | 300 records | `bson` 3.1.0 | 1.07 |
 <!-- /speed -->
 
 ## Differences from the crate

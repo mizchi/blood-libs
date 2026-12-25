@@ -19,8 +19,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `16` | CRC-16/XMODEM of 64 KiB | `crc` 3.4.0 | 1.07 |
-| `32` | CRC-32/ISO-HDLC of 64 KiB | `crc` 3.4.0 | 0.99 |
+| `16` | CRC-16/XMODEM of 64 KiB | `crc` 3.4.0 | 1.08 |
+| `32` | CRC-32/ISO-HDLC of 64 KiB | `crc` 3.4.0 | 0.98 |
 <!-- /speed -->
 
 ## Licence

@@ -5,7 +5,7 @@ Reads TIFF and BigTIFF images. The table of values is read by `ifd`.
 A port of the Rust crate [`tiff`](https://crates.io/crates/tiff) 0.11.3. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@tiff-v0.1.0 --path pkgs/tiff
+blood pkg add github:mizchi/blood_libs@tiff-v0.1.1 --path pkgs/tiff
 ```
 
 ```blood
@@ -24,7 +24,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `read` | 200 x 200 pixels in RGB, LZW | `tiff` 0.11.3 | 0.76 |
+| `read` | 200 x 200 pixels in RGB, LZW | `tiff` 0.11.3 | 1.43 |
 <!-- /speed -->
 
 ## Differences from the crate

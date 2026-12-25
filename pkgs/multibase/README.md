@@ -8,7 +8,7 @@
 Ports of the Rust crates [`unsigned-varint`](https://crates.io/crates/unsigned-varint) 0.8.0, [`multihash`](https://crates.io/crates/multihash) 0.19.5, [`multibase`](https://crates.io/crates/multibase) 0.9.3 and [`base62`](https://crates.io/crates/base62) 2.3.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@multibase-v0.1.0 --path pkgs/multibase
+blood pkg add github:mizchi/blood_libs@multibase-v0.1.1 --path pkgs/multibase
 ```
 
 ## multibase
@@ -51,10 +51,10 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `base32` | Encode 64 KiB | `multibase` 0.9.3 | 1.78 |
-| `base32_decode` | Decode 102 KiB of text | `multibase` 0.9.3 | 1.90 |
-| `base62` | 1,000 numbers | `base62` 2.3.0 | 2.18 |
-| `varint` | Write and read 10,000 numbers | `unsigned-varint` 0.8.0 | 1.47 |
+| `base32` | Encode 64 KiB | `multibase` 0.9.3 | 1.77 |
+| `base32_decode` | Decode 102 KiB of text | `multibase` 0.9.3 | 1.89 |
+| `base62` | 1,000 numbers | `base62` 2.3.0 | 2.11 |
+| `varint` | Write and read 10,000 numbers | `unsigned-varint` 0.8.0 | 1.51 |
 <!-- /speed -->
 
 ## Licence

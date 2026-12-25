@@ -5,7 +5,7 @@ Blanks out comments and trailing commas in the JSON of configuration files. The 
 A port of the Rust crate [`json-strip-comments`](https://crates.io/crates/json-strip-comments) 3.1.3. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@json_comments-v0.1.0 --path pkgs/json_comments
+blood pkg add github:mizchi/blood_libs@json_comments-v0.1.1 --path pkgs/json_comments
 ```
 
 ```blood
@@ -19,7 +19,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `strip` | 90 KiB with comments | `json-strip-comments` 3.1.3 | 0.79 |
+| `strip` | 90 KiB with comments | `json-strip-comments` 3.1.3 | 0.71 |
 <!-- /speed -->
 
 ## Differences from the crate

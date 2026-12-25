@@ -165,7 +165,30 @@ For the names of the functions in the stack trace of `cause`, build with `--symb
 | Handles to JavaScript values | No, only functions for the length of a call | `JsValue`, `Closure` |
 | Threads | No | With a nightly Rust |
 
-SPEED_TABLE
+### Speed
+
+The same functions behind both, called from Node.js 22 on an Intel Xeon at 2.80 GHz (a virtual machine), at the highest level of optimisation. The times are the middle of three runs. Above 1, `wasm_bind` is faster. `just wasm-bind-bench --opt 3` measures it again.
+
+| What crosses | `wasm_bind` | `wasm-bindgen` | Speed |
+| --- | ---: | ---: | ---: |
+| A call with two numbers | 8 ns | 8 ns | 1.00 |
+| A string of 6 letters each way | 316 ns | 258 ns | 0.82 |
+| A string of 10,500 letters in | 8,053 ns | 41,457 ns | 5.1 |
+| A string of 1,500 kana in | 7,458 ns | 5,745 ns | 0.77 |
+| 8 floats in | 88 ns | 41 ns | 0.47 |
+| 1,000 floats in | 1,412 ns | 1,313 ns | 0.93 |
+| 1,000 integers out | 2,636 ns | 1,593 ns | 0.60 |
+| A method of an object | 64 ns | 9 ns | 0.14 |
+| An object made and freed | 313 ns | 229 ns | 0.73 |
+| 100 calls of a JavaScript function | 1,066 ns | 12,319 ns | 12 |
+| A failure caught in JavaScript | 6,155 ns | 4,485 ns | 0.73 |
+| A word looked up in a map | 194 ns | 138 ns | 0.71 |
+
+- **A method of an object** costs about 60 ns, whatever it does. The object is taken out of a table for the length of the call and put back after it, so that a stop in the middle loses only that object. For something called for every pixel, pass a list in one call.
+- **Text** that is long and ASCII crosses much faster than with `wasm-bindgen`, and text in other scripts slower.
+- **Calls into JavaScript** are cheap, because a function given as a parameter stays on the JavaScript side.
+
+The `.wasm` of this comparison is 55,563 bytes, and that of `wasm-bindgen` 33,530. The JavaScript is 12,726 and 16,492. With `--opt z`, the `.wasm` are 48,116 and 35,712.
 
 ## Licence
 

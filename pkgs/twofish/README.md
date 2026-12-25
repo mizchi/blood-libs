@@ -5,7 +5,7 @@ Twofish. Keys are 16, 24 or 32 bytes.
 A port of the Rust crate [`twofish`](https://crates.io/crates/twofish) 0.8.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@twofish-v0.1.0 --path pkgs/twofish
+blood pkg add github:mizchi/blood_libs@twofish-v0.1.1 --path pkgs/twofish
 ```
 
 ```blood
@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `cbc` | Twofish-256-CBC of 64 KiB | `twofish` 0.8.0 | 62.05 |
+| `cbc` | Twofish-256-CBC of 64 KiB | `twofish` 0.8.0 | 62.56 |
 <!-- /speed -->
 
 ## Licence

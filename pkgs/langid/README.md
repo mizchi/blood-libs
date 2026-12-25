@@ -5,7 +5,7 @@ Reads language tags such as `zh-Hant-TW` (BCP 47), writes them in canonical form
 A port of the Rust crate [`unic-langid`](https://crates.io/crates/unic-langid) 0.9.6. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@langid-v0.1.0 --path pkgs/langid
+blood pkg add github:mizchi/blood_libs@langid-v0.1.1 --path pkgs/langid
 ```
 
 ```blood
@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | Parse and maximise 1,000 tags | `unic-langid` 0.9.6 | 0.86 |
+| `parse` | Parse and maximise 1,000 tags | `unic-langid` 0.9.6 | 0.85 |
 <!-- /speed -->
 
 ## Differences from the crate

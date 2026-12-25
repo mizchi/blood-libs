@@ -5,7 +5,7 @@ Reads and writes the settings files of Apple (plist), both as XML and in binary 
 A port of the Rust crate [`plist`](https://crates.io/crates/plist) 1.11.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@plist-v0.1.0 --path pkgs/plist
+blood pkg add github:mizchi/blood_libs@plist-v0.1.1 --path pkgs/plist
 ```
 
 ```blood
@@ -22,9 +22,9 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse_binary` | 300 records | `plist` 1.11.0 | 1.05 |
-| `parse_xml` | 300 records | `plist` 1.11.0 | 0.91 |
-| `write_binary` | 300 records | `plist` 1.11.0 | 1.35 |
+| `parse_binary` | 300 records | `plist` 1.11.0 | 0.95 |
+| `parse_xml` | 300 records | `plist` 1.11.0 | 0.92 |
+| `write_binary` | 300 records | `plist` 1.11.0 | 1.32 |
 <!-- /speed -->
 
 ## Differences from the crate

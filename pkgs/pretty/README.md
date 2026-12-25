@@ -5,7 +5,7 @@ A pretty printer that chooses where to break lines to fit a width (Wadler's meth
 A port of the Rust crate [`pretty`](https://crates.io/crates/pretty) 0.12.5. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@pretty-v0.1.0 --path pkgs/pretty
+blood pkg add github:mizchi/blood_libs@pretty-v0.1.1 --path pkgs/pretty
 ```
 
 ```blood
@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `render` | Nested calls, 100 columns | `pretty` 0.12.5 | 0.74 |
+| `render` | Nested calls, 100 columns | `pretty` 0.12.5 | 0.75 |
 <!-- /speed -->
 
 ## Differences from the crate

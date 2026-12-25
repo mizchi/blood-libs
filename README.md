@@ -23,7 +23,7 @@ Every library of either kind is a package of its own in [`pkgs/`](pkgs), with a 
 To add one to your project, name its tag and its folder. The packages it needs from this repository come along.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@heck-v0.1.0 --path pkgs/heck
+blood pkg add github:mizchi/blood_libs@heck-v0.1.1 --path pkgs/heck
 ```
 
 **Packages that depend on each other, directly or through another package, are released together with one version.** Blood does not accept two packages that bring the same dependency from different commits, even if its contents are the same. So when you use `css` and `html`, for example, take the same version of both. All other packages have versions of their own, and any versions of them can be mixed.
@@ -183,7 +183,7 @@ just crates-bench                    # compare the speed with the original crate
 just crates-tables                   # regenerate the *_data.blood files, such as character tables
 ```
 
-[Speed of the ports against the original crates](bench/CRATES.md) has the measurements, and says why the slowest ports are slow.
+[Speed of the ports against the original crates](bench/CRATES.md) has the measurements, and says what made ports slow and what fixed them.
 
 ## Working on this repository
 

@@ -5,7 +5,7 @@ Gives equal strings the same small number. The text is packed into one buffer.
 A port of the Rust crate [`string-interner`](https://crates.io/crates/string-interner) 0.20.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@interner-v0.1.0 --path pkgs/interner
+blood pkg add github:mizchi/blood_libs@interner-v0.1.1 --path pkgs/interner
 ```
 
 ```blood
@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `intern` | 10,000 words, 1,000 of them different | `string-interner` 0.20.0 | 0.85 |
+| `intern` | 10,000 words, 1,000 of them different | `string-interner` 0.20.0 | 0.83 |
 <!-- /speed -->
 
 ## Licence

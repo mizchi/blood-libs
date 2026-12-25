@@ -5,7 +5,7 @@ The LZW compression of GIF and TIFF.
 A port of the Rust crate [`weezl`](https://crates.io/crates/weezl) 0.1.12. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@lzw-v0.1.0 --path pkgs/lzw
+blood pkg add github:mizchi/blood_libs@lzw-v0.1.1 --path pkgs/lzw
 ```
 
 ```blood
@@ -20,8 +20,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `decode` | 256 x 256 pixels in 16 colours, GIF order | `weezl` 0.1.12 | 1.14 |
-| `encode` | 256 x 256 pixels in 16 colours, GIF order | `weezl` 0.1.12 | 1.92 |
+| `decode` | 256 x 256 pixels in 16 colours, GIF order | `weezl` 0.1.12 | 2.12 |
+| `encode` | 256 x 256 pixels in 16 colours, GIF order | `weezl` 0.1.12 | 1.97 |
 <!-- /speed -->
 
 ## Differences from the crate

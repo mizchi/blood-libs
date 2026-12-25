@@ -5,7 +5,7 @@ Random numbers that give the same sequence for the same seed. The values are the
 A port of the Rust crates [`rand_pcg`](https://crates.io/crates/rand_pcg) 0.10.3, [`rand_xorshift`](https://crates.io/crates/rand_xorshift) 0.5.0 and [`rand_xoshiro`](https://crates.io/crates/rand_xoshiro) 0.8.2. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@rng-v0.1.0 --path pkgs/rng
+blood pkg add github:mizchi/blood_libs@rng-v0.1.1 --path pkgs/rng
 ```
 
 ```blood
@@ -20,7 +20,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `pcg64` | 10,000 numbers | `rand_pcg` 0.10.3 | 0.92 |
+| `pcg64` | 10,000 numbers | `rand_pcg` 0.10.3 | 0.93 |
 | `xoshiro256` | 10,000 numbers | `rand_xoshiro` 0.8.2 | 1.00 |
 <!-- /speed -->
 

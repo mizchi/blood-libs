@@ -5,7 +5,7 @@ Normal, gamma, Poisson and other distributions, and weighted choice.
 A port of the Rust crate [`rand_distr`](https://crates.io/crates/rand_distr) 0.6.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@distr-v0.1.0 --path pkgs/distr
+blood pkg add github:mizchi/blood_libs@distr-v0.1.1 --path pkgs/distr
 ```
 
 ```blood
@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `gamma` | 10,000 numbers | `rand_distr` 0.6.0 | 0.85 |
+| `gamma` | 10,000 numbers | `rand_distr` 0.6.0 | 0.82 |
 | `normal` | 10,000 numbers | `rand_distr` 0.6.0 | 1.01 |
 <!-- /speed -->
 

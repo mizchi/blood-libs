@@ -5,7 +5,7 @@ Reads the notation of CVSS 2.0, 3.0, 3.1 and 4.0, the severity of vulnerabilitie
 A port of the Rust crate [`cvss`](https://crates.io/crates/cvss) 3.0.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@cvss-v0.1.0 --path pkgs/cvss
+blood pkg add github:mizchi/blood_libs@cvss-v0.1.1 --path pkgs/cvss
 ```
 
 ```blood
@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `score` | 500 vectors | `cvss` 3.0.0 | 2.88 |
+| `score` | 500 vectors | `cvss` 3.0.0 | 2.91 |
 <!-- /speed -->
 
 ## Differences from the crate

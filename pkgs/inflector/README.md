@@ -5,7 +5,7 @@ English plurals, singulars and ordinals, and the names of tables, classes and fo
 A port of the Rust crate [`Inflector`](https://crates.io/crates/Inflector) 0.11.4. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@inflector-v0.1.0 --path pkgs/inflector
+blood pkg add github:mizchi/blood_libs@inflector-v0.1.1 --path pkgs/inflector
 ```
 
 ```blood
@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `plural` | 1,000 words | `Inflector` 0.11.4 | 2.46 |
+| `plural` | 1,000 words | `Inflector` 0.11.4 | 2.45 |
 | `table_case` | 1,000 names | `Inflector` 0.11.4 | 1.33 |
 <!-- /speed -->
 

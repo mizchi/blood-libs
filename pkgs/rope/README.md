@@ -5,7 +5,7 @@ A string suited to editing long documents. Inserting, deleting, cutting and past
 A port of the Rust crate [`ropey`](https://crates.io/crates/ropey) 1.6.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@rope-v0.1.0 --path pkgs/rope
+blood pkg add github:mizchi/blood_libs@rope-v0.1.1 --path pkgs/rope
 ```
 
 ```blood
@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `edit` | 1,000 insertions and removals in 64 KiB | `ropey` 1.6.1 | 1.44 |
+| `edit` | 1,000 insertions and removals in 64 KiB | `ropey` 1.6.1 | 1.40 |
 | `lines` | Read 500 lines and their positions in 64 KiB | `ropey` 1.6.1 | 1.99 |
 <!-- /speed -->
 

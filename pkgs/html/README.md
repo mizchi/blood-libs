@@ -5,7 +5,7 @@ Parses HTML into a tree by the same rules as browsers, and writes it back out.
 A port of the Rust crates [`markup5ever`](https://crates.io/crates/markup5ever) 0.39.0 and [`html5ever`](https://crates.io/crates/html5ever) 0.39.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@html-v0.1.0 --path pkgs/html
+blood pkg add github:mizchi/blood_libs@html-v0.1.1 --path pkgs/html
 ```
 
 ```blood
@@ -24,7 +24,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | A page of 40 KiB | `html5ever` 0.39.0 | 1.95 |
+| `parse` | A page of 40 KiB | `html5ever` 0.39.0 | 1.97 |
 <!-- /speed -->
 
 ## Differences from the crates

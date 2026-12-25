@@ -5,7 +5,7 @@ Picks values, or where they are, out of JSON with JSONPath (RFC 9535).
 A port of the Rust crate [`jsonpath-rust`](https://crates.io/crates/jsonpath-rust) 1.0.13. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@jsonpath-v0.1.0 --path pkgs/jsonpath
+blood pkg add github:mizchi/blood_libs@jsonpath-v0.1.1 --path pkgs/jsonpath
 ```
 
 ```blood
@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `query` | Three queries on 300 records | `jsonpath-rust` 1.0.13 | 5.57 |
+| `query` | Three queries on 300 records | `jsonpath-rust` 1.0.13 | 5.62 |
 <!-- /speed -->
 
 ## Differences from the crate

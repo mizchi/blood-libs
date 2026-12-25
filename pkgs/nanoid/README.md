@@ -5,7 +5,7 @@ Short random identifiers that are safe in URLs.
 A port of the Rust crate [`nanoid`](https://crates.io/crates/nanoid) 0.5.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@nanoid-v0.1.0 --path pkgs/nanoid
+blood pkg add github:mizchi/blood_libs@nanoid-v0.1.1 --path pkgs/nanoid
 ```
 
 ```blood
@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `generate` | 1,000 identifiers of 21 letters | `nanoid` 0.5.0 | 1.81 |
+| `generate` | 1,000 identifiers of 21 letters | `nanoid` 0.5.0 | 1.76 |
 <!-- /speed -->
 
 ## Licence

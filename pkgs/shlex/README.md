@@ -5,7 +5,7 @@ Splits text into words by the rules of the shell, and quotes words.
 A port of the Rust crate [`shlex`](https://crates.io/crates/shlex) 2.0.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@shlex-v0.1.0 --path pkgs/shlex
+blood pkg add github:mizchi/blood_libs@shlex-v0.1.1 --path pkgs/shlex
 ```
 
 ```blood
@@ -20,8 +20,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `join` | Quote and join 1,000 words | `shlex` 1.3.0 | 2.85 |
-| `split` | Split 1,000 quoted words | `shlex` 1.3.0 | 1.50 |
+| `join` | Quote and join 1,000 words | `shlex` 1.3.0 | 2.86 |
+| `split` | Split 1,000 quoted words | `shlex` 1.3.0 | 1.52 |
 <!-- /speed -->
 
 ## Differences from the crate

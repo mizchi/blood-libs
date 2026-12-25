@@ -5,7 +5,7 @@ Bech32, Bech32m and segwit addresses.
 A port of the Rust crate [`bech32`](https://crates.io/crates/bech32) 0.12.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@bech32-v0.1.0 --path pkgs/bech32
+blood pkg add github:mizchi/blood_libs@bech32-v0.1.1 --path pkgs/bech32
 ```
 
 ```blood
@@ -21,8 +21,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `decode` | 200 keys of 32 bytes | `bech32` 0.12.0 | 1.79 |
-| `encode` | 200 keys of 32 bytes | `bech32` 0.12.0 | 1.78 |
+| `decode` | 200 keys of 32 bytes | `bech32` 0.12.0 | 1.74 |
+| `encode` | 200 keys of 32 bytes | `bech32` 0.12.0 | 1.77 |
 <!-- /speed -->
 
 ## Differences from the crate

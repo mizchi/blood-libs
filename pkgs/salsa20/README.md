@@ -5,7 +5,7 @@ Salsa20, XSalsa20 and the secretbox of NaCl.
 A port of the Rust crates [`salsa20`](https://crates.io/crates/salsa20) 0.11.0 and [`crypto_secretbox`](https://crates.io/crates/crypto_secretbox) 0.1.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@salsa20-v0.1.0 --path pkgs/salsa20
+blood pkg add github:mizchi/blood_libs@salsa20-v0.1.1 --path pkgs/salsa20
 ```
 
 ```blood
@@ -22,8 +22,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `secretbox` | XSalsa20-Poly1305 of 64 KiB | `crypto_secretbox` 0.1.1 | 2.75 |
-| `stream` | 64 KiB | `salsa20` 0.11.0 | 3.30 |
+| `secretbox` | XSalsa20-Poly1305 of 64 KiB | `crypto_secretbox` 0.1.1 | 2.66 |
+| `stream` | 64 KiB | `salsa20` 0.11.0 | 3.10 |
 <!-- /speed -->
 
 ## Licence

@@ -5,7 +5,7 @@
 A port of the Rust crate [`half`](https://crates.io/crates/half) 2.7.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@half-v0.1.0 --path pkgs/half
+blood pkg add github:mizchi/blood_libs@half-v0.1.1 --path pkgs/half
 ```
 
 ```blood
@@ -19,7 +19,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `from_f32` | 10,000 numbers to binary16 | `half` 2.7.1 | 0.93 |
+| `from_f32` | 10,000 numbers to binary16 | `half` 2.7.1 | 0.95 |
 | `to_f32` | 10,000 numbers from binary16 | `half` 2.7.1 | 1.00 |
 <!-- /speed -->
 

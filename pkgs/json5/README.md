@@ -5,7 +5,7 @@ JSON for writing by hand. Reads comments, unquoted keys, single quotes and trail
 A port of the Rust crate [`json5`](https://crates.io/crates/json5) 1.3.8. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@json5-v0.1.0 --path pkgs/json5
+blood pkg add github:mizchi/blood_libs@json5-v0.1.1 --path pkgs/json5
 ```
 
 ```blood
@@ -21,8 +21,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | 90 KiB with comments | `json5` 1.3.8 | 1.29 |
-| `print` | 300 records | `json5` 1.3.8 | 2.92 |
+| `parse` | 90 KiB with comments | `json5` 1.3.8 | 1.31 |
+| `print` | 300 records | `json5` 1.3.8 | 2.96 |
 <!-- /speed -->
 
 ## Differences from the crate

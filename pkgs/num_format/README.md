@@ -5,7 +5,7 @@ Digit grouping for 542 locales.
 A port of the Rust crate [`num-format`](https://crates.io/crates/num-format) 0.4.4. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@num_format-v0.1.0 --path pkgs/num_format
+blood pkg add github:mizchi/blood_libs@num_format-v0.1.1 --path pkgs/num_format
 ```
 
 ```blood
@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `integer` | 2,000 numbers | `num-format` 0.4.4 | 0.99 |
+| `integer` | 2,000 numbers | `num-format` 0.4.4 | 0.96 |
 <!-- /speed -->
 
 ## Differences from the crate

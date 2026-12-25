@@ -5,7 +5,7 @@ Reads and writes the black and white images of fax machines (CCITT Group 3 and G
 A port of the Rust crate [`fax`](https://crates.io/crates/fax) 0.2.7. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@fax-v0.1.0 --path pkgs/fax
+blood pkg add github:mizchi/blood_libs@fax-v0.1.1 --path pkgs/fax
 ```
 
 ```blood
@@ -22,8 +22,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `decode` | 512 x 400 pixels, Group 4 | `fax` 0.2.7 | 2.71 |
-| `encode` | 512 x 400 pixels, Group 4 | `fax` 0.2.7 | 2.15 |
+| `decode` | 512 x 400 pixels, Group 4 | `fax` 0.2.7 | 2.73 |
+| `encode` | 512 x 400 pixels, Group 4 | `fax` 0.2.7 | 2.13 |
 <!-- /speed -->
 
 ## Differences from the crate

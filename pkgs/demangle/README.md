@@ -5,7 +5,7 @@ Turns Rust symbol names back into readable form. Both the legacy and the v0 sche
 A port of the Rust crate [`rustc-demangle`](https://crates.io/crates/rustc-demangle) 0.1.28. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@demangle-v0.1.0 --path pkgs/demangle
+blood pkg add github:mizchi/blood_libs@demangle-v0.1.1 --path pkgs/demangle
 ```
 
 ```blood
@@ -20,7 +20,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `demangle` | 1,000 symbols, old and new | `rustc-demangle` 0.1.28 | 0.86 |
+| `demangle` | 1,000 symbols, old and new | `rustc-demangle` 0.1.28 | 0.88 |
 <!-- /speed -->
 
 ## Differences from the crate

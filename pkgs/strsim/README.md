@@ -5,7 +5,7 @@ How similar two strings are.
 A port of the Rust crate [`strsim`](https://crates.io/crates/strsim) 0.11.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@strsim-v0.1.0 --path pkgs/strsim
+blood pkg add github:mizchi/blood_libs@strsim-v0.1.1 --path pkgs/strsim
 ```
 
 ```blood
@@ -21,9 +21,9 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `damerau` | Damerau-Levenshtein, 200 pairs of names | `strsim` 0.11.1 | 1.17 |
-| `jaro_winkler` | 200 pairs of names | `strsim` 0.11.1 | 1.97 |
-| `levenshtein` | 200 pairs of names | `strsim` 0.11.1 | 1.60 |
+| `damerau` | Damerau-Levenshtein, 200 pairs of names | `strsim` 0.11.1 | 1.18 |
+| `jaro_winkler` | 200 pairs of names | `strsim` 0.11.1 | 1.96 |
+| `levenshtein` | 200 pairs of names | `strsim` 0.11.1 | 1.56 |
 <!-- /speed -->
 
 ## Differences from the crate

@@ -5,7 +5,7 @@ The density, cumulative probability, quantiles, mean and variance of 22 distribu
 A port of the Rust crate [`statrs`](https://crates.io/crates/statrs) 0.19.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@stats-v0.1.0 --path pkgs/stats
+blood pkg add github:mizchi/blood_libs@stats-v0.1.1 --path pkgs/stats
 ```
 
 ```blood
@@ -23,9 +23,9 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `gamma_p` | 1,000 values | `statrs` 0.19.1 | 0.93 |
-| `normal_cdf` | 2,000 values | `statrs` 0.19.1 | 0.50 |
-| `student_quantile` | 200 values | `statrs` 0.19.1 | 1.07 |
+| `gamma_p` | 1,000 values | `statrs` 0.19.1 | 0.92 |
+| `normal_cdf` | 2,000 values | `statrs` 0.19.1 | 0.49 |
+| `student_quantile` | 200 values | `statrs` 0.19.1 | 1.08 |
 <!-- /speed -->
 
 ## Differences from the crate

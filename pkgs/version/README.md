@@ -5,7 +5,7 @@ Compares version numbers that have no fixed form.
 A port of the Rust crate [`version-compare`](https://crates.io/crates/version-compare) 0.2.2. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@version-v0.1.0 --path pkgs/version
+blood pkg add github:mizchi/blood_libs@version-v0.1.1 --path pkgs/version
 ```
 
 ```blood
@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `compare` | 1,000 pairs | `version-compare` 0.2.2 | 4.18 |
+| `compare` | 1,000 pairs | `version-compare` 0.2.2 | 4.19 |
 <!-- /speed -->
 
 ## Differences from the crate

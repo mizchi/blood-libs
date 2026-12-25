@@ -5,7 +5,7 @@ Reads and writes source maps, the tables that lead from places in minified JavaS
 A port of the Rust crate [`sourcemap`](https://crates.io/crates/sourcemap) 9.3.2. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@sourcemap-v0.1.0 --path pkgs/sourcemap
+blood pkg add github:mizchi/blood_libs@sourcemap-v0.1.1 --path pkgs/sourcemap
 ```
 
 ```blood
@@ -23,8 +23,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `lookup` | 1,000 places among 3,000 mappings | `sourcemap` 9.3.2 | 0.71 |
-| `parse` | 3,000 mappings | `sourcemap` 9.3.2 | 1.03 |
+| `lookup` | 1,000 places among 3,000 mappings | `sourcemap` 9.3.2 | 1.00 |
+| `parse` | 3,000 mappings | `sourcemap` 9.3.2 | 1.01 |
 <!-- /speed -->
 
 ## Differences from the crate

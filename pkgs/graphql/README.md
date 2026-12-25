@@ -5,7 +5,7 @@ Reads and writes GraphQL queries and schemas.
 A port of the Rust crate [`graphql-parser`](https://crates.io/crates/graphql-parser) 0.4.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@graphql-v0.1.0 --path pkgs/graphql
+blood pkg add github:mizchi/blood_libs@graphql-v0.1.1 --path pkgs/graphql
 ```
 
 ```blood
@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | 150 queries, 30 KiB | `graphql-parser` 0.4.1 | 3.09 |
+| `parse` | 150 queries, 30 KiB | `graphql-parser` 0.4.1 | 3.03 |
 | `print` | 150 queries, 30 KiB | `graphql-parser` 0.4.1 | 1.00 |
 <!-- /speed -->
 

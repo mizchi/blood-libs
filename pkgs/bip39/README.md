@@ -5,7 +5,7 @@ Turns random numbers into a list of English words.
 A port of the Rust crate [`bip39`](https://crates.io/crates/bip39) 3.0.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@bip39-v0.1.0 --path pkgs/bip39
+blood pkg add github:mizchi/blood_libs@bip39-v0.1.1 --path pkgs/bip39
 ```
 
 ```blood
@@ -19,8 +19,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `encode` | 200 phrases of 24 words | `bip39` 3.0.0 | 2.33 |
-| `seed` | One seed, 2,048 rounds of HMAC-SHA-512 | `bip39` 3.0.0 | 1.21 |
+| `encode` | 200 phrases of 24 words | `bip39` 3.0.0 | 2.30 |
+| `seed` | One seed, 2,048 rounds of HMAC-SHA-512 | `bip39` 3.0.0 | 1.20 |
 <!-- /speed -->
 
 ## Differences from the crate

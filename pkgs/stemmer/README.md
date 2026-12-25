@@ -5,7 +5,7 @@ Strips the endings of words so that a search can group them (Snowball). English,
 A port of the Rust crate [`rust-stemmers`](https://crates.io/crates/rust-stemmers) 1.2.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@stemmer-v0.1.0 --path pkgs/stemmer
+blood pkg add github:mizchi/blood_libs@stemmer-v0.1.1 --path pkgs/stemmer
 ```
 
 ```blood
@@ -20,7 +20,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `english` | 5,000 words | `rust-stemmers` 1.2.0 | 1.30 |
+| `english` | 5,000 words | `rust-stemmers` 1.2.0 | 1.32 |
 <!-- /speed -->
 
 ## Differences from the crate

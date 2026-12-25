@@ -5,7 +5,7 @@ Reads the `Range` header and turns it into ranges for the size of the file. Seve
 A port of the Rust crate [`http-range-header`](https://crates.io/crates/http-range-header) 0.4.2. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@http_range-v0.1.0 --path pkgs/http_range
+blood pkg add github:mizchi/blood_libs@http_range-v0.1.1 --path pkgs/http_range
 ```
 
 ```blood
@@ -20,7 +20,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | 1,000 headers | `http-range-header` 0.4.2 | 1.01 |
+| `parse` | 1,000 headers | `http-range-header` 0.4.2 | 1.03 |
 <!-- /speed -->
 
 ## Differences from the crate

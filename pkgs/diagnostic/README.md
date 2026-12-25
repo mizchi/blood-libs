@@ -5,7 +5,7 @@ Error reports that point at places in the source text. Drawn in the same form as
 A port of the Rust crate [`annotate-snippets`](https://crates.io/crates/annotate-snippets) 0.12.18. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@diagnostic-v0.1.0 --path pkgs/diagnostic
+blood pkg add github:mizchi/blood_libs@diagnostic-v0.1.1 --path pkgs/diagnostic
 ```
 
 ```blood
@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `render` | One error with 3 labels in 40 lines | `annotate-snippets` 0.12.18 | 1.07 |
+| `render` | One error with 3 labels in 40 lines | `annotate-snippets` 0.12.18 | 0.94 |
 <!-- /speed -->
 
 ## Differences from the crate

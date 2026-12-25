@@ -5,7 +5,7 @@ Authenticated encryption that holds up better when a nonce is reused (RFC 8452).
 A port of the Rust crate [`aes-gcm-siv`](https://crates.io/crates/aes-gcm-siv) 0.12.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@gcm_siv-v0.1.0 --path pkgs/gcm_siv
+blood pkg add github:mizchi/blood_libs@gcm_siv-v0.1.1 --path pkgs/gcm_siv
 ```
 
 ```blood
