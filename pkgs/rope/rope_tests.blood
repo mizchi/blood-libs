@@ -19,3 +19,27 @@ test "a long text stays whole through many edits" {
     r.for_each_chunk { s => bytes += s.len() }
     assert bytes == 15000 && (try r.insert(9001, "x")) is .Err(_)
 }
+
+test "positions agree with counting one character at a time" {
+    let pieces = ["plain words that fill more than thirty-two bytes ", "é", "あ", "😀", "\n", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{c}", "x"]
+    let (r, at) = (Rope.new(), 0u64)
+    for i in 0u64..1500 {
+        at = (at * 31 + i * 17) % (r.len() + 1)
+        r.replace(at, std.num.min(at + i % 3, r.len()), pieces[i * i % 11])?
+    }
+    let whole = ""
+    r.for_each_chunk { s => whole.push(s) }
+    let (chars, units, breaks) = (0u64, 0u64, 0u64)
+    let last: std.text.Char = 0
+    for (k, c) in whole.char_indices() {
+        // CR の後が LF でなければ、CR だけで 1 行が終わっている。
+        if last == 0x0d && c != 0x0a { breaks += 1 }
+        assert r.convert(k, .Byte, .Char)? == chars && r.convert(chars, .Char, .Utf16)? == units && r.convert(units, .Utf16, .Byte)? == k
+        if last != 0x0d || c != 0x0a { assert r.convert(k, .Byte, .Line)? == breaks }
+        if (c >= 0x0a && c <= 0x0c) || c == 0x85 || c == 0x2028 { breaks += 1 }
+        chars += 1
+        units += if c > 0xffff { 2 } else { 1 }
+        last = c
+    }
+    assert r.len() == chars && r.len(.Utf16) == units && r.len(.Line) == breaks + 1 + if last == 0x0d { 1 } else { 0 }
+}
