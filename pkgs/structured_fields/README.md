@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `dictionary` | 500 headers | `sfv` 0.17.0 | 1.40 |
+| `dictionary` | 500 headers | `sfv` 0.17.0 | 1.38 |
 <!-- /speed -->
 
 ## Licence

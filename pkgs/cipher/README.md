@@ -56,11 +56,11 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `cbc_decrypt` | AES-256-CBC of 64 KiB | `cbc` 0.2.1 | 0.0014 |
-| `cbc_encrypt` | AES-256-CBC of 64 KiB | `cbc` 0.2.1 | 0.0036 |
-| `ccm` | AES-128-CCM of 64 KiB | `ccm` 0.6.1 | 0.0025 |
-| `cmac` | AES-128-CMAC of 64 KiB | `cmac` 0.8.0 | 0.0033 |
-| `key_wrap` | Wrap 200 keys of 32 bytes | `aes-kw` 0.3.1 | 0.0057 |
+| `cbc_decrypt` | AES-256-CBC of 64 KiB | `cbc` 0.2.1 | 0.24 |
+| `cbc_encrypt` | AES-256-CBC of 64 KiB | `cbc` 0.2.1 | 0.17 |
+| `ccm` | AES-128-CCM of 64 KiB | `ccm` 0.6.1 | 0.17 |
+| `cmac` | AES-128-CMAC of 64 KiB | `cmac` 0.8.0 | 0.16 |
+| `key_wrap` | Wrap 200 keys of 32 bytes | `aes-kw` 0.3.1 | 0.22 |
 <!-- /speed -->
 
 ## Licence

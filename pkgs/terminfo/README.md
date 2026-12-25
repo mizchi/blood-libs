@@ -22,8 +22,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `expand` | Move the cursor 200 times, set 200 colours | `terminfo` 0.9.0 | 0.87 |
-| `parse` | One entry with 133 strings | `terminfo` 0.9.0 | 2.71 |
+| `expand` | Move the cursor 200 times, set 200 colours | `terminfo` 0.9.0 | 0.89 |
+| `parse` | One entry with 133 strings | `terminfo` 0.9.0 | 2.68 |
 <!-- /speed -->
 
 ## Differences from the crate

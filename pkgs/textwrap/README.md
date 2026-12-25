@@ -22,7 +22,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
 | `first_fit` | 64 KiB of English to 72 columns | `textwrap` 0.16.4 | 0.97 |
-| `optimal_fit` | 64 KiB of English to 72 columns | `textwrap` 0.16.4 | 1.02 |
+| `optimal_fit` | 64 KiB of English to 72 columns | `textwrap` 0.16.4 | 1.42 |
 <!-- /speed -->
 
 ## Differences from the crate

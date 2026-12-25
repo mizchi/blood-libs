@@ -19,7 +19,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `128` | 64 KiB | `murmur3` 0.6.1 | 0.99 |
+| `128` | 64 KiB | `murmur3` 0.6.1 | 0.97 |
 | `32` | 64 KiB | `murmur3` 0.6.1 | 1.00 |
 <!-- /speed -->
 

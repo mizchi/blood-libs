@@ -20,7 +20,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `orient2d` | 10,000 triangles, half of them almost flat | `robust` 1.2.0 | 0.13 |
+| `orient2d` | 10,000 triangles, half of them almost flat | `robust` 1.2.0 | 1.94 |
 <!-- /speed -->
 
 ## Differences from the crate

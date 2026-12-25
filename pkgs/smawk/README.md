@@ -19,7 +19,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `online` | Online column minima of 2,000 columns | `smawk` 0.3.3 | 0.66 |
+| `online` | Online column minima of 2,000 columns | `smawk` 0.3.3 | 0.87 |
 <!-- /speed -->
 
 ## Licence

@@ -22,9 +22,9 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse_binary` | 300 records | `plist` 1.11.0 | 0.84 |
-| `parse_xml` | 300 records | `plist` 1.11.0 | 0.78 |
-| `write_binary` | 300 records | `plist` 1.11.0 | 0.49 |
+| `parse_binary` | 300 records | `plist` 1.11.0 | 1.05 |
+| `parse_xml` | 300 records | `plist` 1.11.0 | 0.91 |
+| `write_binary` | 300 records | `plist` 1.11.0 | 1.35 |
 <!-- /speed -->
 
 ## Differences from the crate

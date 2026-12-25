@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `encode` | 500 subjects in many scripts | `email-encoding` 0.4.4 | 1.24 |
+| `encode` | 500 subjects in many scripts | `email-encoding` 0.4.4 | 1.22 |
 <!-- /speed -->
 
 ## Licence

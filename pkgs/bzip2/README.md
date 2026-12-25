@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
 | `compress` | 128 KiB of English text, level 9 | `bzip2` 0.6.1 | 0.91 |
-| `decompress` | 128 KiB of English text | `bzip2` 0.6.1 | 0.93 |
+| `decompress` | 128 KiB of English text | `bzip2` 0.6.1 | 0.90 |
 <!-- /speed -->
 
 ## Differences from the crate

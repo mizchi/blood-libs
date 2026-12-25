@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `search` | 20 searches among 300 documents | `bm25` 2.3.2 | 3.14 |
+| `search` | 20 searches among 300 documents | `bm25` 2.3.2 | 2.97 |
 <!-- /speed -->
 
 ## Differences from the crate

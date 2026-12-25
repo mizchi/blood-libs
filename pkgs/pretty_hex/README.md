@@ -20,7 +20,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `dump` | 16 KiB | `pretty-hex` 0.5.2 | 1.62 |
+| `dump` | 16 KiB | `pretty-hex` 0.5.2 | 1.61 |
 <!-- /speed -->
 
 ## Differences from the crate

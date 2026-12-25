@@ -22,9 +22,9 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `latin_decode` | 64 KiB of windows-1252 | `encoding_rs` 0.8.44 | 0.09 |
-| `sjis_decode` | 48 KiB of Japanese in Shift_JIS | `encoding_rs` 0.8.44 | 0.51 |
-| `sjis_encode` | 64 KiB of Japanese to Shift_JIS | `encoding_rs` 0.8.44 | 3.95 |
+| `latin_decode` | 64 KiB of windows-1252 | `encoding_rs` 0.8.44 | 1.06 |
+| `sjis_decode` | 48 KiB of Japanese in Shift_JIS | `encoding_rs` 0.8.44 | 1.42 |
+| `sjis_encode` | 64 KiB of Japanese to Shift_JIS | `encoding_rs` 0.8.44 | 4.05 |
 <!-- /speed -->
 
 ## Differences from the crate

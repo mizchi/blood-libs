@@ -19,8 +19,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `decode` | 80 KiB of text | `z85` 3.0.7 | 0.10 |
-| `encode` | 64 KiB | `z85` 3.0.7 | 0.21 |
+| `decode` | 80 KiB of text | `z85` 3.0.7 | 1.27 |
+| `encode` | 64 KiB | `z85` 3.0.7 | 1.16 |
 <!-- /speed -->
 
 ## Licence

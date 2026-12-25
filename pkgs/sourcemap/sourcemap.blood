@@ -186,17 +186,22 @@ priv fn decode(s: str, sources: u64, names: u64) -> Vec<Mapping> fails { Error }
     out
 }
 
+@inline(always)
+priv fn place(m: Mapping) -> u64 { m.line.to_u64() << 32 | m.column.to_u64() }
+
 /// The mapping that covers a position: the last one that starts at or before it, which can be on an earlier line.
 /// Where several start at the very position, the first of them.
 pub fn SourceMap.lookup(m: SourceMap, line: u32, column: u32) -> Option<Mapping> {
-    let (low, high) = (0u64, m.mappings.len())
-    while low < high {
-        let middle = (low + high) / 2
-        let x = m.mappings[middle]
-        if x.line < line || x.line == line && x.column <= column { low = middle + 1 } else { high = middle }
+    if m.mappings.is_empty() { return .None }
+    // どちらの半分へ進むかは読めないので、分岐にしない。
+    let wanted = line.to_u64() << 32 | column.to_u64()
+    let (low, count) = (0u64, m.mappings.len())
+    while count > 1 {
+        let half = count / 2
+        low += if place(m.mappings[low + half]) <= wanted { half } else { 0 }
+        count -= half
     }
-    if low == 0 { return .None }
-    low -= 1
+    if place(m.mappings[low]) > wanted { return .None }
     let found = m.mappings[low]
     if found.line == line && found.column == column {
         while low > 0 && m.mappings[low - 1].line == line && m.mappings[low - 1].column == column { low -= 1 }

@@ -19,7 +19,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `slugify` | Titles in many scripts, 32 KiB in all | `slug` 0.1.6 | 0.31 |
+| `slugify` | Titles in many scripts, 32 KiB in all | `slug` 0.1.6 | 0.95 |
 <!-- /speed -->
 
 ## Licence

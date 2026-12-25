@@ -23,8 +23,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `gamma` | 10,000 numbers | `rand_distr` 0.6.0 | 0.80 |
-| `normal` | 10,000 numbers | `rand_distr` 0.6.0 | 0.55 |
+| `gamma` | 10,000 numbers | `rand_distr` 0.6.0 | 0.85 |
+| `normal` | 10,000 numbers | `rand_distr` 0.6.0 | 1.01 |
 <!-- /speed -->
 
 ## Licence

@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
 | `decode` | 200 keys of 32 bytes | `bs58` 0.5.1 | 2.83 |
-| `encode` | 200 keys of 32 bytes | `bs58` 0.5.1 | 1.82 |
+| `encode` | 200 keys of 32 bytes | `bs58` 0.5.1 | 1.85 |
 <!-- /speed -->
 
 ## Licence

@@ -24,9 +24,9 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `combinations` | 4 out of 24 items, 10,626 combinations | `itertools` 0.14.0 | 1.61 |
-| `kmerge` | Merge 64 sorted lists of 128 numbers | `itertools` 0.14.0 | 0.42 |
-| `unique` | Unique values of 10,000 numbers | `itertools` 0.14.0 | 1.99 |
+| `combinations` | 4 out of 24 items, 10,626 combinations | `itertools` 0.14.0 | 2.48 |
+| `kmerge` | Merge 64 sorted lists of 128 numbers | `itertools` 0.14.0 | 0.93 |
+| `unique` | Unique values of 10,000 numbers | `itertools` 0.14.0 | 2.01 |
 <!-- /speed -->
 
 ## Differences from the crate

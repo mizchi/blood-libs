@@ -19,7 +19,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `strip` | 90 KiB with comments | `json-strip-comments` 3.1.3 | 0.82 |
+| `strip` | 90 KiB with comments | `json-strip-comments` 3.1.3 | 0.79 |
 <!-- /speed -->
 
 ## Differences from the crate
