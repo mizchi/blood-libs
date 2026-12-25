@@ -1,12 +1,12 @@
-# Blood で速くする方法
+# How to make Blood code fast
 
-1 万件から 64 キーを二分探索すると、整列確認込みで 46.79 µs、同じビューを再利用すると 2.76 µs かかった。全キーの検査だけで 44.14 µs。初回を速くしたいなら、まず全件を走査するループを調べる。
+Binary search for 64 keys among 10,000 entries took 46.79 µs including the check that they are sorted, and 2.76 µs when the same view was reused. Checking all the keys took 44.14 µs by itself. To make the first run faster, start with the loop that goes over every entry.
 
-このメモでは [FlatBuffers の実測](bench/README.md) を例に、手を入れる順番をまとめる。Apple M5、Blood 0.0.22、ネイティブの `--release --opt 3` で測った。特記がなければキーは 8 バイトの ASCII、値は 64 バイト。ファイル I/O は計測外。
+This note uses [measurements of FlatBuffers](bench/README.md) as the example and gives an order in which to work. They were taken on an Apple M5 with Blood 0.0.22, native code built with `--release --opt 3`. Unless noted, keys are 8 bytes of ASCII and values are 64 bytes. File I/O is not included.
 
-## 1. 準備と繰り返しを分けて測る
+## 1. Measure preparation and repetition separately
 
-同じ入力で「準備だけ」「準備から結果を返すまで」「準備済みの状態で繰り返す処理」を別々に測る。[計測コード](bench/flat.blood) では、ビューを作る行を計測区間のどちら側に置くかで分けた。
+With the same input, measure "only the preparation", "from the preparation to returning a result" and "the work repeated after the preparation" separately. In [the measuring code](bench/flat.blood), the difference is on which side of the measured part the line that makes the view stands.
 
 ```blood
 measure("sorted.check", count) { playground.snapshot.open(data)?.sorted()?.len() }?
@@ -17,63 +17,63 @@ measure("sorted.batch64", expected) {
 measure("sorted.warm64", expected) { lookup_many(sorted, keys)? }?
 ```
 
-`sorted` は計測前に作っておく。`measure` は `std.perf.Bencher` で反復し、返り値を `std.u64.black_box` に渡す。検索結果の長さと末尾バイトを合計して期待値と照合する。速くなったように見えても、処理が消えたり、別の結果を返したりしていないか確認する。
+`sorted` is made before measuring. `measure` repeats the work with `std.perf.Bencher` and passes what it returns to `std.u64.black_box`. The lengths and last bytes of the results are added up and compared with the expected value. Even when something looks faster, check that the work was not optimised away and that it does not return a different result.
 
-## 2. 必要な分だけ借りて読む
+## 2. Borrow and read only what you need
 
-| 読み取りの目的 | 測った処理 | 1 万件での中央値 |
+| What you want to read | What was measured | Median for 10,000 entries |
 |---|---|---:|
-| 先頭のキーを 1 回だけ読む | `open` と線形探索 | 0.015 µs |
-| 全体に散らばる 64 キーを読む | 線形探索を 64 回 | 1,292.43 µs |
-| 同じ 64 キーを整列済みのデータから読む | 整列確認 1 回と二分探索 64 回 | 46.79 µs |
-| 全要素を所有して使う | `decode` で全件復元 | 307.46 µs |
+| The first key, once | `open` and a linear search | 0.015 µs |
+| 64 keys spread over the whole | 64 linear searches | 1,292.43 µs |
+| The same 64 keys, from sorted data | 1 check of the order and 64 binary searches | 46.79 µs |
+| Every entry, owned | Restoring everything with `decode` | 307.46 µs |
 
-[検索 API](flat_snapshot.blood) は `Option<[u8]>` を返し、`from { v }` で借用元を示す。元のバッファが生きている間に比較や出力を済ませれば、値ごとの `str` 生成を省ける。
+[The lookup API](flat_snapshot.blood) returns `Option<[u8]>` and names what it borrows from with `from { v }`. If you finish comparing or printing while the original buffer is alive, no `str` has to be made for each value.
 
-借用を使っていても、関数の途中で確保やコピーが起きることはある。そこで [64 KiB の値を探すテスト](flat_snapshot_tests.blood) の補助関数に次の上限を付けた。計測対象はバッファを開いて値を照合するまで。テストデータの作成は外に置く。
+Even code that borrows can allocate or copy somewhere inside a function. So the helper function in [the test that finds a 64 KiB value](flat_snapshot_tests.blood) has the limits below. They cover opening the buffer up to comparing the value. Making the test data is left outside.
 
 ```blood
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 ```
 
-## 3. 一度確認した条件を型に持たせる
+## 3. Let a type carry a condition that was checked once
 
-[`SnapshotView.sorted()`](flat_snapshot.blood) は全キーの参照先、長さ、終端、UTF-8、順序を確認して `SortedSnapshotView` を返す。この型だけが、同じ不変バッファ上でキーの再検査を省ける。全行でキーの位置が同じなら、その相対位置も保存する。位置が異なる場合は行ごとの vtable を読む。
+[`SnapshotView.sorted()`](flat_snapshot.blood) checks where every key points, its length, its terminator, its UTF-8 and the order, and returns a `SortedSnapshotView`. Only this type can skip checking the keys again, on the same immutable buffer. If the key is at the same position in every row, that relative position is kept too. If the positions differ, the vtable of each row is read.
 
-値はまだ検査していない。一致した行で初めて検査する。並びが逆の入力、破損したキーや値、重複キーで最初の値を返す挙動をテストに残す。
+The values have not been checked yet. A value is checked only when its row matches. Keep tests for input in reverse order, for corrupt keys and values, and for returning the first value when keys are duplicated.
 
-インライン化を試す前に、この変更の効果を測った。64 キーの再検索は 8.52 → 3.92 µs に短縮した。一方、共通の位置を調べる分だけ初回の検査は 62.97 → 64.24 µs に増えた。先頭付近を 1 回探すだけなら、整列確認の要らない線形探索が速い。
+The effect of this change was measured before trying inlining. Looking up 64 keys again went from 8.52 to 3.92 µs. On the other hand, finding the shared position made the first check go from 62.97 to 64.24 µs. For a single lookup near the start, a linear search, which needs no check of the order, is faster.
 
-## 4. 全件処理ではループ内の仕事を減らす
+## 4. When processing everything, do less inside the loop
 
-- **出力件数がわかるなら容量を先に確保する。** [`read_tables`](flatbuffers.blood) は入力のベクタがバッファ内に収まることを確認し、`std.Vec.with_capacity<T>(items.len())` で復元先を作る。各要素が所有する文字列の確保は残る。
-- **文字列変換と検査をまとめる。** [`read_string`](flatbuffers.blood) は境界と終端を確認し、ASCII なら `std.bytes.to_str_ascii`、それ以外は `std.text.from_utf8_slice` で復元する。変換前の UTF-8 全走査を省いた。日本語が多い入力では ASCII 判定の分だけ余計に読む可能性があるので、実データでも測る。
-- **型から決まる値はコンパイル時に計算する。** [`@derive` の実装](flat_derive.blood) で `Entry` のフィールド位置と vtable を定数にした。1,000 件の書き込みは変更前後で 14.76 → 11.61 µs。出力はバイト単位で一致した。`just flat-derive` で `Entry` の `write_table` にある `push_u64_le` と固定オフセットを確認できる。
+- **If you know how many items will come out, reserve the capacity first.** [`read_tables`](flatbuffers.blood) checks that the input vector fits in the buffer and makes the destination with `std.Vec.with_capacity<T>(items.len())`. The allocations for the strings that each element owns remain.
+- **Do the conversion to a string and the check together.** [`read_string`](flatbuffers.blood) checks the bounds and the terminator, then restores the text with `std.bytes.to_str_ascii` if it is ASCII and with `std.text.from_utf8_slice` otherwise. This removed a full pass over the UTF-8 before the conversion. Input with a lot of Japanese may be read a little more, for the ASCII check, so measure with real data too.
+- **Compute at compile time what the types decide.** [The `@derive` implementation](flat_derive.blood) turned the field positions and the vtable of `Entry` into constants. Writing 1,000 entries went from 14.76 to 11.61 µs, and the output was the same byte for byte. `just flat-derive` shows the `push_u64_le` calls and fixed offsets in `write_table` of `Entry`.
 
-事前確保だけを切り替えた別計測では、1 万件の全件復元は空の `Vec` から始めると 354.10 µs、容量を指定すると 350.40 µs だった。実行順を交互にした 60 組のうち短縮したのは 42 組。中央値の差は約 1% で、今回の入力では事前確保だけで大幅な短縮は得られなかった。
+In a separate measurement that changed only the reservation, restoring all 10,000 entries took 354.10 µs starting from an empty `Vec`, and 350.40 µs with the capacity given. Of 60 pairs run in alternating order, 42 got faster. The medians differ by about 1%, so reserving alone did not save much on this input.
 
-## 5. 呼び出しが残る箇所でインライン化を試す
+## 5. Try inlining where calls remain
 
-整列確認では各行で `Tables.get` から `table_at`、`Table.string_range` から `string_bounds` と `required` を呼ぶ。呼び出し側に展開すると、テーブルの受け渡しやフィールド位置の計算を、コンパイラがまとめて最適化できる。
+The check of the order calls `table_at` from `Tables.get`, and `string_bounds` and `required` from `Table.string_range`, for every row. When these are expanded into the caller, the compiler can optimise the passing of tables and the computation of field positions together.
 
-効果を切り分けるため、現行の [flatbuffers.blood](flatbuffers.blood) にある `@inline(always)` 6 か所の有無だけを変えた。両方を同じ実行ファイルに入れ、実行順を交互にした 60 組の中央値。1 万件の整列確認と 64 キー検索の合計で、冒頭の通常ベンチマークとは別計測。256 バイトのキーは、8 バイトの連番に同じ文字を 248 バイト足した。
+To isolate the effect, only the 6 uses of `@inline(always)` in the current [flatbuffers.blood](flatbuffers.blood) were added or removed. Both versions were put in one executable, and these are medians of 60 pairs run in alternating order. The time is the total for checking the order of 10,000 entries and looking up 64 keys, measured separately from the ordinary benchmark at the top. The 256-byte keys are the 8-byte serial numbers followed by 248 bytes of the same character.
 
-| キー長 | コンパイラに任せる | 強制インライン化 | 短縮した組数 |
+| Key length | Left to the compiler | Forced inlining | Pairs that got faster |
 |---:|---:|---:|---:|
 | 8 B | 62.97 µs | 44.06 µs | 60 / 60 |
 | 256 B | 87.93 µs | 65.73 µs | 59 / 60 |
 
-同じ 2 版で [ベンチマーク本体](bench/flat.blood) を個別にビルドすると、macOS の `size -m` で測った機械語部分（`__text`）は 256,892 → 259,580 バイトに増えた。頻繁に通る処理に絞り、速度とコードサイズを両方見る。
+Building [the benchmark itself](bench/flat.blood) with each of the two versions, the machine code (`__text`), measured with `size -m` on macOS, grew from 256,892 to 259,580 bytes. Limit this to code that runs often, and look at both speed and code size.
 
-## 変更を確かめる
+## Checking a change
 
-リポジトリのルートで実行する。[必要なツールと比較条件](bench/README.md) も参照。
+Run these at the root of the repository. See also [the tools you need and the conditions of the comparison](bench/README.md).
 
 ```sh
-just check       # 型検査と lint
-just test        # パッケージ全体のテスト
-just flat-test   # ネイティブのテストと flatc との相互運用
-just flat-bench  # 中央値、四分位数、ヒープ確保回数
+just check       # type checking and lint
+just test        # tests of the whole package
+just flat-test   # native tests, and interoperability with flatc
+just flat-bench  # medians, quartiles and numbers of heap allocations
 ```
 
-変更前後で入力とビルド条件をそろえる。`just flat-bench` は現行版を測り、毎回 `dist/flat-bench.json` を更新する。変更前の結果は別名で保存しておく。表は µs、JSON の `ns_per_op` は ns。初回を改善したいときは `sorted.batch64`、繰り返しを改善したいときは `sorted.warm64` の中央値と中央 50% の範囲を見比べる。
+Keep the input and the build settings the same before and after a change. `just flat-bench` measures the current version and updates `dist/flat-bench.json` every time, so save the earlier results under another name. The table is in µs, and `ns_per_op` in the JSON is in ns. To improve the first run, compare the median and the middle 50% of `sorted.batch64`. To improve repeated runs, compare those of `sorted.warm64`.

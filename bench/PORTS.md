@@ -1,4 +1,4 @@
-# Blood 版の最適化と計測
+# Optimising and measuring the Blood ports
 
 ```sh
 just ports-test
@@ -8,178 +8,178 @@ just ports-bench --moonbit
 just ports-bench --moonbit-byte
 ```
 
-[ベンチマーク](ports.blood) を [Python スクリプト](ports.py) が `blood build --release --opt 3` でビルドする。既定では `dist/ports-bench.json` に全サンプルを書き、中央値と四分位点を表示する。テスト用の入力はプログラム内で生成する。
+[A Python script](ports.py) builds [the benchmark](ports.blood) with `blood build --release --opt 3`. By default it writes every sample to `dist/ports-bench.json` and shows medians and quartiles. The test input is generated inside the program.
 
-## mizchi/pixelmatch の RGBA8 API との比較
+## Comparison with the RGBA8 API of mizchi/pixelmatch
 
-`just ports-bench --moonbit-byte` は `../pixelmatch-mbt` の作業ツリーを 1 回ビルドして、`pixelmatch` と `pixelmatch_rgba` の両方を呼ぶ。どちらの API にも同じ行・区間スキップと AA 判定の省略が入っている。`--moonbit` も同じ計測プログラムを使うため、どちらのコマンドにも `pixelmatch_rgba` を含むチェックアウトが必要。計測用の差分は適用しない。サンプルは `dist/pixelmatch-byte.json` に保存する。
+`just ports-bench --moonbit-byte` builds the working tree of `../pixelmatch-mbt` once and calls both `pixelmatch` and `pixelmatch_rgba`. Both APIs have the same skipping of rows and stretches, and the same way of leaving out anti-aliasing (AA) detection. `--moonbit` uses the same measuring program, so both commands need a checkout that has `pixelmatch_rgba`. No patch is applied for measuring. The samples are saved in `dist/pixelmatch-byte.json`.
 
-入力は 1920 × 1080 の合成画像 6 組で、画像生成と入力の Byte 配列への変換は計測外。差分画像を描画する場合は、呼び出しごとの出力配列の確保を含めた。計測前に両 API と Blood の差分件数および各画像の RGBA 全 8,294,400 バイトの一致を確認する。
+The input is 6 pairs of synthetic 1920 × 1080 images. Making the images and converting the input to a Byte array are not measured. When a difference image is drawn, allocating the output array on every call is included. Before measuring, it is confirmed that both APIs and Blood agree on the number of differences and on all 8,294,400 RGBA bytes of each image.
 
-Apple M5 の native release ビルドで実行順を反転して 2 周し、計 30 サンプルの中央値を取った。今回の計測には変更前の `aab5b0a` の実行ファイルも加え、同じ 6 組で件数と RGBA 全体が一致した。通常のコマンドで比較する MoonBit 版は現在の 2 API。
+These are medians of 30 samples in all, from two rounds of native release builds on an Apple M5, with the order reversed in the second. This measurement also included the executable of `aab5b0a`, from before the change, which agreed on the counts and on all the RGBA data for the same 6 pairs. The MoonBit versions that the ordinary command compares are the 2 current APIs.
 
-**差分画素数の計算（ms）**
+**Counting the pixels that differ (ms)**
 
-| 入力 | 旧 Image | 現 Image | 現 RGBA8 | Blood SIMD | Blood SIMD＋10 スレッド設定 |
+| Input | Old Image | Current Image | Current RGBA8 | Blood SIMD | Blood SIMD, 10 threads allowed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 完全一致 | 3.439 | 0.750 | 0.178 | 0.155 | 0.065 |
-| 約 0.1% 変更 | 3.679 | 1.374 | 0.680 | 0.509 | 0.139 |
-| 全画素反転、AA 判定なし | 8.247 | 8.355 | 8.370 | 2.867 | 0.538 |
-| 縞模様の境界を変更 | 6.376 | 6.731 | 6.644 | 4.373 | 0.840 |
-| 全画素反転、AA 判定あり | 109.352 | 18.648 | 18.474 | 6.606 | 1.116 |
-| 半透明を含む全画素反転 | 198.286 | 23.865 | 23.318 | 8.857 | 1.755 |
+| Identical | 3.439 | 0.750 | 0.178 | 0.155 | 0.065 |
+| About 0.1% changed | 3.679 | 1.374 | 0.680 | 0.509 | 0.139 |
+| All pixels inverted, no AA detection | 8.247 | 8.355 | 8.370 | 2.867 | 0.538 |
+| Boundaries of stripes changed | 6.376 | 6.731 | 6.644 | 4.373 | 0.840 |
+| All pixels inverted, with AA detection | 109.352 | 18.648 | 18.474 | 6.606 | 1.116 |
+| All pixels inverted, some translucent | 198.286 | 23.865 | 23.318 | 8.857 | 1.755 |
 
-**差分画像の生成（ms）**
+**Making the difference image (ms)**
 
-| 入力 | 旧 Image | 現 Image | 現 RGBA8 | Blood SIMD | Blood SIMD＋10 スレッド設定 |
+| Input | Old Image | Current Image | Current RGBA8 | Blood SIMD | Blood SIMD, 10 threads allowed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 約 0.1% 変更 | 16.811 | 6.717 | 5.551 | 2.427 | 0.532 |
-| 全画素反転、AA 判定なし | 11.716 | 12.749 | 12.859 | 3.143 | 0.642 |
-| 縞模様の境界を変更 | 19.268 | 11.575 | 11.154 | 5.752 | 1.157 |
-| 全画素反転、AA 判定あり | 112.715 | 23.932 | 22.982 | 6.767 | 1.258 |
-| 半透明を含む全画素反転 | 205.437 | 31.063 | 28.713 | 10.279 | 1.951 |
+| About 0.1% changed | 16.811 | 6.717 | 5.551 | 2.427 | 0.532 |
+| All pixels inverted, no AA detection | 11.716 | 12.749 | 12.859 | 3.143 | 0.642 |
+| Boundaries of stripes changed | 19.268 | 11.575 | 11.154 | 5.752 | 1.157 |
+| All pixels inverted, with AA detection | 112.715 | 23.932 | 22.982 | 6.767 | 1.258 |
+| All pixels inverted, some translucent | 205.437 | 31.063 | 28.713 | 10.279 | 1.951 |
 
-約 0.1% 変更の件数計算では、MoonBit RGBA8 に対する Blood 単一スレッド SIMD 版の速度は 1.34 倍、10 スレッド設定では 4.89 倍になった。同色の隣接画素がない全画素反転では、MoonBit の両 API でも AA の近傍探索を大幅に減らせる。縞模様の件数計算は RGBA8 で旧版より約 4% 遅く、AA 判定なしの全画素反転で差分画像を生成すると約 10% 遅かった。
+For counting with about 0.1% changed, the single-threaded SIMD version of Blood was 1.34 times as fast as MoonBit RGBA8, and 4.89 times with 10 threads allowed. When all pixels are inverted and no neighbouring pixels have the same colour, both MoonBit APIs can also skip most of the neighbourhood search for AA. RGBA8 was about 4% slower than the old version at counting the stripes, and about 10% slower at making the difference image when all pixels are inverted without AA detection.
 
-## 参考記録・配列の要素型だけを変更した実験
+## For reference: changing only the element type of the array
 
-以下は本体への反映前に `mizchi/pixelmatch-mbt` の `aab5b0a` から一時コピーを 2 組作り、片方だけに [Byte 版の差分](moonbit-byte.patch) を適用したときの結果。ここで試した C 版の Byte 化は現在の MoonBit 公開 API には含まれない。
+These are results from before this was adopted. Two temporary copies were made from `aab5b0a` of `mizchi/pixelmatch-mbt`, and [the patch for the Byte version](moonbit-byte.patch) was applied to one of them. The change of the C version to Byte that was tried here is not part of the current public API of MoonBit.
 
-MoonBit の `Image.data` を `FixedArray[Int32]` から `FixedArray[Byte]` に変え、読み出し時に整数に広げて計算し、書き込み時にバイトに戻す。C 版も入力ポインタと `memcmp` の要素幅を変更する。YIQ の計算、しきい値、アンチエイリアス（AA）の判定方法は両 MoonBit 版で同じ。1920 × 1080 の RGBA 画像 1 枚の画素配列は 31.64 MiB から 7.91 MiB になる。
+`Image.data` in MoonBit is changed from `FixedArray[Int32]` to `FixedArray[Byte]`, widened to integers when read for computing, and turned back into bytes when written. In the C version, the input pointers and the element width of `memcmp` are changed too. The YIQ computation, the threshold and the way of detecting AA are the same in both MoonBit versions. The pixel array of one 1920 × 1080 RGBA image goes from 31.64 MiB to 7.91 MiB.
 
-Apple M5 のネイティブ実行で、画像ごとに MoonBit Int32、MoonBit Byte、Blood の最適化前、SIMD、SIMD と並列処理の併用を順に測定し、2 周目はこの順を反転した。以下は各 30 サンプルの中央値。画像生成とファイル入出力は計測外で、差分画像の生成には出力先の確保を含む。計測前に 6 組すべてで、両 MoonBit 版と Blood 版の件数と各 8,294,400 バイトの差分画像を照合した。
+Running natively on an Apple M5, each image was measured with MoonBit Int32, MoonBit Byte, Blood before optimisation, SIMD, and SIMD with parallel processing, in that order, and in the reverse order in the second round. The tables show medians of 30 samples each. Making images and file I/O are not measured, and making the difference image includes allocating the output. Before measuring, the counts and the 8,294,400 bytes of each difference image were compared between both MoonBit versions and Blood for all 6 pairs.
 
-**差分画素数の計算（ms）**
+**Counting the pixels that differ (ms)**
 
-| 入力 | MoonBit Int32 | MoonBit Byte | Blood 最適化前 | Blood SIMD | Blood SIMD＋10 スレッド設定 |
+| Input | MoonBit Int32 | MoonBit Byte | Blood before optimisation | Blood SIMD | Blood SIMD, 10 threads allowed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 完全一致 | 3.428 | 3.639 | 0.158 | 0.160 | 0.073 |
-| 約 0.1% 変更 | 3.701 | 3.593 | 1.768 | 0.517 | 0.152 |
-| 全画素反転、AA 判定なし | 8.412 | 8.310 | 6.485 | 2.870 | 0.524 |
-| 縞模様の境界を変更 | 6.476 | 6.139 | 5.159 | 4.319 | 0.775 |
-| 全画素反転、AA 判定あり | 111.840 | 111.842 | 153.823 | 7.075 | 1.173 |
-| 半透明を含む全画素反転 | 237.728 | 222.092 | 190.423 | 9.993 | 1.847 |
+| Identical | 3.428 | 3.639 | 0.158 | 0.160 | 0.073 |
+| About 0.1% changed | 3.701 | 3.593 | 1.768 | 0.517 | 0.152 |
+| All pixels inverted, no AA detection | 8.412 | 8.310 | 6.485 | 2.870 | 0.524 |
+| Boundaries of stripes changed | 6.476 | 6.139 | 5.159 | 4.319 | 0.775 |
+| All pixels inverted, with AA detection | 111.840 | 111.842 | 153.823 | 7.075 | 1.173 |
+| All pixels inverted, some translucent | 237.728 | 222.092 | 190.423 | 9.993 | 1.847 |
 
-**差分画像の生成（ms）**
+**Making the difference image (ms)**
 
-| 入力 | MoonBit Int32 | MoonBit Byte | Blood 最適化前 | Blood SIMD | Blood SIMD＋10 スレッド設定 |
+| Input | MoonBit Int32 | MoonBit Byte | Blood before optimisation | Blood SIMD | Blood SIMD, 10 threads allowed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 約 0.1% 変更 | 16.851 | 16.387 | 5.439 | 2.497 | 0.618 |
-| 全画素反転、AA 判定なし | 11.900 | 11.629 | 10.902 | 3.143 | 0.650 |
-| 縞模様の境界を変更 | 19.776 | 18.933 | 8.642 | 5.658 | 1.107 |
-| 全画素反転、AA 判定あり | 113.032 | 116.106 | 154.988 | 7.031 | 1.495 |
-| 半透明を含む全画素反転 | 222.029 | 237.319 | 192.257 | 10.879 | 2.057 |
+| About 0.1% changed | 16.851 | 16.387 | 5.439 | 2.497 | 0.618 |
+| All pixels inverted, no AA detection | 11.900 | 11.629 | 10.902 | 3.143 | 0.650 |
+| Boundaries of stripes changed | 19.776 | 18.933 | 8.642 | 5.658 | 1.107 |
+| All pixels inverted, with AA detection | 113.032 | 116.106 | 154.988 | 7.031 | 1.495 |
+| All pixels inverted, some translucent | 222.029 | 237.319 | 192.257 | 10.879 | 2.057 |
 
-通常の `pixelmatch` が件数を数える時間は、Byte 版で Int32 版の約 93〜106% だった。6 条件のうち複数で四分位範囲が重なり、画素配列を 4 分の 1 にしても一貫した高速化は見られなかった。約 0.1% 変更のケースで Byte 版に対する Blood の速度は、単一スレッドの SIMD 版で 6.95 倍、10 スレッド設定で 23.68 倍だった。
+The time the ordinary `pixelmatch` takes to count was about 93–106% of the Int32 version in the Byte version. The interquartile ranges overlap in several of the 6 cases, and making the pixel array a quarter of the size did not bring a consistent gain. With about 0.1% changed, Blood was 6.95 times as fast as the Byte version with SIMD on a single thread, and 23.68 times with 10 threads allowed.
 
-AA 判定ありの全画素反転では、最適化前の Blood 版のほうが MoonBit Byte 版より時間がかかる。最適化後の Blood 版は同色の隣接画素がない区間で近傍の探索を省く。この入力はその省略が特に効くため、速度差にはアルゴリズムの違いも含まれる。
+When all pixels are inverted with AA detection, Blood before optimisation takes longer than the MoonBit Byte version. After optimisation, Blood skips the neighbourhood search in stretches where no neighbouring pixels have the same colour. That is especially effective for this input, so the difference in speed also includes a difference in algorithm.
 
-**C 実装を呼ぶ `pixelmatch_fast` の件数計算（ms）**
+**Counting with `pixelmatch_fast`, which calls the C implementation (ms)**
 
-| 入力 | MoonBit Int32 | MoonBit Byte | Byte 化による倍率 | Blood SIMD | Blood SIMD＋10 スレッド設定 |
+| Input | MoonBit Int32 | MoonBit Byte | Gain from Byte | Blood SIMD | Blood SIMD, 10 threads allowed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 完全一致 | 0.750 | 0.177 | 4.23 倍 | 0.160 | 0.073 |
-| 全画素反転、AA 判定なし | 6.851 | 6.681 | 1.03 倍 | 2.870 | 0.524 |
+| Identical | 0.750 | 0.177 | 4.23× | 0.160 | 0.073 |
+| All pixels inverted, no AA detection | 6.851 | 6.681 | 1.03× | 2.870 | 0.524 |
 
-完全一致では C 側が行ごとの `memcmp` で処理を終えられる。Byte 版は比較対象のバイト数が 4 分の 1 になり、Blood の単一スレッド版との差も約 1.11 倍に縮まった。全画素の色差を計算する場合は Byte 化しても改善は約 2.5% だった。両 MoonBit 版の `pixelmatch_fast` には、後述のしきい値の違いを補正するため √0.1 を渡した。
+For identical images, the C side can finish with a `memcmp` per row. The Byte version has a quarter of the bytes to compare, and the gap to Blood on a single thread shrank to about 1.11 times. When the colour difference of every pixel is computed, changing to Byte improved it by only about 2.5%. `pixelmatch_fast` was given √0.1 in both MoonBit versions, to correct for the difference in threshold described below.
 
-## 参考記録・変更前の MoonBit ネイティブ版との比較
+## For reference: comparison with the native MoonBit versions before the change
 
-`just ports-bench --moonbit` は [MoonBit の計測コード](ports.mbt) と兄弟ディレクトリの実装を一時ディレクトリにコピーし、`moon build --target native --release` でビルドする。結果は `dist/ports-moonbit.json` に保存する。MoonBit の `moon` と C コンパイラが必要。Parquet のテストデータを読むために `moonbitlang/x@0.5.9` を使う。
+`just ports-bench --moonbit` copies [the measuring code for MoonBit](ports.mbt) and the implementations in the sibling directories to a temporary directory, and builds them with `moon build --target native --release`. The results are saved in `dist/ports-moonbit.json`. It needs the `moon` command of MoonBit and a C compiler. `moonbitlang/x@0.5.9` is used to read the Parquet test data.
 
-計測機は Apple M5（10 コア、32 GiB、macOS 26.6.2）。Blood 0.0.22、moonc v1.0.0-rc3+59b6157b9、Apple Clang 21.0.0（MoonBit native の既定の `-O2`）。比較元は `../pixelmatch-mbt` の `aab5b0a`、`../ripple` の `a207cc5`、`../parquet-mbt` の `924dc88`。ファイル I/O、入力生成、起動時間は含めない。実行順を反転して 2 回測り、各回 3 バッチのウォームアップ後の 15 バッチ、計 30 サンプルの中央値を使った。
+The machine is an Apple M5 (10 cores, 32 GiB, macOS 26.6.2), with Blood 0.0.22, moonc v1.0.0-rc3+59b6157b9 and Apple Clang 21.0.0 (`-O2`, the default of MoonBit native). The versions compared are `aab5b0a` of `../pixelmatch-mbt`, `a207cc5` of `../ripple` and `924dc88` of `../parquet-mbt`. File I/O, making the input and starting up are not included. It was measured twice with the order reversed, with 15 batches after 3 batches of warm-up each time, and the medians of the 30 samples are used.
 
 ### pixelmatch
 
-1920 × 1080 の合成画像 6 組で、差分画素数と出力 RGBA 全体の位置付きチェックサムを照合する。両版とも通常のしきい値は 0.1。MoonBit の `pixelmatch` には件数だけなら `None`、描画時は毎回新しく確保した出力を渡す。入力は MoonBit 版が 1 チャンネル 32 ビット、Blood 版が 8 ビット。表の差にはメモリ使用量やアルゴリズムの差も含まれる。
+For 6 pairs of synthetic 1920 × 1080 images, the number of differing pixels and a position-dependent checksum of the whole RGBA output are compared. The ordinary threshold is 0.1 in both. `pixelmatch` in MoonBit is given `None` for counting only, and a newly allocated output each time for drawing. The input has 32 bits per channel in MoonBit and 8 bits in Blood. The differences in the tables also include differences in memory use and in algorithm.
 
-**差分画素数の計算（ms）**
+**Counting the pixels that differ (ms)**
 
-| 入力 | MoonBit | Blood SIMD | Blood SIMD＋10 スレッド設定 | 単一／並列の倍率 |
+| Input | MoonBit | Blood SIMD | Blood SIMD, 10 threads allowed | Ratio, single / parallel |
 | --- | ---: | ---: | ---: | ---: |
-| 完全一致 | 3.506 | 0.165 | 0.062 | 21.18 倍／56.14 倍 |
-| 約 0.1% 変更 | 4.397 | 0.545 | 0.170 | 8.06 倍／25.79 倍 |
-| 全画素反転、AA 判定なし | 8.671 | 2.924 | 0.569 | 2.97 倍／15.24 倍 |
-| 縞模様の境界を変更 | 6.814 | 4.482 | 0.927 | 1.52 倍／7.35 倍 |
-| 全画素反転、AA 判定あり | 112.320 | 6.713 | 1.267 | 16.73 倍／88.62 倍 |
-| 半透明を含む全画素反転 | 206.098 | 9.817 | 1.648 | 20.99 倍／125.05 倍 |
+| Identical | 3.506 | 0.165 | 0.062 | 21.18× / 56.14× |
+| About 0.1% changed | 4.397 | 0.545 | 0.170 | 8.06× / 25.79× |
+| All pixels inverted, no AA detection | 8.671 | 2.924 | 0.569 | 2.97× / 15.24× |
+| Boundaries of stripes changed | 6.814 | 4.482 | 0.927 | 1.52× / 7.35× |
+| All pixels inverted, with AA detection | 112.320 | 6.713 | 1.267 | 16.73× / 88.62× |
+| All pixels inverted, some translucent | 206.098 | 9.817 | 1.648 | 20.99× / 125.05× |
 
-**差分画像の生成（ms）**
+**Making the difference image (ms)**
 
-| 入力 | MoonBit | Blood SIMD | Blood SIMD＋10 スレッド設定 | 単一／並列の倍率 |
+| Input | MoonBit | Blood SIMD | Blood SIMD, 10 threads allowed | Ratio, single / parallel |
 | --- | ---: | ---: | ---: | ---: |
-| 約 0.1% 変更 | 17.898 | 2.451 | 0.585 | 7.30 倍／30.58 倍 |
-| 全画素反転、AA 判定なし | 12.455 | 3.318 | 0.755 | 3.75 倍／16.51 倍 |
-| 縞模様の境界を変更 | 20.896 | 5.964 | 1.226 | 3.50 倍／17.04 倍 |
-| 全画素反転、AA 判定あり | 116.294 | 6.993 | 1.355 | 16.63 倍／85.83 倍 |
-| 半透明を含む全画素反転 | 214.700 | 11.055 | 2.243 | 19.42 倍／95.73 倍 |
+| About 0.1% changed | 17.898 | 2.451 | 0.585 | 7.30× / 30.58× |
+| All pixels inverted, no AA detection | 12.455 | 3.318 | 0.755 | 3.75× / 16.51× |
+| Boundaries of stripes changed | 20.896 | 5.964 | 1.226 | 3.50× / 17.04× |
+| All pixels inverted, with AA detection | 116.294 | 6.993 | 1.355 | 16.63× / 85.83× |
+| All pixels inverted, some translucent | 214.700 | 11.055 | 2.243 | 19.42× / 95.73× |
 
-MoonBit の C 実装を呼ぶ `pixelmatch_fast` でも件数を測った。ネイティブ版は内部でしきい値を 4 乗するため、通常版の 0.1 の 2 乗に合わせて √0.1 を渡した。不透明な入力で件数が一致した完全一致は 0.932 ms、全画素反転・AA 判定なしは 6.834 ms。後者では Blood が単一スレッドで 2.34 倍、10 スレッド設定で 12.01 倍速かった。
+Counting was also measured with `pixelmatch_fast` of MoonBit, which calls the C implementation. The native version raises the threshold to the fourth power internally, so it was given √0.1 to match the square of 0.1 in the ordinary version. For opaque input where the counts agreed, identical images took 0.932 ms, and all pixels inverted without AA detection took 6.834 ms. For the latter, Blood was 2.34 times as fast on a single thread and 12.01 times with 10 threads allowed.
 
-AA 判定ありの全画素反転と半透明の入力には同じ色の隣接画素がなく、Blood 版は近傍探索をほぼすべて省ける。この条件での倍率を一般のスクリーンショットには当てはめられない。
+When all pixels are inverted with AA detection, and in the translucent input, no neighbouring pixels have the same colour, so Blood can skip almost all of the neighbourhood search. The ratios in these cases cannot be applied to ordinary screenshots.
 
-### ripple と parquet
+### ripple and parquet
 
-ripple は 1 入力を更新して 2 段のクエリを取得する処理を 1,024 回繰り返す。parquet は Blood で生成した同一内容の 1 列 10 万行の PLAIN INT64 をメモリ上で読み、16 行に 1 行の NULL を含む列を復元する。MoonBit は `read_bytes_columnar`、Blood は `open` と `integers` を使い、両方ともフッター解析を含めた。
+ripple repeats 1,024 times: update 1 input and get a query 2 levels deep. parquet reads, from memory, the same data made by Blood: PLAIN INT64 with 1 column of 100,000 rows, and restores the column, in which 1 row in 16 is NULL. MoonBit uses `read_bytes_columnar`, Blood uses `open` and `integers`, and both include parsing the footer.
 
-| 処理 | MoonBit（µs） | Blood（µs） | 倍率 |
+| Work | MoonBit (µs) | Blood (µs) | Ratio |
 | --- | ---: | ---: | ---: |
-| ripple 1,024 回 | 121.70 | 19.44 | 6.26 倍 |
-| parquet 10 万行 | 828.40 | 274.08 | 3.02 倍 |
+| ripple, 1,024 times | 121.70 | 19.44 | 6.26× |
+| parquet, 100,000 rows | 828.40 | 274.08 | 3.02× |
 
-## Blood 版の最適化前後で pixelmatch を比較する
+## Comparing pixelmatch in Blood before and after optimisation
 
-Apple M5、10 コア、32 GiB、macOS 26.6.2、Blood 0.0.22 で計測。画像は 1920 × 1080、RGBA8。表はメモリ上の画像 1 組あたりの中央値（ms）。ファイル I/O と起動時間を除き、差分画像の列には出力バッファの確保も含めた。
+Measured on an Apple M5, 10 cores, 32 GiB, macOS 26.6.2, Blood 0.0.22. The images are 1920 × 1080 RGBA8. The tables show the median (ms) per pair of images in memory. File I/O and start-up time are left out, and the columns for the difference image include allocating the output buffer.
 
-[最適化前の Blood 版](pixelmatch_scalar.blood)、[SIMD 版](../pixelmatch_simd.blood)、[同じ処理をプール幅 10 で並列化した版](../pixelmatch_parallel.blood) の順と、その逆順で計測した。各回、`std.perf.Bencher` で 3 バッチのウォームアップ後に 15 バッチを測定し、計 30 サンプルから集計した。各方式で件数を検査し、差分画像を計測する入力では計測前にアンチエイリアスの除外数と RGBA 全バイトも照合する。
+They were measured in this order and then in reverse: [Blood before optimisation](pixelmatch_scalar.blood), [the SIMD version](../pixelmatch_simd.blood), and [the same work in parallel with a pool 10 wide](../pixelmatch_parallel.blood). Each time, `std.perf.Bencher` measured 15 batches after 3 batches of warm-up, and the figures come from 30 samples in all. The count is checked for every version. For input where the difference image is measured, the number left out as anti-aliasing and every RGBA byte are also compared before measuring.
 
-### 差分画素数だけを取得する
+### Only counting the pixels that differ
 
-| 入力 | 元の実装 | SIMD・1 スレッド | SIMD・10 スレッド設定 | 元の実装に対する倍率 |
+| Input | Original | SIMD, 1 thread | SIMD, 10 threads allowed | Ratio to the original |
 | --- | ---: | ---: | ---: | ---: |
-| 同一画像（equal） | 0.223 | 0.182 | 0.086 | 2.59 倍 |
-| 997 画素に 1 画素を変更（sparse） | 1.983 | 0.561 | 0.167 | 11.86 倍 |
-| 全画素の RGB を反転、AA 判定なし（dense） | 7.507 | 3.241 | 0.628 | 11.96 倍 |
-| 縞の境界を 1 画素ずつ変更（edges） | 5.580 | 4.634 | 1.038 | 5.38 倍 |
-| 全画素の RGB を反転、AA 判定あり（aa） | 165.058 | 7.149 | 1.271 | 129.88 倍 |
-| 透明度も位置で変わる RGB 反転（alpha） | 203.659 | 9.933 | 1.995 | 102.09 倍 |
+| Same image (equal) | 0.223 | 0.182 | 0.086 | 2.59× |
+| 1 pixel in 997 changed (sparse) | 1.983 | 0.561 | 0.167 | 11.86× |
+| RGB of all pixels inverted, no AA detection (dense) | 7.507 | 3.241 | 0.628 | 11.96× |
+| Boundaries of stripes changed by 1 pixel (edges) | 5.580 | 4.634 | 1.038 | 5.38× |
+| RGB of all pixels inverted, with AA detection (aa) | 165.058 | 7.149 | 1.271 | 129.88× |
+| RGB inverted, with opacity that also varies by position (alpha) | 203.659 | 9.933 | 1.995 | 102.09× |
 
-### 差分画像も生成する
+### Making the difference image too
 
-| 入力 | 元の実装 | SIMD・1 スレッド | SIMD・10 スレッド設定 | 元の実装に対する倍率 |
+| Input | Original | SIMD, 1 thread | SIMD, 10 threads allowed | Ratio to the original |
 | --- | ---: | ---: | ---: | ---: |
-| sparse | 6.349 | 2.672 | 0.666 | 9.53 倍 |
-| dense | 12.599 | 3.488 | 0.889 | 14.16 倍 |
-| edges | 9.939 | 6.140 | 1.532 | 6.49 倍 |
-| aa | 159.438 | 7.264 | 1.511 | 105.55 倍 |
-| alpha | 201.030 | 12.619 | 2.830 | 71.04 倍 |
+| sparse | 6.349 | 2.672 | 0.666 | 9.53× |
+| dense | 12.599 | 3.488 | 0.889 | 14.16× |
+| edges | 9.939 | 6.140 | 1.532 | 6.49× |
+| aa | 159.438 | 7.264 | 1.511 | 105.55× |
+| alpha | 201.030 | 12.619 | 2.830 | 71.04× |
 
-### 何が効いたか
+### What worked
 
-- 4 画素の YIQ 色差、半透明の合成、グレーの描画を `simd<f64, 4>` で計算する。しきい値と丸めは元の実装に合わせた。行末の 1〜3 画素はスカラーで処理する。Apple M5 の生成コードでは `fmul.2d`、`fadd.2d`、`fsub.2d` を確認した。
-- 件数だけなら一致する行を飛ばし、変更のある行でも 64 画素単位で一致した区間を飛ばす。差分がほとんどない場合はこの処理が効く。
-- AA と判定するには、両画像で極値の画素の周囲に同色の画素が必要になる。差分候補が 4 画素中 2 画素以上なら、残りの区間を上下左右に 2 画素広げ、同じ RGBA が隣接する箇所を縦横と両対角で探す。どちらかの画像にそのような箇所がなければ、残りの区間の AA 判定を省ける。
-- `aa` と `alpha` は同色の隣接画素がない合成データで、上の省略が特に効く。100 倍を超える倍率にはこの効果も含まれる。境界の周囲に同色画素がある `edges` では通常どおり近傍を調べる。一般のスクリーンショットでの倍率は未測定。
-- タスク間で入力全体を共有し、出力を行単位で分ける。件数だけなら区間ごとの小計を最後に合計する。描画時は各区間の走査が終わった時点でだけアトミック加算する。
+- The YIQ colour difference, blending of translucent pixels and drawing of grey are computed for 4 pixels at a time with `simd<f64, 4>`. The threshold and the rounding match the original. The last 1–3 pixels of a row are handled one at a time. The code generated for the Apple M5 was confirmed to contain `fmul.2d`, `fadd.2d` and `fsub.2d`.
+- When only counting, rows that match are skipped, and in rows with changes, stretches that match are skipped 64 pixels at a time. This helps when there are few differences.
+- For a pixel to be judged AA, there have to be pixels of the same colour around the extreme pixels in both images. If 2 or more of 4 pixels are candidates for a difference, the rest of the stretch is widened by 2 pixels on every side and searched for places where the same RGBA is adjacent, horizontally, vertically and on both diagonals. If either image has no such place, AA detection can be skipped for the rest of the stretch.
+- `aa` and `alpha` are synthetic data in which no neighbouring pixels have the same colour, so the skipping above is especially effective. The ratios above 100 include this effect. In `edges`, which has pixels of the same colour around the boundaries, the neighbourhood is searched as usual. The ratio for ordinary screenshots has not been measured.
+- The tasks share the whole input, and the output is divided by rows. When only counting, the subtotals of the stretches are added up at the end. When drawing, an atomic addition is made only when a stretch has been scanned.
 
-### CLI の起動とファイル読み込みを含めた場合
+### Including CLI start-up and reading files
 
-変更前後のバイナリで `1920 1080 a b` と `1920 1080 a s` を実行した。`a` は上の入力、`b` は `aa`、`s` は `sparse` の比較相手。どちらも既定オプションで、結果はそれぞれ 2,063,836 画素と 2,072 画素。hyperfine 2.0.0、`BLOOD_THREADS=10`、ウォームアップ 3 回、各 16 回の平均 ± 標準偏差。
+`1920 1080 a b` and `1920 1080 a s` were run with the binaries from before and after the change. `a` is the input above, and `b` and `s` are what it is compared with in `aa` and `sparse`. Both use the default options, and the results are 2,063,836 pixels and 2,072 pixels. hyperfine 2.0.0, `BLOOD_THREADS=10`, 3 warm-up runs, mean ± standard deviation of 16 runs each.
 
-| 入力 | 変更前 | 変更後 |
+| Input | Before | After |
 | --- | ---: | ---: |
 | aa | 339.4 ± 160.7 ms | 7.8 ± 2.7 ms |
 | sparse | 6.4 ± 1.7 ms | 5.4 ± 0.8 ms |
 
-CLI の測定はばらつきが大きい。特に sparse ではファイル入力とプロセス起動の割合が大きく、メモリ上の倍率を CLI に当てはめられない。
+Measurements of the CLI vary a lot. In sparse especially, reading the files and starting the process take a large share, so the ratios in memory cannot be applied to the CLI.
 
-## ripple と parquet
+## ripple and parquet
 
-変更前後のバイナリで同じ処理を交互に計測した。前・後・後・前を 4 回繰り返し、各版 120 サンプルの中央値と四分位範囲を記す。通常の `just ports-bench` でこの 2 件について測れるのは現在の実装のみ。
+The same work was measured in turns with the binaries from before and after the change. The order before, after, after, before was repeated 4 times, and the table gives the median and interquartile range of 120 samples of each version. The ordinary `just ports-bench` measures only the current implementation of these 2.
 
-| 処理 | 変更前（µs） | 変更後（µs） |
+| Work | Before (µs) | After (µs) |
 | --- | ---: | ---: |
-| ripple で入力更新と 2 段のクエリ取得を 1,024 回 | 22.06（21.59〜24.03） | 20.03（19.48〜20.81） |
-| parquet で NULL を含む PLAIN INT64 を 10 万件復元 | 413.70（400.82〜419.80） | 261.10（257.24〜272.86） |
+| ripple: update an input and get a query 2 levels deep, 1,024 times | 22.06 (21.59–24.03) | 20.03 (19.48–20.81) |
+| parquet: restore 100,000 PLAIN INT64 values including NULLs | 413.70 (400.82–419.80) | 261.10 (257.24–272.86) |
 
-[ripple](../ripple.blood) は既存キーを一度検索し、同じ位置で値を比較・更新する。[parquet](../parquet_pages.blood) は 16 件に 1 件が NULL の列を、フッター解析済みの状態から復元した。ページの長さを検査して出力容量を確保し、PLAIN の値を直接 `Option<i64>` に書くことで、復元 1 回あたりのヒープ確保は 18 回から 2 回に減った。
+[ripple](../ripple.blood) looks up an existing key once, and compares and updates the value at the same position. [parquet](../parquet_pages.blood) restored a column in which 1 value in 16 is NULL, starting with the footer already parsed. Checking the page length, reserving the output capacity and writing the PLAIN values straight into `Option<i64>` brought the heap allocations per restore down from 18 to 2.
