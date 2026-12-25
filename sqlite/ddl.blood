@@ -75,14 +75,19 @@ priv fn ident_len(name: str) -> u64 {
 /// 定義を変える文を一つの文として実行する。
 pub fn Db.define(mut d: Db, mut c: Comp, s: Stmt, params: [Value], sql: str) -> Answer needs { std.sys.Fs } fails { Error } {
     let m = d.open_statement()
+    let total = d.total
     let done = try d.define_body(mut c, s, params, sql)
     match done {
         .Ok(_) => {
             if d.query_only {
                 d.fail_statement(m, .Abort)?
+                d.uncount(total)
                 fail Error { code: READONLY, message: "attempt to write a readonly database" }
             }
-            d.close_statement(m)?
+            if (try d.close_statement(m)) is .Err(e) {
+                d.uncount(total)
+                fail e.clone()
+            }
             // 本家は内部の検査に使う SELECT の列名を見せる。
             let names: Vec<str> = match s {
                 .SetNotNull { .. } => ["sqlite_fail('constraint failed', 19)"]
@@ -93,8 +98,17 @@ pub fn Db.define(mut d: Db, mut c: Comp, s: Stmt, params: [Value], sql: str) -> 
         }
         .Err(e) => {
             d.fail_statement(m, .Abort)?
+            d.uncount(total)
             fail e
         }
+    }
+}
+
+/// 失敗して元に戻した DROP TABLE が消した行を、件数から除く。
+priv fn Db.uncount(mut d: Db, total: i64) {
+    if d.total != total {
+        d.total = total
+        d.changes = 0
     }
 }
 
@@ -184,6 +198,7 @@ pub fn Db.create_table(mut d: Db, mut c: Comp, ct: CreateTable, params: [Value],
     if ct.sel != NONE {
         c.select(d, ct.sel)?
         c.plan_all(d)?
+        d.touch(c.q)?
         text = table_text(ct.name, c.result_columns(ct.sel, [], AFF_BLOB))
         let x = Exec.new(c.q, d, params.to_vec())
         rows = run_select(c.q, d, mut x, ct.sel, std.u64.MAX)?

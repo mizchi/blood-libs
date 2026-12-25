@@ -237,6 +237,204 @@ def locking(binary, folder):
     con.close()
 
 
+# BEGIN の後で他の接続 (o) が書いたとき、どの時点の内容が見えるか。
+SNAPSHOTS = {
+    "読む前": ["BEGIN", "o INSERT INTO t VALUES(2)", "SELECT * FROM t", "o SELECT * FROM t", "COMMIT"],
+    "書く前": ["BEGIN", "o INSERT INTO t VALUES(2)", "INSERT INTO t VALUES(3)", "SELECT * FROM t", "COMMIT", "SELECT * FROM t"],
+    "表を使わない文": ["BEGIN", "SELECT 1", "o INSERT INTO t VALUES(2)", "SELECT * FROM t", "ROLLBACK"],
+    "失敗した文": ["BEGIN", "SELECT * FROM t, missing", "o INSERT INTO t VALUES(2)", "SELECT * FROM t", "COMMIT"],
+    "定義の変更": ["BEGIN", "o CREATE TABLE u(y)", "o INSERT INTO u VALUES(5)", "SELECT * FROM u", "COMMIT"],
+    "定義の作成": ["BEGIN", "o INSERT INTO t VALUES(2)", "CREATE TABLE n(a)", "SELECT * FROM t", "COMMIT", "SELECT name FROM sqlite_schema"],
+    "名前付きの区間": [
+        "BEGIN", "SAVEPOINT a", "o INSERT INTO t VALUES(2)", "INSERT INTO t VALUES(3)", "SAVEPOINT b", "INSERT INTO t VALUES(4)", "SELECT * FROM t",
+        "ROLLBACK TO b", "SELECT * FROM t", "ROLLBACK TO a", "SELECT * FROM t", "INSERT INTO t VALUES(9)", "COMMIT", "SELECT * FROM t",
+    ],
+    "外側の SAVEPOINT": ["SAVEPOINT a", "o INSERT INTO t VALUES(2)", "SELECT * FROM t", "RELEASE a"],
+    "PRAGMA": ["BEGIN", "o PRAGMA user_version=7", "PRAGMA user_version", "COMMIT", "PRAGMA user_version"],
+    "二つ目のファイル": ["BEGIN", "SELECT * FROM t", "o INSERT INTO x.v VALUES(2)", "SELECT * FROM t", "SELECT * FROM x.v", "COMMIT"],
+}
+
+
+def snapshots(binary, folder):
+    for k, (name, steps) in enumerate(SNAPSHOTS.items()):
+        seen = []
+        for who in ["blood", "native"]:
+            path, side = folder / f"snap{k}-{who}.db", folder / f"snap{k}-{who}-x.db"
+            other = native(path)
+            for sql in ["CREATE TABLE t(x)", "INSERT INTO t VALUES(1)", f"ATTACH '{side}' AS x", "CREATE TABLE x.v(x)", "INSERT INTO x.v VALUES(1)"]:
+                other.execute(sql)
+            db = Blood(binary, path) if who == "blood" else native(path)
+            run = db.run if who == "blood" else lambda sql: native_run(db, sql)
+            log = [run(sql) for sql in [f"ATTACH '{side}' AS x", "SELECT * FROM t", "SELECT * FROM x.v"]]
+            for sql in steps:
+                log.append(native_run(other, sql[2:]) if sql.startswith("o ") else run(sql))
+            seen.append(log)
+            db.close()
+            other.close()
+        assert seen[0] == seen[1], (name, *(x for x in zip(steps, seen[0][3:], seen[1][3:]) if x[1] != x[2]))
+
+
+TOUCH_SETUP = [
+    ("main", ["CREATE TABLE t(x PRIMARY KEY)", "CREATE INDEX i ON t(x)", "CREATE VIEW v AS SELECT 1 a", "CREATE TABLE c(p REFERENCES t(x))", "INSERT INTO t VALUES(1)"]),
+    ("o", ["CREATE TABLE u(x PRIMARY KEY)", "CREATE INDEX ui ON u(x)", "CREATE VIEW w AS SELECT 1 a", "CREATE TABLE d(p REFERENCES u(x))", "CREATE TRIGGER ut AFTER INSERT ON u BEGIN SELECT 1; END"]),
+]
+TOUCHES = """
+SELECT 1
+SELECT * FROM t
+SELECT * FROM t WHERE 0
+SELECT * FROM v
+SELECT * FROM w
+SELECT * FROM u
+SELECT * FROM t, u
+SELECT * FROM t, missing
+SELECT * FROM u, missing
+SELECT x, abs(-9223372036854775808) FROM t UNION ALL SELECT x, abs(-9223372036854775808) FROM u ORDER BY 1
+SELECT 1 WHERE EXISTS(SELECT 1 FROM u)
+SELECT * FROM pragma_table_info('t')
+SELECT * FROM pragma_user_version
+SELECT value FROM json_each('[1]')
+INSERT INTO t VALUES(2)
+INSERT INTO u VALUES(2)
+DELETE FROM t WHERE x IN (SELECT x FROM u)
+CREATE TABLE IF NOT EXISTS t(x)
+CREATE TABLE n(x)
+CREATE TABLE o.n(x)
+CREATE TABLE n AS SELECT * FROM u
+CREATE TEMP TABLE n(x)
+CREATE TEMP TABLE n AS SELECT * FROM u
+CREATE INDEX n ON u(x)
+CREATE INDEX o.n ON u(x)
+CREATE INDEX n ON t(x)
+CREATE TEMP VIEW n AS SELECT * FROM u
+CREATE TEMP TRIGGER n AFTER INSERT ON u BEGIN SELECT 1; END
+CREATE TRIGGER o.n AFTER INSERT ON u BEGIN SELECT 1; END
+DROP TABLE IF EXISTS nope
+DROP TABLE IF EXISTS o.nope
+DROP TABLE u
+DROP TABLE t
+DROP INDEX ui
+DROP INDEX i
+DROP VIEW w
+DROP TRIGGER ut
+ALTER TABLE u RENAME TO z
+ALTER TABLE u ADD COLUMN z
+ALTER TABLE t ADD COLUMN z
+REINDEX
+REINDEX t
+REINDEX u
+REINDEX ui
+ANALYZE
+ANALYZE t
+ANALYZE o
+ANALYZE u
+PRAGMA user_version
+PRAGMA o.user_version
+PRAGMA o.user_version=5
+PRAGMA page_count
+PRAGMA o.freelist_count
+PRAGMA integrity_check
+PRAGMA o.integrity_check
+PRAGMA main.quick_check
+PRAGMA foreign_key_check
+PRAGMA o.foreign_key_check
+PRAGMA table_info(t)
+PRAGMA main.table_info(t)
+PRAGMA table_xinfo(u)
+PRAGMA index_list(t)
+PRAGMA index_list(u)
+PRAGMA index_info(ui)
+PRAGMA foreign_key_list(d)
+PRAGMA page_size
+PRAGMA encoding
+PRAGMA foreign_keys
+SAVEPOINT s
+""".strip().split("\n")
+
+
+def touches(binary, folder):
+    """文が使ったファイルだけが固定され、使わないファイルのロックは邪魔にならないこと。"""
+    origin = {}
+    for name, setup in TOUCH_SETUP:
+        origin[name] = folder / f"touch-{name}.db"
+        con = native(origin[name])
+        for sql in setup:
+            con.execute(sql)
+        con.close()
+    for locked in [None, "main", "o"]:
+        for sql in TOUCHES:
+            seen = []
+            for who in ["blood", "native"]:
+                paths = {name: folder / f"touch-{name}-{who}.db" for name in origin}
+                for name, path in paths.items():
+                    shutil.copy(origin[name], path)
+                db = Blood(binary, paths["main"]) if who == "blood" else native(paths["main"])
+                run = db.run if who == "blood" else lambda sql: native_run(db, sql)
+                log = [run(s) for s in [f"ATTACH '{paths['o']}' AS o", "SELECT * FROM t, u", "PRAGMA foreign_keys=ON", "BEGIN"]]
+                if locked:
+                    other = native(paths[locked])
+                    other.execute("BEGIN EXCLUSIVE")
+                log.append(run(sql))
+                # 使ったファイルは DETACH できない。
+                log.append(run("DETACH o"))
+                if locked:
+                    other.execute("ROLLBACK")
+                    other.close()
+                log += [run("ROLLBACK"), run("SELECT count(*) FROM t")]
+                seen.append(log)
+                db.close()
+            assert seen[0] == seen[1], (sql, locked, *(x for x in zip(*seen) if x[0] != x[1]))
+
+
+def killed(binary, folder):
+    """二つのファイルへのコミットの途中で強制終了しても、もう一方の実装が復旧すれば両方とも元のままか両方とも新しい。"""
+    rng = random.Random(1)
+    steps = ["BEGIN", "UPDATE t SET x = x + 1, s = randomblob(400)", "UPDATE o.u SET x = x + 1, s = randomblob(400)", "COMMIT"]
+    script = "import sqlite3,sys\nc=sqlite3.connect(sys.argv[1],isolation_level=None)\nc.execute('ATTACH ? AS o',(sys.argv[2],))\n"
+    script += f"for s in {steps[:-1]!r}: c.execute(s)\nprint(flush=True)\nc.execute('COMMIT')\n"
+    stopped = {"blood": 0, "native": 0}
+    for who in stopped:
+        first, second = folder / f"kill-{who}.db", folder / f"kill-{who}-o.db"
+        for path, table in [(first, "t"), (second, "u")]:
+            con = native(path)
+            con.execute(f"CREATE TABLE {table}(x, s)")
+            con.execute(f"INSERT INTO {table} WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<1500) SELECT 0, randomblob(400) FROM c")
+            con.close()
+        for _ in range(40):
+            if who == "blood":
+                db = Blood(binary, first)
+                assert db.run("ATTACH ? AS o", str(second)) == []
+                for sql in steps[:-1]:
+                    assert db.run(sql) == []
+                child = db.p
+                child.stdin.write(json.dumps({"sql": "COMMIT"}) + "\n")
+                child.stdin.flush()
+            else:
+                child = subprocess.Popen([sys.executable, "-c", script, first, second], stdout=subprocess.PIPE)
+                child.stdout.readline()
+            time.sleep(rng.random() * 0.012)
+            child.kill()
+            child.wait()
+            hot = pathlib.Path(f"{first}-journal").exists(), pathlib.Path(f"{second}-journal").exists(), any(folder.glob(f"kill-{who}*-mj*"))
+            got = []
+            for path, table in rng.sample([(first, "t"), (second, "u")], 2):
+                db = native(path) if who == "blood" else Blood(binary, path)
+                run = (lambda sql: native_run(db, sql)) if who == "blood" else db.run
+                assert run("PRAGMA integrity_check") == [("ok",)]
+                rows = run(f"SELECT DISTINCT x FROM {table}")
+                assert len(rows) == 1, rows
+                got += rows
+                db.close()
+            assert got[0] == got[1], (who, "片方だけ確定しています", hot, got)
+            for path in folder.glob(f"kill-{who}*-mj*"):
+                # ジャーナルから指される前に止まると残る。本家も同じ。
+                path.unlink()
+            # 同期する前に止まったジャーナルは先頭が 0 で、本家も読まずに残す。
+            assert not any(p.read_bytes()[:1].strip(b"\0") for p in folder.glob(f"kill-{who}*-journal")), (who, hot)
+            stopped[who] += any(hot)
+    # 途中で止まった場合を実際に確かめていること。
+    assert min(stopped.values()) >= 3, stopped
+
+
 def recovery(binary, folder):
     """本家が書き込みの途中で止まった状態を写し取り、Blood 版に復旧させる。"""
     path, crashed = folder / "crash.db", folder / "crashed.db"
@@ -281,28 +479,35 @@ def parent_journals(binary, folder):
     struct.pack_into(">I", journal, 8, (len(journal) - 512) // (size + 8))
     seen = set()
     for name in ["a.db-mj0123AB9CD", "日本語-mj0123AB9CD", "a.db-other"]:
-        for exists in [False, True]:
+        # 親ジャーナルの中身。None なら親がない。"両方" は、まだ親を指す別のジャーナルも載せる。
+        for body in [None, "空", "読めない", "自分", "両方"]:
             for signed in [False, True]:
                 for error in [0, 1]:
                     parent = folder / name
                     text = str(parent).encode()
                     told = sum(c - 256 if signed and c > 127 else c for c in text) + error
                     tail = struct.pack(">I", 0x40000000 // size + 1) + text + struct.pack(">II", len(text), told & 0xFFFFFFFF) + bytes(journal[:8])
-                    if exists:
-                        parent.write_bytes(b"x")
                     got = []
                     for who in ["blood", "native"]:
                         path = folder / f"parent-{who}.db"
                         shutil.copy(source, path)
                         pathlib.Path(f"{path}-journal").write_bytes(bytes(journal) + tail)
+                        peer = folder / "peer.db-journal"
+                        if body:
+                            parent.write_bytes({"空": b"", "読めない": b"x", "自分": f"{path}-journal\0".encode(), "両方": f"{path}-journal\0{peer}\0".encode()}[body])
+                        if body == "両方":
+                            peer.write_bytes(bytes(journal) + tail)
                         db = Blood(binary, path) if who == "blood" else native(path)
-                        got.append(db.run("SELECT x FROM t") if who == "blood" else native_run(db, "SELECT x FROM t"))
+                        rows = db.run("SELECT x FROM t") if who == "blood" else native_run(db, "SELECT x FROM t")
                         db.close()
+                        got.append((rows[0][0], parent.exists()))
                         assert not pathlib.Path(f"{path}-journal").exists()
-                    parent.unlink(missing_ok=True)
-                    assert got[0] == got[1], (name, exists, signed, error, got)
-                    seen.add(got[0][0][0])
-    assert seen == {"old", "new"}, seen
+                        parent.unlink(missing_ok=True)
+                        peer.unlink(missing_ok=True)
+                    assert got[0] == got[1], (name, body, signed, error, got)
+                    seen.add(got[0])
+    # 戻した後の親は、他のジャーナルが指していなければ消える。空の親はないのと同じ。
+    assert seen == {("old", False), ("old", True), ("new", False), ("new", True)}, seen
 
 
 def refusals(binary, folder):
@@ -493,7 +698,7 @@ def main():
     start = time.time()
     with tempfile.TemporaryDirectory(prefix="blood-sqlite-") as tmp:
         folder = pathlib.Path(tmp)
-        for name, check in [("ロック", locking), ("ジャーナルからの復旧", recovery), ("読めないファイル", refusals)]:
+        for name, check in [("ロック", locking), ("トランザクションの始まり", snapshots), ("使うファイルだけの固定", touches), ("ジャーナルからの復旧", recovery), ("二つのファイルへのコミットの強制終了", killed), ("読めないファイル", refusals)]:
             check(binary, folder)
             print(f"{name}: 一致")
         bulk(binary, folder)

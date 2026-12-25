@@ -490,7 +490,7 @@ pub fn Comp.result_columns(c: Comp, sel: u32, names: [str], fallback: u8) -> Vec
             tab = first.cols[i].table.clone()
             hidden = first.cols[i].star
         }
-        out.push(ColInfo { name: move name, aff, coll: c.compound_collation(sel, i), decl: move decl, hidden, tab: move tab })
+        out.push(ColInfo { name: move name, aff, coll: c.q.collation(first.cols[i].e) ?? COLL_BINARY, decl: move decl, hidden, tab: move tab })
     }
     out
 }
@@ -546,11 +546,16 @@ pub fn Comp.source(mut c: Comp, db: Db, core: u32, i: u64) fails { Error } {
                 fail sql_error("'$name' is not a function")
             }
             let v = db.files[d.to_u64()].schema.views[at.to_u64()].clone()
+            c.q.others.push(d)
             c.use_view(db, k, i, d, v)?
         }
         .Nothing => {
             if schema.is_empty() || same_name(schema, "main") {
                 if c.virtual_table(db, k, i, name)? {
+                    c.q.others.push(match lower_name(name) {
+                        "pragma_integrity_check" | "pragma_quick_check" | "pragma_table_info" | "pragma_table_xinfo" | "pragma_table_list" | "pragma_optimize" => NONE
+                        _ => 0
+                    })
                     return
                 }
             }
@@ -716,6 +721,12 @@ pub fn Comp.use_cte(mut c: Comp, db: Db, core: u32, i: u64, level: u64, id: u32)
     let width = c.first_core(sel).affs.len()
     if c.q.ctes[t].cols.len() > 0 && c.q.ctes[t].cols.len() != width {
         fail sql_error("table $name has $width values for ${c.q.ctes[t].cols.len()} columns")
+    }
+    // 本家に合わせ、NOT MATERIALIZED なら同じ FROM の中でだけ使い回す。
+    if c.q.cores[k].from.any(|f| f.sel == sel) {
+        c.q.selects[sel.to_u64()].uses = 2
+    } else if !c.q.ctes[t].apart {
+        c.q.selects[sel.to_u64()].uses += 1
     }
     c.attach_select(k, i, sel, c.q.ctes[t].cols.clone())
 }

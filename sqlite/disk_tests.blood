@@ -184,6 +184,117 @@ test "sqlite: 複数のファイルへのコミットは、途中で失敗する
     assert failures > 20
 }
 
+priv const PAIR_SETUP: [(str, str); 2] = [("/db", "CREATE TABLE t(x); INSERT INTO t VALUES('old')"), ("/other", "CREATE TABLE u(x); INSERT INTO u VALUES('old')")]
+
+priv const PAIR_CHANGE: str = "ATTACH '/other' AS o; BEGIN; UPDATE t SET x = 'new'; UPDATE o.u SET x = 'new'"
+
+/// 二つのファイルを別々の接続で開き直した内容
+priv fn pair() -> str needs { std.sys.Fs } fails { Error } {
+    let u = texts(mut Db.open("/other")?, "SELECT x, (SELECT * FROM pragma_integrity_check) FROM u")?
+    let t = texts(mut Db.open("/db")?, "SELECT x, (SELECT * FROM pragma_integrity_check) FROM t")?
+    "$t$u"
+}
+
+/// 親ジャーナルを使って二つのファイルを確定する。
+priv layer PairCut(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        for (path, sql) in PAIR_SETUP {
+            rewrite(path, sql, 0)?
+        }
+    }
+    fn run() fails { std.sys.IoError } { rewrite("/db", "$PAIR_CHANGE; COMMIT", 0)? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let after = pair() ?? "読めない"
+        after == "old|ok;old|ok;" || after == "new|ok;new|ok;"
+    }
+}
+
+test "sqlite: 複数のファイルへのコミットのどこで電源が落ちても、片方だけ残ることはない" {
+    provide { std.sim.SimDisk, std.sys.SimFs, PairCut } {
+        let r = std.sim.sim_fs_cut_sweep()?
+        assert r.baseline()
+        assert r.edges() > 20
+        assert r.passed()
+    }
+}
+
+/// eio 番目の書き込みや同期と、meta 番目の作成や削除を失敗させて確定する。失敗したかを返す。
+priv fn faulty_pair(eio: u64, meta: u64) -> bool needs { std.test.Asserts } fails { Error } {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        for (path, sql) in PAIR_SETUP {
+            let d = Db.open(path)?
+            let _ = d.execute(sql, [])?
+        }
+        let d = Db.open("/db")?
+        let _ = d.execute(PAIR_CHANGE, [])?
+        std.sim.Disk.faults(.{ eio_at: eio, space: 0, meta_eio_at: meta })
+        let done = try d.execute("COMMIT", [])
+        if done.is_err() {
+            let _ = try d.execute("ROLLBACK", [])
+        }
+        std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
+        let after = pair()?
+        assert after == "new|ok;new|ok;" || (done.is_err() && after == "old|ok;old|ok;")
+        // 片方の失敗だけなら、エラーになった変更は残らない。
+        assert !(done.is_err() && after.starts_with("new")) || (eio > 0 && meta > 0)
+        assert texts(mut d, "SELECT t.x, 'ok;' || u.x, 'ok' FROM t, o.u")? == after
+        done.is_err()
+    }
+}
+
+/// 失敗し始める回と、失敗しなくなる回
+priv fn fault_range(meta: bool) -> (u64, u64) needs { std.test.Asserts } fails { Error } {
+    let from: u64 = 1
+    while !(if meta { faulty_pair(0, from)? } else { faulty_pair(from, 0)? }) {
+        from += 1
+        assert from < 500
+        continue()
+    }
+    let to = from
+    let quiet: u64 = 0
+    // 後片付けの失敗は表に出ないので、続けて成功するまで進める。
+    while quiet < 12 {
+        to += 1
+        quiet = if (if meta { faulty_pair(0, to)? } else { faulty_pair(to, 0)? }) { 0 } else { quiet + 1 }
+        continue()
+    }
+    (from, to)
+}
+
+test "sqlite: 複数のファイルへのコミットは、取り消しまで失敗しても片方だけ残らない" {
+    let (eio, eio_end) = fault_range(false)?
+    let (meta, meta_end) = fault_range(true)?
+    let failures: u64 = 0
+    for e in eio..eio_end + 20 {
+        for m in meta..meta_end + 6 {
+            if faulty_pair(e, m)? {
+                failures += 1
+            }
+        }
+    }
+    assert failures > 300
+}
+
+test "sqlite: トランザクションは、最初に読み書きした時点の内容で始まる" {
+    for change in ["SELECT 1", "SELECT count(*) FROM t", "INSERT INTO t VALUES('mine')"] {
+        provide { std.sys.MemFs } {
+            let a = Db.open("/db")?
+            let _ = a.execute("CREATE TABLE t(x); BEGIN; SAVEPOINT s", [])?
+            let b = Db.open("/db")?
+            let _ = b.execute("INSERT INTO t VALUES('theirs'); CREATE TABLE later(y)", [])?
+            let _ = a.execute(change, [])?
+            let _ = b.execute("INSERT INTO t VALUES('too late')", [])?
+            let seen = if change == "SELECT 1" { "theirs;too late;" } else if change.starts_with("INSERT") { "theirs;mine;" } else { "theirs;" }
+            assert texts(mut a, "SELECT x FROM t")? == seen
+            assert texts(mut a, "SELECT count(*) FROM later")? == "0;"
+            let _ = a.execute("ROLLBACK TO s; RELEASE s", [])?
+            assert texts(mut a, "SELECT x FROM t")? == seen.replace("mine;", "")
+            let _ = a.execute("ROLLBACK", [])?
+            assert texts(mut a, "SELECT x FROM t")? == "theirs;too late;"
+        }
+    }
+}
+
 test "sqlite: 定義を読めないファイルに変わっても、古い定義で新しいページを読まない" {
     provide { std.sys.MemFs } {
         let d = Db.open("/db")?

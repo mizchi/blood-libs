@@ -123,11 +123,12 @@ def main():
                         compare(native, blood, "準備", sql)
                 got = [compare(native, blood, name, sql) for sql in sqls]
                 times.setdefault(name, []).append([sum(x[k] for x in got) for k in range(3)])
-            # 書き込みの結果は、最後に表の中身で確かめる。
-            for sql in ("SELECT count(*), sum(id), sum(k), sum(v), max(s) FROM t",) + (() if args.mix else ("SELECT * FROM u ORDER BY k",)):
-                a, b = native.run(sql, []), blood.run(sql, [])
-                if difference(a, b):
-                    raise SystemExit(f"書き込んだ後の表が違います\n本家: {show(a)}\nBlood: {show(b)}")
+                # 書き込みの結果は、次に作り直す前に、計測の外で表の中身を比べて確かめる。
+                if args.mix or i == len(cases) - 1:
+                    for sql in ["SELECT count(*), sum(id), sum(k), sum(v), max(s), sum(length(s)) FROM t"] + ([] if args.mix else ["SELECT * FROM u ORDER BY k"]):
+                        a, b = native.run(sql, []), blood.run(sql, [])
+                        if difference(a, b):
+                            raise SystemExit(f"{name}: 書き込んだ後の表が違います\n本家: {show(a)}\nBlood: {show(b)}")
     print(f"{args.rows} 行、{runs} 回の中央値、{'ファイル' if args.file else 'メモリ上'}\n")
     print("| 処理 | 本家 (ms) | Blood (ms) | 本家の何倍速いか | 往復込み (ms) |\n|---|---:|---:|---:|---:|")
     for name, t in times.items():

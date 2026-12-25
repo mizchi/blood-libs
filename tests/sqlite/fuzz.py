@@ -12,6 +12,7 @@ ORDER BY があれば、並べ替えの列が同順位の行どうしが入れ�
 import argparse
 import json
 import random
+import re
 import sys
 import time
 from collections import Counter
@@ -273,15 +274,27 @@ def outcome(native, blood, sql):
     return kind, a, b
 
 
-def pieces(row):
-    """group_concat の連結の順を問わない形。"""
-    texts = [c and (c["t"].encode() if "t" in c else bytes.fromhex(c["x"]) if "x" in c else None) for c in row]
-    return json.dumps([c if t is None else sorted(p.hex() for p in t.split(b",")) for c, t in zip(row, texts)])
+# 連結の順を SQL が決めていない group_concat。ウィンドウ関数のほうは ORDER BY で順序が決まる。
+LOOSE_CONCAT = re.compile(r"group_concat\((?:DISTINCT )?[\w.]+\)(?! OVER )")
+
+
+def shape_of(sql):
+    """行を比べる形にする関数。順序が決まっていない group_concat の列だけは、連結の順を問わない。"""
+    loose = [bool(LOOSE_CONCAT.search(e)) for e in sql.out]
+
+    def shape(row):
+        out = []
+        for free, c in zip(loose, row, strict=True):
+            text = c and (c["t"].encode() if "t" in c else bytes.fromhex(c["x"]) if "x" in c else None)
+            out.append(sorted(p.hex() for p in text.split(b",")) if free and text is not None else c)
+        return json.dumps(out)
+
+    return shape, loose
 
 
 def excuse(native, blood, sql, a, b, kind):
     """SQL が決めていない順序の違いなら order、そうでなければ元の種類か sort を返す。"""
-    shape = pieces if "group_concat(" in sql else json.dumps
+    shape, loose = shape_of(sql)
     rows = [[shape(r) for r in x] for x in (a, b)]
     if sql.limit and kind == "value":
         # LIMIT で残る行が違うだけなら、全体は同じで、残った行もその中にある。
@@ -291,7 +304,7 @@ def excuse(native, blood, sql, a, b, kind):
             return kind
     elif Counter(rows[0]) != Counter(rows[1]):
         return kind
-    if not sql.keys or any("group_concat(" in sql.out[i] for i, _, _ in sql.keys):
+    if not sql.keys or any(loose[i] for i, _, _ in sql.keys):
         return "order"
     ranks = ranks_of(native, sql)
     return "order" if [ranks.get(json.dumps(r)) for r in a] == [ranks.get(json.dumps(r)) for r in b] else "sort"

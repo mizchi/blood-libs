@@ -13,6 +13,8 @@ priv const SHARED_AT: u64 = 0x40000002
 priv const SHARED_LEN: u64 = 510
 priv const SECTOR: u64 = 512
 priv const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]
+/// 親ジャーナルの名前の長さの上限。本家はこれより長い名前を読まない。
+priv const PARENT_MAX: u64 = 512
 /// ヘッダー 96 バイト目に書く版番号
 priv const FORMAT_VERSION: u32 = 3055000
 
@@ -136,7 +138,7 @@ priv fn read_file(path: str, stamp: Option<Stamp>) -> Option<Loaded> needs { std
         let size = std.sys.Fs.size(fd)?
         let now = Stamp { size, head: read_range(fd, 0, std.num.min(size, 100))? }
         let wal = size > 0 && now.head.len() == 100 && now.head[19] == 2
-        if wal && std.sys.Fs.exists("$path-wal")? && std.sys.Fs.stat("$path-wal")?.len > 0 {
+        if wal && has_content("$path-wal")? {
             // 本体が変わらなくても、続きがログにある。
             fail sql_error("unsupported: database has a write-ahead log to recover")
         }
@@ -337,28 +339,39 @@ priv fn Pager.verify_record(p: Pager, pg: u32, i: u64, c: Cell) fails { Error } 
 priv fn play_journal(fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let journal = journal_of(path)
     let j = std.sys.Fs.read(journal)?
-    if !finished_elsewhere(j)? {
+    let parent = parent_of(j)?
+    // 親がもう無ければ、すべてのファイルが確定した後なので戻さない。
+    let alive = !parent.is_empty() && has_content(parent)?
+    if parent.is_empty() || alive {
         restore_pages(fd, j)?
         std.sys.Fs.sync(fd, .Stable)?
     }
     std.sys.Fs.remove(journal)?
     sync_folder(path)?
+    if alive {
+        drop_parent(parent, journal_of(std.sys.Fs.resolve(path) ?? path.clone())) ?? ()
+    }
 }
 
-/// 複数ファイルのコミットでは末尾に親ジャーナルの名前がある。親がもう無ければコミット済み。
-priv fn finished_elsewhere(j: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+/// 本家に合わせ、空のファイルはないものとして扱う。
+priv fn has_content(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.len > 0
+}
+
+/// 複数ファイルのコミットでジャーナルの末尾に書く、親ジャーナルの名前。なければ空。
+priv fn parent_of(j: [u8]) -> str fails { std.sys.IoError } {
     let n = j.len()
     if n < 16 {
-        return false
+        return ""
     }
     for i in 0..8u64 {
         if j[n - 8 + i] != JOURNAL_MAGIC[i] {
-            return false
+            return ""
         }
     }
     let len = j.load_u32_be(n - 16).to_u64()
-    if len < 12 || len > 512 || len > n - 16 {
-        return false
+    if len < 12 || len > PARENT_MAX || len > n - 16 {
+        return ""
     }
     // 名前は "…-mjXXXXXX9XX"。符号つきの文字で和を取る版もある。
     let name = j[n - 16 - len..n - 16]
@@ -370,11 +383,65 @@ priv fn finished_elsewhere(j: [u8]) -> bool needs { std.sys.Fs } fails { std.sys
     }
     let told = j.load_u32_be(n - 12).to_i64()
     if (sum != told && (signed & 0xffffffff) != told) || name[len - 12] != '-' || name[len - 11] != 'm' || name[len - 10] != 'j' || name[len - 3] != '9' {
-        return false
+        return ""
     }
     // 読めない名前を「もう無い」と取り違えると、戻すべき変更を確定してしまう。
-    let path = std.text.from_utf8(name.to_vec()) ?? fail std.sys.IoError { kind: .Invalid, path: lossy(name) }
-    !std.sys.Fs.exists(path)?
+    std.text.from_utf8(name.to_vec()) ?? fail std.sys.IoError { kind: .Invalid, path: lossy(name) }
+}
+
+/// 親ジャーナルを作り、確定するジャーナルの名前を並べて同期する。これを消した時点で、すべてのファイルが確定する。
+priv fn make_parent(path: str, journals: [str], seed: u32) -> str needs { std.sys.Fs } fails { Error } {
+    let parent = ""
+    let at = seed
+    loop {
+        parent = lossy(value_text(format_value([text_value("%s-mj%06X9%02X"), text_value(path), .Int((at >> 8).to_i64()), .Int((at & 0xff).to_i64())])?))
+        if !(std.sys.Fs.exists(parent) ?? false) {
+            break
+        }
+        at = at.wrapping_add(1)
+        continue()
+    }
+    if parent.len() > PARENT_MAX {
+        fail open_error(path)
+    }
+    let made = try {
+        let fd = std.sys.Fs.open(parent, .ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let body: Vec<u8> = []
+        for j in journals {
+            body.push_bytes(std.bytes.of_str(j))
+            body.push(0)
+        }
+        write_range(fd, 0, body)?
+        std.sys.Fs.sync(fd, .Stable)?
+        sync_folder(parent)?
+    }
+    if made.err() is .Some(e) {
+        std.sys.Fs.remove(parent) ?? ()
+        fail disk_error(e.kind)
+    }
+    parent
+}
+
+/// own が載っている親ジャーナルを、それを指すジャーナルが残っていなければ消す。
+priv fn drop_parent(parent: str, own: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let listed = false
+    let body = std.sys.Fs.read(parent)?
+    let from: u64 = 0
+    for i in 0..body.len() {
+        if body[i] != 0 {
+            continue
+        }
+        let journal = std.text.from_utf8(body[from..i].to_vec()) ?? return
+        from = i + 1
+        listed = listed || journal == own
+        if has_content(journal)? && parent_of(std.sys.Fs.read(journal)?)? == parent {
+            return
+        }
+    }
+    if listed {
+        std.sys.Fs.remove(parent)?
+    }
 }
 
 priv fn restore_pages(fd: std.os.Fd, j: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -439,16 +506,46 @@ priv fn File.pending(f: File) -> bool {
 
 /// 変わったページをすべてのファイルへ書く。どれかで失敗したら、書いた分も戻してすべて元のままにする。
 pub fn commit_files(mut files: Vec<File>, nonce: u32) needs { std.sys.Fs } fails { Error } {
-    commit_from(mut files, 0, nonce)?
+    let journals: Vec<str> = []
+    let base = ""
+    let seed = nonce
+    for f in files {
+        if f.pending() {
+            if journals.is_empty() {
+                base = f.path.clone()
+                // 変更カウンターを混ぜて、消し損ねた古いジャーナルが指す名前を使い回さないようにする。
+                seed = nonce ^ f.pager.header(24).wrapping_mul(0x9e3779b1)
+            }
+            journals.push(journal_of(f.path))
+        }
+    }
+    let parent = if journals.len() > 1 { make_parent(base, journals, seed)? } else { "" }
+    if (try commit_from(mut files, 0, nonce, parent)) is .Err(e) {
+        if !parent.is_empty() {
+            // 元に戻せなかったファイルがあれば消さない。次に開いた接続が、これを見て戻す。
+            drop_parent(parent, journals[0]) ?? ()
+        }
+        fail e.clone()
+    }
     for f in mut files {
         f.pager.dirty.clear()
     }
 }
 
 /// i 番目以降を確定する。排他ロックは、すべてのファイルの確定が済むまで持ち続ける。
-priv fn commit_from(mut files: Vec<File>, i: u64, nonce: u32) needs { std.sys.Fs } fails { Error } {
+priv fn commit_from(mut files: Vec<File>, i: u64, nonce: u32, parent: str) needs { std.sys.Fs } fails { Error } {
     if i == files.len() {
-        // すべて書き終えて同期した。ジャーナルを無効にした時点で確定する。
+        // すべて書き終えて同期した。親ジャーナルがあれば、それを消した時点ですべてが確定する。
+        if !parent.is_empty() {
+            if (try std.sys.Fs.remove(parent)).err() is .Some(e) {
+                fail disk_error(e.kind)
+            }
+            if (try sync_folder(parent)).is_ok() {
+                return
+            }
+            // 消したことが停電で巻き戻りうるので、下でジャーナルを 1 つずつ無効にする。
+        }
+        // 1 つのファイルなら、ジャーナルを無効にした時点で確定する。
         for f in files {
             if f.pending() {
                 mark_journal(f.path, [0, 0, 0, 0, 0, 0, 0, 0]) ?? fail disk_error(.Invalid)
@@ -457,7 +554,7 @@ priv fn commit_from(mut files: Vec<File>, i: u64, nonce: u32) needs { std.sys.Fs
         return
     }
     if !files[i].pending() {
-        return commit_from(mut files, i + 1, nonce)?
+        return commit_from(mut files, i + 1, nonce, parent)?
     }
     if !files[i].pager.frozen.is_empty() {
         fail Error { code: READONLY, message: files[i].pager.frozen.clone() }
@@ -477,21 +574,23 @@ priv fn commit_from(mut files: Vec<File>, i: u64, nonce: u32) needs { std.sys.Fs
         if files[i].stamp != (Stamp { size, head: read_range(fd, 0, std.num.min(size, 100))? }) {
             fail busy()
         }
-        files[i].write_pages(fd, nonce)?
+        files[i].write_pages(fd, nonce, parent)?
     } catch {
         std.sys.IoError { kind, .. } => fail disk_error(kind)
         _ => ?
     }
-    if (try commit_from(mut files, i + 1, nonce)) is .Err(e) {
-        // 無効にしたジャーナルも中身は残っているので、有効に戻して使う。
-        // 戻せなければ残しておき、次に開いた接続に任せる。
+    if (try commit_from(mut files, i + 1, nonce, parent)) is .Err(e) {
+        // 戻せなければジャーナルを残しておき、次に開いた接続に任せる。
         let _ = try {
-            mark_journal(path, JOURNAL_MAGIC)?
+            if parent.is_empty() {
+                // 無効にしたジャーナルも中身は残っているので、有効に戻して使う。
+                mark_journal(path, JOURNAL_MAGIC)?
+            }
             play_journal(fd, path)?
         }
         fail e.clone()
     }
-    // 無効なジャーナルは残っても読まれないので、消せなくてもかまわない。
+    // 無効か、親のないジャーナルは残っても使われないので、消せなくてもかまわない。
     std.sys.Fs.remove(journal_of(path)) ?? ()
     files[i].stamp = Stamp { size: files[i].pager.pages.len() * files[i].pager.page_size, head: files[i].pager.pages[0][0..100].to_vec() }
 }
@@ -505,7 +604,7 @@ priv fn mark_journal(path: str, mark: [u8; 8]) needs { std.sys.Fs } fails { std.
 }
 
 /// 変更前のページをジャーナルに残してから、変わったページを書いて同期する。失敗したら元に戻す。
-priv fn File.write_pages(mut f: File, fd: std.os.Fd, nonce: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn File.write_pages(mut f: File, fd: std.os.Fd, nonce: u32, parent: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let journal = journal_of(f.path)
     let old = f.stamp.clone()
     let old_size: u64 = if old.size == 0 { f.pager.page_size } else { page_size_of(old.head) }
@@ -550,6 +649,9 @@ priv fn File.write_pages(mut f: File, fd: std.os.Fd, nonce: u32) needs { std.sys
                 at += rec.len()
                 saved += 1
             }
+            if !parent.is_empty() {
+                write_range(j, (at + SECTOR - 1) / SECTOR * SECTOR, parent_mark(parent, old_size))?
+            }
             std.sys.Fs.sync(j, .Stable)?
             head.put_u32_be(8, saved)
             write_range(j, 0, head[0..12])?
@@ -580,6 +682,24 @@ priv fn File.write_pages(mut f: File, fd: std.os.Fd, nonce: u32) needs { std.sys
     }
 }
 
+/// ジャーナルの末尾に置く、親ジャーナルの名前の記録
+priv fn parent_mark(parent: str, page_size: u64) -> Vec<u8> {
+    let name = std.bytes.of_str(parent)
+    let sum: i64 = 0
+    for c in name {
+        sum += c.to_i8().to_i64()
+    }
+    let out: Vec<u8> = zeroed(4)
+    out.put_u32_be(0, (LOCK_AT / page_size + 1).to_u32())
+    out.push_bytes(name)
+    let tail: Vec<u8> = zeroed(8)
+    tail.put_u32_be(0, name.len().to_u32())
+    tail.put_u32_be(4, (sum & 0xffffffff).to_u32())
+    out.push_bytes(tail)
+    out.push_bytes(JOURNAL_MAGIC)
+    out
+}
+
 priv fn page_size_of(head: [u8]) -> u64 {
     let raw = head.load_u16_be(16).to_u64()
     if raw == 1 { 65536 } else { raw }
@@ -604,25 +724,30 @@ priv fn open_file(name: str, path: str) -> File needs { std.sys.Fs } fails { Err
     File { path: move full, pager: move pager, stamp: move stamp, ..memory_file(name) }
 }
 
-/// トランザクションの外なら、他の接続が書いた内容を取り込む。
-pub fn Db.refresh(mut d: Db) needs { std.sys.Fs } fails { Error } {
-    if d.explicit {
-        return
-    }
+/// 他の接続が書いた内容を取り込む。トランザクションの中では、最初に読み書きした時点の内容で固定する。
+pub fn Db.refresh(mut d: Db) needs { std.sys.Fs } {
     for i in 0..d.files.len() {
-        if d.files[i].path.is_empty() {
+        if d.files[i].path.is_empty() || (d.explicit && (d.files[i].used || d.files[i].pager.dirty.len() > 0)) {
             continue
         }
-        if read_file(d.files[i].path, .Some(d.files[i].stamp.clone()))? is .Some(made) {
-            // 定義まで読めてから入れ替える。読めなければ、次の文でもう一度読む。
-            let Loaded { stamp, pager } = move made
-            let schema = load_schema(pager, i.to_u32())?
-            pager.limit = std.num.max(d.files[i].pager.limit, pager.pages.len())
-            d.files[i].stamp = move stamp
-            d.files[i].pager = move pager
-            d.files[i].schema = move schema
-            d.generation += 1
+        d.files[i].trouble = (try d.refresh_file(i)).err()
+    }
+}
+
+priv fn Db.refresh_file(mut d: Db, i: u64) needs { std.sys.Fs } fails { Error } {
+    if read_file(d.files[i].path, .Some(d.files[i].stamp.clone()))? is .Some(made) {
+        // 定義まで読めてから入れ替える。読めなければ、次の文でもう一度読む。
+        let Loaded { stamp, pager } = move made
+        let schema = load_schema(pager, i.to_u32())?
+        pager.limit = std.num.max(d.files[i].pager.limit, pager.pages.len())
+        // 取り消しの段数を引き継ぐ。まだ何も変えていないので、どの段も空でよい。
+        for j in d.files[i].pager.journals {
+            pager.begin(j.name, j.statement)
         }
+        d.files[i].stamp = move stamp
+        d.files[i].pager = move pager
+        d.files[i].schema = move schema
+        d.generation += 1
     }
 }
 

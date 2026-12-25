@@ -302,7 +302,7 @@ priv fn run_merged(q: Ast, db: Db, mut x: Exec, sel: u32, lo: u64, hi: u64, keys
 /// 複合問い合わせの先頭 count 個を計算する。
 priv fn run_compound(q: Ast, db: Db, mut x: Exec, sel: u32, count: u64, need: u64) -> Vec<Vec<Value>> fails { Error } {
     let s = q.selects[sel.to_u64()]
-    let first = s.recursive_from == 0 && union_first(q, sel) && (if s.limit == NONE { need == 1 } else { literal_one(q, s.limit) })
+    let first = s.recursive_from == 0 && union_first(q, sel) && (if s.limit == NONE { need == 1 && x.capped != sel } else { literal_one(q, s.limit) })
     if !first {
         if merge_keys(q, sel, count) is .Some(keys) {
             let rows = run_merged(q, db, mut x, sel, 0, count, keys)?
@@ -494,13 +494,14 @@ priv fn run_core(q: Ast, db: Db, mut x: Exec, sel: u32, core: u32, ordered: bool
 }
 
 /// 再帰 CTE を最も外側のループで順に読むか。そうなら、先頭の行だけを作っても結果の先頭は変わらない。
+/// 二度以上使う CTE は一度だけ計算して使い回すので、途中で打ち切れない。
 priv fn cuttable(q: Ast, c: Core) -> bool {
     if c.plan.outer || c.plan.levels.is_empty() {
         return false
     }
     let v = c.plan.levels[0]
     let f = c.from[v.src.to_u64()]
-    f.sel != NONE && !f.recursive && !v.reverse && v.kind != 'a' && reads_recursive(q, f.sel)
+    f.sel != NONE && !f.recursive && q.selects[f.sel.to_u64()].uses < 2 && !v.reverse && v.kind != 'a' && reads_recursive(q, f.sel)
 }
 
 /// 問い合わせが再帰 CTE の行を読むか

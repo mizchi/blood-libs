@@ -276,17 +276,23 @@ priv fn run_file(path: str, batch: str) -> Tally needs { std.sys.Fs } fails { st
     t
 }
 
-/// 途中で失敗する問い合わせが、失敗するまでに返す行。1 行ずつ増やして、失敗しない最大の行数を探す。
+/// 途中で失敗する問い合わせが、失敗するまでに返す行。行数を絞って実行し、失敗しない最大の行数を二分して探す。
 priv fn rows_before_error(mut d: Db, sql: str, kinds: [u8], order: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Error } {
     defer d.most = std.u64.MAX
     let last = Answer { names: [], rows: [] }
-    for n in 1..std.u64.MAX {
-        d.most = n
+    let good: u64 = 0
+    let bad = std.u64.MAX
+    while bad - good > 1 {
+        d.most = if bad == std.u64.MAX { good * 2 + 1 } else { good + (bad - good) / 2 }
         match try d.execute(sql, []) {
-            .Ok(a) if a.rows.len() == n => last = a.clone()
+            .Ok(a) if a.rows.len() == d.most => {
+                good = d.most
+                last = a.clone()
+            }
             .Ok(_) => fail sql_error("行エンジンでは失敗しない")
-            .Err(_) => break
+            .Err(_) => bad = d.most
         }
+        continue()
     }
     if last.rows.is_empty() {
         return []
@@ -362,7 +368,9 @@ priv fn compare_cells(a: [Vec<u8>], b: [Vec<u8>]) -> Ordering {
 test "sqlite: sqllogictest の照合は、列の数の違いや途中の失敗を見逃さない" {
     let head = "statement ok\nCREATE TABLE t(x)\n\nstatement ok\nINSERT INTO t VALUES(1),(2)\n\n"
     let fails_at_2 = "SELECT CASE x WHEN 2 THEN abs(-9223372036854775808) ELSE x END FROM t"
-    let cases: [(str, u64); 9] = [
+    let fails_at_7 = "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM c WHERE i < 9) SELECT CASE i WHEN 7 THEN abs(-9223372036854775808) ELSE i END FROM c"
+    let never_starts = "SELECT 2 UNION SELECT 1 UNION SELECT abs(-9223372036854775808)"
+    let cases: [(str, u64); 13] = [
         ("query I nosort\nSELECT x FROM t\n----\n1\n2\n", 0),
         ("query I nosort\nSELECT x FROM t\n----\n1\n", 1),
         ("query II nosort\nSELECT x FROM t\n----\n", 1),
@@ -372,6 +380,10 @@ test "sqlite: sqllogictest の照合は、列の数の違いや途中の失敗�
         ("query I nosort\n$fails_at_2\n----\n1\n", 0),
         ("query I nosort\n$fails_at_2\n----\n", 1),
         ("query I nosort\n$fails_at_2 ORDER BY 1\n----\n", 0),
+        ("query I nosort\n$fails_at_7\n----\n1\n2\n3\n4\n5\n6\n", 0),
+        ("query I nosort\n$fails_at_7\n----\n1\n2\n3\n4\n5\n", 1),
+        ("query I nosort\n$never_starts\n----\n", 0),
+        ("query I nosort\n$never_starts\n----\n2\n", 1),
     ]
     for batch in ["off", "0", "0:1"] {
         for c in cases {
