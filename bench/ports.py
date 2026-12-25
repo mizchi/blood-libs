@@ -171,7 +171,7 @@ def main():
               "byte": REPORT.with_name("pixelmatch-byte.json"), "scalar": REPORT}[baseline]
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "ports"
-        subprocess.run(["blood", "build", "playground.ports.main", "--release",
+        subprocess.run(["blood", "build", "blood_libs.ports.main", "--release",
                         "--opt", "3", "-o", exe], check=True)
         if args.moonbit or args.moonbit_byte:
             extra["moon"] = subprocess.check_output(["moon", "version", "--all"], text=True)

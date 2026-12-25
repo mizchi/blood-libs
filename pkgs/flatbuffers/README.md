@@ -30,7 +30,7 @@ let fbs = flatbuffers.FlatBuffers.schema<Entries>() // the .fbs, for flatc
 ```blood excerpt
 @derive(flatbuffers.FlatBuffers, std.Json, Eq)
 @std.Json(deny_unknown_fields)
-@flatbuffers.FlatBuffers(fbs_namespace: "Playground.KV", identifier: "BKVS", extension: "bkvs")
+@flatbuffers.FlatBuffers(fbs_namespace: "BloodLibs.KV", identifier: "BKVS", extension: "bkvs")
 pub struct Snapshot {
     pub revision: u64 = 0
     pub entries: Vec<Entry>

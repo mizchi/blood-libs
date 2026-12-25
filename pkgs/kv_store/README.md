@@ -22,7 +22,7 @@ provide { std.sys.MemFs } {
 
 ## A KV store with a WAL
 
-Keys and values are UTF-8 strings. Each command below runs in its own process. On every start, `playground.wal` is replayed from the beginning to restore the latest value of each key and the sizes of the records.
+Keys and values are UTF-8 strings. Each command below runs in its own process. On every start, `blood-libs.wal` is replayed from the beginning to restore the latest value of each key and the sizes of the records.
 
 ```sh
 just kv put name mizchi

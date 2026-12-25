@@ -48,7 +48,7 @@ def main():
     binary = str(Path(args.bin).resolve() if args.bin else ROOT / "dist" / "sqlite-logic")
     if not args.bin:
         env = dict(os.environ, PATH=f"{Path.home()}/.blood/bin:{os.environ['PATH']}")
-        subprocess.run(["blood", "build", "--release", "playground.sqlite.logic.main", "-o", binary], cwd=ROOT, env=env, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["blood", "build", "--release", "blood_libs.sqlite.logic.main", "-o", binary], cwd=ROOT, env=env, check=True, stdout=subprocess.DEVNULL)
     files = sorted((p for p in tests.rglob("*.test") if args.k in str(p.relative_to(tests))), key=lambda p: -p.stat().st_size)
     began = time.monotonic()
     records = errors = skipped = 0

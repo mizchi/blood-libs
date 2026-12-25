@@ -32,7 +32,7 @@ just flat-bench                                # measure JSON and FlatBuffers in
 just flat encode examples/snapshot.json > demo.bkvs
 just flat get demo.bkvs 言語                    # 日本語 🩸
 just flat decode demo.bkvs                     # show all entries as JSON
-just flat export playground.wal > export.bkvs  # take the latest values out of an existing WAL
+just flat export blood-libs.wal > export.bkvs  # take the latest values out of an existing WAL
 just flat get-sorted export.bkvs name 言語      # check the order once, then binary search in the order given
 ```
 

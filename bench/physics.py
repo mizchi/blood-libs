@@ -88,7 +88,7 @@ def main():
 
     # ビルドをすべて終えてから計測する。
     exe = OUT / "blood"
-    run(["blood", "build", "playground.physbench.main", "--release", "--opt", "3", "-o", exe], cwd=ROOT)
+    run(["blood", "build", "blood_libs.physbench.main", "--release", "--opt", "3", "-o", exe], cwd=ROOT)
     jobs = [("Blood", [exe, s]) for s in suites]
     for name, src, suite in [("box2d", a.box2d, "rigid2"), ("box3d", a.box3d, "rigid3")]:
         if src and suite in suites:

@@ -169,7 +169,7 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         work = pathlib.Path(directory)
         engine = work / "engine"
-        subprocess.run(["blood", "build", "playground.wasm.main", "--release", "--opt", "3", "-o", engine], check=True, cwd=ROOT, stdout=sys.stderr)
+        subprocess.run(["blood", "build", "blood_libs.wasm.main", "--release", "--opt", "3", "-o", engine], check=True, cwd=ROOT, stdout=sys.stderr)
         for kind, (n, what) in CASES.items():
             commands = {}
             for count in (n, 1):

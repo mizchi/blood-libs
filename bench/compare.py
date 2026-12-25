@@ -28,15 +28,15 @@ def build(root):
         local if (local / "flatbuffers").exists() else binary.parent.parent / "include"
     )
     schema = root / "snapshot.fbs"
-    schema.write_bytes(subprocess.check_output(["blood", "run", "playground.snapshot.main", "--", "schema"]))
+    schema.write_bytes(subprocess.check_output(["blood", "run", "blood_libs.snapshot.main", "--", "schema"]))
     # Generate LookupByKey separately so Pack still preserves the input order.
     index = root / "index.fbs"
-    index.write_text(schema.read_text().replace("namespace Playground.KV;", "namespace Index.KV;")
+    index.write_text(schema.read_text().replace("namespace BloodLibs.KV;", "namespace Index.KV;")
                      .replace("key:string (required);", "key:string (key);"))
     run(flatc, "--cpp", "--gen-object-api", "--gen-compare", "-o", root, schema, index)
     run(compiler, "-std=c++17", "-O3", "-DNDEBUG", "-I", include, "-I", root,
         "bench/flat.cpp", "-o", root / "cpp")
-    run("blood", "build", "playground.flatbench.main", "--release", "--opt", "3", "-o", root / "blood")
+    run("blood", "build", "blood_libs.flatbench.main", "--release", "--opt", "3", "-o", root / "blood")
     return {
         "cpu": run("sysctl", "-n", "machdep.cpu.brand_string") if platform.system() == "Darwin" else platform.machine(),
         "os": platform.platform(),
