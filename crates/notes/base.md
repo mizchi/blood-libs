@@ -61,11 +61,11 @@ Differences: A `\` followed by a newline at the start of a word leaves nothing b
 
 ### heck
 
-`playground.heck` · #39 · Changes the case style of names.
+`heck` · #39 · Changes the case style of names. This one is [a package of its own](../heck).
 
 ```blood
-playground.heck.snake_case("XMLHttpRequest") // => "xml_http_request"
-playground.heck.upper_camel_case("xml http-request") // => "XmlHttpRequest"
+heck.snake_case("XMLHttpRequest") // => "xml_http_request"
+heck.upper_camel_case("xml http-request") // => "XmlHttpRequest"
 ```
 
 Differences: Letters whose upper or lower case has no counterpart can come out differently because the Unicode versions differ.

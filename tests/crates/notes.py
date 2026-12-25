@@ -1,4 +1,4 @@
-"""crates/notes/*.md の例を、そのままテストとして動かす。
+"""crates/notes/*.md と crates/*/README.md の例を、そのままテストとして動かす。
 
 ```blood の囲み 1 つが 1 つのテストになる。`式 // => 値` と書いた行は、値が合うことも確かめる。
 関数や型の定義は、行の先頭から書けばテストの外に置かれる。
@@ -59,4 +59,4 @@ def main(paths):
         shutil.rmtree(PLACE)
 
 
-sys.exit(main([pathlib.Path(p).resolve() for p in sys.argv[1:]] or sorted((ROOT / "crates" / "notes").glob("*.md"))))
+sys.exit(main([pathlib.Path(p).resolve() for p in sys.argv[1:]] or sorted([*(ROOT / "crates" / "notes").glob("*.md"), *(ROOT / "crates").glob("*/README.md")])))
