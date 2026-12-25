@@ -1,8 +1,8 @@
-# データ構造・統計・幾何・言語タグ
+# Data structures, statistics, geometry and language tags
 
 ### primal-check
 
-`playground.primes` · #1669 · 64 ビット整数の素数判定(誤りなし)、素因数分解、べき乗の判定。
+`playground.primes` · #1669 · Primality tests for 64-bit integers (never wrong), factorization, and detection of perfect powers.
 
 ```blood
 playground.primes.is_prime(18446744073709551557) // => true
@@ -10,11 +10,11 @@ playground.primes.factor(360) // => [(2, 3), (3, 2), (5, 1)]
 playground.primes.prime_power(1 << 63) // => .Some((2, 63))
 ```
 
-違い: 素因数分解(ポラードのロー法)は crate になく、足したもの。
+Differences: Factorization (Pollard's rho) is not in the crate and was added.
 
 ### bimap
 
-`playground.bimap` · #1741 · 左右どちらの値からも引ける、一対一の対応表。
+`playground.bimap` · #1741 · A one-to-one table that can be looked up by the value on either side.
 
 ```blood
 let ports: playground.bimap.BiMap<str, u64> = playground.bimap.BiMap.new()
@@ -23,11 +23,11 @@ assert ports.right_of("https") is .Some(443)
 assert ports.left_of(443) is .Some("https")
 ```
 
-違い: ハッシュ版だけ。`Overwritten` に当たる `Replaced` は、消えた側の値だけを返す。
+Differences: Only the version based on hashing. `Replaced`, which corresponds to `Overwritten`, returns only the values that were removed.
 
 ### priority-queue
 
-`playground.priority_queue` · #2310 · 待っている項目を鍵で見つけ、優先度を変えたり取り除いたりできる優先度付きキュー。
+`playground.priority_queue` · #2310 · A priority queue whose waiting items can be found by key, given another priority or removed.
 
 ```blood
 let q: playground.priority_queue.PriorityQueue<str, u64> = playground.priority_queue.PriorityQueue.new()
@@ -37,11 +37,11 @@ q.change("backup", 10) // => .Some(1)
 q.pop() // => .Some(("backup", 10))
 ```
 
-違い: 両端から取り出す `DoublePriorityQueue` はない。
+Differences: There is no `DoublePriorityQueue`, which takes from both ends.
 
 ### rangemap
 
-`playground.rangemap` · #1061 · 範囲を鍵とする表と集合。隣り合う同じ値はつながり、新しい範囲は古い範囲を切る。
+`playground.rangemap` · #1061 · Maps and sets keyed by ranges. Adjacent ranges with the same value join, and a new range cuts into the old ones.
 
 ```blood
 let m: playground.rangemap.RangeMap<u64, str> = playground.rangemap.RangeMap.new()
@@ -50,11 +50,11 @@ m.insert(4, 6, "high")
 [(s.start, s.end) for s in m.spans()] // => [(0, 4), (4, 6), (6, 10)]
 ```
 
-違い: 空の範囲は panic せずに無視する。集合の和は、接するだけの範囲もつなぐ(Rust 版の `union` はつながない)。
+Differences: An empty range is ignored instead of causing a panic. The union of sets also joins ranges that only touch (`union` in the Rust version does not).
 
 ### ena
 
-`playground.union_find` · #1347 · 集合ごとに値を持つ素集合データ構造。試しに併合して、だめならスナップショットへ戻せる。
+`playground.union_find` · #1347 · A disjoint-set structure with a value for each set. You can merge as an experiment and go back to a snapshot if it does not work out.
 
 ```blood
 let u: playground.union_find.UnionFind<u64> = playground.union_find.UnionFind.new()
@@ -66,11 +66,11 @@ u.rollback(move before)
 u.same(a, b) // => false
 ```
 
-違い: 値の合わせ方は trait ではなくクロージャで渡す。
+Differences: How to combine values is passed as a closure, not as a trait.
 
 ### string-interner
 
-`playground.interner` · #2172 · 同じ文字列に同じ小さな番号を付ける。文字は 1 つのバッファに詰める。
+`playground.interner` · #2172 · Gives equal strings the same small number. The text is packed into one buffer.
 
 ```blood
 let names = playground.interner.Interner.new()
@@ -82,7 +82,7 @@ assert names.resolve(a) is .Some("alpha")
 
 ### hdrhistogram
 
-`playground.hdr` · #1148 · 広い範囲の値を決まった有効桁数で数えるヒストグラム。分位数、併合、引き算、V2 形式(zlib 圧縮も)の読み書き。
+`playground.hdr` · #1148 · A histogram that counts values over a wide range with a fixed number of significant digits. Quantiles, merging, subtraction, and the V2 format (also compressed with zlib).
 
 ```blood
 let h = playground.hdr.Histogram.new()
@@ -92,12 +92,12 @@ let back = playground.hdr.decode(h.encode_compressed())?
 back.quantile(0.99) // => 990207
 ```
 
-違い: 個数は u64 だけ。63 ビット目を使う枠の上端が正しい(Rust 版は 1 小さい)。`subtract` は失敗したら何も変えない(Rust 版は途中まで引く)。
-個数が 2^53 を超えても 1.0 分位が 0 にならない。圧縮した記録は zlib の検査和まで確かめる。区間ログ(テキスト)は入れていない。
+Differences: Counts are `u64` only. The upper end of the buckets that use bit 63 is right (it is 1 too small in the Rust version). A failed `subtract` changes nothing (the Rust version subtracts part of it).
+The 1.0 quantile does not become 0 when the count exceeds 2^53. Compressed data is checked down to the zlib checksum. The interval log (text) is not included.
 
 ### etagere
 
-`playground.atlas` · #2471 · 大きな面に小さな長方形を詰める棚式の割り当て。グリフやスプライトを 1 枚のテクスチャに集めるのに使う。
+`playground.atlas` · #2471 · Allocates small rectangles inside a large area, in shelves. Used to gather glyphs or sprites into one texture.
 
 ```blood
 let sheet = playground.atlas.Atlas.new(256, 256)
@@ -107,11 +107,11 @@ let .Some(next) = sheet.allocate(20, 16) else { assert false; return }
 sheet.free(glyph.id) // => true
 ```
 
-違い: 置く場所は Rust 版の `AtlasAllocator` と同じ。`BucketedAtlasAllocator` はない。高さがちょうど 65535 の棚も使える(Rust 版は使えない)。
+Differences: Rectangles go to the same places as with `AtlasAllocator` in the Rust version. There is no `BucketedAtlasAllocator`. A shelf exactly 65535 high can be used too (not in the Rust version).
 
 ### rstar
 
-`playground.rtree` · #1298 · R*-tree。たくさんの箱や点から、重なるもの・中にあるもの・近いものを速く探す。二次元と三次元。
+`playground.rtree` · #1298 · An R*-tree. Out of many boxes or points, it quickly finds those that overlap, lie inside, or are near. In two and three dimensions.
 
 ```blood
 let towns: playground.rtree.RTree<[f64; 2], str> = playground.rtree.RTree.new()
@@ -121,11 +121,11 @@ let (id, _) = towns.nearest([11.0, 57.0])[0]
 assert towns.value(id) is .Some("Copenhagen")
 ```
 
-違い: 項目は番号で指す(取り除くのも番号で行う)。二つの木の突き合わせと、線分や円などの図形はない。
+Differences: Items are referred to by number, also for removal. There is no joining of two trees, and there are no shapes such as segments or circles.
 
 ### ropey
 
-`playground.rope` · #2418 · 長い文書の編集に向く文字列。挿入・削除・切り貼りと、文字・バイト・UTF-16・行の位置の変換が速い。
+`playground.rope` · #2418 · A string suited to editing long documents. Inserting, deleting, cutting and pasting are fast, and so is converting between positions in characters, bytes, UTF-16 and lines.
 
 ```blood
 let r = playground.rope.Rope.new("one\ntwo\nthree")
@@ -135,11 +135,11 @@ r.convert(2, .Line, .Char)? // => 9
 r.slice(5, 8)? // => "two"
 ```
 
-違い: 位置の変換は `convert` 1 つにまとめた。部分は `str` で返し、借りたままの `RopeSlice` はない。複製は全体を写す。
+Differences: All position conversions are in one function, `convert`. Parts are returned as `str`; there is no borrowed `RopeSlice`. Cloning copies the whole text.
 
 ### cassowary
 
-`playground.cassowary` · #1416 · 強さの違う一次の制約を解く。窓の部品の配置に向き、制約の出し入れや値の変更に少ない手間で追いつく。
+`playground.cassowary` · #1416 · Solves linear constraints of different strengths. Suited to laying out the parts of a window: adding and removing constraints or changing values takes little work.
 
 ```blood
 let s = playground.cassowary.Solver.new()
@@ -150,12 +150,12 @@ s.suggest(window, 800.0)?
 s.value(side) + s.value(main) // => 800.0
 ```
 
-違い: 満たせない制約を断ったとき、解は元のまま(Rust 版は跡が残り、その後の答えが狂うことがある)。解がいくつもあるときの選び方はいつも同じ。
-編集用の変数は `suggest` が兼ねる。式を演算子で組み立てる書き方はない。
+Differences: After refusing a constraint that cannot be met, the solution is as it was (the Rust version leaves traces that can upset later answers). When there are several solutions, the choice is always the same.
+`suggest` also covers edit variables. Expressions cannot be built with operators.
 
 ### bm25
 
-`playground.bm25` · #2763 · 文書を、問い合わせの語との合い具合で並べる(Okapi BM25)。
+`playground.bm25` · #2763 · Ranks documents by how well they match the words of a query (Okapi BM25).
 
 ```blood
 let index = playground.bm25.Index.new()
@@ -165,22 +165,22 @@ let best = index.search(["cat", "slept"])[0]
 best.0 // => short
 ```
 
-違い: 語への切り分けは呼び出し側で行う。文書の長さの平均は、出し入れのたびに今ある文書から取る(固定もできる)。点数は f64。
+Differences: Splitting text into words is up to the caller. The average document length is taken from the documents present after each insertion or removal (it can also be fixed). Scores are `f64`.
 
 ### robust
 
-`playground.robust` · #1993 · 点の並びの向きや、円・球の内外を、丸めの誤差で間違えずに判定する(Shewchuk の述語)。
+`playground.robust` · #1993 · Decides the orientation of points, and whether a point is inside a circle or sphere, without being misled by rounding errors (Shewchuk's predicates).
 
 ```blood
 playground.robust.orient2d([0.0, 0.0], [1.0, 1.0], [2.0, 2.0]) // => 0.0
 assert playground.robust.in_circle([1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -0.9999999999999999]) > 0.0
 ```
 
-違い: 段階を「速い見積もり」と「誤差のない計算」の 2 つに減らした。符号は同じ。大きさはどちらもおよその値で、一致しないことがある。
+Differences: There are only two stages, a fast estimate and an exact computation. The signs are the same. The magnitude is approximate on both sides and may not agree.
 
 ### statrs
 
-`playground.stats` · #1679 · 正規・ガンマ・ベータ・t・F・二項・ポアソンなど 22 の分布の密度、累積、分位数、平均、分散と、ガンマ・ベータ・誤差関数とその逆関数。
+`playground.stats` · #1679 · The density, cumulative probability, quantiles, mean and variance of 22 distributions (normal, gamma, beta, t, F, binomial, Poisson and others), and the gamma, beta and error functions with their inverses.
 
 ```blood
 let height = playground.stats.Distribution.Normal { mean: 170.0, deviation: 8.0 }
@@ -190,13 +190,13 @@ coins.quantile(0.5) // => 5.0
 playground.stats.gamma(5.0) // => 24.0
 ```
 
-違い: 分布は 1 つの enum。合わない引数には、失敗ではなく NaN を返す。大きな形の値での密度(Rust 版は無限大や NaN になる)と、
-探して求める分位数(Rust 版は 1 割以上ずれることがある)は、こちらの方が正確。幾何分布は最初の成功までの失敗の数で、Rust 版より 1 小さい。
-ガンマ分布は率ではなく尺度で表す。乱数は `playground.distr`。多変量の分布、経験分布、カーネル密度推定はない。
+Differences: Distributions are one enum. Unsuitable arguments give NaN, not an error. Densities for large shape values (infinite or NaN in the Rust version) and
+quantiles found by searching (more than 10% off at times in the Rust version) are more accurate here. The geometric distribution is the number of failures before the first success, 1 less than in the Rust version.
+The gamma distribution takes a scale, not a rate. Random numbers are in `playground.distr`. There are no multivariate or empirical distributions and no kernel density estimation.
 
 ### deltae
 
-`playground.lab` · #1446 · 2 つの色がどれだけ違って見えるか(CIEDE2000、CIE94、CMC、CIE76)と、L*a*b*・LCh・XYZ の間の変換。
+`playground.lab` · #1446 · How different two colours look (CIEDE2000, CIE94, CMC and CIE76), and conversion between L\*a\*b\*, LCh and XYZ.
 
 ```blood
 let (pink, blue) = (playground.lab.Lab { l: 50.0, a: 2.5, b: 0.0 }, playground.lab.Lab { l: 50.0, a: 0.0, b: -2.5 })
@@ -205,13 +205,13 @@ pink.difference(pink, .Cie76) // => 0.0
 playground.lab.Lab.of_xyz([0.9642, 1.0, 0.8251]).l // => 100.0
 ```
 
-違い: f32 ではなく f64 で計算する。Rust 版は、色相が 180 度より大きく減る向きの CIEDE2000 で符号を誤って値がずれ、
-彩度だけが違う 2 色の CIE94 や CMC で NaN を返すことがあるが、どちらも直してある。XYZ の白は引数で変えられる。
-文字列からの読み取り、値の範囲の検査、丸めはない。
+Differences: Computes in `f64`, not `f32`. The Rust version gets a sign wrong in CIEDE2000 when the hue decreases by more than 180 degrees, so the value is off,
+and can return NaN from CIE94 or CMC for two colours that differ only in chroma. Both are corrected here. The white of XYZ can be changed with an argument.
+There is no reading from strings, no range check and no rounding.
 
 ### unic-langid
 
-`playground.langid` · #1726 · `zh-Hant-TW` のような言語タグ(BCP 47)の読み取り、標準の書き方、照合、足りない部分の補完(CLDR 44)。
+`playground.langid` · #1726 · Reads language tags such as `zh-Hant-TW` (BCP 47), writes them in canonical form, matches them, and fills in the missing parts (CLDR 44).
 
 ```blood
 let tag = playground.langid.parse("ZH_tw")?
@@ -221,6 +221,6 @@ let tag = playground.langid.parse("ZH_tw")?
 playground.langid.parse("zh")?.matches(tag) // => true
 ```
 
-違い: Rust 版が受け入れる `en-US-abcd` や `en-1$$$` のような、規格にない異形の名は断る。これより短くできないタグを `minimize` すると、
-元のままではなく、補ったものを返す(`und-Elba-US` は `sq-Elba-US`)。`region` は Blood の予約語なので `territory` と呼ぶ。
-文字の向きの判定はない。
+Differences: Variants that the standard does not allow, such as those in `en-US-abcd` or `en-1$$$`, are refused, though the Rust version accepts them. When a tag cannot be made shorter, `minimize`
+returns it with its parts filled in, not as it was (`und-Elba-US` gives `sq-Elba-US`). `region` is a reserved word in Blood, so it is called `territory`.
+There is nothing to tell the direction of the script.

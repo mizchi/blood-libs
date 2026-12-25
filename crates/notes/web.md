@@ -1,19 +1,19 @@
-# Web・設定・serde の形式・シンボル名
+# Web, configuration, serde formats and symbol names
 
 ### rustc-demangle
 
-`playground.demangle` · #382 · Rust のシンボル名を読める形に戻す。古い形式と v0 の両方。
+`playground.demangle` · #382 · Turns Rust symbol names back into readable form. Both the legacy and the v0 scheme.
 
 ```blood
 playground.demangle.demangle("_RNvCskwGfYPst2Cb_3foo3bar") // => .Some("foo::bar")
 playground.demangle.demangle_all("at _ZN4core3fmt5write17h0123456789abcdefE+0x10") // => "at core::fmt::write+0x10"
 ```
 
-違い: 壊れた後方参照や深すぎる入れ子は、途中まで書いたものではなく `.None` を返す。
+Differences: A broken back reference or nesting that is too deep gives `.None`, not a half-finished name.
 
 ### cssparser
 
-`playground.css` · #715 · CSS の字句、規則と宣言、`2n+1` の読み取り。
+`playground.css` · #715 · The tokens of CSS, its rules and declarations, and `2n+1`.
 
 ```blood
 let rules = playground.css.parse("@media print { a:hover { color: red ! important } }")
@@ -22,11 +22,11 @@ playground.css.to_css(rules[0].prelude) // => "print"
 playground.css.parse_nth("odd") // => .Some((2, 1))
 ```
 
-違い: 数は書かれた綴りのまま持ち、`number` で `f64` にする(実物は `f32`)。読み取り器を継承する形ではなく、木を返す。
+Differences: Numbers keep the spelling they had, and `number` turns them into `f64` (the crate uses `f32`). Returns a tree instead of having you implement parser traits.
 
 ### json-patch
 
-`playground.json_patch` · #799 · JSON の差分を作り、当てる(RFC 6902 と、Merge Patch の RFC 7396)。
+`playground.json_patch` · #799 · Makes and applies JSON patches (RFC 6902, and Merge Patch, RFC 7396).
 
 ```blood
 let (a, b) = (std.json.decode<std.json.Value>("{\"k\": [1, 2]}")?, std.json.decode<std.json.Value>("{\"k\": [1, 9, 2]}")?)
@@ -35,11 +35,11 @@ let patch = playground.json_patch.diff(a, b)
 playground.json_patch.apply(a, patch)? // => b
 ```
 
-違い: `test` は数を値で比べ、`1` と `1.0` を同じとみなす(RFC の決まり)。失敗すると文書は元のまま。実物は、巻き戻しで異常終了することがある。
+Differences: `test` compares numbers by value, so `1` and `1.0` are equal (as the RFC says). After a failure the document is as it was before. The crate can panic while rolling back.
 
 ### jsonptr
 
-`playground.json_patch` · #817 · JSON の中の場所を `/a/0/b` の形で指す(RFC 6901)。
+`playground.json_patch` · #817 · Points at places inside JSON in the form `/a/0/b` (RFC 6901).
 
 ```blood
 let doc = std.json.decode<std.json.Value>("{\"a\": [1, {\"b/c\": 2}]}")?
@@ -48,7 +48,7 @@ let doc = std.json.decode<std.json.Value>("{\"a\": [1, {\"b/c\": 2}]}")?
 
 ### selectors
 
-`playground.selectors` · #791 · CSS のセレクタで木を探す。`Tree` を実装した木なら何でもよい。
+`playground.selectors` · #791 · Finds nodes in a tree with CSS selectors. Any tree that implements `Tree` will do.
 
 ```blood
 let list = playground.selectors.parse("#a .b[c] > d:is(e, #f)")?
@@ -56,7 +56,7 @@ list[0].specificity() // => (2, 2, 1)
 playground.selectors.matches(playground.selectors.parse("li:first-child + li:not(.x)")?, Items {}, 2) // => true
 priv struct Items {}
 impl playground.selectors.Tree for Items {
-    // 0 番が ul で、1〜3 番がその中の li。
+    // Node 0 is the ul, and nodes 1 to 3 are the li inside it.
     fn html(_: Items) -> bool { true }
     fn name(_: Items, node: u64) -> str { if node == 0 { "ul" } else { "li" } }
     fn attribute(_: Items, _: u64, _: str) -> Option<str> { .None }
@@ -68,11 +68,11 @@ impl playground.selectors.Tree for Items {
 }
 ```
 
-違い: 名前空間は `*|` だけ読む。`:hover` のような状態と疑似要素は読まない(scraper と同じ)。`:is` の中で括弧の種類が食い違うと、仕様どおり全体を無効にする。
+Differences: Of namespaces, only `*|` is read. States such as `:hover` and pseudo-elements are not read (the same as scraper). Mismatched kinds of brackets inside `:is` make the whole selector invalid, as the specification says.
 
 ### html5ever
 
-`playground.html` · #569、markup5ever #564 · HTML を、ブラウザーと同じ決まりで木にして、書き出す。
+`playground.html` · #569, markup5ever #564 · Parses HTML into a tree by the same rules as browsers, and writes it back out.
 
 ```blood
 let page = playground.html.parse("<title>t</title><p class=a>1 &amp; <b>2<p>3")
@@ -83,12 +83,12 @@ let found = playground.selectors.select(list, page, page.root() ?? 0)
 playground.html.parse_fragment("<td>1<td>2", "tr").to_html() // => "<td>1</td><td>2</td>"
 ```
 
-違い: 木の型は決まっていて、差し替えられない。入力は全体を一度に受け取る。誤りの一覧は出さない。`<template>` の中身も書き出す。
-実物は、`</script>` の直後の BOM を捨てる。また、`<pre>` の後の改行を捨てる決まりが、`&#10` のように `;` を忘れた改行には効かない。どちらも仕様のほうに合わせた。
+Differences: The tree type is fixed and cannot be replaced. The input is taken all at once. No list of errors is produced. The contents of `<template>` are written out too.
+The crate drops a BOM right after `</script>`. Its rule for dropping the newline after `<pre>` also misses a newline whose `;` was forgotten, as in `&#10`. Both follow the specification here.
 
 ### publicsuffix
 
-`playground.public_suffix` · #1384 · 誰でも登録できるドメインの境目。Cookie の範囲などに使う。
+`playground.public_suffix` · #1384 · Where the part of a domain that anyone can register under ends. Used for the scope of cookies, for example.
 
 ```blood
 let rules = playground.public_suffix.Rules.parse("// ===BEGIN ICANN DOMAINS===\ncom\njp\n*.kawasaki.jp\n!city.kawasaki.jp")?
@@ -97,11 +97,11 @@ rules.domain("a.b.c.kawasaki.jp") // => .Some("b.c.kawasaki.jp")
 rules.suffix("city.kawasaki.jp") // => .Some("kawasaki.jp")
 ```
 
-違い: 規則の一覧は付かないので、[publicsuffix.org](https://publicsuffix.org/list/) の本文を渡す。大文字と小文字は区別しない。
+Differences: The list of rules is not included: pass in the text of [publicsuffix.org](https://publicsuffix.org/list/). Upper and lower case are the same.
 
 ### graphql-parser
 
-`playground.graphql` · #2274 · GraphQL の問い合わせとスキーマの読み書き。
+`playground.graphql` · #2274 · Reads and writes GraphQL queries and schemas.
 
 ```blood
 let document = playground.graphql.parse("query Q($$id: ID!) { user(id: $$id) { name } }")?
@@ -109,11 +109,11 @@ playground.graphql.print(document) // => "query Q($$id: ID!) {\n  user(id: $$id)
 playground.graphql.minify("{ user { name, age } }")? // => "{user{name age}}"
 ```
 
-違い: 数は書かれた綴りのまま持つ。仕様にあって実物が読まない形(`extend schema`、変数のディレクティブなど)を読み、`on` という名前のフラグメントは拒む。入れ子は 100 段まで。
+Differences: Numbers keep the spelling they had. Reads forms that are in the specification but that the crate does not read (`extend schema`, directives on variables and so on), and refuses a fragment named `on`. Nesting goes up to 100 levels.
 
 ### resolv-conf
 
-`playground.resolv_conf` · #940 · `/etc/resolv.conf` を読む。どのネームサーバーに、どう尋ねるか。
+`playground.resolv_conf` · #940 · Reads `/etc/resolv.conf`: which name servers to ask, and how.
 
 ```blood
 let config = playground.resolv_conf.parse("nameserver 1.1.1.1\nsearch corp.example\noptions ndots:2 rotate")?
@@ -124,11 +124,11 @@ let (_, problems) = playground.resolv_conf.read("nameserver x")
 problems[0].line // => 1
 ```
 
-違い: 行番号は 1 から数える(実物は 0 から)。`fe80::1%br-lan` のように、英数字でない文字を含む接続名も受け取る。ホスト名からドメインを求める機能はない。
+Differences: Line numbers start at 1 (the crate starts at 0). Interface names with characters other than letters and digits are accepted, as in `fe80::1%br-lan`. There is nothing to derive the domain from the host name.
 
 ### cesu8
 
-`playground.cesu8` · #933 · CESU-8 と、Java のクラスファイルや JNI が使う変則 UTF-8。
+`playground.cesu8` · #933 · CESU-8, and the modified UTF-8 that Java class files and JNI use.
 
 ```blood
 playground.cesu8.encode("\0é", true) // => [0xc0, 0x80, 0xc3, 0xa9]
@@ -137,7 +137,7 @@ playground.cesu8.decode([0xed, 0xa0, 0x81, 0xed, 0xb0, 0x81])? // => "\u{10401}"
 
 ### bincode
 
-`playground.bincode` · #498、postcard #724 · Rust のプログラムが serde で書くバイナリ。bincode 1・bincode 2・postcard を読み書きする。
+`playground.bincode` · #498, postcard #724 · The binary data that Rust programs write with serde. Reads and writes bincode 1, bincode 2 and postcard.
 
 ```blood
 let w = playground.bincode.Writer.new(.Postcard)
@@ -150,4 +150,4 @@ let r = playground.bincode.Reader.new(data, .Postcard)
 r.finish()?
 ```
 
-違い: 型から読み書きを作る機能はなく、書いた順に 1 つずつ読む。bincode は既定の設定だけで、ビッグエンディアンと 128 ビットの数は扱わない。postcard の COBS は `playground.cobs` を使う。
+Differences: Reading and writing cannot be derived from a type: values are read one at a time in the order they were written. For bincode only the default configuration is supported, without big-endian or 128-bit numbers. For the COBS of postcard, use `playground.cobs`.
