@@ -225,11 +225,12 @@ class Maker:
     def select(self):
         if self.chance(0.12):
             width = self.r.randrange(1, 3)
-            parts = [self.core(1, width)[0] for _ in range(self.r.randrange(2, 4))]
-            sql = parts[0]
-            for p in parts[1:]:
+            cores = [self.core(1, width) for _ in range(self.r.randrange(2, 4))]
+            sql = cores[0][0]
+            for p, _ in cores[1:]:
                 sql += f" {self.pick('UNION', 'UNION ALL', 'INTERSECT', 'EXCEPT')} {p}"
-            keys, out = [(i, str(i + 1)) for i in range(width)], [sql] * width
+            # 列ごとに、各 SELECT の式を並べて持つ。
+            keys, out = [(i, str(i + 1)) for i in range(width)], [", ".join(e) for e in zip(*(o for _, o in cores), strict=True)]
         else:
             sql, out = self.core(1)
             keys = [(i, str(i + 1) if self.chance(0.6) else e) for i, e in enumerate(out) if not e.lstrip("-").replace(".", "").isdigit()]
@@ -276,11 +277,15 @@ def outcome(native, blood, sql):
 
 # 連結の順を SQL が決めていない group_concat。ウィンドウ関数のほうは ORDER BY で順序が決まる。
 LOOSE_CONCAT = re.compile(r"group_concat\((?:DISTINCT )?[\w.]+\)(?! OVER )")
+FIXED_CONCAT = re.compile(r"group_concat\([\w.]+\) OVER ")
 
 
 def shape_of(sql):
-    """行を比べる形にする関数。順序が決まっていない group_concat の列だけは、連結の順を問わない。"""
-    loose = [bool(LOOSE_CONCAT.search(e)) for e in sql.out]
+    """行を比べる形にする関数。順序が決まっていない group_concat の列だけは、連結の順を問わない。
+
+    複合 SELECT で両方が同じ列に来ると、行からはどちらか分からない。違いを見逃さないほうを選び、そのまま比べる。
+    """
+    loose = [bool(LOOSE_CONCAT.search(e)) and not FIXED_CONCAT.search(e) for e in sql.out]
 
     def shape(row):
         out = []
