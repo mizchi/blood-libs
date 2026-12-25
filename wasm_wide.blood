@@ -1,0 +1,231 @@
+namespace playground.wasm
+
+// 64×64→128 ビットの掛け算を見つける。
+//
+// Wasm には積の上位 64 ビットを得る命令がなく、C や Rust の 128 ビット整数は __multi3 という関数を
+// 呼ぶ。中身は 32 ビットずつの掛け算 4 回と繰り上がりの処理で、本来なら 1 命令で済む。
+//
+// 書き方はコンパイラごとに違うので、形ではなく意味で見分ける。直線的な関数の値を整数係数の多項式として
+// 追い、書き込む 2 語が 2^128 を法として積に一致することを確かめる。確かめられなければ、そのまま変換する。
+
+/// 2^128 を法とする係数。
+@derive(Copy)
+priv struct Wide { hi: u64 = 0, lo: u64 = 0 }
+
+priv fn wide_add(a: Wide, b: Wide) -> Wide {
+    let lo = a.lo.wrapping_add(b.lo)
+    Wide { hi: a.hi.wrapping_add(b.hi).wrapping_add(if lo < a.lo { 1 } else { 0 }), lo }
+}
+
+priv fn wide_mul(a: Wide, b: Wide) -> Wide {
+    Wide { hi: a.lo.mul_hi(b.lo).wrapping_add(a.lo.wrapping_mul(b.hi)).wrapping_add(a.hi.wrapping_mul(b.lo)), lo: a.lo.wrapping_mul(b.lo) }
+}
+
+/// 式の値。exact なら整数として terms に等しく max 以下、そうでなければ 2^64 を法として等しい。
+priv struct Term {
+    // 変数 2 つの積（16 ビットずつ、使わない側は 0）ごとの係数。
+    terms: Map<u64, Wide>
+    max: u64
+    exact: bool = true
+    // 下位 32 ビットが必ず 0 か。
+    aligned: bool = false
+    // 上位 32 ビットを表す変数。まだ取り出していなければ 0。
+    high: u64 = 0
+    // 2^64 を超えうる加算の結果なら、足した 2 つの値と、繰り上がりを表す変数。
+    carry: u64 = 0
+    left: u64 = 0
+    right: u64 = 0
+}
+
+priv struct Algebra { values: Vec<Term> = [], variables: u64 = 0 }
+
+priv const HALF: Wide = Wide { hi: 0, lo: 0x100000000 }
+priv const MINUS_HALF: Wide = Wide { hi: 0xffffffffffffffff, lo: 0xffffffff00000000 }
+priv const FULL: Wide = Wide { hi: 1, lo: 0 }
+priv const MINUS_FULL: Wide = Wide { hi: 0xffffffffffffffff, lo: 0 }
+
+priv fn accumulate(mut to: Map<u64, Wide>, from: Map<u64, Wide>, scale: Wide) {
+    for k in from.keys_view() { to.insert(k, wide_add(to.lookup(k) ?? Wide {}, wide_mul(from.lookup(k) ?? Wide {}, scale))) }
+}
+
+priv fn variable(mut a: Algebra) -> Map<u64, Wide> {
+    a.variables += 1
+    let m: Map<u64, Wide> = Map.new()
+    m.insert(a.variables, Wide { hi: 0, lo: 1 })
+    m
+}
+
+priv fn keep(mut a: Algebra, move t: Term) -> u64 {
+    a.values.push(t)
+    a.values.len() - 1
+}
+
+/// x = 2^32 * high + low となる high と low。
+priv fn halves(mut a: Algebra, x: u64) -> Option<(Map<u64, Wide>, Map<u64, Wide>)> {
+    if !a.values[x].exact { return .None }
+    let low = a.values[x].terms.clone()
+    if a.values[x].max >> 32 == 0 { return .Some((Map.new(), low)) }
+    if a.values[x].high == 0 {
+        let _ = variable(mut a)
+        a.values[x].high = a.variables
+    }
+    let high: Map<u64, Wide> = Map.new()
+    high.insert(a.values[x].high, Wide { hi: 0, lo: 1 })
+    accumulate(mut low, high, MINUS_HALF)
+    .Some((high, low))
+}
+
+priv fn constant(t: Term) -> Option<u64> {
+    if !t.exact { return .None }
+    for k in t.terms.keys_view() { if k != 0 { return .None } }
+    .Some((t.terms.lookup(0) ?? Wide {}).lo)
+}
+
+/// 命令 1 つ分の値を求める。追えない演算なら None。
+priv fn derive(mut a: Algebra, op: u8, x: u64, y: u64) -> Option<u64> {
+    let (p, q) = (a.values[x].max, a.values[y].max)
+    let exact = a.values[x].exact && a.values[y].exact
+    let terms: Map<u64, Wide> = Map.new()
+    match op {
+        // 加算
+        0x7c => {
+            accumulate(mut terms, a.values[x].terms, Wide { hi: 0, lo: 1 })
+            accumulate(mut terms, a.values[y].terms, Wide { hi: 0, lo: 1 })
+            let sum = p.wrapping_add(q)
+            if !exact { return .Some(keep(mut a, Term { terms, max: 0, exact: false })) }
+            if sum >= p { return .Some(keep(mut a, Term { terms, max: sum })) }
+            accumulate(mut terms, variable(mut a), MINUS_FULL)
+            let carry = a.variables
+            .Some(keep(mut a, Term { terms, max: 0xffffffffffffffff, carry, left: x, right: y }))
+        }
+        // 乗算
+        0x7e => {
+            for i in a.values[x].terms.keys_view() {
+                for j in a.values[y].terms.keys_view() {
+                    // 3 つ以上の変数の積は扱わない。
+                    if i >> 16 != 0 || j >> 16 != 0 { return .None }
+                    let key = if i < j { i << 16 | j } else { j << 16 | i }
+                    terms.insert(key, wide_add(terms.lookup(key) ?? Wide {}, wide_mul(a.values[x].terms.lookup(i) ?? Wide {}, a.values[y].terms.lookup(j) ?? Wide {})))
+                }
+            }
+            let fits = exact && p.mul_hi(q) == 0
+            .Some(keep(mut a, Term { terms, max: if fits { p * q } else { 0 }, exact: fits }))
+        }
+        // 下位 32 ビット
+        0x83 => {
+            let (value, mask) = if constant(a.values[x]) is .Some(_) { (y, x) } else { (x, y) }
+            if constant(a.values[mask]) != .Some(0xffffffff) { return .None }
+            let .Some((_, low)) = halves(mut a, value) else { return .None }
+            .Some(keep(mut a, Term { terms: low, max: 0xffffffff }))
+        }
+        // 重ならないビットどうしの OR は加算と同じ
+        0x84 => {
+            let apart = a.values[x].aligned && q >> 32 == 0 || a.values[y].aligned && p >> 32 == 0
+            if !exact || !apart { return .None }
+            accumulate(mut terms, a.values[x].terms, Wide { hi: 0, lo: 1 })
+            accumulate(mut terms, a.values[y].terms, Wide { hi: 0, lo: 1 })
+            .Some(keep(mut a, Term { terms, max: 0xffffffffffffffff }))
+        }
+        // 32 ビットの左シフト
+        0x86 => {
+            if constant(a.values[y]) != .Some(32) { return .None }
+            let .Some((_, low)) = halves(mut a, x) else { return .None }
+            accumulate(mut terms, low, HALF)
+            .Some(keep(mut a, Term { terms, max: 0xffffffff00000000, aligned: true }))
+        }
+        // 32 ビットの右シフト
+        0x88 => {
+            if constant(a.values[y]) != .Some(32) { return .None }
+            let .Some((high, _)) = halves(mut a, x) else { return .None }
+            .Some(keep(mut a, Term { terms: high, max: p >> 32 }))
+        }
+        // 和が片方より小さければ、繰り上がりがあった
+        0x54 => {
+            let carry = a.values[x].carry
+            if carry == 0 || a.values[x].left != y && a.values[x].right != y { return .None }
+            terms.insert(carry, Wide { hi: 0, lo: 1 })
+            .Some(keep(mut a, Term { terms, max: 1 }))
+        }
+        _ => .None
+    }
+}
+
+/// 関数が __multi3 と同じ働きをするなら、書き込む 2 語の (offset, 上位か) を実行順に返す。
+priv fn wide_product(m: Module, data: [u8], index: u64) -> Option<[(u64, bool); 2]> {
+    let t = m.types[m.funcs[index].to_u64()]
+    let code = m.codes[index - m.imported_funcs]
+    if t.params != [I32, I64, I64, I64, I64] || !t.results.is_empty() || code.end - code.start > 400 { return .None }
+    if (try find_product(reader(data, code.start, code.end))) is .Ok(found) { found } else { .None }
+}
+
+priv fn find_product(move r: Reader) -> Option<[(u64, bool); 2]> fails { Error } {
+    let a = Algebra {}
+    // ローカル 0 は書き込み先の番地。
+    let address = variable(mut a)
+    let locals: Vec<u64> = [keep(mut a, Term { terms: address, max: 0xffffffff })]
+    for _ in 0..4 {
+        // 引数は a と b の 2 語ずつ。どれも 2^32 * 上位 + 下位 と書く。
+        let terms = variable(mut a)
+        let high = variable(mut a)
+        accumulate(mut terms, high, HALF)
+        locals.push(keep(mut a, Term { terms, max: 0xffffffffffffffff, high: a.variables }))
+    }
+    let want: Map<u64, Wide> = Map.new()
+    for (x, y, scale) in [(1u64, 3u64, Wide { hi: 0, lo: 1 }), (1u64, 4u64, FULL), (2u64, 3u64, FULL)] {
+        let .Some(product) = derive(mut a, 0x7e, locals[x], locals[y]) else { return .None }
+        accumulate(mut want, a.values[product].terms, scale)
+    }
+    for _ in 0..count(mut r)? {
+        let n = leb32(mut r)?
+        if value_type(mut r)? != I64 || n > 32 { return .None }
+        for _ in 0..n { locals.push(keep(mut a, Term { terms: Map.new(), max: 0 })) }
+    }
+    let stack: Vec<u64> = []
+    let stores: Vec<(u64, u64)> = []
+    while true {
+        let op = u8_of(mut r)?
+        match op {
+            0x20 => stack.push(locals[leb32(mut r)?.to_u64()])
+            0x21 | 0x22 => {
+                let i = leb32(mut r)?.to_u64()
+                let v = stack.pop() ?? 0
+                if i == 0 { return .None }
+                locals[i] = v
+                if op == 0x22 { stack.push(v) }
+            }
+            0x42 => {
+                let v = leb_s(mut r, 64)?.to_u64()
+                let terms: Map<u64, Wide> = Map.new()
+                terms.insert(0, Wide { hi: 0, lo: v })
+                stack.push(keep(mut a, Term { terms, max: v }))
+            }
+            // i64.extend_i32_u。32 ビットの値は比較の結果だけなので、値は変わらない。
+            0xad => ()
+            0x37 => {
+                let align = leb32(mut r)?
+                let offset = leb_u(mut r, 32)?
+                let v = stack.pop() ?? 0
+                if align > 3 || (stack.pop() ?? 1) != 0 { return .None }
+                stores.push((offset, v))
+            }
+            0x0b => break
+            _ => {
+                let y = stack.pop() ?? 0
+                let x = stack.pop() ?? 0
+                let .Some(v) = derive(mut a, op, x, y) else { return .None }
+                stack.push(v)
+            }
+        }
+    }
+    if stores.len() != 2 || !stack.is_empty() { return .None }
+    let first_high = stores[0].0 > stores[1].0
+    let (low, high) = if first_high { (stores[1], stores[0]) } else { (stores[0], stores[1]) }
+    if high.0 != low.0 + 8 || !a.values[low.1].exact { return .None }
+    // 下位の語 + 2^64 * 上位の語 - 積 が、2^128 を法として 0 になるか。
+    let rest: Map<u64, Wide> = Map.new()
+    accumulate(mut rest, a.values[low.1].terms, Wide { hi: 0, lo: 1 })
+    accumulate(mut rest, a.values[high.1].terms, FULL)
+    accumulate(mut rest, want, Wide { hi: 0xffffffffffffffff, lo: 0xffffffffffffffff })
+    for v in rest.values_view() { if (v.hi | v.lo) != 0 { return .None } }
+    .Some([(stores[0].0, first_high), (stores[1].0, !first_high)])
+}

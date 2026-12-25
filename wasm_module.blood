@@ -1,0 +1,404 @@
+namespace playground.wasm
+
+@derive(Eq)
+priv struct FuncType { params: Vec<u8>, results: Vec<u8> }
+
+@derive(Copy, Eq)
+priv struct Limits { min: u64, max: Option<u64> }
+
+@derive(Copy, Eq)
+priv struct TableType { element: u8, limits: Limits }
+
+@derive(Copy, Eq)
+priv struct GlobalType { value: u8, mutable: bool }
+
+/// 定数式の 1 命令。評価は配置を決めるリンク時に行う。
+@derive(Copy, Eq)
+priv enum Const {
+    I32(u32)
+    I64(u64)
+    F32(u32)
+    F64(u64)
+    V128 { lo: u64, hi: u64 }
+    Global(u32)
+    Func(u32)
+    Null
+    Binary { op: u8 }
+}
+
+@derive(Copy)
+priv enum Desc {
+    Func(u32)
+    Table(TableType)
+    Memory(Limits)
+    Global(GlobalType)
+}
+
+priv struct Import { module: str, name: str, desc: Desc }
+
+/// kind は 0=関数、1=テーブル、2=メモリ、3=グローバル。
+priv struct Export { name: str, kind: u8, index: u32 }
+
+@derive(Copy, Eq)
+priv enum Mode { Passive, Declarative, Active { target: u32 } }
+
+priv struct Elem { mode: Mode, offset: Vec<Const>, element: u8, items: Vec<Vec<Const>> }
+
+priv struct Data { mode: Mode, offset: Vec<Const>, start: u64, len: u64 }
+
+priv struct Global { type_of: GlobalType, init: Vec<Const> }
+
+priv struct Table { type_of: TableType, init: Vec<Const> }
+
+@derive(Copy)
+priv struct Code { start: u64, end: u64 }
+
+/// 検証済みの節。関数本体とデータは写さず、元ファイルの位置だけを持つ。
+priv struct Module {
+    file: u64 = 0
+    types: Vec<FuncType> = []
+    funcs: Vec<u32> = []
+    tables: Vec<Table> = []
+    memories: Vec<Limits> = []
+    globals: Vec<Global> = []
+    imports: Vec<Import> = []
+    exports: Vec<Export> = []
+    start: Option<u32> = .None
+    elems: Vec<Elem> = []
+    datas: Vec<Data> = []
+    codes: Vec<Code> = []
+    data_count: Option<u32> = .None
+    // 各索引空間の先頭にある、インポートの個数。
+    imported_funcs: u64 = 0
+    imported_tables: u64 = 0
+    imported_memories: u64 = 0
+    imported_globals: u64 = 0
+    // 本体の外で ref.func された関数。本体内の ref.func はこの集合だけを参照できる。
+    declared: Map<u32, bool> = Map.new()
+}
+
+priv fn limits(mut r: Reader, cap: u64) -> Limits fails { Error } {
+    let flag = u8_of(mut r)?
+    match flag {
+        0 | 1 => ()
+        2 | 3 => fail .Unsupported("shared memory")
+        4 | 5 | 6 | 7 => fail .Unsupported("memory64")
+        8 | 9 => fail .Unsupported("custom page sizes")
+        _ => fail .Malformed("malformed limits flags")
+    }
+    let min = leb32(mut r)?.to_u64()
+    let max: Option<u64> = if flag == 1 { .Some(leb32(mut r)?.to_u64()) } else { .None }
+    if min > cap || (max ?? 0) > cap { fail .Invalid("memory size must be at most 65536 pages (4GiB)") }
+    if max is .Some(m) && m < min { fail .Invalid("size minimum must not be greater than maximum") }
+    Limits { min, max }
+}
+
+priv fn reference_type(mut r: Reader) -> u8 fails { Error } {
+    let t = value_type(mut r)?
+    if !is_ref(t) { fail .Malformed("malformed reference type") }
+    t
+}
+
+priv fn table_type(mut r: Reader) -> TableType fails { Error } {
+    let element = reference_type(mut r)?
+    TableType { element, limits: limits(mut r, 0xffffffff)? }
+}
+
+priv fn global_type(mut r: Reader) -> GlobalType fails { Error } {
+    let value = value_type(mut r)?
+    let mutable = u8_of(mut r)?
+    if mutable > 1 { fail .Malformed("malformed mutability") }
+    GlobalType { value, mutable: mutable == 1 }
+}
+
+priv fn func_type(mut r: Reader) -> FuncType fails { Error } {
+    match u8_of(mut r)? {
+        0x60 => ()
+        0x5f | 0x5e | 0x50 | 0x4f | 0x4e => fail .Unsupported("GC types")
+        0x5d => fail .Unsupported("continuation types")
+        _ => fail .Malformed("integer representation too long: malformed type")
+    }
+    let params: Vec<u8> = []
+    for i in 0..count(mut r)? { params.push(value_type(mut r)?) }
+    let results: Vec<u8> = []
+    for i in 0..count(mut r)? { results.push(value_type(mut r)?) }
+    FuncType { params, results }
+}
+
+/// 定数式を読み、結果の型を want に合わせて検証する。
+priv fn const_expr(mut m: Module, mut r: Reader, want: u8) -> Vec<Const> fails { Error } {
+    let code: Vec<Const> = []
+    let stack: Vec<u8> = []
+    loop {
+        let op = u8_of(mut r)?
+        match op {
+            0x0b => break
+            0x41 => {
+                code.push(.I32(leb_s(mut r, 32)?.to_u32()))
+                stack.push(I32)
+            }
+            0x42 => {
+                code.push(.I64(leb_s(mut r, 64)?.to_u64()))
+                stack.push(I64)
+            }
+            0x43 => {
+                code.push(.F32(fixed(mut r, 4)?.to_u32()))
+                stack.push(F32)
+            }
+            0x44 => {
+                code.push(.F64(fixed(mut r, 8)?))
+                stack.push(F64)
+            }
+            0x23 => {
+                let index = leb32(mut r)?
+                let .Some(g) = m.globals.get_view(index.to_u64()) else { fail .Invalid("unknown global") }
+                if g.type_of.mutable { fail .Invalid("constant expression required") }
+                stack.push(g.type_of.value)
+                code.push(.Global(index))
+            }
+            0xd0 => {
+                stack.push(reference_type(mut r)?)
+                code.push(.Null)
+            }
+            0xd2 => {
+                let index = leb32(mut r)?
+                if index >= m.funcs.len() { fail .Invalid("unknown function") }
+                m.declared.insert(index, true)
+                stack.push(FUNCREF)
+                code.push(.Func(index))
+            }
+            0x6a | 0x6b | 0x6c | 0x7c | 0x7d | 0x7e => {
+                let t = if op < 0x70 { I32 } else { I64 }
+                let b = stack.pop() ?? ANY
+                let a = stack.pop() ?? ANY
+                if a != t || b != t { fail .Invalid("type mismatch") }
+                stack.push(t)
+                code.push(.Binary(op))
+            }
+            0xfd => {
+                if leb32(mut r)? != 12 { fail .Invalid("constant expression required") }
+                let lo = fixed(mut r, 8)?
+                let hi = fixed(mut r, 8)?
+                code.push(.V128 { lo, hi })
+                stack.push(V128)
+            }
+            0xfb => fail .Unsupported("GC instructions")
+            _ => fail .Invalid("constant expression required")
+        }
+    }
+    if stack.len() != 1 || stack[0] != want { fail .Invalid("type mismatch") }
+    code
+}
+
+priv fn check_index(index: u32, n: u64, what: str) fails { Error } {
+    if index.to_u64() >= n { fail .Invalid("unknown $what") }
+}
+
+priv fn import_section(mut m: Module, mut r: Reader) fails { Error } {
+    for i in 0..count(mut r)? {
+        let from = name(mut r)?
+        let field = name(mut r)?
+        let desc: Desc = match u8_of(mut r)? {
+            0 => {
+                let t = leb32(mut r)?
+                check_index(t, m.types.len(), "type")?
+                m.funcs.push(t)
+                m.imported_funcs += 1
+                .Func(t)
+            }
+            1 => {
+                let t = table_type(mut r)?
+                m.tables.push(Table { type_of: t, init: [] })
+                m.imported_tables += 1
+                .Table(t)
+            }
+            2 => {
+                let l = limits(mut r, 65536)?
+                m.memories.push(l)
+                m.imported_memories += 1
+                .Memory(l)
+            }
+            3 => {
+                let g = global_type(mut r)?
+                m.globals.push(Global { type_of: g, init: [] })
+                m.imported_globals += 1
+                .Global(g)
+            }
+            4 => fail .Unsupported("exception tags")
+            _ => fail .Malformed("malformed import kind")
+        }
+        m.imports.push(Import { module: from, name: field, desc })
+    }
+}
+
+priv fn table_section(mut m: Module, mut r: Reader) fails { Error } {
+    for i in 0..count(mut r)? {
+        if peek(r)? == 0x40 {
+            let _ = u8_of(mut r)?
+            if u8_of(mut r)? != 0 { fail .Malformed("malformed table") }
+            let t = table_type(mut r)?
+            let init = const_expr(mut m, mut r, t.element)?
+            m.tables.push(Table { type_of: t, init })
+        } else {
+            m.tables.push(Table { type_of: table_type(mut r)?, init: [] })
+        }
+    }
+}
+
+priv fn export_section(mut m: Module, mut r: Reader) fails { Error } {
+    let seen: Map<str, bool> = []
+    for i in 0..count(mut r)? {
+        let field = name(mut r)?
+        let kind = u8_of(mut r)?
+        let index = leb32(mut r)?
+        match kind {
+            0 => {
+                check_index(index, m.funcs.len(), "function")?
+                m.declared.insert(index, true)
+            }
+            1 => check_index(index, m.tables.len(), "table")?
+            2 => check_index(index, m.memories.len(), "memory")?
+            3 => check_index(index, m.globals.len(), "global")?
+            4 => fail .Unsupported("exception tags")
+            _ => fail .Malformed("malformed export kind")
+        }
+        if seen.contains(field) { fail .Invalid("duplicate export name") }
+        seen.insert(field.clone(), true)
+        m.exports.push(Export { name: field, kind, index })
+    }
+}
+
+// フラグの bit0=非アクティブ、bit1=明示的な索引（または宣言）、bit2=式で並ぶ要素。
+priv fn elem_section(mut m: Module, mut r: Reader) fails { Error } {
+    for i in 0..count(mut r)? {
+        let flag = leb32(mut r)?
+        if flag > 7 { fail .Malformed("malformed elements segment kind") }
+        let mode: Mode = .Passive
+        let offset: Vec<Const> = []
+        let table_element = FUNCREF
+        if flag & 1 == 0 {
+            let table: u32 = if flag & 2 != 0 { leb32(mut r)? } else { 0 }
+            check_index(table, m.tables.len(), "table")?
+            table_element = m.tables[table.to_u64()].type_of.element
+            offset = const_expr(mut m, mut r, I32)?
+            mode = .Active(table)
+        } else if flag & 2 != 0 { mode = .Declarative }
+        let element = FUNCREF
+        if flag & 3 != 0 {
+            if flag & 4 != 0 { element = reference_type(mut r)? }
+            else if u8_of(mut r)? != 0 { fail .Malformed("malformed element kind") }
+        }
+        if mode is .Active(_) && table_element != element { fail .Invalid("type mismatch") }
+        let items: Vec<Vec<Const>> = []
+        for j in 0..count(mut r)? {
+            if flag & 4 != 0 { items.push(const_expr(mut m, mut r, element)?) }
+            else {
+                let f = leb32(mut r)?
+                check_index(f, m.funcs.len(), "function")?
+                m.declared.insert(f, true)
+                items.push([Const.Func(f)])
+            }
+        }
+        m.elems.push(Elem { mode, offset, element, items })
+    }
+}
+
+priv fn data_section(mut m: Module, mut r: Reader) fails { Error } {
+    for i in 0..count(mut r)? {
+        let flag = leb32(mut r)?
+        if flag > 2 { fail .Malformed("malformed data segment kind") }
+        let mode: Mode = .Passive
+        let offset: Vec<Const> = []
+        if flag != 1 {
+            let memory: u32 = if flag == 2 { leb32(mut r)? } else { 0 }
+            check_index(memory, m.memories.len(), "memory")?
+            offset = const_expr(mut m, mut r, I32)?
+            mode = .Active(memory)
+        }
+        let len = count(mut r)?
+        m.datas.push(Data { mode, offset, start: take(mut r, len)?, len })
+    }
+}
+
+/// 節の並び順。12（DataCount）は 9 と 10 の間に置く。
+priv fn section_order(id: u8) -> u8 {
+    match id {
+        1 | 2 | 3 | 4 | 5 => id
+        13 => 6
+        6 | 7 | 8 | 9 => id + 1
+        12 => 11
+        10 => 12
+        11 => 13
+        _ => 0
+    }
+}
+
+/// data[from..end] を core module として読む。関数本体は C へ変換するときに検証する。
+priv fn parse_module(data: [u8], from: u64, end: u64, file: u64) -> Module fails { Error } {
+    let m = Module { file }
+    let r = reader(data, from, end)
+    if end - from < 4 || fixed(mut r, 4)? != 0x6d736100 { fail .Malformed("magic header not detected") }
+    if end - from < 8 || fixed(mut r, 4)? != 1 { fail .Malformed("unknown binary version") }
+    let last: u8 = 0
+    let declared_codes: u64 = 0
+    while !at_end(r) {
+        let id = u8_of(mut r)?
+        let size = leb32(mut r)?.to_u64()
+        let start = take(mut r, size) ?? fail .Malformed("length out of bounds")
+        let s = reader(data, start, start + size)
+        if id == 0 {
+            let _ = name(mut s)?
+            continue
+        }
+        let order = section_order(id)
+        if order == 0 { fail .Malformed("malformed section id") }
+        if order <= last { fail .Malformed("unexpected content after last section") }
+        last = order
+        match id {
+            1 => { for i in 0..count(mut s)? { m.types.push(func_type(mut s)?) } }
+            2 => import_section(mut m, mut s)?
+            3 => {
+                declared_codes = count(mut s)?
+                for i in 0..declared_codes {
+                    let t = leb32(mut s)?
+                    check_index(t, m.types.len(), "type")?
+                    m.funcs.push(t)
+                }
+            }
+            4 => table_section(mut m, mut s)?
+            5 => { for i in 0..count(mut s)? { m.memories.push(limits(mut s, 65536)?) } }
+            6 => {
+                for i in 0..count(mut s)? {
+                    let g = global_type(mut s)?
+                    let init = const_expr(mut m, mut s, g.value)?
+                    m.globals.push(Global { type_of: g, init })
+                }
+            }
+            7 => export_section(mut m, mut s)?
+            8 => {
+                let f = leb32(mut s)?
+                check_index(f, m.funcs.len(), "function")?
+                let .Some(t) = m.types.get_view(m.funcs[f.to_u64()].to_u64()) else { fail .Invalid("unknown type") }
+                if t.params.len() + t.results.len() != 0 { fail .Invalid("start function") }
+                m.start = .Some(f)
+            }
+            9 => elem_section(mut m, mut s)?
+            10 => {
+                let n = count(mut s)?
+                if n != declared_codes { fail .Malformed("function and code section have inconsistent lengths") }
+                for i in 0..n {
+                    let len = leb32(mut s)?.to_u64()
+                    let at = take(mut s, len)?
+                    m.codes.push(Code { start: at, end: at + len })
+                }
+            }
+            11 => data_section(mut m, mut s)?
+            12 => m.data_count = .Some(leb32(mut s)?)
+            _ => fail .Unsupported("exception tags")
+        }
+        if !at_end(s) { fail .Malformed("section size mismatch") }
+    }
+    if m.codes.len() != declared_codes { fail .Malformed("function and code section have inconsistent lengths") }
+    if m.data_count is .Some(n) && n != m.datas.len() { fail .Malformed("data count and data section have inconsistent lengths") }
+    m
+}

@@ -27,6 +27,20 @@ just ports-test       # tests of the 3 libraries, and comparison with the MoonBi
 
 [Measurement conditions and results](bench/PORTS.md) shows how speed changes with the share of differing pixels, with anti-aliasing detection and with the number of threads.
 
+## Wasm runtime
+
+Runs WebAssembly modules and components by turning them into native executables. The first run translates straight to machine code so the program starts at once; later runs use a version that goes through C and is optimised by Clang. It supports `async` in the Component Model, and WASI 0.3 (`cli`, `clocks`, `random` and `filesystem`).
+
+```sh
+just wasm-rt run --dir . app.wasm one two   # run
+just wasm-rt compile app.wasm app           # make a standalone executable
+just wasm-rt-test                           # the official specification tests and the WASI tests
+just wasm-rt-bench                          # compare with the other runtimes on PATH
+just wasm-rt-bench-async                    # compare async calls and streams with Wasmtime
+```
+
+[What it supports and how it works](WASM.md), and [measurement results](bench/WASM.md).
+
 ## Physics engines
 
 [2D and 3D rigid bodies, falling particles in the style of Noita, and breakable 3D voxels](PHYSICS.md), written with only the standard library of Blood.

@@ -92,9 +92,9 @@ just parquet "$sample" amount id   # print JSON, one column at a time
 ```
 
 - For [reading](parquet.blood), `open` borrows the bytes of the whole file and parses the footer. [`File.integers`](parquet_pages.blood) restores all row groups of the chosen column in order and returns a `Vec<Option<i64>>`. A `physical` of 1 is INT32 and 2 is INT64. Logical types are not converted. As in the original, blanks around column names and a trailing `:` are removed.
-- [Restoring pages](parquet_encoding.blood) supports DataPage V1 and V2, uncompressed and Snappy, and [PLAIN, dictionaries, the combination of RLE and bit packing, and DELTA_BINARY_PACKED](https://parquet.apache.org/docs/file-format/data-pages/encodings/). A page can have up to 16,777,216 values and 256 MiB after decompression.
+- [Restoring pages](parquet_encoding.blood) supports DataPage V1 and V2, uncompressed, Snappy and Zstd, and [PLAIN, dictionaries, the combination of RLE and bit packing, and DELTA_BINARY_PACKED](https://parquet.apache.org/docs/file-format/data-pages/encodings/). A page can have up to 16,777,216 values and 256 MiB after decompression. Zstd is decompressed with `std.compress.zstd` from the standard library of Blood.
 - For [writing](parquet_writer.blood), pass `encode` integer columns with the same number of rows. `bits` in [the JSON example](examples/columns.json) is 32 or 64, and 64 if left out. A column that contains NULL becomes optional. The output is 1 row group with 1 page per column, uncompressed PLAIN.
-- Only flat schemas are supported. Integer columns can be read even if there are string or floating point columns too. Nesting, repeated columns, restoring values other than integers, Zstd and Gzip are not supported.
+- Only flat schemas are supported. Integer columns can be read even if there are string or floating point columns too. Nesting, repeated columns, restoring values other than integers, and other compression formats such as Gzip are not supported.
 
 ## Reproducing the comparison
 
@@ -106,6 +106,6 @@ just parquet "$sample" amount id   # print JSON, one column at a time
 | [mizchi/pixelmatch](https://github.com/mizchi/pixelmatch-mbt) 0.6.2 · `../pixelmatch-mbt` | The number of differing pixels and every RGBA byte, for 6 kinds of images × 3 settings |
 | [mizchi/parquet](https://github.com/mizchi/parquet-mbt) 0.2.3 · `../parquet-mbt` | 95 integer columns in the 6 Apache test files it includes, 16,050 values including NULLs |
 
-You can compare just one of them, as in `python3 tests/ports/check.py parquet`. If the `duckdb` command is available, the output of Blood is read with DuckDB. The other way round, it compares 6,000 rows from each of the Snappy-compressed files made by DuckDB with `PARQUET_VERSION` set to V1 and V2.
+You can compare just one of them, as in `python3 tests/ports/check.py parquet`. If the `duckdb` command is available, the output of Blood is read with DuckDB. The other way round, it compares 6,000 rows from each of the 4 files made by DuckDB with `PARQUET_VERSION` set to V1 and V2, and compression set to Snappy and Zstd.
 
 The originals are licensed as follows: ripple under MIT, pixelmatch and parquet under [Apache-2.0](licenses/Apache-2.0.txt). The original algorithm of pixelmatch comes from [mapbox/pixelmatch](https://github.com/mapbox/pixelmatch). The features covered here were rewritten in Blood.

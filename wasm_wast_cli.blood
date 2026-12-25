@@ -1,0 +1,25 @@
+namespace playground.wasm.wast
+
+/// 引数は JSON、モジュールのあるディレクトリ、書き出す C。4 つ目は変換の仕方で、
+/// ordered なら定数の表も使い、fast なら関数本体を C を経ずに機械語にする。arm は AArch64 の機械語にする。
+priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+    fails { playground.wasm.Error, std.sys.IoError, std.json.Bad } {
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("FILE.json DIR OUTPUT.c [ordered|fast|arm]")
+        return 2
+    }
+    let data = std.sys.Fs.read(args[0])?
+    let (report, code) = playground.wasm.script(std.text.from_utf8_lossy(data.view_of()), args[1], if args.len() > 3 { args[3] } else { "" }, "${args[2]}.bin")?
+    std.sys.Fs.write(args[2], code.into_vec())?
+    std.sys.Stdio.write_out(report)?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    try { provide { std.tasks.PoolTasks } { run(std.os.args())? } } catch {
+        playground.wasm.Error.Malformed(why) | playground.wasm.Error.Invalid(why) | playground.wasm.Error.Unlinkable(why)
+            | playground.wasm.Error.Unsupported(why) => { std.sys.Stdio.eprintln(why); 2 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); 2 }
+        std.json.Bad => { std.sys.Stdio.eprintln("bad JSON"); 2 }
+    }
+}

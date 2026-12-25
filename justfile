@@ -190,6 +190,47 @@ wasm-test: wasm
     test "$(wasmtime dist/kv.wasm < "$wal")" = '{"language":"日本語"}'
     echo "WASI とネイティブの出力が一致し、WAL の読み込みに成功しました"
 
+# Wasm ランタイム（WASM.md）。
+wasm-rt *args:
+    blood run --release playground.wasm.cli.main -- "$@"
+
+wasm-rt-test:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    BLOOD_NO_VERDICT_CACHE=1 blood test -k Wasm --engine native
+    tools=$(mktemp -d)
+    trap 'rm -rf "$tools"' EXIT
+    blood build playground.wasm.wast.main --release -o "$tools/wast"
+    blood build playground.wasm.cli.main --release -o "$tools/wasm"
+    python3 tests/wasm/spec.py --quiet --tool "$tools/wast"
+    python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --strict
+    python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --ordered
+    python3 tests/wasm/tiers.py --wasm "$tools/wasm"
+    python3 tests/wasm/wasi.py --wasm "$tools/wasm"
+    case "$(uname -sm)" in
+        "Linux x86_64") first=--quick ;;
+        "Linux aarch64" | "Darwin arm64") first=--run ;;
+        *) exit ;;
+    esac
+    python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --fast --opt 0
+    python3 tests/wasm/wasi.py --wasm "$tools/wasm" $first
+
+# x86-64 の Linux で、AArch64 の機械語をエミュレーターで試す
+wasm-rt-test-arm:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tools=$(mktemp -d)
+    trap 'rm -rf "$tools"' EXIT
+    blood build playground.wasm.wast.main --release -o "$tools/wast"
+    python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --arm --opt 0
+    python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --arm --opt 0 --fast
+
+wasm-rt-bench *args:
+    python3 bench/wasm.py "$@"
+
+wasm-rt-bench-async *args:
+    python3 bench/wasm_async.py "$@"
+
 test:
     blood test
 

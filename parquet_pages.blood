@@ -107,10 +107,14 @@ priv fn decode_chunk(data: [u8], chunk: Chunk, optional: bool, bits: u64, mut ou
         let at = span(mut r, p.size)?
         let payload = r.data[at..at+p.size]
         let inflated: Vec<u8> = []
-        let compressed = chunk.codec != 0 && p.compressed
+        // 値がすべて NULL の V2 ページは、圧縮フラグが立っていても圧縮範囲が 0 バイトのことがある。
+        let compressed = chunk.codec != 0 && p.compressed && p.size != p.levels
         if compressed {
-            if chunk.codec != 1 { fail .Unsupported("compression") }
-            inflated = snappy(payload, p.levels, p.raw_size)?
+            inflated = match chunk.codec {
+                1 => snappy(payload, p.levels, p.raw_size)?
+                6 => zstd(payload, p.levels, p.raw_size)?
+                _ => fail .Unsupported("compression")
+            }
         } else if p.size != p.raw_size { fail .Invalid("uncompressed length") }
         let body = if compressed { inflated.view_of() } else { payload }
         if p.kind == 2 {
