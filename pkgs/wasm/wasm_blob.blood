@@ -397,19 +397,17 @@ priv fn machine(p: Program, entry: Option<u64>, move target: Target) -> Blob nee
     let f = Fast { pool_at: target.pool, target }
     f.plan = make_plan(f.target, p, n, mut f.pool)?
     if f.target.counters != 0 {
-        // 0 番は数えるのに使わず、記録では mix_sites の値を入れる。
+        // 0 番は数えるのに使わず、記録では入力の目印を入れる。
         let sites: u64 = 1
-        let mixed = SITES_SEED
         for b in batches {
             for k in b.first..b.end {
                 jobs[k].counter = sites
                 sites += b.facts[k - b.first].sites
-                mixed = mix_sites(mixed, b.facts[k - b.first].sites)
             }
         }
         if sites > COUNTERS { fail .Unsupported("program is too large") }
         f.plan.state.put_u64_le(HEAD_AT + 18 * 8, sites)
-        f.plan.state.put_u64_le(HEAD_AT + 22 * 8, mixed)
+        f.plan.state.put_u64_le(HEAD_AT + 22 * 8, f.target.input)
     }
     f.entries = Vec.filled<u64>(l.funcs.len(), 0)
     if f.target.arm { a64_stubs(mut f) } else { x64_stubs(mut f) }
@@ -809,10 +807,13 @@ COLD LIB void save_counts(void) {
     else if (t->also) to[t->also] += fair_count(from[t->site], share);
   }
   to[0] = HEAD[22];
-  // 途中までしか書けなければ、大きさが合わないので、読む側が使わない。
   for (u64 done = 0; done < size;) {
     ssize_t n = pwrite(counts_file, (u8 *)to + done, size - done, done);
-    if (n <= 0) break;
+    if (n <= 0) {
+      // 途中までしか書けない。前に書いた回数と混ざったものを使わせないよう、空にする。
+      ftruncate(counts_file, 0);
+      break;
+    }
     done += n;
   }
   munmap(to, size);

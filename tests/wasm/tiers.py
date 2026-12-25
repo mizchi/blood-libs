@@ -8,7 +8,7 @@ x86-64 では、初回の実行回数の記録が、最適化した版を作る�
 裏の作業が途中で止まっても、次の回に、記録に合わせた版ができることも確かめる。
 clang と wasm-tools を PATH に入れておく。
 """
-import argparse, os, pathlib, platform, shlex, subprocess, sys, tempfile, time
+import argparse, os, pathlib, platform, resource, shlex, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CORE = """(module
@@ -52,6 +52,15 @@ case "$*" in *-fprofile-sample-use=*) : > {shlex.quote(str(mark))};; esac
 exec clang "$@"
 """)
     compiler.chmod(0o755)
+
+    def expect(label, good):
+        global failed
+        failed += not good
+        print(f"{label}: " + ("passed" if good else "失敗"), flush=True)
+
+    def small_files():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (24, 24))
 
     def used_profile(label):
         global failed
@@ -99,10 +108,19 @@ exec clang "$@"
             out, counts = work / f"{name}-count", work / f"{name}.counts"
             check(f"{name} 実行回数を数える実行ファイルを作る", [tool, "compile", wasm, out], "", tier="count")
             check(f"{name} 実行回数を数える実行ファイル", [out], want, WASM_COUNTS=str(counts))
+            # 書き込みが途中で失敗したら、記録を空にする。
+            short = work / f"{name}.short"
+            done = subprocess.run([out], env={**os.environ, "WASM_COUNTS": str(short)}, capture_output=True, text=True, preexec_fn=small_files)
+            expect(f"{name} 途中までしか書けない記録", (done.returncode, done.stdout, short.stat().st_size) == (0, want, 0))
             mark.unlink(missing_ok=True)
             check(f"{name} 記録に合わせた実行ファイルを作る", [tool, "compile", wasm, out, counts], "")
             used_profile(f"{name} 渡した記録")
             check(f"{name} 記録に合わせた実行ファイル", [out], want)
+            # 名前だけのセクションが増えた入力。数える場所はすべて同じでも、別の入力の記録は使わない。
+            other = work / f"{name}-other.wasm"
+            other.write_bytes(wasm.read_bytes() + b"\0\2\1x")
+            check(f"{name} 別の入力の記録を渡す", [tool, "compile", other, out, counts], "")
+            expect(f"{name} 別の入力の記録は使わない", not mark.exists())
 
     # 一度読んだ入力は、読み直さずにファイルの番号と変更時刻から引く。書き換えた入力を、前の中身と取り違えてはいけない。
     # 2 つのモジュールは同じ大きさで、答えだけが違う。
@@ -159,11 +177,6 @@ exec clang "$@"
         while not done() and time.monotonic() < limit:
             time.sleep(0.1)
         return done()
-
-    def expect(label, good):
-        global failed
-        failed += not good
-        print(f"{label}: " + ("passed" if good else "失敗"), flush=True)
 
     check("止まった作業が残っている回", [tool, "run", wasm], want)
     expect("止まった作業の片づけ", wait(lambda: not lock.exists()) and not best.exists())
