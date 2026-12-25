@@ -120,6 +120,10 @@ priv fn read_value(text: str, mut at: u64, depth: u64) -> Value fails { Error } 
     let c = peek(text, at)?
     if depth == MAX_DEPTH && (c == '[' || c == '{') { fail .TooDeep { at } }
     if is_string(text, at) {
+        if c == '"' && plain_end(text, at + 1) is .Some(end) {
+            at = end + 1
+            return .Str { value: text[from + 1..end].clone() }
+        }
         let bytes = c == 'b'
         if bytes { at += 1 }
         if text.byte(at) == '\'' { return .Int { negative: false, size: read_char(text, mut at, true)?.to_u64() } }
@@ -148,9 +152,9 @@ priv fn read_value(text: str, mut at: u64, depth: u64) -> Value fails { Error } 
         _ => {}
     }
     if std.text.is_ascii_digit(c) || c == '+' || c == '-' || c == '.' { return read_number(text, mut at)? }
-    let raw = text[at..].starts_with("r#")
     let name = read_name(text, mut at) ?? fail Error.Unexpected { at }
-    if !raw {
+    // r#name は、語と同じ綴りでも名前。
+    if at - from == name.len() {
         match name {
             "true" | "false" => return .Bool { value: name == "true" }
             "None" => return .None
@@ -170,7 +174,7 @@ priv fn read_value(text: str, mut at: u64, depth: u64) -> Value fails { Error } 
     skip_blank(text, mut at)?
     if at < text.len() && text.byte(at) == '(' { return read_tuple(text, mut at, name, depth)? }
     at = end
-    .Name { name }
+    .Name { name: name.to_owned() }
 }
 
 /// Whether the list ends here; a comma has to be before the next value otherwise.
@@ -187,7 +191,7 @@ priv fn closes(text: str, mut at: u64, close: u8, first: bool) -> bool fails { E
     true
 }
 
-priv fn read_tuple(text: str, mut at: u64, name: str, depth: u64) -> Value fails { Error } {
+priv fn read_tuple(text: str, mut at: u64, name: view str, depth: u64) -> Value fails { Error } {
     if depth == MAX_DEPTH { fail .TooDeep { at } }
     at += 1
     skip_blank(text, mut at)?
@@ -199,42 +203,62 @@ priv fn read_tuple(text: str, mut at: u64, name: str, depth: u64) -> Value fails
         while !closes(text, mut at, ')', fields.is_empty())? {
             let field = read_name(text, mut at) ?? fail Error.Unexpected { at }
             expect(text, mut at, ":")?
-            fields.push((field, read_value(text, mut at, depth + 1)?))
+            fields.push((field.to_owned(), read_value(text, mut at, depth + 1)?))
         }
-        return .Struct { name: name.clone(), fields }
+        return .Struct { name: name.to_owned(), fields }
     }
     let items: Vec<Value> = []
     while !closes(text, mut at, ')', items.is_empty())? { items.push(read_value(text, mut at, depth + 1)?) }
-    if name.is_empty() && items.is_empty() { .Unit } else { .Tuple { name: name.clone(), items } }
+    if name.is_empty() && items.is_empty() { .Unit } else { .Tuple { name: name.to_owned(), items } }
 }
 
 /// `name`, or `r#any-name`.
-priv fn read_name(text: str, mut at: u64) -> Option<str> {
+priv fn read_name(text: str, mut at: u64) -> Option<view str> {
     if is_string(text, at) { return .None }
-    let raw = text[at..].starts_with("r#")
+    let b: [u8] = text
+    let raw = at + 1 < b.len() && b[at] == 'r' && b[at + 1] == '#'
     let from = if raw { at + 2 } else { at }
     let end = from
-    while end < text.len() {
+    while end < b.len() {
+        if end > from || !std.text.is_ascii_digit(b[end]) {
+            while end < b.len() && (std.text.is_ascii_alnum(b[end]) || b[end] == '_') { end += 1 }
+            if end == b.len() { break }
+        }
         let d = text.decode_char(end)
         if !(if raw { is_name_char(d.c, true) } else if end == from { d.c == '_' || ucd.is_xid_start(d.c) } else { is_name_char(d.c, false) }) { break }
         end += d.len
     }
     if end == from { return .None }
     at = end
-    .Some(text[from..end].clone())
+    .Some(text[from..end])
 }
 
 priv fn is_name_char(c: u32, raw: bool) -> bool { ucd.is_xid_continue(c) || (raw && (c == '.' || c == '+' || c == '-')) }
 
 /// Whether text, bytes or a byte begin here.
 priv fn is_string(text: str, at: u64) -> bool {
+    let b: [u8] = text
+    if at == b.len() || (b[at] != '"' && b[at] != 'b' && b[at] != 'r') { return false }
     let i = at
-    if i < text.len() && text.byte(i) == 'b' { i += 1; if i < text.len() && text.byte(i) == '\'' { return true } }
-    let raw = i < text.len() && text.byte(i) == 'r'
+    if b[i] == 'b' { i += 1; if i < b.len() && b[i] == '\'' { return true } }
+    let raw = i < b.len() && b[i] == 'r'
     if raw { i += 1 }
     // r#name は名前。
-    if raw && i < text.len() && text.byte(i) == '#' { return i == at + 2 || (i + 1 < text.len() && (text.byte(i + 1) == '#' || text.byte(i + 1) == '"')) }
-    i < text.len() && text.byte(i) == '"'
+    if raw && i < b.len() && b[i] == '#' { return i == at + 2 || (i + 1 < b.len() && (b[i + 1] == '#' || b[i + 1] == '"')) }
+    i < b.len() && b[i] == '"'
+}
+
+/// The end of text without escapes.
+priv fn plain_end(text: str, from: u64) -> Option<u64> {
+    let end = run_end(text, from)
+    if end < text.len() && text.byte(end) == '"' { .Some(end) } else { .None }
+}
+
+// 次の " か \ の位置。
+priv fn run_end(b: [u8], from: u64) -> u64 {
+    let end = from
+    while end < b.len() && b[end] != '"' && b[end] != '\\' { end += 1 }
+    end
 }
 
 priv fn read_string(text: str, mut at: u64) -> str fails { Error } {
@@ -245,7 +269,7 @@ priv fn read_string(text: str, mut at: u64) -> str fails { Error } {
 
 /// Reads `"..."` or `r#"..."#`.
 priv fn read_string_bytes(text: str, mut at: u64, bytes: bool) -> Vec<u8> fails { Error } {
-    let b = std.bytes.of_str(text)
+    let b: [u8] = text
     if b[at] == 'r' {
         let from = at + 1
         while from < b.len() && b[from] == '#' { from += 1 }
@@ -260,9 +284,10 @@ priv fn read_string_bytes(text: str, mut at: u64, bytes: bool) -> Vec<u8> fails 
     let out: Vec<u8> = []
     at += 1
     loop {
-        let c = peek(text, at)?
-        if c == '"' { at += 1; return out }
-        if c != '\\' { out.push(c); at += 1; continue }
+        let end = run_end(b, at)
+        out.push_bytes(b[at..end])
+        at = end
+        if peek(text, at)? == '"' { at += 1; return out }
         let line = at + 1
         if peek(text, line)? == '\r' && line + 1 < b.len() && b[line + 1] == '\n' { line += 1 }
         if b[line] == '\n' {
@@ -285,7 +310,7 @@ priv fn read_char(text: str, mut at: u64, bytes: bool) -> u32 fails { Error } {
         push_escape(text, mut at, mut out, bytes)?
     } else {
         let size = text.decode_char(at).len
-        out.append_copy(std.bytes.of_str(text)[at..at + size].to_vec())
+        out.push_bytes(text[at..at + size])
         at += size
     }
     if peek(text, at)? != '\'' || (bytes && out.len() > 1) { fail .Unexpected { at: from } }
@@ -351,6 +376,7 @@ priv fn read_number(text: str, mut at: u64) -> Value fails { Error } {
     let c = text.byte(at)
     let negative = c == '-'
     if c == '+' || c == '-' { at += 1 }
+    if short_number(text, mut at) is .Some(n) { return .Int { negative: negative && n > 0, size: n } }
     let word = at
     if read_name(text, mut word) is .Some(name) {
         let value = match name {
@@ -367,21 +393,23 @@ priv fn read_number(text: str, mut at: u64) -> Value fails { Error } {
     if base != 10 { start += 2 }
     let end = start
     let whole = true
-    let digits: str = ""
+    let split = false
     while end < text.len() {
         let d = text.byte(end)
         if d == '_' {
             // 本物と同じく、数字の並びの頭と小数点のすぐ後には書けない。
             if end == start || text.byte(end - 1) == '.' { fail .Number { at: end } }
+            split = true
             end += 1
             continue
         }
         let exponent = base == 10 && (d == 'e' || d == 'E')
         let sign = (d == '+' || d == '-') && !whole && (text.byte(end - 1) | 32) == 'e'
         if exponent || sign || (d == '.' && base == 10) { whole = false } else if (std.enc.hex_nibble(d) ?? 16).to_u32() >= base { break }
-        digits.push_char(std.text.Char(d.to_u32()))
         end += 1
     }
+    let joined = if split { text[start..end].clone().replace("_", "") } else { "" }
+    let digits: view str = if split { joined } else { text[start..end] }
     let tail = end
     let suffix = read_name(text, mut tail) ?? ""
     at = tail
@@ -412,9 +440,22 @@ priv fn read_number(text: str, mut at: u64) -> Value fails { Error } {
     .Float { value: if negative { -x } else { x } }
 }
 
-priv fn whole_number(digits: str, base: u64) -> Option<u64> {
+// 18 桁までの、後に何も続かない 10 進の整数。
+priv fn short_number(b: [u8], mut at: u64) -> Option<u64> {
     let n: u64 = 0
-    for c in std.bytes.of_str(digits) {
+    let end = at
+    while end < b.len() && end < at + 18 && std.text.is_ascii_digit(b[end]) {
+        n = 10 * n + (b[end] - '0').to_u64()
+        end += 1
+    }
+    if end == at || (end < b.len() && (std.text.is_ascii_alnum(b[end]) || b[end] == '_' || b[end] == '.' || b[end] >= 128)) { return .None }
+    at = end
+    .Some(n)
+}
+
+priv fn whole_number(digits: [u8], base: u64) -> Option<u64> {
+    let n: u64 = 0
+    for c in digits {
         let digit = (std.enc.hex_nibble(c) ?? 0).to_u64()
         if n > (std.u64.MAX - digit) / base { return .None }
         n = n * base + digit
@@ -424,6 +465,9 @@ priv fn whole_number(digits: str, base: u64) -> Option<u64> {
 
 priv fn skip_blank(text: str, mut at: u64) fails { Error } {
     while at < text.len() {
+        let b = text.byte(at)
+        if b == ' ' || b == '\n' { at += 1; continue }
+        if b > ' ' && b < 128 && b != '/' { return }
         let d = text.decode_char(at)
         let c: u32 = d.c
         if c == '/' {
