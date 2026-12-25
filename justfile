@@ -239,7 +239,7 @@ wasm-rt-bench *args:
 wasm-rt-bench-async *args:
     python3 bench/wasm_async.py "$@"
 
-# 公開用のタグ。引数なしでは並べるだけで、--push で全パッケージにまとめて付ける。
+# 公開用のタグ。引数なしでは前の公開からの変化を示すだけで、--bump で版を上げ、--push でタグを付ける。
 tags *args:
     python3 tools/tags.py "$@"
 
