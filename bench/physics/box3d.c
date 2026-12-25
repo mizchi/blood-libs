@@ -1,4 +1,4 @@
-// bench/physics.blood の pyramid3 と pile3 を Box3D で動かす。使い方: box3d <pyramid|pile> <N> <STEPS> [rest]
+// bench/physics.blood の pyramid3 と pile3 を Box3D で動かす。使い方: box3d <pyramid|pile> <N> <STEPS> <THREADS> [rest]
 // rest を付けると、止まった物体を休ませる (スリープ)。
 #include "box3d/box3d.h"
 #include "box3d/collision.h"
@@ -27,12 +27,12 @@ static b3BodyId body(b3WorldId w, float x, float y, float z, float half)
 
 int main(int argc, char** argv)
 {
-	if (argc < 4 || argc > 5) return 2;
+	if (argc < 5 || argc > 6) return 2;
 	int n = atoi(argv[2]), steps = atoi(argv[3]);
 	b3WorldDef d = b3DefaultWorldDef();
 	d.gravity = (b3Vec3){0, -10, 0};
-	d.enableSleep = argc == 5;
-	d.workerCount = 1;
+	d.enableSleep = argc == 6;
+	d.workerCount = atoi(argv[4]);
 	b3WorldId w = b3CreateWorld(&d);
 	b3ShapeDef s = b3DefaultShapeDef();
 	b3BodyId last = b3_nullBodyId;
@@ -71,6 +71,6 @@ int main(int argc, char** argv)
 		ns[i] = now_ns() - t;
 	}
 	char name[64];
-	snprintf(name, sizeof name, "rigid3.%s%d%s", argv[1], n, argc == 5 ? "+rest" : "");
+	snprintf(name, sizeof name, "rigid3.%s%d%s", argv[1], n, argc == 6 ? "+rest" : "");
 	report(name, ns, steps, b3Body_GetPosition(last).y);
 }

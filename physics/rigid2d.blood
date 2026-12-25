@@ -94,6 +94,14 @@ pub struct World2 {
     priv last: f32
     // 直前の step で、重力で動く距離が余白をはみ出した分。
     priv fall: f32
+    // この step で解く束がある色。帯に分けると 1 つの世界が小さくなり、空の色を見て回る時間が目立つ。
+    priv lit: Vec<u64>
+    // 以下は、帯に分けた世界 (bands2d.blood) の一部として動くときだけ使う。
+    // 接触がなくなったと見える物体。ほかの帯に接触が残っているかもしれないので、後でまとめて確かめる。
+    priv part: bool
+    priv loose: Vec<u32>
+    // 物体が、ほかの帯の接触から受けている力積の合計。
+    priv lean: Vec<f32>
 }
 
 // 休止の条件。Box2D のスリープと同じ速さと時間を、島ではなく物体ごとに使う。
@@ -822,10 +830,12 @@ priv struct Grid2 {
     large: u64
     end: u64
     age: u64
+    // 表を作り直すまでに、マスをまたいでよい物体の数。
+    strays: u64
 }
 
 priv const NOWHERE: u32 = 0xffffffff
-// 表を作り直すまでに、マスをまたいでよい物体の数。
+// strays のふだんの値。多いほど作り直しが減り、代わりに毎回の探索で見る数が増える。
 priv const STRAYS: u64 = 96
 
 @inline(always)
@@ -883,7 +893,7 @@ priv fn refill<T: Copy>(mut v: Vec<T>, n: u64, x: T) {
 }
 
 @overflow(wrap)
-priv fn Grid2.rebuild(mut g: Grid2, fat: [simd<f32, 4>], was: [simd<f32, 4>]) {
+priv fn rebuild_grid2(mut g: Grid2, fat: [simd<f32, 4>], was: [simd<f32, 4>]) {
     // 速さで AABB の大きさが変わるので、ときどき測り直す。
     if g.age % 16 == 0 || g.cells() < fat.len() { g.measure(fat) }
     g.age += 1
@@ -908,7 +918,7 @@ priv fn Grid2.rebuild(mut g: Grid2, fat: [simd<f32, 4>], was: [simd<f32, 4>]) {
     for c in 2..cells + 3 { g.start[c] += g.start[c - 1] }
     let total = g.start[cells + 2].to_u64()
     // 8 個まとめて読めるよう、末尾に何とも重ならない要素を足す。
-    let span = (total + STRAYS + 15) / 8 * 8
+    let span = (total + g.strays + 15) / 8 * 8
     g.span = span
     refill(mut g.id, span, 0)
     if g.boxes.len() != span * 8 { refill(mut g.boxes, span * 8, 0.0) }
@@ -940,26 +950,26 @@ priv fn Grid2.rebuild(mut g: Grid2, fat: [simd<f32, 4>], was: [simd<f32, 4>]) {
 
 // 前半 (from = 0) か後半 (from = 4) の 4 列へ 1 物体分を書く。
 @inline(always)
-priv fn Grid2.write(mut g: Grid2, k: u64, from: u64, f: simd<f32, 4>) {
+priv fn write_grid2(mut g: Grid2, k: u64, from: u64, f: simd<f32, 4>) {
     for c in 0..4u64 { g.boxes[(from + c) * g.span + k] = f.lane(c) }
 }
 // 取り直した AABB を表に反映する。置き場所がなければ false を返す。
-priv fn Grid2.move_to(mut g: Grid2, i: u64, f: simd<f32, 4>, was: simd<f32, 4>) -> bool {
+priv fn move_grid2(mut g: Grid2, i: u64, f: simd<f32, 4>, was: simd<f32, 4>) -> bool {
     if i >= g.place.len() { return false }
     let c = g.cell_for(f).to_u32()
     let k = g.place[i].to_u64()
     if g.cell[i] != NOWHERE && (g.cell[i] == c || k >= g.large) {
-        g.write(k, 0, f)
+        write_grid2(mut g, k, 0, f)
         return true
     }
     if g.end + 8 >= g.span { return false }
     if g.cell[i] != NOWHERE {
         let none = std.simd.f32x4.splat(std.f32.NAN)
-        g.write(k, 0, none)
-        g.write(k, 4, none)
+        write_grid2(mut g, k, 0, none)
+        write_grid2(mut g, k, 4, none)
     }
-    g.write(g.end, 0, f)
-    g.write(g.end, 4, was)
+    write_grid2(mut g, g.end, 0, f)
+    write_grid2(mut g, g.end, 4, was)
     g.id[g.end] = i.to_u32()
     g.place[i] = g.end.to_u32()
     g.cell[i] = c
@@ -991,7 +1001,7 @@ priv fn Grid2.scan(g: Grid2, from: u64, to: u64, f: simd<f32, 4>, o: simd<f32, 4
     }
 }
 
-priv fn Grid2.query(g: Grid2, f: simd<f32, 4>, o: simd<f32, 4>, mut hits: Vec<u32>) {
+priv fn query_grid2(g: Grid2, f: simd<f32, 4>, o: simd<f32, 4>, mut hits: Vec<u32>) {
     let own = g.cell_for(f)
     if own >= g.cells() {
         g.scan(0, g.end, f, o, mut hits)
@@ -1021,17 +1031,17 @@ pub fn World2.new(gravity_x: f32, gravity_y: f32) -> World2 {
         pose: std.Vec.filled<simd<f32, 4>>(8, quad(0.0, 0.0, 1.0, 0.0)), shape: std.Vec.filled<simd<f32, 4>>(8, zero), fat: std.Vec.filled<simd<f32, 4>>(8, std.simd.f32x4.splat(std.f32.NAN))
         friction: std.Vec.filled<f32>(8, 0.0), restitution: std.Vec.filled<f32>(8, 0.0), used: std.Vec.filled<u64>(8, 0)
         count: 1, colors: color_list(ROWS2, EXTRA2, WAIT2, 1), pairs: Pairs { slots: [], len: 0 }, moved: [], events: [], hits: []
-        grid: Grid2 { size: [1.0, 1.0], inv: [1.0, 1.0], wide: 8, tall: 8, start: [], cell: [], place: [], boxes: [], span: 0, id: [], large: 0, end: 0, age: 0 }
+        grid: Grid2 { size: [1.0, 1.0], inv: [1.0, 1.0], wide: 8, tall: 8, start: [], cell: [], place: [], boxes: [], span: 0, id: [], large: 0, end: 0, age: 0, strays: STRAYS }
         pins: [], bouncy: false
         rest: true, awake: std.Vec.filled<u8>(8, 0), quiet: std.Vec.filled<u8>(8, CALM_STEPS), resting: 0, slot: std.Vec.filled<u32>(8 * SLOTS, 0), knocks: [], queue: [], felt: (gravity_x, gravity_y)
         hot: [1], force: std.Vec.filled<simd<f32, 4>>(8, zero), hold: std.Vec.filled<simd<f32, 4>>(8, zero), kept: std.Vec.filled<simd<f32, 4>>(8, zero), bear: std.Vec.filled<f32>(8, 0.0)
         holding: false, still: false, stirred: [], doubt: [], trace: std.Vec.filled<simd<f32, 4>>(8, zero)
-        was: std.Vec.filled<simd<f32, 4>>(8, std.simd.f32x4.splat(std.f32.NAN)), fresh: std.Vec.filled<u8>(8, 0), steps: 0, last: 0.0, fall: 0.0
+        was: std.Vec.filled<simd<f32, 4>>(8, std.simd.f32x4.splat(std.f32.NAN)), fresh: std.Vec.filled<u8>(8, 0), steps: 0, last: 0.0, fall: 0.0, lit: [], part: false, loose: [], lean: std.Vec.filled<f32>(8, 0.0)
     }
 }
 
-// 追加した物体の番号を返す。
-pub fn World2.add(mut w: World2, b: Body2) -> u64 {
+// 物体 1 個分の場所を空け、その番号を返す。
+priv fn room2(mut w: World2) -> u64 {
     let i = w.count
     w.count += 1
     if i >= w.vel.len() {
@@ -1055,10 +1065,17 @@ pub fn World2.add(mut w: World2, b: Body2) -> u64 {
             w.trace.push(zero)
             w.was.push(std.simd.f32x4.splat(std.f32.NAN))
             w.fresh.push(0)
+            w.lean.push(0.0)
             for _ in 0..SLOTS { w.slot.push(0) }
         }
         w.hot.push(1)
     }
+    i
+}
+
+// 追加した物体の番号を返す。
+pub fn World2.add(mut w: World2, b: Body2) -> u64 {
+    let i = room2(mut w)
     // 角を丸めた箱を、箱・4 辺の帯・4 隅の円に分けて質量と慣性を足す。
     let r = b.radius
     let core = 4.0 * b.hx * b.hy
@@ -1088,7 +1105,7 @@ pub fn World2.add(mut w: World2, b: Body2) -> u64 {
 }
 
 // 余白つき AABB を取り直す。進む向きには 4 step 分だけ伸ばし、毎回作り直さずに済ませる。
-priv fn World2.refit(mut w: World2, i: u64, dt: f32) {
+priv fn refit2(mut w: World2, i: u64, dt: f32) {
     let p = w.pose[i]
     let h = w.shape[i]
     let c = p.lane(2).abs()
@@ -1104,7 +1121,7 @@ priv fn World2.refit(mut w: World2, i: u64, dt: f32) {
     )
 }
 
-priv fn World2.moves(w: World2, i: u64) -> bool { w.vel[i].lane(3) > 0.0 }
+priv fn moves2(w: World2, i: u64) -> bool { w.vel[i].lane(3) > 0.0 }
 
 // 取り直した AABB と新しく重なった組を探し、接触を作る。前から重なっていた組は、もう接触を持っている。
 priv fn World2.find_pairs(mut w: World2, dt: f32) {
@@ -1113,35 +1130,35 @@ priv fn World2.find_pairs(mut w: World2, dt: f32) {
         let i = w.moved[k].to_u64()
         if w.fresh[i] != 0 { continue }
         w.fresh[i] = 1
-        w.refit(i, dt)
-        fits = fits && w.grid.move_to(i, w.fat[i], w.was[i])
+        refit2(mut w, i, dt)
+        fits = fits && move_grid2(mut w.grid, i, w.fat[i], w.was[i])
     }
-    if !fits { w.grid.rebuild(w.fat, w.was) }
+    if !fits { rebuild_grid2(mut w.grid, w.fat, w.was) }
     for k in 0..w.moved.len() {
         let i = w.moved[k]
         let at = i.to_u64()
         if w.fresh[at] != 1 { continue }
         w.fresh[at] = 2
         w.hits.truncate(0)
-        w.grid.query(w.fat[at], w.was[at], mut w.hits)
+        query_grid2(w.grid, w.fat[at], w.was[at], mut w.hits)
         for h in 0..w.hits.len() {
             let j = w.hits[h]
             // 両方とも動いた組は 2 回見つかるので、後から調べる方で作る。
-            if i == j || w.fresh[j.to_u64()] == 1 || !(w.moves(at) || w.moves(j.to_u64())) { continue }
-            if w.joined(i, j) || has_pair(w.pairs, pair_key(i, j)) { continue }
+            if i == j || w.fresh[j.to_u64()] == 1 || !(moves2(w, at) || moves2(w, j.to_u64())) { continue }
+            if joined2(w, i, j) || has_pair(w.pairs, pair_key(i, j)) { continue }
             w.link(std.num.min(i, j), std.num.max(i, j))
         }
     }
     for k in 0..w.moved.len() {
         let i = w.moved[k].to_u64()
         w.was[i] = w.fat[i]
-        w.grid.write(w.grid.place[i].to_u64(), 4, w.fat[i])
+        write_grid2(mut w.grid, w.grid.place[i].to_u64(), 4, w.fat[i])
     }
 }
 
 // すでに解く対象の接触があるか。AABB が離れても、触れている間は接触が残ることがある。
-priv fn World2.joined(w: World2, a: u32, b: u32) -> bool {
-    let i = if w.moves(a.to_u64()) { a.to_u64() } else { b.to_u64() }
+priv fn joined2(w: World2, a: u32, b: u32) -> bool {
+    let i = if moves2(w, a.to_u64()) { a.to_u64() } else { b.to_u64() }
     let other = a.to_u64() + b.to_u64() - i
     let left = w.used[i]
     while left != 0 {
@@ -1151,7 +1168,7 @@ priv fn World2.joined(w: World2, a: u32, b: u32) -> bool {
         if w.colors[c].ids[at / 8 * 16 + at % 8].to_u64() + w.colors[c].ids[at / 8 * 16 + at % 8 + 8].to_u64() == i + other { return true }
     }
     for k in 0..w.colors[SPILL].live.len() {
-        if w.colors[SPILL].ids[k * 16] == std.num.min(a, b) && w.colors[SPILL].ids[k * 16 + 8] == std.num.max(a, b) { return true }
+        if same_pair(w.colors[SPILL].ids[k * 16], w.colors[SPILL].ids[k * 16 + 8], a, b) { return true }
     }
     false
 }
@@ -1163,19 +1180,19 @@ priv fn World2.link(mut w: World2, ia: u32, ib: u32) { let _ = open_lane(mut w.c
 priv fn World2.attach(mut w: World2, ia: u32, ib: u32) {
     let a = ia.to_u64()
     let b = ib.to_u64()
-    let a_moves = w.moves(a)
-    let b_moves = w.moves(b)
+    let a_moves = moves2(w, a)
+    let b_moves = moves2(w, b)
     let color = choose_color(w.used[a], w.used[b], a_moves, b_moves)
     if color < SPILL {
         if a_moves { w.used[a] = w.used[a] | (1u64 << color) }
         if b_moves { w.used[b] = w.used[b] | (1u64 << color) }
     }
     let at = open_lane(mut w.colors[color], ia, ib)
-    w.remember(color, at)
+    remember2(mut w, color, at)
     // 場所を空けるために末尾へ動いた接触があるかもしれない。
-    w.remember(color, w.colors[color].count - 1)
-    w.warm(a)
-    w.warm(b)
+    remember2(mut w, color, w.colors[color].count - 1)
+    warm2(mut w, a)
+    warm2(mut w, b)
     w.colors[color].rows[(at / 8 * ROWS2 + WA) * 8 + at % 8] = w.vel[a].lane(3)
     w.colors[color].rows[(at / 8 * ROWS2 + WB) * 8 + at % 8] = w.vel[b].lane(3)
     w.colors[color].rows[(at / 8 * ROWS2 + MA) * 8 + at % 8] = w.mass_of(a)
@@ -1190,7 +1207,7 @@ priv fn World2.attach(mut w: World2, ia: u32, ib: u32) {
 priv fn World2.mass_of(w: World2, i: u64) -> f32 { if w.awake[i] != 0 { w.vel[i].lane(3) } else { w.vel[i].lane(3) * DOZE } }
 
 // i 番を含む塊を、この step で触る対象に加える。
-priv fn World2.warm(mut w: World2, i: u64) {
+priv fn warm2(mut w: World2, i: u64) {
     if w.hot[i / 8] != 0 { return }
     w.hot[i / 8] = 1
     for k in i / 8 * 8..i / 8 * 8 + 8 {
@@ -1200,7 +1217,7 @@ priv fn World2.warm(mut w: World2, i: u64) {
     }
 }
 
-priv fn World2.remember(mut w: World2, color: u64, at: u64) {
+priv fn remember2(mut w: World2, color: u64, at: u64) {
     if color >= SPILL || at >= w.colors[color].count { return }
     for side in [0u64, 8u64] { w.slot[w.colors[color].ids[at / 8 * 16 + at % 8 + side].to_u64() * SLOTS + color] = at.to_u32() }
 }
@@ -1209,9 +1226,13 @@ priv fn World2.remember(mut w: World2, color: u64, at: u64) {
 // 最後の接触が離れた物体から、引き継いだ力積の丸め残りを消す。残すと、触れるものがない間も毎回足され、少しずつ加速する。
 @inline(always)
 priv fn World2.let_go(mut w: World2, i: u64) {
+    if w.part {
+        if w.used[i] == 0 { w.loose.push(i.to_u32()) }
+        return
+    }
     if w.holding && w.awake[i] != 0 && w.used[i] == 0 && w.colors[SPILL].count == 0 && w.pins.len() == 0 { w.vel[i] = w.base[i] }
 }
-priv fn World2.settle_events(mut w: World2) {
+priv fn settle_events2(mut w: World2) {
     for k in 0..w.events.len() {
         let e = w.events[w.events.len() - 1 - k]
         let color = e >> 40
@@ -1226,8 +1247,8 @@ priv fn World2.settle_events(mut w: World2) {
             }
         }
         let hole = close_lane(mut w.colors[color], at)
-        w.remember(color, at)
-        w.remember(color, hole)
+        remember2(mut w, color, at)
+        remember2(mut w, color, hole)
         if e & 1 == LEAVE { continue }
         if color == WAITING { w.attach(a, b) } else { w.link(a, b) }
     }
@@ -1235,20 +1256,20 @@ priv fn World2.settle_events(mut w: World2) {
 }
 
 pub fn World2.step(mut w: World2, dt: f32) requires dt > 0.0 {
-    if w.resting > 0 && (!w.rest || w.felt.0 != w.gravity_x || w.felt.1 != w.gravity_y) { w.rouse() }
+    if w.resting > 0 && (!w.rest || w.felt.0 != w.gravity_x || w.felt.1 != w.gravity_y) { rouse2(mut w) }
     // 全員が休んでいて、前の step から誰も手を加えていなければ、何も変わらない。
     if w.still && w.stirred.len() == 0 && w.moved.len() == 0 { return }
     w.felt = (w.gravity_x, w.gravity_y)
     let fall = plunge(w.gravity_x, w.gravity_y, 0.0, dt)
     let deeper = fall > w.fall
     w.fall = fall
-    if dt > w.last || deeper { w.foresee(dt) }
+    if dt > w.last || deeper { foresee2(mut w, dt) }
     w.last = dt
     let refitted = w.moved.len() > 0
     if refitted { w.find_pairs(dt) }
     // 回った量の合計は増え続けるので、桁が落ちる前に 0 へ戻す。
     w.steps += 1
-    if w.steps % 4096 == 0 || deeper { w.forget() }
+    if w.steps % 4096 == 0 || deeper { forget2(mut w) }
     let h = dt / w.substeps.to_f32()
     let inv_h = 1.0 / h
     let hertz = std.num.min(30.0, 0.125 * inv_h)
@@ -1256,26 +1277,26 @@ pub fn World2.step(mut w: World2, dt: f32) requires dt > 0.0 {
     let firm = soften(hertz * 2.0, 10.0, h)
     let gravity = quad(w.gravity_x * h, w.gravity_y * h, 0.0, 0.0)
 
-    w.plan()
+    plan2(mut w)
     begin(w.hot, w.awake, mut w.vel.view_of_mut(), mut w.base.view_of_mut(), mut w.shift.view_of_mut(), mut w.force.view_of_mut(), w.hold, gravity, w.holding)
     let scene = Scene2 { dt, margin: SLOP * 4.0 + fall, bouncy: w.bouncy, whole: !w.holding, partial: w.resting > 0 }
     wake2(mut w.colors[WAITING], w.trace, w.base, w.pose, w.shape, w.fat, w.fresh, dt, fall, w.moved.len() * 8 > w.count, refitted, mut w.doubt, mut w.events)
     for k in 0..w.moved.len() { w.fresh[w.moved[k].to_u64()] = 0 }
     w.moved.truncate(0)
-    w.settle_events()
+    settle_events2(mut w)
     for c in 0..SPILL + 1 { collide_color2(mut w.colors[c], c, mut w.vel.view_of_mut(), w.trace, w.base, w.pose, w.shape, w.fat, scene, mut w.events, mut w.knocks) }
-    w.settle_events()
+    settle_events2(mut w)
     if w.resting > 0 { w.spread_knocks(scene, gravity) }
-    for c in 0..SPILL + 1 { list_todo(mut w.colors[c]) }
-    w.prepare_pins()
+    list_all2(mut w)
+    prepare_pins2(mut w)
     for k in 0..w.substeps {
         if k > 0 { carry(w.hot, mut w.vel.view_of_mut(), mut w.base.view_of_mut(), w.force) }
-        for p in mut w.pins { p.solve(mut w.vel.view_of_mut(), w.shape, w.shift, soften(60.0, 2.0, h)) }
-        for c in 0..SPILL + 1 { push_color2(mut w.colors[c], mut w.vel.view_of_mut(), if c < MOVING_COLORS { soft } else { firm }, inv_h, k % 2 == 1) }
+        solve_pins2(mut w, soften(60.0, 2.0, h))
+        for c in w.lit { push_color2(mut w.colors[c], mut w.vel.view_of_mut(), if c < MOVING_COLORS { soft } else { firm }, inv_h, k % 2 == 1) }
         drift(w.hot, w.vel, mut w.shift.view_of_mut(), h)
         if k + 1 == w.substeps && w.resting > 0 { hold_still(w.hot, w.awake, mut w.shift.view_of_mut()) }
-        for p in mut w.pins { p.solve(mut w.vel.view_of_mut(), w.shape, w.shift, Soft { bias: 0.0, scale: 1.0 }) }
-        for c in 0..SPILL + 1 { settle_color2(mut w.colors[c], mut w.vel.view_of_mut(), w.shift, inv_h, w.bouncy, k % 2 == 1) }
+        solve_pins2(mut w, Soft { bias: 0.0, scale: 1.0 })
+        for c in w.lit { settle_color2(mut w.colors[c], mut w.vel.view_of_mut(), w.shift, inv_h, w.bouncy, k % 2 == 1) }
     }
     if w.bouncy {
         for c in 0..SPILL + 1 { bounce_color2(mut w.colors[c], mut w.vel.view_of_mut()) }
@@ -1289,16 +1310,16 @@ pub fn World2.step(mut w: World2, dt: f32) requires dt > 0.0 {
 }
 
 // 今の速さで dt だけ進んだ先を trace に書く。
-priv fn World2.aim(mut w: World2, i: u64, dt: f32) {
+priv fn aim2(mut w: World2, i: u64, dt: f32) {
     let v = w.vel[i]
     let turned = w.trace[i].lane(3)
     w.trace[i] = quad(w.pose[i].lane(0) + v.lane(0) * dt, w.pose[i].lane(1) + v.lane(1) * dt, turned + v.lane(2).abs() * 1.7320508 * dt, turned)
 }
 
 // 時間の刻みが延びたときや重力が強まったとき、前の刻みで立てた予測を直し、余白から出てしまう物体を moved に加える。
-priv fn World2.foresee(mut w: World2, dt: f32) {
+priv fn foresee2(mut w: World2, dt: f32) {
     for i in 1..w.count {
-        w.aim(i, dt)
+        aim2(mut w, i, dt)
         let p = w.pose[i]
         let h = w.shape[i]
         let f = w.fat[i]
@@ -1312,7 +1333,7 @@ priv fn World2.foresee(mut w: World2, dt: f32) {
 }
 
 // 使い回しの基準をすべて捨て、次の step で判定し直す。
-priv fn World2.forget(mut w: World2) {
+priv fn forget2(mut w: World2) {
     for i in 0..w.trace.len() { w.trace[i] = quad(w.trace[i].lane(0), w.trace[i].lane(1), 0.0, 0.0) }
     for c in 0..SPILL + 1 { for i in 0..w.colors[c].live.len() { put(mut w.colors[c].rows, i * ROWS2 + SEEN_TURN, splat(-1.0)) } }
     for i in 0..w.colors[WAITING].live.len() {
@@ -1324,15 +1345,15 @@ priv fn World2.forget(mut w: World2) {
 }
 
 // 全員を起こす。
-priv fn World2.rouse(mut w: World2) {
-    for i in 1..w.count { if w.moves(i) { w.wake_up(i) } }
+priv fn rouse2(mut w: World2) {
+    for i in 1..w.count { if moves2(w, i) { wake_up2(mut w, i) } }
 }
-priv fn World2.wake_up(mut w: World2, i: u64) {
+priv fn wake_up2(mut w: World2, i: u64) {
     w.quiet[i] = 0
     if w.awake[i] != 0 { return }
     w.awake[i] = 1
     w.stirred.push(i.to_u32())
-    if !w.moves(i) { return }
+    if !moves2(w, i) { return }
     w.resting -= 1
     w.vel[i] = quad(0.0, 0.0, 0.0, w.vel[i].lane(3) * DOZE)
 }
@@ -1341,13 +1362,13 @@ priv fn World2.wake_up(mut w: World2, i: u64) {
 priv fn World2.sort_contacts(mut w: World2) {
     for n in 0..w.stirred.len() {
         let i = w.stirred[n].to_u64()
-        if !w.moves(i) {
+        if !moves2(w, i) {
             // 固定物は接触の置き場所を持たないので、全部調べる。
-            for c in 0..SPILL { w.sort_list(c) }
+            for c in 0..SPILL { sort_list2(mut w, c) }
             continue
         }
         let answer = w.vel[i].lane(3)
-        let load: f32 = 0.0
+        let load = w.lean[i]
         let left = w.used[i]
         while left != 0 {
             let color = left.trailing_zeros()
@@ -1375,10 +1396,10 @@ priv fn World2.sort_one(mut w: World2, color: u64, at: u64) {
     let on = (w.awake[w.colors[color].ids[k].to_u64()] | w.awake[w.colors[color].ids[k + 8].to_u64()]) != 0
     let to = sort_lane(mut w.colors[color], at, on)
     if to == at { return }
-    w.remember(color, to)
-    w.remember(color, at)
+    remember2(mut w, color, to)
+    remember2(mut w, color, at)
 }
-priv fn World2.sort_list(mut w: World2, color: u64) {
+priv fn sort_list2(mut w: World2, color: u64) {
     let from: u64 = 0
     let to = w.colors[color].stir
     while from < to {
@@ -1394,7 +1415,7 @@ priv fn World2.sort_list(mut w: World2, color: u64) {
 }
 
 // この step で触る束と物体の塊に印を付ける。
-priv fn World2.plan(mut w: World2) {
+priv fn plan2(mut w: World2) {
     if w.stirred.len() > 0 {
         w.sort_contacts()
         let slept = false
@@ -1419,26 +1440,29 @@ priv fn World2.plan(mut w: World2) {
     for c in 0..LISTS { if c == SPILL { mark_busy(mut w.colors[c], w.awake, mut w.hot.view_of_mut(), true) } else { mark_front(mut w.colors[c], mut w.hot.view_of_mut(), c != WAITING) } }
 }
 
-// 強い衝突を受けた物体から、つながった物体を順に起こす。起こした物体の接触はその場で解く対象に加える。
-// 休んだままの物体は釣り合っているものとして扱い、力積の変化だけを hold に覚えておく。
-priv fn World2.spread_knocks(mut w: World2, scene: Scene2, gravity: simd<f32, 4>) {
-    if w.knocks.len() == 0 { return }
-    // 起こす前に、接触の形を変えた分を力積の合計へ移しておく。
+// 起こす前に、接触の形を変えた分を力積の合計へ移しておく。
+priv fn absorb2(mut w: World2) {
     for b in 0..w.hot.len() {
         if w.hot[b] == 0 { continue }
         for i in b * 8..b * 8 + 8 {
-            if w.awake[i] != 0 || !w.moves(i) { continue }
+            if w.awake[i] != 0 || !moves2(w, i) { continue }
             w.hold[i] = w.hold[i] + (w.vel[i] - w.base[i]) * std.simd.f32x4.splat(DOZE)
             w.vel[i] = quad(0.0, 0.0, 0.0, w.vel[i].lane(3))
             w.base[i] = w.vel[i]
         }
     }
+}
+// 強い衝突を受けた物体から、つながった物体を順に起こす。起こした物体の接触はその場で解く対象に加える。
+// 休んだままの物体は釣り合っているものとして扱い、力積の変化だけを hold に覚えておく。
+priv fn World2.spread_knocks(mut w: World2, scene: Scene2, gravity: simd<f32, 4>) {
+    if w.knocks.len() == 0 { return }
+    absorb2(mut w)
     w.queue.truncate(0)
     for k in 0..w.knocks.len() {
         let i = w.knocks[k] >> 1
         // 固定物は起こさない。重力を受けて動き出してしまう。
-        if w.awake[i] == 0 && w.moves(i) {
-            w.wake_up(i)
+        if w.awake[i] == 0 && moves2(w, i) {
+            wake_up2(mut w, i)
             if w.knocks[k] & 1 == 1 { w.queue.push(i.to_u32()) }
         }
     }
@@ -1455,8 +1479,8 @@ priv fn World2.spread_knocks(mut w: World2, scene: Scene2, gravity: simd<f32, 4>
                 let at = w.slot[i * SLOTS + c].to_u64()
                 for side in [0u64, 8u64] {
                     let j = w.colors[c].ids[at / 8 * 16 + at % 8 + side].to_u64()
-                    if w.awake[j] == 0 && w.moves(j) {
-                        w.wake_up(j)
+                    if w.awake[j] == 0 && moves2(w, j) {
+                        wake_up2(mut w, j)
                         w.queue.push(j.to_u32())
                     }
                 }
@@ -1464,23 +1488,28 @@ priv fn World2.spread_knocks(mut w: World2, scene: Scene2, gravity: simd<f32, 4>
         }
         from = to
     }
-    if w.stirred.len() > 0 { w.join_in(scene, gravity) }
+    if w.stirred.len() == 0 { return }
+    lift2(mut w, gravity)
+    join_in2(mut w, scene)
 }
-// この step の途中で起きた物体に重力と支える力を加え、まだ解く対象でなかった接触を加える。
-priv fn World2.join_in(mut w: World2, scene: Scene2, gravity: simd<f32, 4>) {
+// この step の途中で起きた物体に、重力と支える力を加える。
+priv fn lift2(mut w: World2, gravity: simd<f32, 4>) {
     for n in 0..w.stirred.len() {
         let i = w.stirred[n].to_u64()
-        w.warm(i)
+        warm2(mut w, i)
         w.force[i] = gravity
         w.base[i] = w.vel[i] + gravity
         w.vel[i] = w.base[i] + w.hold[i]
     }
+}
+// 起きた物体の接触のうち、まだ解く対象でなかったものを加える。
+priv fn join_in2(mut w: World2, scene: Scene2) {
     w.sort_contacts()
     for c in 0..SPILL {
         for k in 0..(w.colors[c].stir + 7) / 8 {
             if w.colors[c].busy[k] != 0 { continue }
             w.colors[c].busy[k] = 1
-            for n in 0..16u64 { w.warm(w.colors[c].ids[k * 16 + n].to_u64()) }
+            for n in 0..16u64 { warm2(mut w, w.colors[c].ids[k * 16 + n].to_u64()) }
             let _ = meet2(
                 mut w.colors[c].rows.slice_mut(k * ROWS2 * 8, (k + 1) * ROWS2 * 8), mut w.colors[c].extra.slice_mut(k * EXTRA2 * 8, (k + 1) * EXTRA2 * 8)
                 w.colors[c].ids[k * 16..k * 16 + 16], mut w.vel.view_of_mut(), w.trace, w.base, w.pose, w.shape, scene
@@ -1621,6 +1650,14 @@ priv fn collide_color2(
         if hit != 255 { drop_lanes2(c.ids[i * 16..i * 16 + 16], hit ^ 255, list, i, fat, mut events) }
     }
 }
+// 解く束の一覧を作る。
+priv fn list_all2(mut w: World2) {
+    w.lit.truncate(0)
+    for c in 0..SPILL + 1 {
+        list_todo(mut w.colors[c])
+        if w.colors[c].todo.len() > 0 { w.lit.push(c) }
+    }
+}
 @inline(never)
 priv fn push_color2(mut c: Color, mut vel: [simd<f32, 4>], soft: Soft, inv_h: f32, back: bool) {
     for q in 0..c.todo.len() {
@@ -1668,26 +1705,24 @@ pub fn World2.pin(mut w: World2, a: u64, b: u64, x: f32, y: f32) {
     let pb = w.to_local(b, x, y)
     // 関節でつないだ物体は休ませない。
     for i in [a, b] {
-        w.wake_up(i)
-        if w.moves(i) { w.awake[i] = 1 | PINNED }
+        wake_up2(mut w, i)
+        if moves2(w, i) { w.awake[i] = 1 | PINNED }
     }
     w.pins.push(Pin2 { a: a.to_u32(), b: b.to_u32(), ax: pa.0, ay: pa.1, bx: pb.0, by: pb.1 })
     let _ = insert_pair(mut w.pairs, pair_key(a.to_u32(), b.to_u32()))
     // すでに触れているか待っている組なら、その接触を外す。
-    let first = std.num.min(a, b).to_u32()
-    let second = std.num.max(a, b).to_u32()
     for c in 0..LISTS {
         for k in 0..w.colors[c].ids.len() {
-            if k % 16 >= 8 || w.colors[c].ids[k] != first || w.colors[c].ids[k + 8] != second { continue }
+            if k % 16 >= 8 || !same_pair(w.colors[c].ids[k], w.colors[c].ids[k + 8], a.to_u32(), b.to_u32()) { continue }
             w.events.push(event(c, k / 16 * 8 + k % 16, LEAVE))
             // 触れていたなら、力積の合計を残った接触から求め直す。
             if c != WAITING {
-                w.rouse()
+                rouse2(mut w)
                 w.holding = false
             }
         }
     }
-    w.settle_events()
+    settle_events2(mut w)
 }
 
 priv fn World2.to_local(w: World2, i: u64, x: f32, y: f32) -> (f32, f32) {
@@ -1698,7 +1733,7 @@ priv fn World2.to_local(w: World2, i: u64, x: f32, y: f32) -> (f32, f32) {
 }
 
 // 腕と有効質量を求め直す。
-priv fn World2.prepare_pins(mut w: World2) {
+priv fn prepare_pins2(mut w: World2) {
     let whole = !w.holding
     for i in 0..w.pins.len() {
         let p = w.pins[i]
@@ -1730,6 +1765,8 @@ priv fn World2.prepare_pins(mut w: World2) {
         w.pins[i] = p
     }
 }
+
+priv fn solve_pins2(mut w: World2, soft: Soft) { for p in mut w.pins { p.solve(mut w.vel.view_of_mut(), w.shape, w.shift, soft) } }
 
 priv fn Pin2.kick(p: Pin2, mut vel: [simd<f32, 4>], shape: [simd<f32, 4>], x: f32, y: f32) {
     let a = p.a.to_u64()
@@ -1768,10 +1805,10 @@ pub fn World2.angle(w: World2, i: u64) -> f32 { std.f32.atan2(w.pose[i].lane(3),
 // vx, vy, 角速度。
 pub fn World2.velocity(w: World2, i: u64) -> (f32, f32, f32) { (w.vel[i].lane(0), w.vel[i].lane(1), w.vel[i].lane(2) * w.shape[i].lane(3)) }
 pub fn World2.set_velocity(mut w: World2, i: u64, vx: f32, vy: f32, spin: f32) {
-    w.wake_up(i)
+    wake_up2(mut w, i)
     w.vel[i] = quad(vx, vy, spin / w.shape[i].lane(3), w.vel[i].lane(3))
     // 新しい速さで届く範囲の組を、次の step の前に探しておく。
-    w.aim(i, w.last)
+    aim2(mut w, i, w.last)
     w.moved.push(i.to_u32())
 }
 // 休んでいる物体の数。

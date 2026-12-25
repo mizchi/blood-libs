@@ -70,13 +70,13 @@ def main():
     p.add_argument("--js", action="store_true", help="JavaScript と wasm のエンジン (Node.js と npm が必要)")
     p.add_argument("--label", action="store_true", help="cc3d と SciPy の連結成分ラベリング (Python に両方が必要)")
     p.add_argument("--rounds", type=int, default=1, help="全体を何周するか。場面ごとに平均が最も短い周を採る")
-    p.add_argument("--threads", type=int, default=1, help="Blood のスレッド数。並列化しているのは砂だけ")
+    p.add_argument("--threads", type=int, default=1, help="Blood・Box2D・Box3D のスレッド数。Blood で並列化しているのは剛体と砂。ほかのエンジンは常に 1 本")
     a = p.parse_args()
     suites = a.suites or SUITES
     if set(suites) - set(SUITES):
         p.error(f"種類は {', '.join(SUITES)} から選ぶ")
-    if a.rounds < 1:
-        p.error("--rounds は 1 以上")
+    if a.rounds < 1 or a.threads < 1:
+        p.error("--rounds と --threads は 1 以上")
     OUT.mkdir(parents=True, exist_ok=True)
     # 同時に走らせると、ビルド結果を上書きし合い、時間も正しく測れない。
     lock = open(OUT / ".lock", "w")
@@ -93,7 +93,7 @@ def main():
     for name, src, suite in [("box2d", a.box2d, "rigid2"), ("box3d", a.box3d, "rigid3")]:
         if src and suite in suites:
             bench = build_c(name, src)
-            jobs += [(name, [bench, *scene, 600, *rest]) for rest in ([], ["rest"]) for scene in [("pyramid", 40), ("pyramid", 100), ("pile", 5000)]]
+            jobs += [(name, [bench, *scene, 600, a.threads, *rest]) for rest in ([], ["rest"]) for scene in [("pyramid", 40), ("pyramid", 100), ("pile", 5000)]]
     if a.rapier and set(suites) & {"rigid2", "rigid3", "voxel"}:
         bins = build_rust("rapier", HARNESS / "Cargo.toml")
         for suite, name, scenes in [
