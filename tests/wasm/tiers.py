@@ -3,9 +3,12 @@
 
 コアとコンポーネントを 1 つずつ、初回用の版、裏で最適化した版、単体の実行ファイルで動かす。
 初回の変換に対応した環境では、Clang での作り直しに逃げていないことも確かめる。
+x86-64 では、初回の実行回数の記録が、最適化した版を作るのに使われることも確かめる。
+同じ入力を読み直さずに済ませる仕組みが、書き換えた入力を取り違えないことも確かめる。
+裏の作業が途中で止まっても、次の回に、記録に合わせた版ができることも確かめる。
 clang と wasm-tools を PATH に入れておく。
 """
-import argparse, os, pathlib, subprocess, sys, tempfile, time
+import argparse, os, pathlib, platform, resource, shlex, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CORE = """(module
@@ -34,6 +37,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--wasm", required=True, type=pathlib.Path, help="ビルド済みの playground.wasm.main")
 args = parser.parse_args()
 tool = args.wasm.resolve()
+arm = platform.machine() in ("aarch64", "arm64")
 failed = 0
 
 with tempfile.TemporaryDirectory() as scratch:
@@ -41,9 +45,33 @@ with tempfile.TemporaryDirectory() as scratch:
     cache = work / "cache"
     (work / "core.wat").write_text(CORE)
 
-    def check(label, command, want, tier=""):
+    # 記録を渡されたかどうかを残してから、本物の Clang に任せる。
+    mark, compiler = work / "profiled", work / "cc"
+    compiler.write_text(f"""#!/bin/sh
+case "$*" in *-fprofile-sample-use=*) : > {shlex.quote(str(mark))};; esac
+exec clang "$@"
+""")
+    compiler.chmod(0o755)
+
+    def expect(label, good):
         global failed
-        env = {**os.environ, "BLOOD_WASM_CACHE": str(cache), "BLOOD_WASM_TIER": tier}
+        failed += not good
+        print(f"{label}: " + ("passed" if good else "失敗"), flush=True)
+
+    def small_files():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (24, 24))
+
+    def used_profile(label):
+        global failed
+        if platform.system() == "Linux" and not arm:
+            failed += not mark.exists()
+            print(f"{label}: " + ("passed" if mark.exists() else "記録が使われていない"), flush=True)
+        mark.unlink(missing_ok=True)
+
+    def check(label, command, want, tier="", **extra):
+        global failed
+        env = {**os.environ, "BLOOD_WASM_CACHE": str(cache), "BLOOD_WASM_TIER": tier, "BLOOD_CC": str(compiler), **extra}
         done = subprocess.run([str(c) for c in command], capture_output=True, text=True, errors="replace", timeout=300, env=env)
         good = (done.returncode, done.stdout, done.stderr.strip()) == (0, want, "")
         failed += not good
@@ -62,12 +90,101 @@ with tempfile.TemporaryDirectory() as scratch:
         while not (best := [p for p in set(cache.iterdir()) - before if len(p.name) == 64]) and time.monotonic() < limit:
             time.sleep(0.2)
         if best:
+            used_profile(f"{name} 初回の記録")
             check(f"{name} 最適化した版", [tool, "run", wasm], want)
+            while (left := [p.name for p in cache.iterdir() if p.suffix in (".lock", ".counts")]) and time.monotonic() < limit:
+                time.sleep(0.2)
+            failed += bool(left)
+            if left:
+                print(f"{name} 後始末: {left} が残っている")
         else:
             failed += 1
             print(f"{name} 最適化した版: 120 秒待ってもできない")
         for tier, label in (("quick", "初回用の実行ファイル"), ("", "最適化した実行ファイル")):
             out = work / f"{name}{tier}"
-            check(f"{name} {label}を作る", [tool, "compile", wasm, out], "", tier)
+            check(f"{name} {label}を作る", [tool, "compile", wasm, out], "", tier=tier)
             check(f"{name} {label}", [out], want)
+        if platform.system() == "Linux" and not arm:
+            out, counts = work / f"{name}-count", work / f"{name}.counts"
+            check(f"{name} 実行回数を数える実行ファイルを作る", [tool, "compile", wasm, out], "", tier="count")
+            check(f"{name} 実行回数を数える実行ファイル", [out], want, WASM_COUNTS=str(counts))
+            # 書き込みが途中で失敗したら、記録を空にする。
+            short = work / f"{name}.short"
+            done = subprocess.run([out], env={**os.environ, "WASM_COUNTS": str(short)}, capture_output=True, text=True, preexec_fn=small_files)
+            expect(f"{name} 途中までしか書けない記録", (done.returncode, done.stdout, short.stat().st_size) == (0, want, 0))
+            mark.unlink(missing_ok=True)
+            check(f"{name} 記録に合わせた実行ファイルを作る", [tool, "compile", wasm, out, counts], "")
+            used_profile(f"{name} 渡した記録")
+            check(f"{name} 記録に合わせた実行ファイル", [out], want)
+            # 名前だけのセクションが増えた入力。数える場所はすべて同じでも、別の入力の記録は使わない。
+            other = work / f"{name}-other.wasm"
+            other.write_bytes(wasm.read_bytes() + b"\0\2\1x")
+            check(f"{name} 別の入力の記録を渡す", [tool, "compile", other, out, counts], "")
+            expect(f"{name} 別の入力の記録は使わない", not mark.exists())
+
+    # 一度読んだ入力は、読み直さずにファイルの番号と変更時刻から引く。書き換えた入力を、前の中身と取り違えてはいけない。
+    # 2 つのモジュールは同じ大きさで、答えだけが違う。
+    texts = {"479001600\n": CORE, " 39916800\n": CORE.replace("i64.const 12", "i64.const 11")}
+    files = {}
+    for want, text in texts.items():
+        source = work / "same.wat"
+        source.write_text(text)
+        files[want] = work / f"same{len(files)}.wasm"
+        subprocess.run(["wasm-tools", "parse", source, "-o", files[want]], check=True)
+    first, second = texts
+    path, link, times = work / "changing.wasm", work / "link.wasm", os.stat(files[first])
+    for want in (first, second, first):
+        path.write_bytes(files[want].read_bytes())
+        os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+        check("同じ場所の書き換えた入力", [tool, "run", path], want, tier="quick")
+    for want in (first, second):
+        link.unlink(missing_ok=True)
+        link.symlink_to(files[want])
+        check("別の入力を指し直したリンク", [tool, "run", link], want, tier="quick")
+    # 書き換えてから 3 秒たつと、次に見つけた置き場所を信じる。信じていることは、置き場所を入れ替えて確かめる。
+    time.sleep(3.1)
+    places = {}
+    for want in texts:
+        before = set(cache.glob("at-*"))
+        for p in before:
+            p.unlink()
+        check("落ち着いた入力", [tool, "run", files[want]], want, tier="quick")
+        places[want] = [(p, os.readlink(p)) for p in cache.glob("at-*")]
+    if [len(p) for p in places.values()] == [1, 1]:
+        place = places[second][0][0]
+        place.unlink()
+        place.symlink_to(places[first][0][1])
+        check("読み直さずに引いた入力", [tool, "run", files[second]], first, tier="quick")
+    else:
+        failed += 1
+        print(f"入力の置き場所の控えがない: {places}")
+
+    # 止まった作業が残した印は、次の回が片づける。その回は記録を取っていないので、最適化した版は、さらに次の回に作る。
+    (work / "stopped.wat").write_text(CORE.replace("i64.const 12", "i64.const 10"))
+    wasm, want = work / "stopped.wasm", "  3628800\n"
+    subprocess.run(["wasm-tools", "parse", work / "stopped.wat", "-o", wasm], check=True)
+    before = set(cache.glob("*.quick"))
+    check("止まった作業の準備", [tool, "run", wasm], want, tier="quick")
+    best = (set(cache.glob("*.quick")) - before).pop().with_suffix("")
+    lock = best.with_suffix(".lock")
+    lock.mkdir()
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    (lock / "pid").write_text(f"{gone.pid}\n")
+
+    def wait(done):
+        limit = time.monotonic() + 120
+        while not done() and time.monotonic() < limit:
+            time.sleep(0.1)
+        return done()
+
+    check("止まった作業が残っている回", [tool, "run", wasm], want)
+    expect("止まった作業の片づけ", wait(lambda: not lock.exists()) and not best.exists())
+    check("書き換わった入力の記録", [tool, "prepare", wasm, cache / ("0" * 64 + ".counts")], "")
+    expect("書き換わった入力の記録では作らない", not best.exists())
+    mark.unlink(missing_ok=True)
+    check("片づけた次の回", [tool, "run", wasm], want)
+    expect("片づけた次の回の最適化", wait(best.exists))
+    used_profile("片づけた次の回の記録")
+    wait(lambda: not lock.exists())
 sys.exit(bool(failed))

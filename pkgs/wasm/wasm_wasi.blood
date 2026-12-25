@@ -187,8 +187,14 @@ LIB int wait_files(struct pollfd *p, u32 n, u64 ns) {
   u64 ms = ns / 1000000 + (ns % 1000000 != 0);
   return poll(p, n, ns == ~0ull ? -1 : ms > INT_MAX ? INT_MAX : (int)ms);
 #else
-  struct timespec limit = time_spec(ns);
-  return ppoll(p, n, ns == ~0ull ? 0 : &limit, 0);
+  // 実行回数を数える側のシグナルで中断されたら、残りを待ち直す。
+  u64 from = ns ? clock_now(CLOCK_MONOTONIC) : 0, spent = 0;
+  for (;;) {
+    struct timespec limit = time_spec(spent < ns ? ns - spent : 0);
+    int got = ppoll(p, n, ns == ~0ull ? 0 : &limit, 0);
+    if (got >= 0 || errno != EINTR) return got;
+    if (ns) spent = clock_now(CLOCK_MONOTONIC) - from;
+  }
 #endif
 }
 
@@ -268,7 +274,7 @@ P1(clock_time_get, u32 id, u64 precision, u32 out) {
 }
 P1(random_get, u32 buf, u32 len) { return errno_of(random_fill(AT(buf, len), len)); }
 P1(sched_yield) { sched_yield(); return 0; }
-_Noreturn static void p1_proc_exit(u32 code) { fflush(stderr); _exit((int)code); }
+_Noreturn static void p1_proc_exit(u32 code) { fflush(stderr); leave((int)code); }
 
 static u8 filetype(mode_t mode) {
   return S_ISBLK(mode) ? 1 : S_ISCHR(mode) ? 2 : S_ISDIR(mode) ? 3 : S_ISREG(mode) ? 4 : S_ISSOCK(mode) ? 6 : S_ISLNK(mode) ? 7 : 0;

@@ -22,6 +22,31 @@ priv struct Facts {
     code: u64 = 0
     // 定数と飛び先の表に要る、おおよそのバイト数。
     pool: u64 = 0
+    // 回数を数える場所の個数。番号の付け方は count_sites を参照。
+    sites: u64 = 1
+    // 現れる順に並べたループと、その中でよく使うローカル。
+    loops: Vec<LoopFacts> = []
+    hot: Vec<u64> = []
+}
+
+/// ループ 1 つ。at は最初の命令の位置。hot[first..first+count] が、読み出す回数の多い順のローカル。
+/// 中に呼び出しがあれば、count は 0 のまま。
+@derive(Copy)
+priv struct LoopFacts { at: u64, first: u64 = 0, count: u64 = 0 }
+
+// ローカルがこれより少なければ、ループごとに数えなくても、ほとんどがレジスタに載る。
+priv const LOOP_LOCALS_MIN: u64 = 6
+priv const LOOP_HOT: u64 = 24
+
+/// 実行回数を数える場所。関数の入口が 0 番で、続きは、到達しないものも含めた命令の並びの順に番号を取る。
+/// loop は中から先頭へ戻った回数、if は条件が成り立たなかった回数、br_if は飛んだ回数を数える。block と if の最後の 1 つは、
+/// br_table が飛んでくる終わりを数える。ほかの場所の回数は、これらの足し引きで決まる。
+priv fn count_sites(op: u8) -> u64 {
+    match op {
+        0x02 | 0x03 | 0x0d => 1
+        0x04 => 2
+        _ => 0
+    }
 }
 
 /// プログラム全体で数えるもの。
@@ -30,6 +55,8 @@ priv struct Census {
     accesses: Vec<u64> = []
     // 表ごとの、読み書きする命令の数。
     lookups: Vec<u64> = []
+    // 呼び出し先のうち、128 ビットの積を求める関数かどうかを調べたもの。
+    products: Map<u64, Option<[(u64, bool); 2]>> = Map.new()
 }
 
 /// ブロックの型。result は 0 なら結果なし、index があればモジュールの型を指す。
@@ -56,7 +83,17 @@ priv fn result_count(m: Module, s: BlockShape) -> u64 {
 priv fn result_at(m: Module, s: BlockShape, k: u64) -> u8 { if s.index is .Some(i) { m.types[i.to_u64()].results[k] } else { s.result } }
 
 @derive(Copy)
-priv struct CheckScope { op: u8, shape: BlockShape, height: u64, weight: u64, unreachable: bool = false }
+priv struct CheckScope {
+    op: u8
+    shape: BlockShape
+    height: u64
+    weight: u64
+    unreachable: bool = false
+    // ループに入ったときの facts.loops と reads の長さ。数えないループでは、counted が false。
+    counted: bool = false
+    loop_index: u64 = 0
+    mark: u64 = 0
+}
 
 // 分岐が運ぶ値。ループは先頭へ戻るので引数、ほかは結果。
 priv fn label_count(m: Module, s: CheckScope) -> u64 { if s.op == 3 { param_count(m, s.shape) } else { result_count(m, s.shape) } }
@@ -68,6 +105,67 @@ priv struct Check {
     facts: Facts = Facts {}
     // いまの場所の重み。
     weight: u64 = 1
+    // いまいるループに入ってから、呼び出しがまだないか。その間に読んだローカルを、番号 << 32 | 重み の形で reads に並べる。
+    watching: bool = false
+    reads: Vec<u64> = []
+    // いまいるループに入ったときの facts.calls を、外側から順に並べたもの。
+    entered: Vec<u64> = []
+    // entered と並ぶ。そのループの内側に、数えたループが何段あるか。
+    levels: Vec<u64> = []
+    // ローカルごとの合計を求める作業場所。使わない間はすべて 0。
+    totals: Vec<u64> = []
+}
+
+// 数えるループの入れ子の深さ。読んだものは外側の 1 段ごとに調べ直すので、限らないと深い入れ子で時間が 2 乗になる。
+priv const LOOP_LEVELS: u64 = 16
+
+/// at は最初の命令の位置。
+priv fn open_loop(mut c: Check, at: u64) {
+    if c.facts.locals.len() < LOOP_LOCALS_MIN { return }
+    let top = c.scopes.len() - 1
+    c.scopes[top].counted = true
+    c.scopes[top].loop_index = c.facts.loops.len()
+    c.scopes[top].mark = c.reads.len()
+    c.entered.push(c.facts.calls)
+    c.levels.push(0)
+    c.watching = true
+    c.facts.loops.push(LoopFacts { at })
+}
+
+/// 呼び出しのないまま終わったループについて、よく読むローカルを facts に記録する。weight は、ループの中の重み。
+priv fn close_loop(mut c: Check, s: CheckScope, weight: u64) {
+    if !s.counted { return }
+    let level = (c.levels.pop() ?? 0) + 1
+    if (c.entered.pop() ?? 0) == c.facts.calls {
+        if !c.entered.is_empty() {
+            let outer = c.entered.len() - 1
+            // 深くなったら、すぐ外側のループは数えない。読んだものもそこで捨てる。
+            if level == LOOP_LEVELS { c.entered[outer] = ~0 } else { c.levels[outer] = std.num.max(c.levels[outer], level) }
+        }
+        if c.totals.is_empty() { c.totals = Vec.filled<u64>(c.facts.locals.len(), 0) }
+        for x in c.reads[s.mark..] { c.totals[x >> 32] += x & 0xffffffff }
+        let order: Vec<(u64, u64)> = []
+        for x in c.reads[s.mark..] {
+            let i = x >> 32
+            // 入るたびに読み込むので、1 周に 1 度しか読まないものは載せても得をしない。
+            if c.totals[i] >= 2 * weight { order.push((c.totals[i], i)) }
+            c.totals[i] = 0
+        }
+        order.sort_by(|x, y| y.0.cmp(x.0))
+        let first = c.facts.hot.len()
+        for k in 0..std.num.min(order.len(), LOOP_HOT) { c.facts.hot.push(order[k].1) }
+        c.facts.loops[s.loop_index].first = first
+        c.facts.loops[s.loop_index].count = c.facts.hot.len() - first
+    }
+    // 外側のループに呼び出しがなければ、読んだものはそちらでも数える。
+    c.watching = !c.entered.is_empty() && c.entered[c.entered.len() - 1] == c.facts.calls
+    if !c.watching { c.reads.truncate(s.mark) }
+}
+
+/// 呼び出しの数を足す。C の補助関数を呼ぶ命令も含める。
+priv fn add_call(mut c: Check) {
+    c.facts.calls += c.weight
+    c.watching = false
 }
 
 @inline(always)
@@ -233,7 +331,7 @@ priv fn check_misc(mut c: Check, mut n: Census, m: Module, inst: Instance, mut r
         }
         _ => fail .Malformed("illegal opcode")
     }
-    if op >= 8 && op <= 17 && op != 16 { c.facts.calls += c.weight }
+    if op >= 8 && op <= 17 && op != 16 { add_call(mut c) }
 }
 
 priv fn check_simd(mut c: Check, mut n: Census, m: Module, inst: Instance, mut r: Reader) fails { Error } {
@@ -281,7 +379,7 @@ priv fn check_simd(mut c: Check, mut n: Census, m: Module, inst: Instance, mut r
             if how == 4 { let _ = want(mut c, I32)? }
             for _ in 0..if how == 4 { 1u64 } else { how.to_u64() } { let _ = want(mut c, from)? }
             give(mut c, to)
-            if simd_helper(op) { c.facts.calls += c.weight }
+            if simd_helper(op) { add_call(mut c) }
         }
     }
 }
@@ -310,6 +408,7 @@ priv fn check_step(mut c: Check, mut n: Census, l: Layout, m: Module, inst: Inst
             let i = leb32(mut r)?.to_u64()
             if i >= c.facts.locals.len() { fail .Invalid("unknown local") }
             c.facts.weight[i] += c.weight
+            if c.watching { c.reads.push(i << 32 | c.weight) }
             give(mut c, c.facts.locals[i])
         }
         0x21 | 0x22 => {
@@ -341,8 +440,13 @@ priv fn check_step(mut c: Check, mut n: Census, l: Layout, m: Module, inst: Inst
         }
         0x00 => dead_end(mut c)
         0x01 => ()
-        0x02 | 0x03 => open_scope(mut c, m, op, shape(m, mut r)?)?
+        0x02 | 0x03 => {
+            c.facts.sites += count_sites(op)
+            open_scope(mut c, m, op, shape(m, mut r)?)?
+            if op == 3 { open_loop(mut c, r.pos) }
+        }
         0x04 => {
+            c.facts.sites += count_sites(op)
             let s = shape(m, mut r)?
             let _ = want(mut c, I32)?
             open_scope(mut c, m, 4, s)?
@@ -365,6 +469,7 @@ priv fn check_step(mut c: Check, mut n: Census, l: Layout, m: Module, inst: Inst
                 for i in 0..results { same = same && param_at(m, top.shape, i) == result_at(m, top.shape, i) }
                 if !same { fail .Invalid("type mismatch: if without else") }
             }
+            if top.op == 3 { close_loop(mut c, top, c.weight) }
             c.weight = top.weight
             for i in 0..results { give(mut c, result_at(m, top.shape, i)) }
         }
@@ -373,6 +478,7 @@ priv fn check_step(mut c: Check, mut n: Census, l: Layout, m: Module, inst: Inst
             dead_end(mut c)
         }
         0x0d => {
+            c.facts.sites += count_sites(op)
             let s = scope_at(c, leb32(mut r)?)?
             let _ = want(mut c, I32)?
             check_label(mut c, m, s)?
@@ -405,7 +511,10 @@ priv fn check_step(mut c: Check, mut n: Census, l: Layout, m: Module, inst: Inst
         0x10 | 0x12 => {
             let f = function_index(m, mut r)?
             let t = m.types[m.funcs[f].to_u64()]
-            c.facts.calls += c.weight
+            // 128 ビットの積は、呼ばずにその場で求める。
+            let inline = op == 0x10 && t.params.len() == 5 && product_called(mut n.products, m, inst, r.data, f) is .Some(_)
+            // 途中の値を、引数の上に置くことがある。
+            if inline { c.facts.height = std.num.max(c.facts.height, c.types.len() + 4) } else { add_call(mut c) }
             want_all(mut c, t.params)?
             if op == 0x12 { check_tail(mut c, m, t)? } else { for x in t.results { give(mut c, x) } }
         }
@@ -416,7 +525,7 @@ priv fn check_step(mut c: Check, mut n: Census, l: Layout, m: Module, inst: Inst
             n.lookups[table] += 1
             if element != FUNCREF { fail .Invalid("type mismatch: call_indirect needs funcref") }
             let t = m.types[i.to_u64()]
-            c.facts.calls += c.weight
+            add_call(mut c)
             let _ = want(mut c, I32)?
             want_all(mut c, t.params)?
             if op == 0x13 { check_tail(mut c, m, t)? } else { for x in t.results { give(mut c, x) } }
@@ -465,7 +574,7 @@ priv fn check_step(mut c: Check, mut n: Census, l: Layout, m: Module, inst: Inst
             let _ = memory_index(m, inst, mut r)?
             if op == 0x40 {
                 let _ = want(mut c, I32)?
-                c.facts.calls += c.weight
+                add_call(mut c)
             }
             give(mut c, I32)
         }

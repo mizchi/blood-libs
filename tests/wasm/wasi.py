@@ -16,9 +16,13 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--wasm", required=True, type=pathlib.Path, help="ビルド済みの playground.wasm.main")
 parser.add_argument("--only", default="", help="名前にこの文字列を含むテストだけを実行する")
 parser.add_argument("--quick", action="store_true", help="C を経ずに機械語を作る段だけを試す")
+parser.add_argument("--count", action="store_true", help="--quick で実行回数も数える。計時のシグナルが待ち時間を乱さないかも試す")
 parser.add_argument("--run", action="store_true", help="compile の代わりに run を使う。初回用の段だけを試す")
 parser.add_argument("--jobs", type=int, default=os.cpu_count())
 args = parser.parse_args()
+if args.count and args.run:
+    parser.error("--count と --run は組み合わせられない")
+args.quick |= args.count
 tool = args.wasm.resolve()
 scratch = tempfile.TemporaryDirectory()
 work = pathlib.Path(scratch.name)
@@ -41,7 +45,7 @@ def compile(source, binary, **env):
             f'exec {shlex.quote(str(tool))} run "$@"', ""]))
         binary.chmod(0o755)
         return None
-    built = run([tool, "compile", source, binary], env={**os.environ, **env, "BLOOD_WASM_TIER": "quick" if args.quick else ""})
+    built = run([tool, "compile", source, binary], env={**os.environ, **env, "BLOOD_WASM_TIER": "count" if args.count else "quick" if args.quick else ""})
     # 速い段が対象外と判断すると Clang だけで作り直すので、試したことにならない。
     if built.returncode or args.quick and built.stderr:
         return "compile: " + built.stderr.decode(errors="replace")[-300:]

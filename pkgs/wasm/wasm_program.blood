@@ -46,10 +46,9 @@ priv fn emit_joints(mut out: std.bytes.Bytes, p: Program) {
 }
 
 /// 変換した関数 1 つ。code の from から end までが本体。
-priv struct Chunk { id: u64, from: u64, end: u64, part: u64, calls: Vec<u64>, vectors: bool = false, joint: bool = false }
+priv struct Chunk { id: u64, from: u64, end: u64, part: u64, calls: Vec<u64>, vectors: bool = false, joint: bool = false, weight: u64 = 0, lines: std.bytes.Bytes = std.bytes.Bytes.new() }
 
 /// 翻訳単位の分け方。分けると並列にコンパイルでき、分けないと全体をまたいで最適化できる。
-@derive(Copy)
 pub struct Split {
     // 分割 1 つあたりの C の大きさ。0 なら分けない。
     size: u64 = 0
@@ -57,6 +56,10 @@ pub struct Split {
     parts: u64 = 1
     // これより短い関数は、ほかの分割からもインライン展開できるように本体を見せる。
     small: u64 = 600
+    // 前に動かしたときの、場所ごとの実行回数。0 番は、記録を取った入力の目印。
+    counts: Vec<u64> = []
+    // この入力の目印。counts の 0 番と違えば、記録を使わない。
+    input: u64 = 0
 }
 
 priv fn collect_refs(p: Program, mut u: Uses) {
@@ -323,19 +326,58 @@ priv const BLOB: str = r#"
 #endif
 "#
 
-/// 変換した関数を分割へ割り当てる。元の順に区切るので、同じライブラリの関数は同じ分割に集まりやすい。
-priv fn assign_parts(mut chunks: Vec<Chunk>, split: Split) -> u64 {
+/// 関数を、前に動かしたときの重さで 4 つに分ける。
+/// 0 は特によく動くもので、1 つの分割に集めて互いに展開できるようにする。大きなプログラムでは全体の 8 分の 1 まで。1 か所に集めすぎると、それを待つ時間が延びる。
+/// 1 はそのほかの、よく動くもの。0 と 1 で実行のほぼすべてを占める。2 は少しだけ動いたもの、3 は動かなかったもの。
+priv fn rank_chunks(chunks: Vec<Chunk>, split: Split) -> Vec<u64> {
+    let out = Vec.filled<u64>(chunks.len(), 3)
+    let order: Vec<(u64, u64)> = []
+    let (total, sum) = (0u64, 0u64)
+    for i in 0..chunks.len() {
+        total += chunks[i].end - chunks[i].from
+        if chunks[i].weight > 0 { order.push((~chunks[i].weight, i)) }
+        sum += chunks[i].weight
+    }
+    order.sort()
+    let (seen, size) = (0u64, 0u64)
+    for (rest, i) in order {
+        size += chunks[i].end - chunks[i].from
+        out[i] = if seen > sum - sum / 1000 { 2 } else if size <= std.num.max(total / 8, split.size * 2) { 0 } else { 1 }
+        seen += ~rest
+    }
+    out
+}
+
+/// 変換した関数を分割へ割り当て、分割の数と、そのうちしっかり最適化する数を返す。後者が先に並ぶ。
+/// 元の順に区切るので、同じライブラリの関数は同じ分割に集まりやすい。
+priv fn assign_parts(mut chunks: Vec<Chunk>, split: Split, ranks: Vec<u64>) -> (u64, u64) {
     let total: u64 = 0
     for c in chunks { total += c.end - c.from }
-    if split.size == 0 { return 1 }
-    let parts = std.num.min((total + split.size - 1) / split.size, split.parts)
-    if parts <= 1 { return 1 }
-    let at: u64 = 0
-    for c in mut chunks {
-        c.part = std.num.min(at * parts / total, parts - 1)
-        at += c.end - c.from
+    if split.size == 0 { return (1, 1) }
+    let most = std.num.min((total + split.size - 1) / split.size, split.parts)
+    if most <= 1 { return (1, 1) }
+    let sizes: [u64; 4] = [0; 4]
+    for i in 0..chunks.len() { sizes[ranks[i]] += chunks[i].end - chunks[i].from }
+    // 最もよく動くものは、ほかと分けて 1 つに集める。2 つにしか分けられなければ、動いたかどうかだけで分ける。
+    let hottest = if most > 2 { 0u64 } else { 2 }
+    let (parts, full) = (0u64, 0u64)
+    for (low, high) in [(0u64, hottest), (hottest + 1, 2), (3, 3)] {
+        let size: u64 = 0
+        for k in low..high + 1 { size += sizes[k] }
+        if size == 0 { continue }
+        // 動いていないものには、残りをすべて使う。その分の 1 つは、必ず残しておく。
+        let left = most - parts
+        let n = if high == 0 { 1u64 } else if low == 3 || sizes[3] == 0 { left } else { 1 + size * (left - 2) / (size + sizes[3]) }
+        let at: u64 = 0
+        for i in 0..chunks.len() {
+            if ranks[i] < low || ranks[i] > high { continue }
+            chunks[i].part = parts + std.num.min(at * n / size, n - 1)
+            at += chunks[i].end - chunks[i].from
+        }
+        parts += n
+        if low < 3 { full = parts }
     }
-    parts
+    (parts, full)
 }
 
 /// ほかの分割から名前で参照される関数。
@@ -356,7 +398,15 @@ priv fn public_functions(p: Program, u: Uses, chunks: Vec<Chunk>) -> Map<u64, bo
 }
 
 /// 翻訳単位と、それをいくつに分けてコンパイルするか。
-pub struct Translation { text: std.bytes.Bytes, parts: u64, simd: bool }
+pub struct Translation {
+    text: std.bytes.Bytes
+    parts: u64
+    // このうち、しっかり最適化する分割の数。先に並んでいる。
+    full: u64
+    simd: bool
+    // 行ごとの実行回数。Clang の -fprofile-sample-use に渡す形。前に動かした記録がなければ空。
+    profile: std.bytes.Bytes
+}
 
 /// 最もよく使うメモリを先頭の区画に置く。先頭だけは、番地が命令の中に収まる。
 priv fn memory_slots(l: Layout, u: Uses) -> Vec<u64> {
@@ -372,7 +422,7 @@ priv fn memory_slots(l: Layout, u: Uses) -> Vec<u64> {
 /// 全関数を検証・変換し、C の翻訳単位を返す。runtime には WASI など追加の実行環境を続けて渡す。
 priv fn generate(p: Program, runtime: Vec<str>, tail: str, how: Split) -> Translation fails { Error } {
     let l = p.layout
-    let g = Gen {}
+    let g = Gen { counts: how.counts.clone() }
     let code = std.bytes.Bytes.new()
     let chunks: Vec<Chunk> = []
     for n in 0..l.instances.len() {
@@ -383,10 +433,16 @@ priv fn generate(p: Program, runtime: Vec<str>, tail: str, how: Split) -> Transl
             function(mut g, mut code, l, m, inst, p.files[m.file].view_of(), i)?
             let calls: Vec<u64> = []
             for f in g.calls.keys_view() { calls.push(f) }
-            chunks.push(Chunk { id: inst.funcs[i], from, end: code.len(), part: 0, calls, vectors: g.vectors, joint: p.joints == .Some(n) })
+            chunks.push(Chunk { id: inst.funcs[i], from, end: code.len(), part: 0, calls, vectors: g.vectors, joint: p.joints == .Some(n), weight: g.weight })
+            if g.weight > 0 { std.mem.swap(mut chunks[chunks.len() - 1].lines, mut g.profile) }
         }
     }
-    let parts = assign_parts(mut chunks, how)
+    // 記録がこの入力のものでなければ使わない。
+    let known = g.first_site == how.counts.len() && how.input == how.counts[0]
+    let ranks = if known { rank_chunks(chunks, how) } else { Vec.filled<u64>(chunks.len(), 1) }
+    let (parts, full) = assign_parts(mut chunks, how, ranks)
+    let profile = std.bytes.Bytes.new()
+    for i in 0..chunks.len() { if ranks[i] < 2 && known { profile.push_bytes(chunks[i].lines.view_of()) } }
     // 境界の関数は、展開したい C の関数と同じところに置く。
     for c in mut chunks { if c.joint { c.part = 0 } }
     let out = std.bytes.Bytes.new()
@@ -456,7 +512,7 @@ priv fn generate(p: Program, runtime: Vec<str>, tail: str, how: Split) -> Transl
     out.push_str("}\n")
     out.push_str(tail)
     if split { out.push_str("#endif\n") }
-    Translation { text: out, parts, simd: g.simd }
+    Translation { text: out, parts, full, simd: g.simd, profile }
 }
 
 /// 分割ごとの関数本体。短い関数は、持ち主以外の分割ではインライン展開専用の定義になる。
