@@ -1,0 +1,45 @@
+namespace playground.bzip2
+
+test "bzip2 writes what the command writes" {
+    let hello = compress("hello hello hello\n", 9)
+    assert std.text.to_hex(hello) == "425a6839314159265359e5b5f3090000045100001040000244a00021b5180c029069c2a30bb9229c284872daf98480"
+    assert decompress(hello, 18)? == b"hello hello hello\n"
+    assert std.text.to_hex(compress([], 1)) == "425a683117724538509000000000"
+}
+
+test "bzip2 reads streams in a row and reports what is wrong" {
+    let one = compress("aaaaaaaaaab", 1)
+    let two = one.clone()
+    for b in compress([], 9) { two.push(b) }
+    for b in one { two.push(b) }
+    assert decompress(two, 22)? == b"aaaaaaaaaabaaaaaaaaaab"
+    assert (try decompress(two, 21)) is .Err(.TooLarge)
+    assert (try decompress(one[0..one.len() - 1], 99)) is .Err(.Truncated)
+    assert (try decompress([], 99)) is .Err(.Truncated)
+    assert (try decompress("BZh0 not a stream", 99)) is .Err(.NotBzip2)
+    for _ in 0..3 { one.push(0) }
+    assert (try decompress(one, 99)) is .Err(.NotBzip2)
+}
+
+test "bzip2 round-trips" (seed: u64, mut t: std.Tape) {
+    let kinds = t.pick(6) + 1
+    let data: Vec<u8> = []
+    for _ in 0..t.pick(60) {
+        let b = t.pick(kinds).to_u8()
+        for _ in 0..(if t.pick(4) == 0 { t.pick(600) } else { 1 }) { data.push(b) }
+    }
+    assert decompress(compress(data, 1), data.len())? == data
+}
+
+test "a block's rotations are sorted" (seed: u64, mut t: std.Tape) {
+    let piece: Vec<u8> = [t.pick(3).to_u8() for _ in 0..t.pick(9) + 1]
+    let times = t.pick(4) + 1
+    let data: Vec<u8> = []
+    for _ in 0..times { for b in piece { data.push(b) } }
+    let (last, origin) = transform(data)
+    let n = data.len()
+    let rows: Vec<Vec<u8>> = [[data[(i + k) % n] for k in 0..n] for i in 0..n]
+    rows.sort()
+    assert last == [row[n - 1] for row in rows]
+    assert rows[origin] == data
+}

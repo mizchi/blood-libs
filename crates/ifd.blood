@@ -1,0 +1,125 @@
+/// The directories of tagged values that TIFF files, BigTIFF files and Exif data are made of.
+namespace playground.ifd
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The data does not start as TIFF does.
+    Header
+    /// A directory or a value reaches past the end of the data, or has a type that is not known.
+    Malformed { at: u64 }
+}
+
+@derive(Eq, Show)
+pub enum Value {
+    Bytes(Vec<u8>)
+    /// Without the zero byte at the end. Several texts are divided by zero bytes.
+    Text(Vec<u8>)
+    Numbers(Vec<u64>)
+    Signed(Vec<i64>)
+    /// Numerators and denominators. A denominator can be zero.
+    Ratios(Vec<(u32, u32)>)
+    SignedRatios(Vec<(i32, i32)>)
+    Floats(Vec<f64>)
+    /// Data whose meaning depends on the tag.
+    Opaque(Vec<u8>)
+}
+
+/// One tagged value, not yet read: `Reader.value` reads it.
+@derive(Copy, Eq, Show)
+pub struct Entry {
+    tag: u16
+    /// The type of the values, as TIFF numbers it.
+    kind: u16
+    count: u64
+    /// Where the values lie.
+    at: u64
+}
+
+pub struct Directory {
+    entries: Vec<Entry>
+    /// Where the next directory lies, or 0.
+    next: u64
+}
+
+@derive(Copy)
+pub struct Reader {
+    little_endian: bool
+    big: bool
+    /// Where the first directory lies.
+    first: u64
+    // 重なる位置を次々に指して、小さなデータから大きな表を作らせるのを防ぐ。
+    priv left: u64
+}
+
+/// Reads the header of a TIFF or BigTIFF file.
+pub fn open(data: [u8]) -> Reader fails { Error } {
+    if data.len < 8 { fail .Header }
+    let little = data[0] == 'I' && data[1] == 'I'
+    if !little && !(data[0] == 'M' && data[1] == 'M') { fail .Header }
+    let r = Reader { little_endian: little, big: false, first: 0, left: data.len }
+    let version = r.number(data, 2, 2)?
+    if version == 42 { r.first = r.number(data, 4, 4)?; return r }
+    if version != 43 || r.number(data, 4, 2)? != 8 || r.number(data, 6, 2)? != 0 { fail .Header }
+    r.big = true
+    r.first = r.number(data, 8, 8)?
+    r
+}
+
+/// The whole number of `size` bytes at a place, in the byte order of the file.
+pub fn Reader.number(r: Reader, data: [u8], at: u64, size: u64) -> u64 fails { Error } requires size <= 8 {
+    if at > data.len || size > data.len - at { fail .Malformed { at } }
+    let n = 0u64
+    for i in 0..size { n = n << 8 | data[at + if r.little_endian { size - 1 - i } else { i }].to_u64() }
+    n
+}
+
+pub fn Reader.directory(mut r: Reader, data: [u8], at: u64) -> Directory fails { Error } {
+    // 個数、項目、項目の中の値の大きさ。
+    let (head, step, field): (u64, u64, u64) = if r.big { (8, 20, 8) } else { (2, 12, 4) }
+    let count = r.number(data, at, head)?
+    if count > r.left / step { fail .Malformed { at } }
+    r.left -= count * step
+    let entries: Vec<Entry> = []
+    let p = at + head
+    for _ in 0..count {
+        let kind = r.number(data, p + 2, 2)?.to_u16()
+        let e = Entry { tag: r.number(data, p, 2)?.to_u16(), kind, count: r.number(data, p + 4, field)?, at: p + 4 + field }
+        // 収まらない値は、その場所に位置だけを書く。
+        let here = r.number(data, e.at, field)?
+        if e.count > field / std.num.max(size_of(kind), 1) { e.at = here }
+        entries.push(e)
+        p += step
+    }
+    Directory { entries, next: r.number(data, p, field)? }
+}
+
+priv fn size_of(kind: u16) -> u64 {
+    match kind { 1 | 2 | 6 | 7 => 1, 3 | 8 => 2, 4 | 9 | 11 | 13 => 4, 5 | 10 | 12 | 16 | 17 | 18 => 8, _ => 0 }
+}
+
+pub fn Reader.value(r: Reader, data: [u8], e: Entry) -> Value fails { Error } {
+    let size = size_of(e.kind)
+    if size == 0 || e.at > data.len || e.count > (data.len - e.at) / size { fail .Malformed { at: e.at } }
+    let raw = data[e.at..e.at + e.count * size]
+    match e.kind {
+        1 => .Bytes(raw.to_vec())
+        2 => .Text(if raw.len > 0 && raw[raw.len - 1] == 0 { raw[0..raw.len - 1].to_vec() } else { raw.to_vec() })
+        7 => .Opaque(raw.to_vec())
+        5 => .Ratios([(r.number(raw, 8 * i, 4)?.to_u32(), r.number(raw, 8 * i + 4, 4)?.to_u32()) for i in 0..e.count])
+        10 => .SignedRatios([(r.number(raw, 8 * i, 4)?.to_u32().to_i32(), r.number(raw, 8 * i + 4, 4)?.to_u32().to_i32()) for i in 0..e.count])
+        11 => .Floats([std.f32.from_bits(r.number(raw, 4 * i, 4)?.to_u32()).to_f64() for i in 0..e.count])
+        12 => .Floats([std.f64.from_bits(r.number(raw, 8 * i, 8)?) for i in 0..e.count])
+        6 | 8 | 9 | 17 => {
+            let out: Vec<i64> = []
+            // 上に詰めてから戻し、符号を広げる。
+            for i in 0..e.count { out.push((r.number(raw, size * i, size)? << 64 - 8 * size).to_i64() >> (64 - 8 * size).to_i64()) }
+            .Signed(out)
+        }
+        _ => .Numbers([r.number(raw, size * i, size)? for i in 0..e.count])
+    }
+}
+
+/// The numbers of an unsigned type, bytes included.
+pub fn Reader.numbers(r: Reader, data: [u8], e: Entry) -> Vec<u64> fails { Error } {
+    match r.value(data, e)? { .Numbers(v) => v, .Bytes(v) => [b.to_u64() for b in v], _ => fail .Malformed { at: e.at } }
+}

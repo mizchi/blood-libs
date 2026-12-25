@@ -1,0 +1,378 @@
+/// Compound files (OLE2): the small file systems that DOC, XLS, MSG and MSI files are.
+namespace playground.cfb
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The data does not start as a compound file does, or is of an unknown version.
+    Header
+    /// A chain of sectors, a directory entry or the size of a stream does not fit the data.
+    Malformed
+    /// No stream has this path.
+    NotFound
+    /// A name has more than 31 UTF-16 units, or one of `/ \ : !`, or is empty.
+    Name
+    /// There is an entry with this path already.
+    Exists
+}
+
+/// What a file keeps about an entry apart from its data. Mostly for storages: streams have only `state`.
+@derive(Copy, Eq, Show)
+pub struct Info {
+    /// Which program an embedded object belongs to, as the 16 bytes in the file.
+    class_id: [u8; 16] = [0; 16]
+    state: u32 = 0
+    /// In steps of 100 ns since the year 1601, or 0.
+    created: u64 = 0
+    modified: u64 = 0
+}
+
+@derive(Copy)
+pub enum Kind {
+    Storage
+    Stream { size: u64 }
+}
+
+pub struct Entry {
+    /// Names with `/` before each. The root is `/`.
+    path: str
+    kind: Kind
+    info: Info
+    priv start: u64
+}
+
+pub struct File {
+    /// The root, and then every storage before what is in it.
+    entries: Vec<Entry>
+    priv data: Vec<u8>
+    priv size: u64
+    priv fat: Vec<u32>
+    // 短いストリームは、64 バイトずつに分けて、1 本の長いストリームに詰めてある。そのセクター。
+    priv packed: Vec<u64>
+    priv packed_fat: Vec<u32>
+    priv paths: Map<str, u64>
+}
+
+const FREE: u64 = 0xffffffff
+const END: u64 = 0xfffffffe
+const FAT: u64 = 0xfffffffd
+const DIFAT: u64 = 0xfffffffc
+const SMALL: u64 = 4096
+const MAGIC: [u8; 8] = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]
+// パスの長さの合計が、データの大きさの 2 乗に膨らまないようにする。
+const DEEPEST: u64 = 100
+
+priv fn half(d: [u8], at: u64) -> u64 { std.bytes.load_u16_le(d, at).to_u64() }
+
+priv fn word(d: [u8], at: u64) -> u64 { std.bytes.load_u32_le(d, at).to_u64() }
+
+/// Reads the directory, but no streams.
+pub fn read(move data: Vec<u8>) -> File fails { Error } {
+    if data.len() < 512 || data[0..8] != MAGIC { fail .Header }
+    let wide = half(data, 26) == 4
+    let size: u64 = if wide { 4096 } else { 512 }
+    if !wide && half(data, 26) != 3 || half(data, 28) != 0xfffe || half(data, 30) != (if wide { 12 } else { 9 }) { fail .Header }
+    if half(data, 32) != 6 || word(data, 56) != SMALL { fail .Header }
+    let f = File { entries: [], data: move data, size, fat: [], packed: [], packed_fat: [], paths: Map.new() }
+    f.read_fat()?
+    let directory = f.table(word(f.data, 48))?
+    let table = f.table(word(f.data, 60))?
+    for i in 0..table.len() / 4 { f.packed_fat.push(std.bytes.load_u32_le(table, 4 * i)) }
+    f.read_entries(directory, wide)?
+    f
+}
+
+// 最後のセクターの余りを省く書き手があるので、要る分だけがあればよい。
+priv fn File.part(f: File, k: u64, from: u64, need: u64) -> [u8] fails { Error } {
+    let at = (k + 1) * f.size + from
+    if at + need > f.data.len() { fail .Malformed }
+    f.data[at..at + need]
+}
+
+// セクターのつながりの表。その表の場所の一覧は、先頭の 109 個だけがヘッダーにある。
+priv fn File.read_fat(mut f: File) fails { Error } {
+    let places = [word(f.data, 76 + 4 * i) for i in 0..109]
+    let next = word(f.data, 68)
+    let most = f.data.len() / f.size
+    for i in 0..places.len() { if places[i] == FREE { places.truncate(i); break } }
+    for _ in 0..most {
+        if next >= DIFAT { break }
+        let table = f.part(next, 0, f.size)?.to_vec()
+        for i in 0..f.size / 4 - 1 { places.push(word(table, 4 * i)) }
+        next = word(table, f.size - 4)
+    }
+    // 終わりの余りを 0 で埋める書き手があるので、2 度目の 0 は読み飛ばす。
+    let seen: Vec<bool> = Vec.filled(most, false)
+    for k in places {
+        if k == FREE || k == 0 && most > 0 && seen[0] { continue }
+        let table = f.part(k, 0, f.size)?.to_vec()
+        if seen[k] { fail .Malformed }
+        seen[k] = true
+        for i in 0..f.size / 4 { f.fat.push(std.bytes.load_u32_le(table, 4 * i)) }
+    }
+}
+
+// つながったセクターの番号。
+priv fn File.chain(f: File, start: u64, most: u64) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    let k = start
+    while k != END && k != FREE && out.len() < most {
+        // 鎖が輪になっていれば、いつかデータより長くなる。
+        if k >= f.fat.len() || out.len() > f.data.len() / f.size { fail .Malformed }
+        out.push(k)
+        k = f.fat[k].to_u64()
+    }
+    out
+}
+
+priv fn File.load(f: File, sectors: [u64], size: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    for k in sectors { out.push_bytes(f.part(k, 0, std.num.min(size - out.len(), f.size))?) }
+    if out.len() < size { fail .Malformed }
+    out
+}
+
+priv fn File.table(f: File, start: u64) -> Vec<u8> fails { Error } {
+    let sectors = f.chain(start, f.data.len())?
+    f.load(sectors, sectors.len() * f.size)?
+}
+
+priv fn File.read_entries(mut f: File, directory: [u8], wide: bool) fails { Error } {
+    if directory.len == 0 || directory[66] != 5 { fail .Malformed }
+    let seen: Vec<bool> = Vec.filled(directory.len / 128, false)
+    // 番号、親の項目、深さ、左の兄弟を済ませたか。
+    let stack: Vec<(u64, u64, u64, bool)> = [(0, 0, 0, false)]
+    while stack.try_pop() is .Some((id, parent, depth, ready)) {
+        if id == FREE { continue }
+        if id >= seen.len() || depth > DEEPEST { fail .Malformed }
+        let d = directory[128 * id..128 * (id + 1)]
+        if !ready {
+            if seen[id] { fail .Malformed }
+            seen[id] = true
+            stack.push((id, parent, depth, true))
+            if id > 0 { stack.push((word(d, 68), parent, depth, false)) }
+            continue
+        }
+        let kind = d[66]
+        if id > 0 && kind != 1 && kind != 2 { fail .Malformed }
+        let size = word(d, 120) | if wide { word(d, 124) << 32 } else { 0 }
+        let path = "/"
+        if id == 0 { f.packed = f.chain(word(d, 116), f.data.len())? } else {
+            let length = half(d, 64) / 2
+            if length < 2 || length > 32 { fail .Malformed }
+            let name = (try std.utf16.utf16_to_utf8_strict([std.bytes.load_u16_le(d, 2 * i) for i in 0..length - 1])).ok() ?? fail .Malformed
+            check(name) ?? fail .Malformed
+            path = if parent == 0 { "/$name" } else { "${f.entries[parent].path}/$name" }
+        }
+        let class_id: [u8; 16] = [0; 16]
+        for i in 0..16 { class_id[i] = d[80 + i] }
+        let info = if kind == 2 { Info { state: word(d, 96).to_u32() } } else {
+            Info { class_id, state: word(d, 96).to_u32(), created: std.bytes.load_u64_le(d, 100), modified: std.bytes.load_u64_le(d, 108) }
+        }
+        let place = f.entries.len()
+        f.paths.insert(fold(path), place)
+        f.entries.push(Entry { path, kind: if kind == 2 { .Stream { size } } else { .Storage }, info, start: word(d, 116) })
+        if id > 0 { stack.push((word(d, 72), parent, depth, false)) }
+        if kind != 2 { stack.push((word(d, 76), place, depth + 1, false)) }
+    }
+}
+
+// 大文字と小文字は区別しない。
+priv fn fold(path: str) -> str {
+    let out = ""
+    for c in path.chars() { out.push_char(std.text.upper_char(c)) }
+    out
+}
+
+priv fn rooted(path: str) -> str { if path.starts_with("/") { path.clone() } else { "/$path" } }
+
+priv fn check(name: str) fails { Error } {
+    if name.len == 0 || std.utf16.utf8_to_utf16(name).len() > 31 { fail .Name }
+    for c in name.chars() { if c == '/' || c == '\\' || c == ':' || c == '!' { fail .Name } }
+}
+
+/// The entry at a path, or `.None`. Upper and lower case are the same, and the first `/` can be left out.
+pub fn File.find(f: File, path: str) -> Option<u64> {
+    f.paths.lookup(fold(rooted(path)))
+}
+
+/// The data of the stream at a path.
+pub fn File.stream(f: File, path: str) -> Vec<u8> fails { Error } {
+    let e = f.entries[f.find(path) ?? fail .NotFound]
+    let size = match e.kind { .Stream { size } => size, .Storage => fail .NotFound }
+    if size > f.data.len() { fail .Malformed }
+    if size >= SMALL { return f.load(f.chain(e.start, blocks(size, f.size))?, size)? }
+    let out: Vec<u8> = []
+    let k = e.start
+    while out.len() < size {
+        if k >= f.packed_fat.len() || 64 * k >= f.packed.len() * f.size { fail .Malformed }
+        out.push_bytes(f.part(f.packed[64 * k / f.size], 64 * k % f.size, std.num.min(size - out.len(), 64))?)
+        k = f.packed_fat[k].to_u64()
+    }
+    out
+}
+
+/// Collects storages and streams for a new file.
+pub struct Writer {
+    priv nodes: Vec<Node>
+    priv paths: Map<str, u64>
+}
+
+priv struct Node {
+    name: str
+    stream: bool
+    data: Vec<u8>
+    info: Info
+    children: Vec<u64>
+}
+
+pub fn Writer.new() -> Writer {
+    Writer { nodes: [Node { name: "Root Entry", stream: false, data: [], info: Info {}, children: [] }], paths: Map.new() }
+}
+
+/// Adds a stream, and the storages on the way to it.
+pub fn Writer.add_stream(mut w: Writer, path: str, move data: Vec<u8>) fails { Error } {
+    let at = w.add(path, true)?
+    w.nodes[at].data = move data
+}
+
+/// Adds a storage, and those on the way to it.
+pub fn Writer.add_storage(mut w: Writer, path: str) fails { Error } { let _ = w.add(path, false)? }
+
+/// Sets the details of an entry added before, or of the root.
+pub fn Writer.describe(mut w: Writer, path: str, info: Info) fails { Error } {
+    let at = if rooted(path) == "/" { 0 } else { w.paths.lookup(fold(rooted(path))) ?? fail .NotFound }
+    w.nodes[at].info = if w.nodes[at].stream { Info { state: info.state } } else { info }
+}
+
+priv fn Writer.add(mut w: Writer, path: str, stream: bool) -> u64 fails { Error } {
+    let full = rooted(path)
+    let rest = full[1..].clone()
+    let names: Vec<str> = []
+    for name in rest.split("/") { check(name)?; names.push(name.clone()) }
+    if names.len() > DEEPEST { fail .Name }
+    let (at, whole) = (0u64, "")
+    for i in 0..names.len() {
+        whole.push("/${names[i]}")
+        let key = fold(whole)
+        if w.paths.lookup(key) is .Some(found) {
+            if i + 1 == names.len() || w.nodes[found].stream { fail .Exists }
+            at = found
+            continue
+        }
+        let next = w.nodes.len()
+        w.nodes.push(Node { name: names[i].clone(), stream: stream && i + 1 == names.len(), data: [], info: Info {}, children: [] })
+        w.nodes[at].children.push(next)
+        w.paths.insert(key, next)
+        at = next
+    }
+    at
+}
+
+/// The whole file. Version 4 (`wide`) has sectors of 4096 bytes rather than 512, and is for data of many megabytes.
+pub fn Writer.finish(w: Writer, wide: bool) -> Vec<u8> {
+    let size: u64 = if wide { 4096 } else { 512 }
+    // 兄弟は、名前の短い順、同じ長さなら大文字にした順の二分木にする。色は、釣り合っていればすべて黒でよい。
+    let links: Vec<Link> = Vec.filled(w.nodes.len(), Link {})
+    for at in 0..w.nodes.len() {
+        let children = w.nodes[at].children.clone()
+        children.sort_by_key({ k => (std.utf16.utf8_to_utf16(w.nodes[k].name).len(), fold(w.nodes[k].name)) })
+        links[at].child = tree(children, mut links)
+    }
+
+    // 短いストリームを 1 本にまとめ、長いものは、その後ろに並べる。
+    let (packed, packed_fat, starts): (Vec<u8>, Vec<u32>, Vec<u64>) = ([], [], [])
+    let sectors = 0u64
+    for n in w.nodes {
+        let small = n.data.len() < SMALL
+        starts.push(if n.data.is_empty() { END } else if small { packed_fat.len() } else { sectors })
+        if n.data.is_empty() { continue }
+        if small {
+            packed.push_bytes(n.data)
+            pad(mut packed, 64, 0)
+            link(mut packed_fat, blocks(n.data.len(), 64))
+        } else { sectors += blocks(n.data.len(), size) }
+    }
+    let (entries, table) = (blocks(128 * w.nodes.len(), size), blocks(4 * packed_fat.len(), size))
+    let front = entries + table + blocks(packed.len(), size)
+    // つながりの表は、表そのものの分も含む。
+    let (fats, extra) = (0u64, 0u64)
+    loop {
+        let need = blocks(4 * (fats + extra + front + sectors), size)
+        let more = if need > 109 { blocks(need - 109, size / 4 - 1) } else { 0 }
+        if need == fats && more == extra { break }
+        fats = need
+        extra = more
+    }
+
+    let fat: Vec<u32> = Vec.filled(fats, FAT.to_u32())
+    for _ in 0..extra { fat.push(DIFAT.to_u32()) }
+    let first = fats + extra
+    for n in [entries, table, blocks(packed.len(), size)] { link(mut fat, n) }
+    for n in w.nodes { if n.data.len() >= SMALL { link(mut fat, blocks(n.data.len(), size)) } }
+    let packed_at = if packed.is_empty() { END } else { first + entries + table }
+
+    let out: Vec<u8> = MAGIC.to_vec()
+    for _ in 0..16 { out.push(0) }
+    for n in [0x3eu16, if wide { 4 } else { 3 }, 0xfffe, if wide { 12 } else { 9 }, 6, 0, 0, 0] { out.push_u16_le(n) }
+    let (table_at, extra_at) = (if table == 0 { END } else { first + entries }, if extra == 0 { END } else { fats })
+    for n in [if wide { entries } else { 0 }, fats, first, 0, SMALL, table_at, table, extra_at, extra] { out.push_u32_le(n.to_u32()) }
+    for i in 0..109 { out.push_u32_le((if i < fats { i } else { FREE }).to_u32()) }
+    pad(mut out, size, 0)
+    for n in fat { out.push_u32_le(n) }
+    pad(mut out, size, 255)
+    for i in 0..extra {
+        let from = 109 + i * (size / 4 - 1)
+        for k in from..from + size / 4 - 1 { out.push_u32_le((if k < fats { k } else { FREE }).to_u32()) }
+        out.push_u32_le((if i + 1 < extra { fats + i + 1 } else { END }).to_u32())
+    }
+
+    for i in 0..w.nodes.len() {
+        let n = w.nodes[i]
+        let units = std.utf16.utf8_to_utf16(n.name)
+        for k in 0..32 { out.push_u16_le(if k < units.len() { units[k] } else { 0 }) }
+        out.push_u16_le((2 * units.len() + 2).to_u16())
+        out.push(if i == 0 { 5 } else if n.stream { 2 } else { 1 })
+        out.push(1)
+        for k in [links[i].left, links[i].right, links[i].child] { out.push_u32_le(k.to_u32()) }
+        out.push_bytes(n.info.class_id)
+        out.push_u32_le(n.info.state)
+        out.push_u64_le(n.info.created)
+        out.push_u64_le(n.info.modified)
+        let start = if i == 0 { packed_at } else if !n.stream { 0 } else if n.data.len() < SMALL { starts[i] } else { first + front + starts[i] }
+        out.push_u32_le(start.to_u32())
+        out.push_u64_le(if i == 0 { packed.len() } else { n.data.len() })
+    }
+    while out.len() % size > 0 {
+        // 使わない項目。
+        for _ in 0..68 { out.push(0) }
+        for _ in 0..12 { out.push(255) }
+        for _ in 0..48 { out.push(0) }
+    }
+    for n in packed_fat { out.push_u32_le(n) }
+    pad(mut out, size, 255)
+    out.push_bytes(packed)
+    pad(mut out, size, 0)
+    for n in w.nodes { if n.data.len() >= SMALL { out.push_bytes(n.data); pad(mut out, size, 0) } }
+    out
+}
+
+@derive(Copy)
+priv struct Link { left: u64 = FREE, right: u64 = FREE, child: u64 = FREE }
+
+priv fn blocks(bytes: u64, size: u64) -> u64 { (bytes + size - 1) / size }
+
+priv fn pad(mut out: Vec<u8>, size: u64, byte: u8) { while out.len() % size > 0 { out.push(byte) } }
+
+// 続いて並ぶ n 個のつながり。
+priv fn link(mut table: Vec<u32>, n: u64) { for i in 0..n { table.push(if i + 1 == n { END.to_u32() } else { table.len().to_u32() + 1 }) } }
+
+// 並べた項目の、真ん中を根とする木の根。
+priv fn tree(sorted: [u64], mut links: Vec<Link>) -> u64 {
+    if sorted.len == 0 { return FREE }
+    let root = sorted[sorted.len / 2]
+    let left = tree(sorted[0..sorted.len / 2], mut links)
+    let right = tree(sorted[sorted.len / 2 + 1..], mut links)
+    links[root].left = left
+    links[root].right = right
+    root
+}

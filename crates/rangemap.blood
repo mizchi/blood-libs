@@ -1,0 +1,207 @@
+/// Maps and sets keyed by whole ranges: neighbours with equal values are joined, and a new range cuts the old ones it covers.
+/// The first half works on half-open ranges of any ordered type, the second on ranges that include their end.
+namespace playground.rangemap
+
+pub struct Span<K, V> { start: K, end: K, value: V }
+
+/// Values over half-open ranges `start..end`.
+pub struct RangeMap<K, V> {
+    // 終わりの値で引く。昇順にしかたどれない木でも、ある点より後の最初の範囲がすぐ見つかる。
+    priv spans: std.BTreeMap<K, (K, V)>,
+}
+
+pub fn RangeMap.new<K, V>() -> RangeMap<K, V> { RangeMap { spans: std.BTreeMap.new() } }
+
+/// The number of ranges.
+pub fn RangeMap.len<K, V>(m: RangeMap<K, V>) -> u64 { m.spans.len() }
+pub fn RangeMap.is_empty<K, V>(m: RangeMap<K, V>) -> bool { m.spans.is_empty() }
+pub fn RangeMap.clear<K, V>(mut m: RangeMap<K, V>) { m.spans.clear() }
+
+/// Gives every key of the range the value. Nothing happens when the range is empty.
+pub fn RangeMap.insert<K: Ord + Clone, V: Eq + Clone>(mut m: RangeMap<K, V>, move start: K, move end: K, move value: V) {
+    if start >= end { return }
+    let from = start.clone()
+    let to = end.clone()
+    for s in move m.touching(start, end) {
+        if s.value == value {
+            let _ = m.spans.remove(s.end)
+            if s.start < from { from = s.start }
+            if s.end > to { to = s.end }
+        } else {
+            m.cut(move s, start, end)
+        }
+    }
+    m.spans.insert(move to, (move from, move value))
+}
+
+pub fn RangeMap.remove<K: Ord + Clone, V: Clone>(mut m: RangeMap<K, V>, start: K, end: K) {
+    if start >= end { return }
+    for s in move m.touching(start, end) { m.cut(move s, start, end) }
+}
+
+// s から start..end を除いた残りを、元の場所に置く。
+priv fn RangeMap.cut<K: Ord + Clone, V: Clone>(mut m: RangeMap<K, V>, move s: Span<K, V>, start: K, end: K) {
+    if s.end <= start || s.start >= end { return }
+    let _ = m.spans.remove(s.end)
+    if s.start < start { m.spans.insert(start.clone(), (s.start, s.value.clone())) }
+    if s.end > end { m.spans.insert(s.end, (end.clone(), s.value)) }
+}
+
+// 端が接するだけのものも含めて、昇順に。
+priv fn RangeMap.touching<K: Ord + Clone, V: Clone>(m: RangeMap<K, V>, start: K, end: K) -> Vec<Span<K, V>> {
+    let out: Vec<Span<K, V>> = []
+    let _ = try m.collect(start, end, mut out)
+    out
+}
+
+// 木をたどるのを途中でやめるには、失敗するしかない。
+@derive(Copy)
+priv struct Stop {}
+
+priv fn RangeMap.collect<K: Ord + Clone, V: Clone>(m: RangeMap<K, V>, start: K, end: K, mut out: Vec<Span<K, V>>) fails { Stop } {
+    let low: std.Bound<K> = .Included(start.clone())
+    m.spans.for_each_range(low, .Unbounded) { to, held =>
+        if held.0 > end { fail Stop {} }
+        out.push(Span { start: held.0.clone(), end: to.clone(), value: held.1.clone() })
+    }
+}
+
+/// The range that holds the key, and its value.
+pub fn RangeMap.get<K: Ord + Clone, V: Clone>(m: RangeMap<K, V>, key: K) -> Option<Span<K, V>> {
+    for s in m.touching(key, key) { if s.start <= key && s.end > key { return .Some(s.clone()) } }
+    .None
+}
+
+/// The ranges that share at least one key with `start..end`, whole and in order.
+pub fn RangeMap.overlapping<K: Ord + Clone, V: Clone>(m: RangeMap<K, V>, start: K, end: K) -> Vec<Span<K, V>> {
+    if start >= end { return [] }
+    [s.clone() for s in m.touching(start, end) if s.end > start && s.start < end]
+}
+
+/// All ranges in order.
+pub fn RangeMap.spans<K: Clone, V: Clone>(m: RangeMap<K, V>) -> Vec<Span<K, V>> {
+    let out: Vec<Span<K, V>> = []
+    m.spans.for_each { end, held => out.push(Span { start: held.0.clone(), end: end.clone(), value: held.1.clone() }) }
+    out
+}
+
+/// The parts of `start..end` that have no value.
+pub fn RangeMap.gaps<K: Ord + Clone, V: Clone>(m: RangeMap<K, V>, start: K, end: K) -> Vec<(K, K)> {
+    let out: Vec<(K, K)> = []
+    let at = start.clone()
+    for s in m.overlapping(start, end) {
+        if s.start > at { out.push((at.clone(), s.start.clone())) }
+        at = s.end.clone()
+    }
+    if at < end { out.push((move at, end.clone())) }
+    out
+}
+
+/// A set of half-open ranges.
+pub struct RangeSet<K> { priv map: RangeMap<K, bool> }
+
+pub fn RangeSet.new<K>() -> RangeSet<K> { RangeSet { map: RangeMap.new() } }
+pub fn RangeSet.len<K>(s: RangeSet<K>) -> u64 { s.map.len() }
+pub fn RangeSet.is_empty<K>(s: RangeSet<K>) -> bool { s.map.is_empty() }
+pub fn RangeSet.insert<K: Ord + Clone>(mut s: RangeSet<K>, move start: K, move end: K) { s.map.insert(move start, move end, true) }
+pub fn RangeSet.remove<K: Ord + Clone>(mut s: RangeSet<K>, start: K, end: K) { s.map.remove(start, end) }
+pub fn RangeSet.contains<K: Ord + Clone>(s: RangeSet<K>, key: K) -> bool { s.map.get(key).is_some() }
+pub fn RangeSet.gaps<K: Ord + Clone>(s: RangeSet<K>, start: K, end: K) -> Vec<(K, K)> { s.map.gaps(start, end) }
+
+/// All ranges in order.
+pub fn RangeSet.ranges<K: Clone>(s: RangeSet<K>) -> Vec<(K, K)> {
+    let out: Vec<(K, K)> = []
+    s.map.spans.for_each { end, held => out.push((held.0.clone(), end.clone())) }
+    out
+}
+
+pub fn RangeSet.union<K: Ord + Clone>(a: RangeSet<K>, b: RangeSet<K>) -> RangeSet<K> {
+    let out = a.clone()
+    for (start, end) in move b.ranges() { out.insert(move start, move end) }
+    out
+}
+
+pub fn RangeSet.intersection<K: Ord + Clone>(a: RangeSet<K>, b: RangeSet<K>) -> RangeSet<K> {
+    let out: RangeSet<K> = RangeSet.new()
+    for (start, end) in a.ranges() {
+        for s in b.map.overlapping(start, end) {
+            out.insert(std.num.max(s.start.clone(), start.clone()), std.num.min(s.end.clone(), end.clone()))
+        }
+    }
+    out
+}
+
+/// Types whose values can be counted one by one, so that `1..=3` and `4..=5` are neighbours.
+pub trait Step {
+    /// Nothing after the largest value.
+    fn after(x: Self) -> Option<Self>
+    /// Only asked of values that follow another one.
+    fn before(x: Self) -> Self
+    fn largest() -> Self
+}
+
+impl Step for u8 {
+    fn after(x: u8) -> Option<u8> { if x == 255 { .None } else { .Some(x + 1) } }
+    fn before(x: u8) -> u8 { x - 1 }
+    fn largest() -> u8 { 255 }
+}
+impl Step for u32 {
+    fn after(x: u32) -> Option<u32> { if x == 4294967295 { .None } else { .Some(x + 1) } }
+    fn before(x: u32) -> u32 { x - 1 }
+    fn largest() -> u32 { 4294967295 }
+}
+impl Step for u64 {
+    fn after(x: u64) -> Option<u64> { if x == std.u64.MAX { .None } else { .Some(x + 1) } }
+    fn before(x: u64) -> u64 { x - 1 }
+    fn largest() -> u64 { std.u64.MAX }
+}
+impl Step for i64 {
+    fn after(x: i64) -> Option<i64> { if x == std.i64.MAX { .None } else { .Some(x + 1) } }
+    fn before(x: i64) -> i64 { x - 1 }
+    fn largest() -> i64 { std.i64.MAX }
+}
+
+// 値の手前の切れ目。End は最大の値の後ろで、これがあるので閉じた範囲を半開の範囲として扱える。
+@derive(Eq, Ord)
+priv enum Edge<K> { At { key: K }, End }
+
+priv fn past<K: Step>(key: K) -> Edge<K> { match Step.after(key) { .Some(key) => .At { key }, .None => .End } }
+priv fn last<K: Step>(edge: Edge<K>) -> K { match edge { .At { key } => Step.before(key), .End => Step.largest() } }
+
+/// Values over ranges that include both ends.
+pub struct RangeInclusiveMap<K, V> { priv map: RangeMap<Edge<K>, V> }
+
+pub fn RangeInclusiveMap.new<K, V>() -> RangeInclusiveMap<K, V> { RangeInclusiveMap { map: RangeMap.new() } }
+pub fn RangeInclusiveMap.len<K, V>(m: RangeInclusiveMap<K, V>) -> u64 { m.map.len() }
+
+/// Gives every key from `first` to `last` the value.
+pub fn RangeInclusiveMap.insert<K: Ord + Step + Clone, V: Eq + Clone>(mut m: RangeInclusiveMap<K, V>, move first: K, last: K, move value: V) {
+    if first <= last { m.map.insert(.At { key: move first }, past(last), move value) }
+}
+
+pub fn RangeInclusiveMap.remove<K: Ord + Step + Clone, V: Clone>(mut m: RangeInclusiveMap<K, V>, first: K, last: K) {
+    if first <= last { m.map.remove(.At { key: first.clone() }, past(last)) }
+}
+
+pub fn RangeInclusiveMap.get<K: Ord + Step + Clone, V: Clone>(m: RangeInclusiveMap<K, V>, key: K) -> Option<Span<K, V>> {
+    match m.map.get(.At { key: key.clone() }) { .Some(s) => closed(s), .None => .None }
+}
+
+priv fn closed<K: Step + Clone, V: Clone>(s: Span<Edge<K>, V>) -> Option<Span<K, V>> {
+    match s.start { .At { key } => .Some(Span { start: key.clone(), end: last(s.end), value: s.value.clone() }), .End => .None }
+}
+
+/// All ranges in order; `end` is the last key of each.
+pub fn RangeInclusiveMap.spans<K: Step + Clone, V: Clone>(m: RangeInclusiveMap<K, V>) -> Vec<Span<K, V>> {
+    let out: Vec<Span<K, V>> = []
+    for s in m.map.spans() { if closed(s) is .Some(c) { out.push(c.clone()) } }
+    out
+}
+
+/// The parts from `first` to `last` that have no value, both ends included.
+pub fn RangeInclusiveMap.gaps<K: Ord + Step + Clone, V: Clone>(m: RangeInclusiveMap<K, V>, first: K, end: K) -> Vec<(K, K)> {
+    let out: Vec<(K, K)> = []
+    if first > end { return out }
+    for (a, b) in m.map.gaps(.At { key: first.clone() }, past(end)) { if a is .At { key } { out.push((key.clone(), last(b))) } }
+    out
+}

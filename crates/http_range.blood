@@ -1,0 +1,79 @@
+/// The `Range` header (RFC 9110): which parts of a file a client asks for.
+namespace playground.http_range
+
+@derive(Copy, Eq, Show)
+pub enum Range {
+    /// `500-`: everything from byte `start` on.
+    From { start: u64 }
+    /// `0-499`: both ends count.
+    Span { first: u64, last: u64 }
+    /// `-500`: the last `count` bytes.
+    Last { count: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Not a list of byte ranges. RFC 9110 says to ignore such a header and to send the whole file.
+    Malformed { at: u64 }
+    OutOfBounds
+    Reversed
+    Overlap
+}
+
+/// Bytes `start..end` of the file, `end` not included.
+@derive(Copy, Eq, Show)
+pub struct Part { start: u64, end: u64 }
+
+/// Reads `bytes=0-499, 1000-, -500`.
+pub fn parse(header: str) -> Vec<Range> fails { Error } {
+    if header.len() < 6 || !header.is_char_boundary(6) || !std.text.eq_ignore_ascii_case(header[0..6], "bytes=") { fail .Malformed { at: 0 } }
+    let out: Vec<Range> = []
+    let at: u64 = 6
+    loop {
+        playground.http_text.skip_blank(header, mut at)
+        out.push(item(header, mut at)?)
+        playground.http_text.skip_blank(header, mut at)
+        if at == header.len() { return out }
+        if header.byte(at) != ',' { fail .Malformed { at } }
+        at += 1
+    }
+}
+
+priv fn item(s: str, mut at: u64) -> Range fails { Error } {
+    let from = at
+    let start = number(s, mut at)?
+    if at == s.len() || s.byte(at) != '-' { fail .Malformed { at } }
+    at += 1
+    let end = number(s, mut at)?
+    match (start, end) {
+        (.Some(first), .Some(last)) => .Span { first, last }
+        (.Some(first), .None) => .From { start: first }
+        (.None, .Some(count)) => if count == 0 { fail .Malformed { at: from } } else { .Last { count } }
+        (.None, .None) => fail .Malformed { at: from }
+    }
+}
+
+priv fn number(s: str, mut at: u64) -> Option<u64> fails { Error } {
+    let from = at
+    while at < s.len() && std.text.is_ascii_digit(s.byte(at)) { at += 1 }
+    if from == at { return .None }
+    .Some(std.num.parse_u64(s[from..at]) catch { std.Malformed { .. } | std.Overflow { .. } => fail Error.Malformed { at: from } })
+}
+
+/// Fits the ranges to a file of `size` bytes. A range may end beyond the file, but not begin there,
+/// so nothing can be asked of an empty file. The order of the ranges is kept.
+pub fn resolve(ranges: [Range], size: u64) -> Vec<Part> fails { Error } {
+    let out: Vec<Part> = []
+    for r in ranges {
+        out.push(match r {
+            .Last { count } => if count > size { fail Error.OutOfBounds } else { Part { start: size - count, end: size } }
+            .From { start } => if start >= size { fail Error.OutOfBounds } else { Part { start, end: size } }
+            .Span { first, last } => if first > last { fail Error.Reversed } else if first >= size { fail Error.OutOfBounds }
+                else { Part { start: first, end: std.num.min(last, size - 1) + 1 } }
+        })
+    }
+    let sorted = out.clone()
+    sorted.sort_by { a, b => a.start.cmp(b.start) }
+    for i in 1..sorted.len() { if sorted[i].start < sorted[i - 1].end { fail Error.Overlap } }
+    out
+}

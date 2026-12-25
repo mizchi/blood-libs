@@ -1,0 +1,24 @@
+namespace playground.tinytemplate
+
+priv fn shown(text: str, json: str) -> str fails { Error } {
+    let t = Templates.new()
+    t.add("main", text)?
+    t.add("row", "<{name}>")?
+    t.render("main", (try std.json.decode<std.json.Value>(json)).ok() ?? .Null)?
+}
+
+test "tinytemplate fills in values, loops and branches" {
+    let data = "{\"title\":\"a<b\",\"users\":[{\"name\":\"Mio\"},{\"name\":\"Rei\"}],\"n\":0}"
+    assert shown("# {title} {title | unescaped} \\{x}", data)? == "# a&lt;b a<b {x}"
+    assert shown("{{ for u in users }}{@index}:{u.name}{{ if not @last }}, {{ endif }}{{ endfor }}", data)? == "0:Mio, 1:Rei"
+    assert shown("{{ if n }}some{{ else }}none{{ endif }}", data)? == "none"
+    assert shown("[ {{- with users.1 as u -}} {{ call row with u }} {{- endwith -}} ]", data)? == "[<Rei>]"
+}
+
+test "tinytemplate says where a template is wrong" {
+    for (text, at) in [("a {b", 2u64), ("{{ if x }}", 0), ("ab {{ endfor }}", 3), ("{{ for x }}", 0), ("{}", 0)] {
+        assert (try shown(text, "{}")) is .Err(e) && e.at == at && e.reason is .Syntax
+    }
+    assert (try shown("a {b.c}", "{\"b\":{}}")) is .Err(e) && e.at == 2 && e.reason is .Missing
+    assert (try shown("{{ call main with @root }}", "{}")) is .Err(e) && e.reason is .TooDeep
+}

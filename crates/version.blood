@@ -1,0 +1,66 @@
+/// Comparing version numbers of any shape: `7.2p1`, `1.2.3-rc.1`, `2024.10`.
+namespace playground.version
+
+/// The text has words but no number.
+@derive(Copy, Eq)
+pub enum Error { NotVersion }
+
+@derive(Copy)
+pub struct Options {
+    /// Only the first `max_depth` parts count.
+    max_depth: Option<u64> = .None
+    /// Skips every part that is not a plain number.
+    ignore_text: bool = false
+}
+
+@derive(Copy)
+priv struct Part { number: bool, start: u64, end: u64 }
+
+priv fn parts(s: str, options: Options) -> Vec<Part> fails { Error } {
+    let out: Vec<Part> = []
+    let most = options.max_depth ?? s.len()
+    let start: u64 = 0
+    let numbers: u64 = 0
+    while start < s.len() && out.len() < most {
+        let end = start
+        while end < s.len() {
+            let c = std.text.decode_char(s, end)
+            if !std.text.is_alphanumeric(c.c) { break }
+            end += c.len
+        }
+        // `3a` は数 3 と文字 a に分ける。
+        let digits = std.num.min(std.text.skip_bytes(s, start) { b => std.text.is_ascii_digit(b) }, end)
+        if digits > start && (digits == end || !options.ignore_text) {
+            numbers += 1
+            let zeros = std.text.skip_bytes(s, start) { b => b == '0' }
+            out.push(Part { number: true, start: std.num.min(zeros, digits), end: digits })
+        }
+        if digits < end && !options.ignore_text && out.len() < most { out.push(Part { number: false, start: digits, end }) }
+        start = if end < s.len() { end + std.text.decode_char(s, end).len } else { end }
+    }
+    if numbers == 0 && out.len() > 0 { fail .NotVersion }
+    out
+}
+
+// 欠けた部分は 0 と同じ。文字の部分はどんな数よりも前に来る(1.2-rc < 1.2)。
+priv fn compared(a: str, x: Option<Part>, b: str, y: Option<Part>) -> Ordering {
+    let none = Part { number: true, start: 0, end: 0 }
+    let (p, q) = (x ?? none, y ?? none)
+    let s: view str = a[p.start..p.end]
+    let t: view str = b[q.start..q.end]
+    if p.number && q.number { return s.len().cmp(t.len()).then(std.text.cmp(s, t)) }
+    if p.number { return .Greater }
+    if q.number { return .Less }
+    std.text.cmp(std.text.lower(s), std.text.lower(t))
+}
+
+/// Missing parts count as zero, so `1` equals `1.0.0`; words make a version earlier, so `1.2-rc1` is before `1.2`. Case does not count.
+pub fn compare(a: str, b: str, options: Options = Options {}) -> Ordering fails { Error } {
+    let x = parts(a, options)?
+    let y = parts(b, options)?
+    for i in 0..std.num.max(x.len(), y.len()) {
+        let order = compared(a, x.get_cloned(i), b, y.get_cloned(i))
+        if order != .Equal { return order }
+    }
+    .Equal
+}

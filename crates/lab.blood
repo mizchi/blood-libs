@@ -1,0 +1,109 @@
+/// CIE L*a*b* colours and how different two of them look.
+namespace playground.lab
+
+/// `l` runs from 0 (black) to 100 (white); `a` from green to red and `b` from blue to yellow.
+@derive(Copy, Eq)
+pub struct Lab { l: f64, a: f64, b: f64 }
+
+/// The white of the D50 standard light, which print and colour profiles use.
+pub const D50: [f64; 3] = [0.9642, 1.0, 0.8251]
+
+@derive(Copy, Eq)
+pub enum Method {
+    /// Plain distance.
+    Cie76
+    Cie94 { textiles: bool }
+    /// `lightness` 2 and `chroma` 1 for whether a match is acceptable, 1 and 1 for whether a difference is visible.
+    Cmc { lightness: f64, chroma: f64 }
+    Ciede2000
+}
+
+priv const KAPPA: f64 = 24389.0 / 27.0
+
+/// From XYZ, where the white has a Y of 1.
+pub fn Lab.of_xyz(xyz: [f64; 3], white: [f64; 3] = D50) -> Lab {
+    let f = [0.0f64; 3]
+    for i in 0u64..3 {
+        let share = xyz[i] / white[i]
+        f[i] = if share > 216.0 / 24389.0 { share.cbrt() } else { (KAPPA * share + 16.0) / 116.0 }
+    }
+    Lab { l: 116.0 * f[1] - 16.0, a: 500.0 * (f[0] - f[1]), b: 200.0 * (f[1] - f[2]) }
+}
+
+pub fn Lab.xyz(c: Lab, white: [f64; 3] = D50) -> [f64; 3] {
+    let middle = (c.l + 16.0) / 116.0
+    let out = [middle + c.a / 500.0, middle, middle - c.b / 200.0]
+    for i in 0u64..3 { out[i] = white[i] * if out[i] > 6.0 / 29.0 { out[i] * out[i] * out[i] } else { (116.0 * out[i] - 16.0) / KAPPA } }
+    out
+}
+
+/// From lightness, chroma and hue in degrees.
+pub fn Lab.of_lch(l: f64, chroma: f64, hue: f64) -> Lab {
+    let angle = hue * std.f64.PI / 180.0
+    Lab { l: l, a: chroma * angle.cos(), b: chroma * angle.sin() }
+}
+
+/// Lightness, chroma and hue in degrees from 0 to 360.
+pub fn Lab.lch(c: Lab) -> (f64, f64, f64) { (c.l, c.a.hypot(c.b), hue(c)) }
+
+priv fn hue(c: Lab) -> f64 {
+    let angle = c.b.atan2(c.a) * 180.0 / std.f64.PI
+    if angle < 0.0 { angle + 360.0 } else { angle }
+}
+
+priv fn cosine(degrees: f64) -> f64 { (degrees * std.f64.PI / 180.0).cos() }
+
+// 0 から 1。よどみなく増え、25 で 1/sqrt(2) になる。
+priv fn saturation(chroma: f64) -> f64 {
+    let x = (chroma / 25.0).pow(7.0)
+    if x.is_finite() { (x / (x + 1.0)).sqrt() } else { 1.0 }
+}
+
+priv fn ciede2000(x: Lab, y: Lab) -> f64 {
+    // 灰色に近い色では、a の軸を引き伸ばす。
+    let stretch = 1.5 - 0.5 * saturation((x.a.hypot(x.b) + y.a.hypot(y.b)) / 2.0)
+    let (_, c0, h0) = Lab { a: x.a * stretch, ..x }.lch()
+    let (_, c1, h1) = Lab { a: y.a * stretch, ..y }.lch()
+    let (turn, middle) = (h1 - h0, (h0 + h1) / 2.0)
+    // 色相は輪なので、2 つの間は近い方を回る。
+    if turn.abs() > 180.0 {
+        turn -= if turn > 0.0 { 360.0 } else { -360.0 }
+        middle += if middle < 180.0 { 180.0 } else { -180.0 }
+    }
+    let (lightness, chroma) = ((x.l + y.l) / 2.0 - 50.0, (c0 + c1) / 2.0)
+    let t = 1.0 - 0.17 * cosine(middle - 30.0) + 0.24 * cosine(2.0 * middle) + 0.32 * cosine(3.0 * middle + 6.0) - 0.2 * cosine(4.0 * middle - 63.0)
+    let dl = (y.l - x.l) / (1.0 + 0.015 * lightness * lightness / (20.0 + lightness * lightness).sqrt())
+    let dc = (c1 - c0) / (1.0 + 0.045 * chroma)
+    let dh = 2.0 * (c0 * c1).sqrt() * (turn * std.f64.PI / 360.0).sin() / (1.0 + 0.015 * chroma * t)
+    let off = (middle - 275.0) / 25.0
+    let twist = -2.0 * saturation(chroma) * (std.f64.PI / 3.0 * (-off * off).exp()).sin()
+    (dl * dl + dc * dc + dh * dh + twist * dc * dh).max(0.0).sqrt()
+}
+
+/// How different `sample` looks from `reference`; about 1 is the least one can see. Only Cie94 and Cmc depend on which is which.
+pub fn Lab.difference(reference: Lab, sample: Lab, method: Method = .Ciede2000) -> f64 {
+    let (x, y) = (reference, sample)
+    let (l, c, h) = x.lch()
+    let (dl, da, db) = (y.l - x.l, y.a - x.a, y.b - x.b)
+    let dc = y.a.hypot(y.b) - c
+    // 彩度の差で説明できない残りが、色相の差。
+    let dh2 = (da * da + db * db - dc * dc).max(0.0)
+    let (sl, sc, sh) = (1.0f64, 1.0f64, 1.0f64)
+    match method {
+        .Ciede2000 => return ciede2000(x, y)
+        .Cie76 => {}
+        .Cie94 { textiles } => {
+            let (kl, k1, k2) = if textiles { (2.0f64, 0.048f64, 0.014f64) } else { (1.0f64, 0.045f64, 0.015f64) }
+            sl = kl; sc = 1.0 + k1 * c; sh = 1.0 + k2 * c
+        }
+        .Cmc { lightness, chroma } => {
+            sl = lightness * if l < 16.0 { 0.511 } else { 0.040975 * l / (1.0 + 0.01765 * l) }
+            let base = 0.0638 * c / (1.0 + 0.0131 * c) + 0.638
+            sc = chroma * base
+            let f = (c * c * c * c / (c * c * c * c + 1900.0)).sqrt()
+            let t = if h >= 164.0 && h < 345.0 { 0.56 + (0.2 * cosine(h + 168.0)).abs() } else { 0.36 + (0.4 * cosine(h + 35.0)).abs() }
+            sh = base * (f * t + 1.0 - f)
+        }
+    }
+    (dl / sl * (dl / sl) + dc / sc * (dc / sc) + dh2 / (sh * sh)).sqrt()
+}

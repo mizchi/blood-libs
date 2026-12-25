@@ -1,0 +1,1317 @@
+namespace playground.html
+
+// 規格の「挿入モード」。いま文書のどこを読んでいるか。
+@derive(Copy, Eq)
+priv enum Mode {
+    Initial, BeforeHtml, BeforeHead, InHead, InHeadNoscript, AfterHead, InBody, Text, InTable, InTableText, InCaption, InColumnGroup, InTableBody
+    InRow, InCell, InTemplate, AfterBody, InFrameset, AfterFrameset, AfterAfterBody, AfterAfterFrameset
+}
+
+// 閉じ忘れを段落をまたいで開き直すために、開いた書式の要素を覚えておく列の 1 つ。
+priv enum Format { Marker, Open { node: u64, tag: Tag } }
+
+priv struct Builder {
+    document: Document
+    mode: Mode
+    /// Text と InTableText から戻る先。
+    back: Mode
+    templates: Vec<Mode>
+    /// 表の中で、まだ置き場所の決まらない文字。
+    pending: Vec<str>
+    open: Vec<u64>
+    formats: Vec<Format>
+    head: Option<u64>
+    form: Option<u64>
+    frameset_ok: bool
+    /// <pre> などの直後の改行 1 つを捨てる。
+    skip_line: bool
+    /// 表の中に置けないものを、表の前へ出しているところか。
+    foster: bool
+    /// parse_fragment の、中身を読んでいる要素。
+    context: Option<u64>
+    raw: Raw
+    scripting: bool
+}
+
+priv fn Builder.new(scripting: bool) -> Builder {
+    let document = Document { nodes: [], quirks: .None }
+    let _ = document.add(.Document)
+    Builder {
+        document, mode: .Initial, back: .Initial, templates: [], pending: [], open: [], formats: [], head: .None, form: .None
+        frameset_ok: true, skip_line: false, foster: false, context: .None, raw: .Data, scripting
+    }
+}
+
+// context は、断片を読むときの、断片が入る要素。
+priv fn build(text: str, scripting: bool, move context: Option<Element>) -> Document {
+    let b = Builder.new(scripting)
+    if context is .Some(e) {
+        if e.space == .Html {
+            if e.name == "template" { b.templates.push(.InTemplate) }
+            b.raw = match e.name {
+                "title" | "textarea" => .Rcdata
+                "style" | "xmp" | "iframe" | "noembed" | "noframes" => .Rawtext
+                "script" => .Script
+                "noscript" => if scripting { .Rawtext } else { .Data }
+                "plaintext" => .Plain
+                _ => .Data
+            }
+        }
+        b.context = .Some(b.document.add(.Element(e.clone())))
+        b.root([])
+        b.mode = b.reset()
+    }
+    b.run(text)
+    let Builder { document, .. } = move b
+    if context is .Some(_) && document.nodes[0].first is .Some(root) {
+        // 仮の html を外して、中身を文書の直下に出す。
+        document.remove(root)
+        hand_over(mut document, root, 0)
+    }
+    document
+}
+
+// from の子を、すべて to の後ろへ移す。
+priv fn hand_over(mut d: Document, from: u64, to: u64) {
+    while d.nodes[from].first is .Some(child) { d.append(to, child) }
+}
+
+priv fn Builder.run(mut b: Builder, text: str) {
+    let r = reader(text)
+    loop {
+        let foreign = b.open.len() > 0 && b.space(b.adjusted()) != .Html
+        let token = next_token(mut r, mut b.raw, foreign)
+        let skip = b.skip_line
+        b.skip_line = false
+        match token {
+            .Finish => { b.process(token); return }
+            .Doctype { name, public, system, broken } => if b.mode == .Initial {
+                b.document.quirks = quirks(name, public, system, broken)
+                let node = b.document.add(.Doctype { name: name.clone(), public: public.clone() ?? "", system: system.clone() ?? "" })
+                b.document.append(0, node)
+                b.mode = .BeforeHtml
+            }
+            .Text(s) => {
+                let at: u64 = if skip && s.starts_with("\n") { 1 } else { 0 }
+                let bytes: [u8] = s
+                while at < bytes.len() {
+                    if !b.splits() { b.process(.Text(s[at..bytes.len()].clone())); break }
+                    let blank = is_blank(bytes[at])
+                    let end = at + 1
+                    while end < bytes.len() && is_blank(bytes[end]) == blank { end += 1 }
+                    let run = s[at..end].clone()
+                    b.process(if blank { .Blank(run) } else { .Text(run) })
+                    at = end
+                }
+            }
+            _ => b.process(token)
+        }
+    }
+}
+
+// 空白と残りを分けて扱うモードか。
+priv fn Builder.splits(b: Builder) -> bool {
+    match b.mode {
+        .Initial | .BeforeHtml | .BeforeHead | .InHead | .InHeadNoscript | .AfterHead | .InColumnGroup | .AfterBody | .InFrameset | .AfterFrameset | .AfterAfterBody | .AfterAfterFrameset => true
+        _ => false
+    }
+}
+
+// step は、モードを変えて同じ字句を読み直すべきときに true を返す。
+priv fn Builder.process(mut b: Builder, token: Token) {
+    while if b.is_foreign(token) { b.in_foreign(token) } else { b.step(token) } {}
+}
+
+priv fn Builder.step(mut b: Builder, token: Token) -> bool {
+    match b.mode {
+        .Initial => b.initial(token)
+        .BeforeHtml => b.before_html(token)
+        .BeforeHead => b.before_head(token)
+        .InHead => b.in_head(token)
+        .InHeadNoscript => b.in_head_noscript(token)
+        .AfterHead => b.after_head(token)
+        .InBody => b.in_body(token)
+        .Text => b.in_text(token)
+        .InTable => b.in_table(token)
+        .InTableText => b.in_table_text(token)
+        .InCaption => b.in_caption(token)
+        .InColumnGroup => b.in_column_group(token)
+        .InTableBody => b.in_table_body(token)
+        .InRow => b.in_row(token)
+        .InCell => b.in_cell(token)
+        .InTemplate => b.in_template(token)
+        .AfterBody => b.after_body(token)
+        .InFrameset => b.in_frameset(token)
+        .AfterFrameset => b.after_frameset(token)
+        .AfterAfterBody => b.after_after_body(token)
+        .AfterAfterFrameset => b.after_after_frameset(token)
+    }
+}
+
+priv fn starts_any(text: str, prefixes: str) -> bool {
+    for p in prefixes.split("\n") { if p != "" && text.starts_with(p) { return true } }
+    false
+}
+
+priv const OLD: str = "-//advasoft ltd//dtd html 3.0 aswedit + extensions//\n-//as//dtd html 3.0 aswedit + extensions//\n-//ietf//dtd html\n-//metrius//dtd metrius presentational//\n-//microsoft//dtd internet explorer 2.0 html strict//\n-//microsoft//dtd internet explorer 2.0 html//\n-//microsoft//dtd internet explorer 2.0 tables//\n-//microsoft//dtd internet explorer 3.0 html strict//\n-//microsoft//dtd internet explorer 3.0 html//\n-//microsoft//dtd internet explorer 3.0 tables//\n-//netscape comm. corp.//dtd html//\n-//netscape comm. corp.//dtd strict html//\n-//o'reilly and associates//dtd html 2.0//\n-//o'reilly and associates//dtd html extended 1.0//\n-//o'reilly and associates//dtd html extended relaxed 1.0//\n-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//\n-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//\n-//spyglass//dtd html 2.0 extended//\n-//sq//dtd html 2.0 hotmetal + extensions//\n-//sun microsystems corp.//dtd hotjava html//\n-//sun microsystems corp.//dtd hotjava strict html//\n-//w3c//dtd html 3 1995-03-24//\n-//w3c//dtd html 3.2 draft//\n-//w3c//dtd html 3.2 final//\n-//w3c//dtd html 3.2//\n-//w3c//dtd html 3.2s draft//\n-//w3c//dtd html 4.0 frameset//\n-//w3c//dtd html 4.0 transitional//\n-//w3c//dtd html experimental 19960712//\n-//w3c//dtd html experimental 970421//\n-//w3c//dtd w3 html//\n-//w3o//dtd w3 html 3.0//\n-//webtechs//dtd mozilla html 2.0//\n-//webtechs//dtd mozilla html//"
+
+priv fn quirks(name: str, public: Option<str>, system: Option<str>, broken: bool) -> Quirks {
+    if broken || name != "html" { return .Full }
+    let p = std.text.ascii_lower_str(public ?? "")
+    if p == "-//w3o//dtd w3 html strict 3.0//en//" || p == "-/w3c/dtd html 4.0 transitional/en" || p == "html" { return .Full }
+    if std.text.ascii_lower_str(system ?? "") == "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd" { return .Full }
+    if starts_any(p, OLD) { return .Full }
+    if starts_any(p, "-//w3c//dtd xhtml 1.0 frameset//\n-//w3c//dtd xhtml 1.0 transitional//") { return .Limited }
+    if starts_any(p, "-//w3c//dtd html 4.01 frameset//\n-//w3c//dtd html 4.01 transitional//") { return if system is .None { .Full } else { .Limited } }
+    .None
+}
+
+// ---- 要素の仲間分け
+
+priv fn Builder.space(b: Builder, node: u64) -> Space { match b.document.nodes[node].data { .Element(e) => e.space, _ => .Html } }
+
+priv fn Builder.named(b: Builder, node: u64, name: str) -> bool {
+    match b.document.nodes[node].data { .Element(e) => e.space == .Html && e.name == name, _ => false }
+}
+
+// HTML の要素なら、その名前。
+priv fn Builder.name(b: Builder, node: u64) -> str {
+    match b.document.nodes[node].data { .Element(e) => if e.space == .Html { e.name.clone() } else { "" }, _ => "" }
+}
+
+// SVG と MathML の中で、文字や HTML を置けるところ。
+priv fn Builder.holds_text(b: Builder, node: u64) -> bool {
+    match b.document.nodes[node].data {
+        .Element(e) => e.space == .MathMl && (match e.name { "mi" | "mo" | "mn" | "ms" | "mtext" => true, _ => false })
+        _ => false
+    }
+}
+
+priv fn Builder.holds_html(b: Builder, node: u64) -> bool {
+    match b.document.nodes[node].data {
+        .Element(e) => e.space == .Svg && (e.name == "foreignObject" || e.name == "desc" || e.name == "title")
+        _ => false
+    }
+}
+
+priv fn is_special(name: str) -> bool {
+    match name {
+        "address" | "applet" | "area" | "article" | "aside" | "base" | "basefont" | "bgsound" | "blockquote" | "body" | "br" | "button" | "caption" | "center" | "col" | "colgroup" | "dd" | "details" | "dir" | "div" | "dl" | "dt" | "embed" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "frame" | "frameset" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "header" | "hgroup" | "hr" | "html" | "iframe" | "img" | "input" | "isindex" | "li" | "link" | "listing" | "main" | "marquee" | "menu" | "meta" | "nav" | "noembed" | "noframes" | "noscript" | "object" | "ol" | "p" | "param" | "plaintext" | "pre" | "script" | "section" | "select" | "source" | "style" | "summary" | "table" | "tbody" | "td" | "template" | "textarea" | "tfoot" | "th" | "thead" | "title" | "tr" | "track" | "ul" | "wbr" | "xmp" => true
+        _ => false
+    }
+}
+
+priv fn is_heading(name: str) -> bool { match name { "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => true, _ => false } }
+
+// 終了タグを省ける要素。
+priv fn is_implied(name: str) -> bool { match name { "dd" | "dt" | "li" | "option" | "optgroup" | "p" | "rb" | "rp" | "rt" | "rtc" => true, _ => false } }
+
+/// 閉じる相手を探すとき、どこより外を見ないか。
+@derive(Copy, Eq)
+priv enum Scope { Default, List, Button, Table }
+
+priv fn Builder.stops(b: Builder, node: u64, scope: Scope) -> bool {
+    let name = b.name(node)
+    if scope == .Table { return name == "html" || name == "table" || name == "template" }
+    match name {
+        "applet" | "caption" | "html" | "table" | "td" | "th" | "marquee" | "object" | "select" | "template" => true
+        "ol" | "ul" => scope == .List
+        "button" => scope == .Button
+        "" => b.holds_text(node) || b.holds_html(node)
+        _ => false
+    }
+}
+
+priv fn Builder.in_scope(b: Builder, scope: Scope, found: |u64| -> bool) -> bool {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        if found(b.open[i]) { return true }
+        if b.stops(b.open[i], scope) { return false }
+    }
+    false
+}
+
+priv fn Builder.has(b: Builder, scope: Scope, name: str) -> bool { b.in_scope(scope) { n => b.named(n, name) } }
+
+priv fn Builder.has_template(b: Builder) -> bool {
+    for n in b.open { if b.named(n, "template") { return true } }
+    false
+}
+
+// ---- 開いている要素
+
+priv fn Builder.current(b: Builder) -> u64 { b.open[b.open.len() - 1] }
+
+// 断片を読むときの一番外は、仮の html ではなく、断片が入る要素とみなす。
+priv fn Builder.adjusted(b: Builder) -> u64 {
+    if b.open.len() == 1 && b.context is .Some(c) { return c }
+    b.current()
+}
+
+priv fn Builder.current_is(b: Builder, name: str) -> bool { b.named(b.current(), name) }
+
+priv fn Builder.pop(mut b: Builder) { b.open.truncate(b.open.len() - 1) }
+
+priv fn Builder.pop_past(mut b: Builder, name: str) {
+    while b.open.len() > 0 {
+        let hit = b.current_is(name)
+        b.pop()
+        if hit { return }
+    }
+}
+
+priv fn Builder.close_implied(mut b: Builder, except: str) {
+    while b.open.len() > 0 {
+        let name = b.name(b.current())
+        if !is_implied(name) || name == except { return }
+        b.pop()
+    }
+}
+
+priv fn Builder.close(mut b: Builder, name: str) { b.close_implied(name); b.pop_past(name) }
+
+priv fn Builder.close_paragraph(mut b: Builder) { if b.has(.Button, "p") { b.close("p") } }
+
+// 表の部品を置けるところまで戻る。
+priv fn Builder.back_to_table(mut b: Builder) { while !b.stops(b.current(), .Table) { b.pop() } }
+
+priv fn Builder.back_to_body(mut b: Builder) {
+    loop {
+        match b.name(b.current()) { "tbody" | "tfoot" | "thead" | "template" | "html" => return, _ => b.pop() }
+    }
+}
+
+priv fn Builder.back_to_row(mut b: Builder) {
+    loop {
+        match b.name(b.current()) { "tr" | "template" | "html" => return, _ => b.pop() }
+    }
+}
+
+priv fn Builder.close_cell(mut b: Builder) {
+    b.close_implied("")
+    while b.open.len() > 0 {
+        let name = b.name(b.current())
+        b.pop()
+        if name == "td" || name == "th" { break }
+    }
+    b.to_marker()
+}
+
+priv fn Builder.leave(mut b: Builder, node: u64) {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        if b.open[i] == node { let _ = b.open.try_remove(i); return }
+    }
+}
+
+// 開いている要素から、モードを決め直す。
+priv fn Builder.reset(b: Builder) -> Mode {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let last = i == 0
+        let node = if last { b.context ?? b.open[i] } else { b.open[i] }
+        match b.name(node) {
+            "td" | "th" => if !last { return .InCell }
+            "tr" => return .InRow
+            "tbody" | "thead" | "tfoot" => return .InTableBody
+            "caption" => return .InCaption
+            "colgroup" => return .InColumnGroup
+            "table" => return .InTable
+            "template" => return b.templates[b.templates.len() - 1]
+            "head" => if !last { return .InHead }
+            "body" => return .InBody
+            "frameset" => return .InFrameset
+            "html" => return if b.head is .None { .BeforeHead } else { .AfterHead }
+            _ => {}
+        }
+    }
+    .InBody
+}
+
+// ---- 挿入
+
+// node を target の最後に置く。表の中に置けないものは、表の前へ出す。
+priv fn Builder.place(mut b: Builder, target: u64, move child: Child) {
+    let to = target
+    let before: Option<u64> = .None
+    let outside = b.foster && (match b.name(target) { "table" | "tbody" | "tfoot" | "thead" | "tr" => true, _ => false })
+    if outside {
+        to = b.open[0]
+        let i = b.open.len()
+        while i > 0 {
+            i -= 1
+            if b.named(b.open[i], "template") { to = b.open[i]; break }
+            if b.named(b.open[i], "table") {
+                if b.document.nodes[b.open[i]].parent is .Some(_) { before = .Some(b.open[i]) } else { to = b.open[i - 1] }
+                break
+            }
+        }
+    }
+    if before is .None {
+        if b.document.nodes[to].data is .Element(e) { to = e.contents ?? to }
+    }
+    match move child {
+        .Node(node) => match before { .Some(s) => b.document.insert_before(s, node), .None => b.document.append(to, node) }
+        .Text(s) => {
+            let previous = match before { .Some(n) => b.document.nodes[n].previous, .None => b.document.nodes[to].last }
+            if previous is .Some(p) {
+                if b.document.nodes[p].data is .Text(_) {
+                    // 写さずに継ぎ足すため、いったん取り出す。
+                    match move std.mem.replace(mut b.document.nodes[p].data, .Contents) {
+                        .Text(old) => { old.push(s); b.document.nodes[p].data = .Text(move old) }
+                        _ => {}
+                    }
+                    return
+                }
+            }
+            let node = b.document.add(.Text(s))
+            match before { .Some(n) => b.document.insert_before(n, node), .None => b.document.append(to, node) }
+        }
+    }
+}
+
+priv enum Child { Node(u64), Text(str) }
+
+priv fn Builder.text(mut b: Builder, s: str) { b.place(b.current(), .Text(s.clone())) }
+
+priv fn Builder.comment(mut b: Builder, s: str) {
+    let node = b.document.add(.Comment(s.clone()))
+    b.place(b.current(), .Node(node))
+}
+
+priv fn Builder.comment_under(mut b: Builder, parent: u64, s: str) {
+    let node = b.document.add(.Comment(s.clone()))
+    b.document.append(parent, node)
+}
+
+priv fn Builder.root(mut b: Builder, attributes: [Attribute]) {
+    let node = b.document.add(.Element(Element.new(.Html, "html", attributes)))
+    b.open.push(node)
+    b.document.append(0, node)
+}
+
+// 要素を作って置く。開いたままにはしない。
+priv fn Builder.put(mut b: Builder, space: Space, name: str, attributes: [Attribute]) -> u64 {
+    let node = b.document.add(.Element(Element.new(space, name, attributes)))
+    b.place(b.current(), .Node(node))
+    node
+}
+
+priv fn Builder.insert(mut b: Builder, tag: Tag) -> u64 {
+    let node = b.put(.Html, tag.name, tag.attributes)
+    b.open.push(node)
+    node
+}
+
+priv fn Builder.insert_named(mut b: Builder, name: str) -> u64 { b.insert(Tag { name: name.clone(), attributes: [], closed: false }) }
+
+priv fn Builder.void(mut b: Builder, tag: Tag) { let _ = b.put(.Html, tag.name, tag.attributes) }
+
+priv fn Builder.read_raw(mut b: Builder, tag: Tag, raw: Raw) {
+    let _ = b.insert(tag)
+    b.back = b.mode
+    b.mode = .Text
+    b.raw = raw
+}
+
+priv fn Builder.add_missing(mut b: Builder, node: u64, attributes: [Attribute]) {
+    match move std.mem.replace(mut b.document.nodes[node].data, .Contents) {
+        .Element(e) => {
+            for a in attributes {
+                if !holds(e.attributes, a.prefix, a.name) { e.attributes.push(a.clone()) }
+            }
+            b.document.nodes[node].data = .Element(move e)
+        }
+        _ => {}
+    }
+}
+
+// ---- 書式の要素
+
+priv fn Builder.to_marker(mut b: Builder) {
+    while b.formats.len() > 0 {
+        let i = b.formats.len() - 1
+        let stop = b.formats[i] is .Marker
+        b.formats.truncate(i)
+        if stop { return }
+    }
+}
+
+priv fn Builder.format_of(b: Builder, node: u64) -> Option<u64> {
+    for i in 0..b.formats.len() { if b.formats[i] is .Open { node: n, .. } { if n == node { return .Some(i) } } }
+    .None
+}
+
+priv fn Builder.forget(mut b: Builder, node: u64) { if b.format_of(node) is .Some(i) { let _ = b.formats.try_remove(i) } }
+
+// 最後の Marker より後にある、name の書式で一番新しいもの。
+priv fn Builder.last_format(b: Builder, name: str) -> Option<u64> {
+    let i = b.formats.len()
+    while i > 0 {
+        i -= 1
+        match b.formats[i] { .Marker => return .None, .Open { tag, .. } => if tag.name == name { return .Some(i) } }
+    }
+    .None
+}
+
+priv fn same_tag(a: Tag, b: Tag) -> bool {
+    if a.name != b.name || a.attributes.len() != b.attributes.len() { return false }
+    for x in a.attributes { if !b.attributes.contains(x) { return false } }
+    true
+}
+
+priv fn Builder.insert_format(mut b: Builder, tag: Tag) {
+    // 同じものは 3 つまでしか覚えない。
+    let first: Option<u64> = .None
+    let count: u64 = 0
+    let i = b.formats.len()
+    while i > 0 {
+        i -= 1
+        match b.formats[i] { .Marker => break, .Open { tag: t, .. } => if same_tag(tag, t) { first = .Some(i); count += 1 } }
+    }
+    if count >= 3 && first is .Some(i) { let _ = b.formats.try_remove(i) }
+    let node = b.insert(tag)
+    b.formats.push(.Open { node, tag: tag.clone() })
+}
+
+priv fn Builder.is_settled(b: Builder, i: u64) -> bool {
+    match b.formats[i] { .Marker => true, .Open { node, .. } => b.open.contains(node) }
+}
+
+// 閉じられてしまった書式の要素を、開き直す。
+priv fn Builder.reopen(mut b: Builder) {
+    let i = b.formats.len()
+    while i > 0 && !b.is_settled(i - 1) { i -= 1 }
+    for k in i..b.formats.len() {
+        let tag = match b.formats[k] { .Open { tag, .. } => tag.clone(), .Marker => continue }
+        let node = b.insert(tag)
+        b.formats[k] = .Open { node, tag }
+    }
+}
+
+// 規格の adoption agency。<b><p></b> のように入れ違いに閉じられたものを、ほどいて入れ子に直す。
+priv fn Builder.adopt(mut b: Builder, name: str) {
+    if b.current_is(name) && b.format_of(b.current()) is .None { b.pop(); return }
+    for _ in 0..8 {
+        let entry = match b.last_format(name) { .Some(i) => i, .None => { b.end_any(name); return } }
+        let (node, tag) = match b.formats[entry] { .Open { node, tag } => (node, tag.clone()), .Marker => return }
+        let at = b.open.len()
+        while at > 0 && b.open[at - 1] != node { at -= 1 }
+        if at == 0 { let _ = b.formats.try_remove(entry); return }
+        at -= 1
+        if !b.in_scope(.Default, { n => n == node }) { return }
+        let low = at
+        while low < b.open.len() && !is_special(b.name(b.open[low])) { low += 1 }
+        if low == b.open.len() {
+            b.open.truncate(at)
+            let _ = b.formats.try_remove(entry)
+            return
+        }
+        let block = b.open[low]
+        let ancestor = b.open[at - 1]
+        // 開き直した書式は、列の中でこの要素のすぐ後に置く。なければ元の場所。
+        let mark: Option<u64> = .None
+        let last = block
+        let i = low
+        let steps: u64 = 0
+        loop {
+            steps += 1
+            i -= 1
+            let inner = b.open[i]
+            if inner == node { break }
+            let k = match b.format_of(inner) {
+                .Some(k) => {
+                    if steps > 3 {
+                        let _ = b.formats.try_remove(k)
+                        let _ = b.open.try_remove(i)
+                        continue
+                    }
+                    k
+                }
+                .None => { let _ = b.open.try_remove(i); continue }
+            }
+            let tag = match b.formats[k] { .Open { tag, .. } => tag.clone(), .Marker => return }
+            let fresh = b.document.add(.Element(Element.new(.Html, tag.name, tag.attributes)))
+            b.open[i] = fresh
+            b.formats[k] = .Open { node: fresh, tag }
+            if last == block { mark = .Some(fresh) }
+            b.document.append(fresh, last)
+            last = fresh
+        }
+        b.document.remove(last)
+        b.place(ancestor, .Node(last))
+        let fresh = b.document.add(.Element(Element.new(.Html, tag.name, tag.attributes)))
+        hand_over(mut b.document, block, fresh)
+        b.document.append(block, fresh)
+        if mark is .Some(m) {
+            let _ = try b.formats.insert((b.format_of(m) ?? 0) + 1, .Open { node: fresh, tag })
+            b.forget(node)
+        } else if b.format_of(node) is .Some(k) {
+            b.formats[k] = .Open { node: fresh, tag }
+        }
+        b.leave(node)
+        let place = b.open.len()
+        while b.open[place - 1] != block { place -= 1 }
+        let _ = try b.open.insert(place, fresh)
+    }
+}
+
+// ---- 各モード
+
+priv fn Builder.initial(mut b: Builder, token: Token) -> bool {
+    match token {
+        .Blank(_) => return false
+        .Comment(s) => { b.comment_under(0, s); return false }
+        _ => {}
+    }
+    b.document.quirks = .Full
+    b.mode = .BeforeHtml
+    true
+}
+
+// </head> </body> </html> </br> だけは、足りない要素を補ってから読む。
+priv fn is_late(name: str) -> bool { name == "head" || name == "body" || name == "html" || name == "br" }
+
+priv fn Builder.before_html(mut b: Builder, token: Token) -> bool {
+    match token {
+        .Blank(_) => return false
+        .Comment(s) => { b.comment_under(0, s); return false }
+        .Start(tag) => if tag.name == "html" { b.root(tag.attributes); b.mode = .BeforeHead; return false }
+        .End(name) => if !is_late(name) { return false }
+        _ => {}
+    }
+    b.root([])
+    b.mode = .BeforeHead
+    true
+}
+
+priv fn Builder.before_head(mut b: Builder, token: Token) -> bool {
+    match token {
+        .Blank(_) => return false
+        .Comment(s) => { b.comment(s); return false }
+        .Start(tag) => match tag.name {
+            "html" => return b.in_body(token)
+            "head" => { b.head = .Some(b.insert(tag)); b.mode = .InHead; return false }
+            _ => {}
+        }
+        .End(name) => if !is_late(name) { return false }
+        _ => {}
+    }
+    b.head = .Some(b.insert_named("head"))
+    b.mode = .InHead
+    true
+}
+
+priv fn Builder.in_head(mut b: Builder, token: Token) -> bool {
+    match token {
+        .Blank(s) => { b.text(s); return false }
+        .Comment(s) => { b.comment(s); return false }
+        .Start(tag) => match tag.name {
+            "html" => return b.in_body(token)
+            "base" | "basefont" | "bgsound" | "link" | "meta" => { b.void(tag); return false }
+            "title" => { b.read_raw(tag, .Rcdata); return false }
+            "noframes" | "style" => { b.read_raw(tag, .Rawtext); return false }
+            "noscript" => {
+                if b.scripting { b.read_raw(tag, .Rawtext) } else { let _ = b.insert(tag); b.mode = .InHeadNoscript }
+                return false
+            }
+            "script" => { b.read_raw(tag, .Script); return false }
+            "template" => {
+                b.formats.push(.Marker)
+                b.frameset_ok = false
+                b.mode = .InTemplate
+                b.templates.push(.InTemplate)
+                let _ = b.insert(tag)
+                return false
+            }
+            "head" => return false
+            _ => {}
+        }
+        .End(name) => match name {
+            "head" => { b.pop(); b.mode = .AfterHead; return false }
+            "template" => {
+                if b.has_template() { b.close_template() }
+                return false
+            }
+            _ => if !is_late(name) { return false }
+        }
+        _ => {}
+    }
+    b.pop()
+    b.mode = .AfterHead
+    true
+}
+
+priv fn Builder.close_template(mut b: Builder) {
+    b.pop_past("template")
+    b.to_marker()
+    b.templates.truncate(b.templates.len() - 1)
+    b.mode = b.reset()
+}
+
+priv fn Builder.in_head_noscript(mut b: Builder, token: Token) -> bool {
+    match token {
+        .Blank(_) | .Comment(_) => return b.in_head(token)
+        .Start(tag) => match tag.name {
+            "html" => return b.in_body(token)
+            "basefont" | "bgsound" | "link" | "meta" | "noframes" | "style" => return b.in_head(token)
+            "head" | "noscript" => return false
+            _ => {}
+        }
+        .End(name) => {
+            if name == "noscript" { b.pop(); b.mode = .InHead; return false }
+            if name != "br" { return false }
+        }
+        _ => {}
+    }
+    b.pop()
+    b.mode = .InHead
+    true
+}
+
+priv fn Builder.after_head(mut b: Builder, token: Token) -> bool {
+    match token {
+        .Blank(s) => { b.text(s); return false }
+        .Comment(s) => { b.comment(s); return false }
+        .Start(tag) => match tag.name {
+            "html" => return b.in_body(token)
+            "body" => { let _ = b.insert(tag); b.frameset_ok = false; b.mode = .InBody; return false }
+            "frameset" => { let _ = b.insert(tag); b.mode = .InFrameset; return false }
+            "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style" | "template" | "title" => {
+                // 閉じた後の head に、遅れて来たものを入れる。
+                let head = b.head ?? b.current()
+                b.open.push(head)
+                let again = b.in_head(token)
+                b.leave(head)
+                return again
+            }
+            "head" => return false
+            _ => {}
+        }
+        .End(name) => {
+            if name == "template" { return b.in_head(token) }
+            if !is_late(name) || name == "head" { return false }
+        }
+        _ => {}
+    }
+    let _ = b.insert_named("body")
+    b.mode = .InBody
+    true
+}
+
+// 名前の付いた終了タグの、特別でないときの読み方。
+priv fn Builder.end_any(mut b: Builder, name: str) {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        if b.named(b.open[i], name) {
+            b.open.truncate(i)
+            return
+        }
+        if is_special(b.name(b.open[i])) { return }
+    }
+}
+
+priv fn Builder.body(b: Builder) -> Option<u64> { if b.open.len() > 1 && b.named(b.open[1], "body") { .Some(b.open[1]) } else { .None } }
+
+priv fn is_all_blank(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if !is_blank(c) { return false } }
+    true
+}
+
+priv fn Builder.in_body(mut b: Builder, token: Token) -> bool {
+    match token {
+        .Null | .Doctype { .. } => false
+        .Text(s) | .Blank(s) => {
+            b.reopen()
+            if !is_all_blank(s) { b.frameset_ok = false }
+            b.text(s)
+            false
+        }
+        .Comment(s) => { b.comment(s); false }
+        .Finish => if b.templates.len() > 0 { b.in_template(token) } else { false }
+        .Start(tag) => b.start_in_body(tag, token)
+        .End(name) => b.end_in_body(name, token)
+    }
+}
+
+priv fn Builder.start_in_body(mut b: Builder, tag: Tag, token: Token) -> bool {
+    match tag.name {
+        "html" => if !b.has_template() { b.add_missing(b.open[0], tag.attributes) }
+        "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style" | "template" | "title" => return b.in_head(token)
+        "body" => if b.body() is .Some(body) && !b.has_template() { b.frameset_ok = false; b.add_missing(body, tag.attributes) }
+        "frameset" => if b.frameset_ok && b.body() is .Some(body) {
+            b.document.remove(body)
+            b.open.truncate(1)
+            let _ = b.insert(tag)
+            b.mode = .InFrameset
+        }
+        "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog" | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "header" | "hgroup" | "main" | "menu" | "nav" | "ol" | "p" | "search" | "section" | "summary" | "ul" => {
+            b.close_paragraph()
+            let _ = b.insert(tag)
+        }
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            b.close_paragraph()
+            if is_heading(b.name(b.current())) { b.pop() }
+            let _ = b.insert(tag)
+        }
+        "pre" | "listing" => {
+            b.close_paragraph()
+            let _ = b.insert(tag)
+            b.skip_line = true
+            b.frameset_ok = false
+        }
+        "form" => {
+            let nested = b.has_template()
+            if b.form is .None || nested {
+                b.close_paragraph()
+                let node = b.insert(tag)
+                if !nested { b.form = .Some(node) }
+            }
+        }
+        "li" | "dd" | "dt" => {
+            b.frameset_ok = false
+            let i = b.open.len()
+            while i > 0 {
+                i -= 1
+                let name = b.name(b.open[i])
+                if name == tag.name || tag.name != "li" && (name == "dd" || name == "dt") { b.close(name); break }
+                if is_special(name) && name != "address" && name != "div" && name != "p" { break }
+            }
+            b.close_paragraph()
+            let _ = b.insert(tag)
+        }
+        "plaintext" => {
+            b.close_paragraph()
+            let _ = b.insert(tag)
+            b.raw = .Plain
+        }
+        "button" => {
+            if b.has(.Default, "button") { b.close_implied(""); b.pop_past("button") }
+            b.reopen()
+            let _ = b.insert(tag)
+            b.frameset_ok = false
+        }
+        "a" => {
+            if b.last_format("a") is .Some(i) {
+                let node = match b.formats[i] { .Open { node, .. } => node, .Marker => 0 }
+                b.adopt("a")
+                b.forget(node)
+                b.leave(node)
+            }
+            b.reopen()
+            b.insert_format(tag)
+        }
+        "b" | "big" | "code" | "em" | "font" | "i" | "s" | "small" | "strike" | "strong" | "tt" | "u" => { b.reopen(); b.insert_format(tag) }
+        "nobr" => {
+            b.reopen()
+            if b.has(.Default, "nobr") { b.adopt("nobr"); b.reopen() }
+            b.insert_format(tag)
+        }
+        "applet" | "marquee" | "object" => {
+            b.reopen()
+            let _ = b.insert(tag)
+            b.formats.push(.Marker)
+            b.frameset_ok = false
+        }
+        "table" => {
+            if b.document.quirks != .Full { b.close_paragraph() }
+            let _ = b.insert(tag)
+            b.frameset_ok = false
+            b.mode = .InTable
+        }
+        "area" | "br" | "embed" | "img" | "keygen" | "wbr" => { b.reopen(); b.void(tag); b.frameset_ok = false }
+        "input" => {
+            if b.has(.Default, "select") { b.pop_past("select") }
+            b.reopen()
+            b.void(tag)
+            if !is_hidden(tag) { b.frameset_ok = false }
+        }
+        "param" | "source" | "track" => b.void(tag)
+        "hr" => {
+            b.close_paragraph()
+            if b.has(.Default, "select") { b.close_implied("") }
+            b.void(tag)
+            b.frameset_ok = false
+        }
+        "image" => return b.in_body(.Start(Tag { name: "img", attributes: tag.attributes.clone(), closed: tag.closed }))
+        "textarea" => { b.frameset_ok = false; b.read_raw(tag, .Rcdata); b.skip_line = true }
+        "xmp" => { b.close_paragraph(); b.reopen(); b.frameset_ok = false; b.read_raw(tag, .Rawtext) }
+        "iframe" => { b.frameset_ok = false; b.read_raw(tag, .Rawtext) }
+        "noembed" => b.read_raw(tag, .Rawtext)
+        "select" => {
+            // select の断片を読んでいるときは、中の select を捨てる。
+            if b.context is .Some(c) && b.named(c, "select") { return false }
+            if b.has(.Default, "select") { b.pop_past("select"); return false }
+            b.reopen()
+            let _ = b.insert(tag)
+            b.frameset_ok = false
+        }
+        "option" => {
+            if b.has(.Default, "select") { b.close_implied("optgroup") } else if b.current_is("option") { b.pop() }
+            b.reopen()
+            let _ = b.insert(tag)
+        }
+        "optgroup" => {
+            if b.has(.Default, "select") { b.close_implied("") } else if b.current_is("option") { b.pop() }
+            b.reopen()
+            let _ = b.insert(tag)
+        }
+        "rb" | "rtc" => {
+            if b.has(.Default, "ruby") { b.close_implied("") }
+            let _ = b.insert(tag)
+        }
+        "rp" | "rt" => {
+            if b.has(.Default, "ruby") { b.close_implied("rtc") }
+            let _ = b.insert(tag)
+        }
+        "math" => { b.reopen(); b.enter(.MathMl, tag) }
+        "svg" => { b.reopen(); b.enter(.Svg, tag) }
+        "caption" | "col" | "colgroup" | "frame" | "head" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => {}
+        _ => if b.scripting && tag.name == "noscript" { b.read_raw(tag, .Rawtext) } else { b.reopen(); let _ = b.insert(tag) }
+    }
+    false
+}
+
+priv fn is_hidden(tag: Tag) -> bool {
+    for a in tag.attributes { if a.name == "type" { return std.text.eq_ignore_ascii_case(a.value, "hidden") } }
+    false
+}
+
+priv fn Builder.end_in_body(mut b: Builder, name: str, token: Token) -> bool {
+    match name {
+        "template" => return b.in_head(token)
+        "body" => if b.has(.Default, "body") { b.mode = .AfterBody }
+        "html" => if b.has(.Default, "body") { b.mode = .AfterBody; return true }
+        "address" | "article" | "aside" | "blockquote" | "button" | "center" | "details" | "dialog" | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "header" | "hgroup" | "listing" | "main" | "menu" | "nav" | "ol" | "pre" | "search" | "section" | "select" | "summary" | "ul" => {
+            if b.has(.Default, name) { b.close_implied(""); b.pop_past(name) }
+        }
+        "form" => {
+            if b.has_template() {
+                if b.has(.Default, "form") { b.close_implied(""); b.pop_past("form") }
+                return false
+            }
+            let node = b.form ?? return false
+            b.form = .None
+            if b.in_scope(.Default, { n => n == node }) { b.close_implied(""); b.leave(node) }
+        }
+        "p" => {
+            if !b.has(.Button, "p") { let _ = b.insert_named("p") }
+            b.close("p")
+        }
+        "li" => if b.has(.List, "li") { b.close("li") }
+        "dd" | "dt" => if b.has(.Default, name) { b.close(name) }
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => if b.in_scope(.Default, { n => is_heading(b.name(n)) }) {
+            b.close_implied("")
+            loop {
+                let hit = is_heading(b.name(b.current()))
+                b.pop()
+                if hit { break }
+            }
+        }
+        "a" | "b" | "big" | "code" | "em" | "font" | "i" | "nobr" | "s" | "small" | "strike" | "strong" | "tt" | "u" => b.adopt(name)
+        "applet" | "marquee" | "object" => if b.has(.Default, name) { b.close_implied(""); b.pop_past(name); b.to_marker() }
+        "br" => return b.in_body(.Start(Tag { name: "br", attributes: [], closed: false }))
+        _ => b.end_any(name)
+    }
+    false
+}
+
+priv fn Builder.in_text(mut b: Builder, token: Token) -> bool {
+    match token {
+        .Text(s) => { b.text(s); return false }
+        .Finish => { b.pop(); b.mode = b.back; return true }
+        _ => { b.pop(); b.mode = b.back; return false }
+    }
+}
+
+// 表の中に置けないものを、in_body と同じに読みながら表の前へ出す。
+priv fn Builder.in_body_outside(mut b: Builder, token: Token) -> bool {
+    b.foster = true
+    let again = b.in_body(token)
+    b.foster = false
+    again
+}
+
+priv fn Builder.in_table(mut b: Builder, token: Token) -> bool {
+    match token {
+        .Null | .Text(_) | .Blank(_) => {
+            match b.name(b.current()) {
+                "table" | "tbody" | "tfoot" | "thead" | "tr" => { b.back = b.mode; b.mode = .InTableText; b.pending = []; return true }
+                _ => return b.in_body_outside(token)
+            }
+        }
+        .Comment(s) => { b.comment(s); return false }
+        .Finish => return b.in_body(token)
+        .Start(tag) => match tag.name {
+            "caption" => { b.back_to_table(); b.formats.push(.Marker); let _ = b.insert(tag); b.mode = .InCaption; return false }
+            "colgroup" => { b.back_to_table(); let _ = b.insert(tag); b.mode = .InColumnGroup; return false }
+            "col" => { b.back_to_table(); let _ = b.insert_named("colgroup"); b.mode = .InColumnGroup; return true }
+            "tbody" | "tfoot" | "thead" => { b.back_to_table(); let _ = b.insert(tag); b.mode = .InTableBody; return false }
+            "td" | "th" | "tr" => { b.back_to_table(); let _ = b.insert_named("tbody"); b.mode = .InTableBody; return true }
+            "table" => {
+                if !b.has(.Table, "table") { return false }
+                b.pop_past("table")
+                b.mode = b.reset()
+                return true
+            }
+            "style" | "script" | "template" => return b.in_head(token)
+            "input" => if is_hidden(tag) { b.void(tag); return false }
+            "form" => {
+                if !b.has_template() && b.form is .None { b.form = .Some(b.put(.Html, "form", tag.attributes)) }
+                return false
+            }
+            _ => {}
+        }
+        .End(name) => match name {
+            "table" => {
+                if b.has(.Table, "table") { b.pop_past("table"); b.mode = b.reset() }
+                return false
+            }
+            "body" | "caption" | "col" | "colgroup" | "html" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => return false
+            "template" => return b.in_head(token)
+            _ => {}
+        }
+        _ => {}
+    }
+    b.in_body_outside(token)
+}
+
+priv fn Builder.in_table_text(mut b: Builder, token: Token) -> bool {
+    match token {
+        .Null => return false
+        .Text(s) | .Blank(s) => { b.pending.push(s.clone()); return false }
+        _ => {}
+    }
+    let pending = std.mem.take(mut b.pending)
+    let blank = true
+    for s in pending { if !is_all_blank(s) { blank = false } }
+    for s in pending {
+        if blank { b.text(s) } else { let _ = b.in_body_outside(.Text(s.clone())) }
+    }
+    b.mode = b.back
+    true
+}
+
+// 表の部品の開始タグと </table> か。
+priv fn is_table_part(token: Token) -> bool {
+    match token {
+        .Start(tag) => match tag.name { "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => true, _ => false }
+        .End(name) => name == "table"
+        _ => false
+    }
+}
+
+priv fn Builder.in_caption(mut b: Builder, token: Token) -> bool {
+    let end = match token { .End(name) => name.clone(), _ => "" }
+    if is_table_part(token) || end == "caption" {
+        if !b.has(.Table, "caption") { return false }
+        b.close_implied("")
+        b.pop_past("caption")
+        b.to_marker()
+        b.mode = .InTable
+        return end != "caption"
+    }
+    match end {
+        "body" | "col" | "colgroup" | "html" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => false
+        _ => b.in_body(token)
+    }
+}
+
+priv fn Builder.in_column_group(mut b: Builder, token: Token) -> bool {
+    match token {
+        .Blank(s) => { b.text(s); return false }
+        .Comment(s) => { b.comment(s); return false }
+        .Finish => return b.in_body(token)
+        .Start(tag) => match tag.name {
+            "html" => return b.in_body(token)
+            "col" => { b.void(tag); return false }
+            "template" => return b.in_head(token)
+            _ => {}
+        }
+        .End(name) => match name {
+            "colgroup" => { if b.current_is("colgroup") { b.pop(); b.mode = .InTable }; return false }
+            "col" => return false
+            "template" => return b.in_head(token)
+            _ => {}
+        }
+        _ => {}
+    }
+    if !b.current_is("colgroup") { return false }
+    b.pop()
+    b.mode = .InTable
+    true
+}
+
+priv fn Builder.in_table_body(mut b: Builder, token: Token) -> bool {
+    match token {
+        .Start(tag) => match tag.name {
+            "tr" => { b.back_to_body(); let _ = b.insert(tag); b.mode = .InRow; return false }
+            "th" | "td" => { b.back_to_body(); let _ = b.insert_named("tr"); b.mode = .InRow; return true }
+            _ => {}
+        }
+        .End(name) => match name {
+            "tbody" | "tfoot" | "thead" => {
+                if b.has(.Table, name) { b.back_to_body(); b.pop(); b.mode = .InTable }
+                return false
+            }
+            "body" | "caption" | "col" | "colgroup" | "html" | "td" | "th" | "tr" => return false
+            _ => {}
+        }
+        _ => {}
+    }
+    if !is_table_part(token) { return b.in_table(token) }
+    if !b.in_scope(.Table, { n => match b.name(n) { "table" | "tbody" | "tfoot" => true, _ => false } }) { return false }
+    b.back_to_body()
+    b.pop()
+    b.mode = .InTable
+    true
+}
+
+priv fn Builder.close_row(mut b: Builder) { b.back_to_row(); b.pop(); b.mode = .InTableBody }
+
+priv fn Builder.in_row(mut b: Builder, token: Token) -> bool {
+    match token {
+        .Start(tag) => if tag.name == "th" || tag.name == "td" {
+            b.back_to_row()
+            let _ = b.insert(tag)
+            b.mode = .InCell
+            b.formats.push(.Marker)
+            return false
+        }
+        .End(name) => match name {
+            "tr" => { if b.has(.Table, "tr") { b.close_row() }; return false }
+            "tbody" | "tfoot" | "thead" => {
+                if !b.has(.Table, name) || !b.has(.Table, "tr") { return false }
+                b.close_row()
+                return true
+            }
+            "body" | "caption" | "col" | "colgroup" | "html" | "td" | "th" => return false
+            _ => {}
+        }
+        _ => {}
+    }
+    if !is_table_part(token) { return b.in_table(token) }
+    if !b.has(.Table, "tr") { return false }
+    b.close_row()
+    true
+}
+
+priv fn Builder.in_cell(mut b: Builder, token: Token) -> bool {
+    match token {
+        .End(name) => match name {
+            "td" | "th" => {
+                if b.has(.Table, name) {
+                    b.close_implied("")
+                    b.pop_past(name)
+                    b.to_marker()
+                    b.mode = .InRow
+                }
+                return false
+            }
+            "body" | "caption" | "col" | "colgroup" | "html" => return false
+            "table" | "tbody" | "tfoot" | "thead" | "tr" => {
+                if !b.has(.Table, name) { return false }
+                b.close_cell()
+                b.mode = .InRow
+                return true
+            }
+            _ => {}
+        }
+        _ => {}
+    }
+    if !is_table_part(token) { return b.in_body(token) }
+    if !b.has(.Table, "td") && !b.has(.Table, "th") { return false }
+    b.close_cell()
+    b.mode = .InRow
+    true
+}
+
+priv fn Builder.in_template(mut b: Builder, token: Token) -> bool {
+    let mode: Mode = match token {
+        .Text(_) | .Blank(_) | .Comment(_) => return b.in_body(token)
+        .Null | .Doctype { .. } => return false
+        .Start(tag) => match tag.name {
+            "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style" | "template" | "title" => return b.in_head(token)
+            "caption" | "colgroup" | "tbody" | "tfoot" | "thead" => .InTable
+            "col" => .InColumnGroup
+            "tr" => .InTableBody
+            "td" | "th" => .InRow
+            _ => .InBody
+        }
+        .End(name) => return if name == "template" { b.in_head(token) } else { false }
+        .Finish => {
+            if !b.has_template() { return false }
+            b.close_template()
+            return true
+        }
+    }
+    b.templates[b.templates.len() - 1] = mode
+    b.mode = mode
+    true
+}
+
+priv fn Builder.after_body(mut b: Builder, token: Token) -> bool {
+    match token {
+        .Blank(_) => return b.in_body(token)
+        .Comment(s) => { b.comment_under(b.open[0], s); return false }
+        .Start(tag) => if tag.name == "html" { return b.in_body(token) }
+        .End(name) => if name == "html" { if b.context is .None { b.mode = .AfterAfterBody }; return false }
+        .Finish => return false
+        _ => {}
+    }
+    b.mode = .InBody
+    true
+}
+
+priv fn Builder.in_frameset(mut b: Builder, token: Token) -> bool {
+    match token {
+        .Blank(s) => b.text(s)
+        .Comment(s) => b.comment(s)
+        .Start(tag) => match tag.name {
+            "html" => return b.in_body(token)
+            "frameset" => { let _ = b.insert(tag) }
+            "frame" => b.void(tag)
+            "noframes" => return b.in_head(token)
+            _ => {}
+        }
+        .End(name) => if name == "frameset" && b.open.len() > 1 {
+            b.pop()
+            if b.context is .None && !b.current_is("frameset") { b.mode = .AfterFrameset }
+        }
+        _ => {}
+    }
+    false
+}
+
+priv fn Builder.after_frameset(mut b: Builder, token: Token) -> bool {
+    match token {
+        .Blank(s) => b.text(s)
+        .Comment(s) => b.comment(s)
+        .Start(tag) => match tag.name { "html" => return b.in_body(token), "noframes" => return b.in_head(token), _ => {} }
+        .End(name) => if name == "html" { b.mode = .AfterAfterFrameset }
+        _ => {}
+    }
+    false
+}
+
+priv fn Builder.after_after_body(mut b: Builder, token: Token) -> bool {
+    match token {
+        .Blank(_) => return b.in_body(token)
+        .Comment(s) => { b.comment_under(0, s); return false }
+        .Start(tag) => if tag.name == "html" { return b.in_body(token) }
+        .Finish => return false
+        _ => {}
+    }
+    b.mode = .InBody
+    true
+}
+
+priv fn Builder.after_after_frameset(mut b: Builder, token: Token) -> bool {
+    match token {
+        .Blank(_) => b.in_body(token)
+        .Comment(s) => { b.comment_under(0, s); false }
+        .Start(tag) => match tag.name { "html" => b.in_body(token), "noframes" => b.in_head(token), _ => false }
+        _ => false
+    }
+}
+
+// ---- SVG と MathML の中
+
+// SVG か MathML の要素として読むか。
+priv fn Builder.is_foreign(b: Builder, token: Token) -> bool {
+    if token is .Finish || b.open.is_empty() { return false }
+    let node = b.adjusted()
+    if b.space(node) == .Html { return false }
+    match token {
+        .Text(_) | .Blank(_) | .Null => !(b.holds_text(node) || b.holds_html(node) || b.is_annotation(node, true))
+        .Start(tag) => {
+            if b.holds_text(node) { return tag.name == "mglyph" || tag.name == "malignmark" }
+            !(b.holds_html(node) || b.is_annotation(node, tag.name != "svg"))
+        }
+        _ => true
+    }
+}
+
+// <annotation-xml> か。html なら、さらに HTML を入れると書いてあるか。
+priv fn Builder.is_annotation(b: Builder, node: u64, html: bool) -> bool {
+    match b.document.nodes[node].data {
+        .Element(e) => {
+            if e.space != .MathMl || e.name != "annotation-xml" { return false }
+            if !html { return true }
+            for a in e.attributes {
+                if a.name == "encoding" && (std.text.eq_ignore_ascii_case(a.value, "text/html") || std.text.eq_ignore_ascii_case(a.value, "application/xhtml+xml")) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+// これが来たら、SVG や MathML を閉じ忘れたとみなす。
+priv fn breaks_out(token: Token) -> bool {
+    match token {
+        .Start(tag) => match tag.name {
+            "b" | "big" | "blockquote" | "body" | "br" | "center" | "code" | "dd" | "div" | "dl" | "dt" | "em" | "embed" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "hr" | "i" | "img" | "li" | "listing" | "menu" | "meta" | "nobr" | "ol" | "p" | "pre" | "ruby" | "s" | "small" | "span" | "strong" | "strike" | "sub" | "sup" | "table" | "tt" | "u" | "ul" | "var" => true
+            "font" => holds(tag.attributes, "", "color") || holds(tag.attributes, "", "face") || holds(tag.attributes, "", "size")
+            _ => false
+        }
+        .End(name) => name == "br" || name == "p"
+        _ => false
+    }
+}
+
+priv fn Builder.in_foreign(mut b: Builder, token: Token) -> bool {
+    if breaks_out(token) {
+        loop {
+            let node = b.current()
+            if b.space(node) == .Html || b.holds_text(node) || b.holds_html(node) { break }
+            b.pop()
+        }
+        return b.step(token)
+    }
+    match token {
+        .Null => b.text("\u{fffd}")
+        .Text(s) | .Blank(s) => {
+            if !is_all_blank(s) { b.frameset_ok = false }
+            b.text(s)
+        }
+        .Comment(s) => b.comment(s)
+        .Start(tag) => b.enter(b.space(b.adjusted()), tag)
+        .End(name) => {
+            let i = b.open.len() - 1
+            while i > 0 {
+                if i + 1 < b.open.len() && b.space(b.open[i]) == .Html { return b.step(token) }
+                let same = match b.document.nodes[b.open[i]].data { .Element(e) => std.text.eq_ignore_ascii_case(e.name, name), _ => false }
+                if same { b.open.truncate(i); return false }
+                i -= 1
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+priv fn Builder.enter(mut b: Builder, space: Space, tag: Tag) {
+    // <svg> と <math> 自身の名前は、綴りの表にない。
+    let name = if space == .Svg { SVG_NAMES.get(tag.name) ?? tag.name.clone() } else { tag.name.clone() }
+    let node = b.put(space, name, [adjusted(a, space) for a in tag.attributes])
+    if !tag.closed { b.open.push(node) }
+}
+
+priv fn adjusted(a: Attribute, space: Space) -> Attribute {
+    let value = a.value.clone()
+    match a.name {
+        "xlink:actuate" | "xlink:arcrole" | "xlink:href" | "xlink:role" | "xlink:show" | "xlink:title" | "xlink:type" => return Attribute { prefix: "xlink", name: a.name[6..a.name.len()].clone(), value }
+        "xml:lang" | "xml:space" => return Attribute { prefix: "xml", name: a.name[4..a.name.len()].clone(), value }
+        "xmlns" => return Attribute { prefix: "xmlns", name: "xmlns", value }
+        "xmlns:xlink" => return Attribute { prefix: "xmlns", name: "xlink", value }
+        _ => {}
+    }
+    let name = if space == .Svg { SVG_ATTRIBUTES.get(a.name) ?? a.name.clone() } else if a.name == "definitionurl" { "definitionURL" } else { a.name.clone() }
+    Attribute { prefix: "", name, value }
+}

@@ -1,0 +1,267 @@
+namespace playground.crates.oracle
+
+priv fn web(c: Case, mut out: str) -> bool {
+    match c.op {
+        "demangle" => {
+            out.push("${text(playground.demangle.demangle(c.a) ?? "-")} ${text(playground.demangle.demangle(c.a, true) ?? "-")}")
+        }
+        "demangle.all" => out.push(text(playground.demangle.demangle_all(c.a)))
+        "suffix" => {
+            match try playground.public_suffix.Rules.parse(c.b) {
+                .Ok(rules) => {
+                    let section = match rules.section(c.a, c.n == 0) { .Some(.Icann) => "icann", .Some(.Private) => "private", .None => "none" }
+                    out.push("${text(rules.suffix(c.a, c.n == 0) ?? "-")} ${text(rules.domain(c.a, c.n == 0) ?? "-")} $section")
+                }
+                .Err(.Rule { line: _ }) => out.push("rule")
+                .Err(.Empty) => out.push("empty")
+            }
+        }
+        "graphql" => match try playground.graphql.parse(c.a) { .Ok(d) => out.push(text(playground.graphql.print(d))), .Err(_) => out.push("error") }
+        "graphql.minify" => match try playground.graphql.minify(c.a) { .Ok(s) => out.push(text(s)), .Err(_) => out.push("error") }
+        "css.tokens" => {
+            let pieces = playground.css.tokenize(c.a)
+            for p in pieces { css_token(mut out, p.token) }
+            // 書き出したものを読み直して、同じ字句に戻るか。
+            let css = playground.css.to_css([p.token.clone() for p in pieces])
+            let kept = [p.token.clone() for p in pieces if p.token != .Comment("")]
+            let again = [p.token.clone() for p in playground.css.tokenize(css) if p.token != .Comment("")]
+            out.push(if again == kept { " ok" } else { " ${text(css)}" })
+        }
+        "css.sheet" => {
+            let rules = playground.css.parse(c.a)
+            css_items(mut out, [playground.css.Item.Rule(r.clone()) for r in rules])
+        }
+        "css.items" => { out.push("{"); css_items(mut out, playground.css.parse_items(c.a)); out.push("}") }
+        "css.nth" => match playground.css.parse_nth(c.a) { .Some(p) => out.push("${p.0} ${p.1}"), .None => out.push("error") }
+        "css.number" => out.push("${playground.css.number(c.a)}")
+        "html" | "html.fragment" => {
+            let page = if c.op == "html" { playground.html.parse(c.a, c.n == 0) } else {
+                let space: playground.html.Space = if c.b.starts_with("svg ") { .Svg } else if c.b.starts_with("math ") { .MathMl } else { .Html }
+                let name = c.b[(match try std.text.find(c.b, " ") { .Ok(n) => n + 1, .Err(_) => 0 })..c.b.len()].clone()
+                playground.html.parse_fragment(c.a, name, space, c.n == 0)
+            }
+            out.push(match page.quirks { .None => "none", .Limited => "limited", .Full => "full" })
+            for n in page.children(0) { html_node(mut out, page, n, 0) }
+            out.push(" ${text(page.text(0))} ")
+            out.push(if html_template(page, 0) { "template" } else { text(page.to_html(0, c.n == 0)) })
+        }
+        "html.find" => {
+            let page = playground.html.parse(c.a)
+            let list = playground.selectors.parse(c.b) ?? []
+            if page.root() is .Some(root) {
+                for n in playground.selectors.select(list, page, root) { if page.nodes[n].data is .Element(e) { out.push("${e.name} ${text(page.text(n))} ") } }
+            }
+        }
+        "bincode" => match try binary(c) { .Ok(s) => out.push(s), .Err(_) => out.push("error") }
+        "bincode.write" => {
+            let w = playground.bincode.Writer.new(binary_format(c))
+            w.bool(c.a == "")
+            w.u8((c.xs[0] & 0xff).to_u8())
+            w.u16((c.xs[0] & 0xffff).to_u16())
+            w.u32((c.xs[0] & 0xffff_ffff).to_u32())
+            w.u64(c.xs[0])
+            w.i8(((c.xs[1] % 256).to_i64() - 128).to_i8())
+            w.i16(((c.xs[1] % 65536).to_i64() - 32768).to_i16())
+            w.i32(((c.xs[1] & 0xffff_ffff).to_i64() - (1 << 31)).to_i32())
+            w.i64(c.xs[1].cast_signed())
+            w.f32(c.fs[0].to_f32())
+            w.f64(c.fs[0])
+            w.variant(c.p.len().to_u32())
+            w.str(c.a)
+            w.bytes(c.p)
+            put_bytes(mut out, w.finish())
+        }
+        "cesu8" => put_bytes(mut out, playground.cesu8.encode(c.a, c.n == 1))
+        "cesu8.decode" => match try playground.cesu8.decode([x.to_u8() for x in c.xs], c.n == 1) { .Ok(s) => out.push(text(s)), .Err(_) => out.push("error") }
+        "resolv" => {
+            let bytes: Vec<u8> = [x.to_u8() for x in c.xs]
+            let (config, problems) = playground.resolv_conf.read(bytes)
+            for p in problems {
+                let reason = match p.reason {
+                    .Utf8 => "utf8", .Value => "value", .OptionValue => "option-value", .UnknownOption => "option", .UnknownDirective => "directive"
+                    .Address => "address", .Extra => "extra"
+                }
+                out.push("${p.line}:$reason ")
+            }
+            out.push(text(config.to_text()))
+            for s in config.suffixes() { out.push(" ${text(s)}") }
+            config.limit()
+            out.push(text(config.to_text()))
+            for s in config.servers_or_local() { out.push(" ${s.address.text()}") }
+            out.push(if (try playground.resolv_conf.parse(bytes)) is .Ok(_) { " ok" } else { " bad" })
+        }
+        "select" => match try playground.selectors.parse(c.a) {
+            .Ok(list) => {
+                let page = Page.read(c.b)
+                for i in 0..list.len() {
+                    let (ids, classes, names) = list[i].specificity()
+                    out.push("${if i > 0 { "," } else { "" }}$ids.$classes.$names")
+                }
+                out.push(" ${playground.selectors.matches(list, page, c.n, .Some(c.n))} ")
+                let found = playground.selectors.select(list, page, c.n)
+                for i in 0..found.len() { out.push("${if i > 0 { "," } else { "" }}${found[i]}") }
+            }
+            .Err(_) => out.push("error")
+        }
+        "json.point" => match try playground.json_patch.find(json(c.a), c.b) {
+            .Ok(.Some(v)) => out.push("$v")
+            .Ok(.None) => out.push("none")
+            .Err(_) => out.push("error")
+        }
+        "json.patch" => match try playground.json_patch.parse(json(c.b)) {
+            .Ok(patch) => match try playground.json_patch.apply(json(c.a), patch) { .Ok(v) => out.push("$v"), .Err(_) => out.push("error") }
+            .Err(_) => out.push("parse")
+        }
+        "json.merge" => out.push("${playground.json_patch.merge(json(c.a), json(c.b))}")
+        "json.diff" => {
+            // 差分の出し方は一つに決まらないので、JSON の形を経て当て直すと b に戻ることだけを見る。
+            let (a, b) = (json(c.a), json(c.b))
+            let patch = playground.json_patch.diff(a, b)
+            let back = match try playground.json_patch.parse(playground.json_patch.to_value(patch)) {
+                .Ok(read) => match try playground.json_patch.apply(a, read) { .Ok(v) => playground.json_patch.same(v, b), .Err(_) => false }
+                .Err(_) => false
+            }
+            out.push(if back { "ok" } else { "${playground.json_patch.to_value(patch)}" })
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn css_token(mut out: str, t: playground.css.Token) {
+    let css = text(t.to_css())
+    match t {
+        .Ident(s) => out.push("i${text(s)}$css")
+        .Function(s) => out.push("f${text(s)}$css")
+        .At(s) => out.push("@${text(s)}$css")
+        .Hash { name, id } => out.push("${if id { "##" } else { "#" }}${text(name)}$css")
+        .Text(s) => out.push("s${text(s)}$css")
+        .BadText(s) => out.push("S${text(s)}")
+        .Url(s) => out.push("u${text(s)}$css")
+        .BadUrl(s) => out.push("U${text(s)}")
+        .Number(s) => out.push("n$s")
+        .Percentage(s) => out.push("$s%")
+        .Dimension { number, unit } => out.push("n$number${text(unit)}")
+        .Comment(s) => out.push("/${text(s)}")
+        .Delim(c) => {
+            let s: str = ""
+            s.push_char(std.text.Char(c))
+            out.push("d${text(s)}")
+        }
+        .Space | .Colon | .Semicolon | .Comma | .Open(_) | .Close(_) | .Cdo | .Cdc => out.push(t.to_css())
+    }
+}
+
+priv fn css_values(mut out: str, tokens: [playground.css.Token]) {
+    out.push("[")
+    for t in tokens { css_token(mut out, t) }
+    out.push("]")
+}
+
+priv fn css_items(mut out: str, items: [playground.css.Item]) {
+    for i in 0..items.len() {
+        if i > 0 { out.push(";") }
+        match items[i] {
+            .Declaration(d) => {
+                out.push("${text(d.name)}:")
+                css_values(mut out, d.value)
+                if d.important { out.push("!") }
+            }
+            .Rule(r) => {
+                if r.at is .Some(name) { out.push("@${text(name)}") }
+                css_values(mut out, r.prelude)
+                if r.body is .Some(body) {
+                    out.push("{")
+                    css_items(mut out, body)
+                    out.push("}")
+                }
+            }
+        }
+    }
+}
+
+// 1 行に 1 要素。親の番号・名前・文字・属性をタブで区切る。
+priv struct Page { nodes: Vec<PageNode> }
+
+priv struct PageNode { parent: Option<u64>, first: Option<u64>, next: Option<u64>, previous: Option<u64>, last: Option<u64>, name: str, text: bool, attributes: Vec<(str, str)> }
+
+priv fn Page.read(text: str) -> Page {
+    let nodes: Vec<PageNode> = []
+    for line in text.split("\n") {
+        let fields = [f.clone() for f in line.split("\t")]
+        let parent: Option<u64> = try std.num.parse_u64(fields[0])
+        let at = nodes.len()
+        let previous: Option<u64> = match parent { .Some(p) => nodes[p].last, .None => .None }
+        if previous is .Some(p) { nodes[p].next = .Some(at) }
+        if parent is .Some(p) {
+            if nodes[p].first is .None { nodes[p].first = .Some(at) }
+            nodes[p].last = .Some(at)
+        }
+        let attributes: Vec<(str, str)> = [("data-n", "$at")]
+        for f in fields[3..fields.len()] {
+            let cut = std.text.find(f, "=") ?? 0
+            attributes.push((f[0..cut].clone(), f[cut + 1..f.len()].clone()))
+        }
+        nodes.push(PageNode { parent, first: .None, next: .None, previous, last: .None, name: fields[1].clone(), text: fields[2] != "", attributes })
+    }
+    Page { nodes }
+}
+
+impl playground.selectors.Tree for Page {
+    fn html(_: Page) -> bool { true }
+    fn name(t: Page, node: u64) -> str { t.nodes[node].name.clone() }
+    fn attribute(t: Page, node: u64, name: str) -> Option<str> {
+        for a in t.nodes[node].attributes { if a.0 == name { return .Some(a.1.clone()) } }
+        .None
+    }
+    fn parent(t: Page, node: u64) -> Option<u64> { t.nodes[node].parent }
+    fn first_child(t: Page, node: u64) -> Option<u64> { t.nodes[node].first }
+    fn next(t: Page, node: u64) -> Option<u64> { t.nodes[node].next }
+    fn previous(t: Page, node: u64) -> Option<u64> { t.nodes[node].previous }
+    fn has_text(t: Page, node: u64) -> bool { t.nodes[node].text }
+}
+
+priv fn html_node(mut out: str, page: playground.html.Document, node: u64, depth: u64) {
+    out.push("|$depth ")
+    match page.nodes[node].data {
+        .Document | .Contents => out.push("top")
+        .Doctype { name, public, system } => out.push("doctype ${text(name)} ${text(public)} ${text(system)}")
+        .Text(s) => out.push(text(s))
+        .Comment(s) => out.push("comment ${text(s)}")
+        .Element(e) => {
+            let space = match e.space { .Html => "", .Svg => "svg ", .MathMl => "math " }
+            out.push("<$space${e.name}")
+            for a in e.attributes { out.push(" ${a.prefix}${if a.prefix == "" { "" } else { " " }}${a.name}=${text(a.value)}") }
+            out.push(">")
+            if e.contents is .Some(inside) { for n in page.children(inside) { html_node(mut out, page, n, depth + 1) } }
+        }
+    }
+    for n in page.children(node) { html_node(mut out, page, n, depth + 1) }
+}
+
+priv fn html_template(page: playground.html.Document, node: u64) -> bool {
+    if page.nodes[node].data is .Element(e) && e.contents is .Some(_) { return true }
+    for n in page.children(node) { if html_template(page, n) { return true } }
+    false
+}
+
+priv fn binary_format(c: Case) -> playground.bincode.Format { match c.n { 0 => .Fixed, 1 => .Standard, _ => .Postcard } }
+
+priv fn binary(c: Case) -> str fails { playground.bincode.Error } {
+    let r = playground.bincode.Reader.new(c.p, binary_format(c))
+    let out = ""
+    put_row(mut out, [r.u8()?.to_u64(), r.u16()?.to_u64(), r.u32()?.to_u64(), r.u64()?, if r.bool()? { 1 } else { 0 }])
+    out.push("${r.i8()?},${r.i16()?},${r.i32()?},${r.i64()?}")
+    put_row(mut out, [r.f32()?.to_bits().to_u64(), r.f64()?.to_bits()])
+    if r.bool()? { out.push("${r.u32()?}") }
+    match r.variant()? {
+        0 => out.push("first")
+        1 => out.push("second ${r.i16()?}")
+        _ => return "error"
+    }
+    out.push(text(r.str()?))
+    put_bytes(mut out, r.bytes()?)
+    for _ in 0..r.len()? { out.push("${r.u16()?},") }
+    r.finish()?
+    out
+}

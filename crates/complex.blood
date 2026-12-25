@@ -1,0 +1,184 @@
+/// Complex numbers over f64. Blood has no operator overloading, so arithmetic is written with
+/// methods: `a.mul(b).add(c)`.
+namespace playground.complex
+
+@derive(Copy, Eq)
+pub struct Complex { re: f64, im: f64 = 0.0 }
+
+pub const Complex.ONE: Complex = Complex { re: 1.0, im: 0.0 }
+pub const Complex.I: Complex = Complex { re: 0.0, im: 1.0 }
+
+pub fn Complex.new(re: f64, im: f64) -> Complex { Complex { re, im } }
+pub fn Complex.from_polar(r: f64, theta: f64) -> Complex { Complex.new(r * theta.cos(), r * theta.sin()) }
+/// `e^(i phase)`, the point at that angle on the unit circle.
+pub fn Complex.cis(phase: f64) -> Complex { Complex.new(phase.cos(), phase.sin()) }
+
+pub fn Complex.add(a: Complex, b: Complex) -> Complex { Complex.new(a.re + b.re, a.im + b.im) }
+pub fn Complex.sub(a: Complex, b: Complex) -> Complex { Complex.new(a.re - b.re, a.im - b.im) }
+pub fn Complex.mul(a: Complex, b: Complex) -> Complex { Complex.new(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re) }
+/// Overflows for parts beyond about 1e154, as `norm_sqr` does; `fdiv` does not.
+pub fn Complex.div(a: Complex, b: Complex) -> Complex {
+    let n = b.norm_sqr()
+    Complex.new((a.re * b.re + a.im * b.im) / n, (a.im * b.re - a.re * b.im) / n)
+}
+pub fn Complex.neg(z: Complex) -> Complex { Complex.new(-z.re, -z.im) }
+pub fn Complex.scale(z: Complex, t: f64) -> Complex { Complex.new(z.re * t, z.im * t) }
+pub fn Complex.unscale(z: Complex, t: f64) -> Complex { Complex.new(z.re / t, z.im / t) }
+pub fn Complex.conj(z: Complex) -> Complex { Complex.new(z.re, -z.im) }
+pub fn Complex.inv(z: Complex) -> Complex { let n = z.norm_sqr(); Complex.new(z.re / n, -z.im / n) }
+/// `a / b` for parts whose squares would overflow or underflow.
+pub fn Complex.fdiv(a: Complex, b: Complex) -> Complex {
+    let n = b.norm()
+    a.mul(b.conj().unscale(n).unscale(n))
+}
+
+pub fn Complex.norm_sqr(z: Complex) -> f64 { z.re * z.re + z.im * z.im }
+pub fn Complex.norm(z: Complex) -> f64 { z.re.hypot(z.im) }
+/// The angle, in -π..=π.
+pub fn Complex.arg(z: Complex) -> f64 { z.im.atan2(z.re) }
+pub fn Complex.is_nan(z: Complex) -> bool { z.re.is_nan() || z.im.is_nan() }
+pub fn Complex.is_finite(z: Complex) -> bool { z.re.is_finite() && z.im.is_finite() }
+
+pub fn Complex.exp(z: Complex) -> Complex {
+    if z.re.is_infinite() {
+        if z.re < 0.0 { if !z.im.is_finite() { return Complex.new(0.0, 0.0) } }
+        else if z.im == 0.0 || !z.im.is_finite() {
+            return Complex.new(z.re, if z.im.is_infinite() { std.f64.NAN } else { z.im })
+        }
+    } else if z.re.is_nan() && z.im == 0.0 { return z }
+    Complex.from_polar(z.re.exp(), z.im)
+}
+
+/// The principal logarithm: the imaginary part is in -π..=π.
+pub fn Complex.ln(z: Complex) -> Complex { Complex.new(z.norm().ln(), z.arg()) }
+
+/// The square root with a non-negative real part.
+pub fn Complex.sqrt(z: Complex) -> Complex {
+    // 軸の上では三角関数を通さず、丸め誤差の無い答えを返す。
+    if z.im == 0.0 {
+        if !negative(z.re) { return Complex.new(z.re.sqrt(), z.im) }
+        return Complex.new(0.0, (-z.re).sqrt().copysign(z.im))
+    }
+    if z.re == 0.0 {
+        let x = (z.im.abs() / 2.0).sqrt()
+        return Complex.new(x, x.copysign(z.im))
+    }
+    Complex.from_polar(z.norm().sqrt(), z.arg() / 2.0)
+}
+
+/// The principal cube root; that of -8 is `1+1.732i`, not -2.
+pub fn Complex.cbrt(z: Complex) -> Complex {
+    if z.im == 0.0 {
+        if !negative(z.re) { return Complex.new(z.re.cbrt(), z.im) }
+        let re = (-z.re).cbrt() / 2.0
+        return Complex.new(re, (3.0f64.sqrt() * re).copysign(z.im))
+    }
+    if z.re == 0.0 {
+        let im = z.im.abs().cbrt() / 2.0
+        return Complex.new(3.0f64.sqrt() * im, im.copysign(z.im))
+    }
+    Complex.from_polar(z.norm().cbrt(), z.arg() / 3.0)
+}
+
+priv fn negative(x: f64) -> bool { x.to_bits() >> 63 == 1 }
+
+/// `z^n` by repeated multiplication.
+pub fn Complex.powi(z: Complex, n: i32) -> Complex {
+    if n < 0 { return power(z.inv(), (-n.to_i64()).to_u64()) }
+    power(z, n.to_u64())
+}
+priv fn power(z: Complex, n: u64) -> Complex {
+    let left = n
+    let base = z
+    if left == 0 { return Complex.ONE }
+    while left & 1 == 0 { base = base.mul(base); left >>= 1 }
+    let out = base
+    while left > 1 {
+        left >>= 1
+        base = base.mul(base)
+        if left & 1 == 1 { out = out.mul(base) }
+    }
+    out
+}
+pub fn Complex.powf(z: Complex, x: f64) -> Complex {
+    if x == 0.0 { return Complex.ONE }
+    Complex.from_polar(z.norm().pow(x), z.arg() * x)
+}
+pub fn Complex.powc(z: Complex, w: Complex) -> Complex {
+    if w.re == 0.0 && w.im == 0.0 { return Complex.ONE }
+    w.mul(z.ln()).exp()
+}
+
+pub fn Complex.sin(z: Complex) -> Complex { Complex.new(z.re.sin() * z.im.cosh(), z.re.cos() * z.im.sinh()) }
+pub fn Complex.cos(z: Complex) -> Complex { Complex.new(z.re.cos() * z.im.cosh(), -z.re.sin() * z.im.sinh()) }
+pub fn Complex.tan(z: Complex) -> Complex {
+    let re = z.re + z.re
+    let im = z.im + z.im
+    Complex.new(re.sin(), im.sinh()).unscale(re.cos() + im.cosh())
+}
+pub fn Complex.sinh(z: Complex) -> Complex { Complex.new(z.re.sinh() * z.im.cos(), z.re.cosh() * z.im.sin()) }
+pub fn Complex.cosh(z: Complex) -> Complex { Complex.new(z.re.cosh() * z.im.cos(), z.re.sinh() * z.im.sin()) }
+pub fn Complex.tanh(z: Complex) -> Complex {
+    let re = z.re + z.re
+    let im = z.im + z.im
+    Complex.new(re.sinh(), im.sin()).unscale(re.cosh() + im.cos())
+}
+
+// sqrt(1 - z^2)
+priv fn co(z: Complex) -> Complex { Complex.ONE.sub(z.mul(z)).sqrt() }
+pub fn Complex.asin(z: Complex) -> Complex { Complex.I.neg().mul(co(z).add(Complex.I.mul(z)).ln()) }
+pub fn Complex.acos(z: Complex) -> Complex { Complex.I.neg().mul(Complex.I.mul(co(z)).add(z).ln()) }
+pub fn Complex.atan(z: Complex) -> Complex {
+    if z.re == 0.0 && z.im.abs() == 1.0 { return Complex.new(0.0, std.f64.INFINITY.copysign(z.im)) }
+    let turned = Complex.I.mul(z)
+    Complex.ONE.add(turned).ln().sub(Complex.ONE.sub(turned).ln()).div(Complex.new(0.0, 2.0))
+}
+pub fn Complex.asinh(z: Complex) -> Complex { z.add(Complex.ONE.add(z.mul(z)).sqrt()).ln() }
+pub fn Complex.acosh(z: Complex) -> Complex {
+    // -0.0 を 0.0 にする。残すと 2 つの平方根が切れ目の別の側に分かれ、答えの実部が負になる。
+    let im = z.im + 0.0
+    Complex.new(z.re + 1.0, im).unscale(2.0).sqrt().add(Complex.new(z.re - 1.0, im).unscale(2.0).sqrt()).ln().scale(2.0)
+}
+pub fn Complex.atanh(z: Complex) -> Complex {
+    if z.im == 0.0 && z.re.abs() == 1.0 { return Complex.new(std.f64.INFINITY.copysign(z.re), 0.0) }
+    Complex.ONE.add(z).ln().sub(Complex.ONE.sub(z).ln()).unscale(2.0)
+}
+
+/// `1.5-2.0i`
+impl std.Show for Complex {
+    fn show(z: Self, mut s: str) {
+        s.push("${z.re}")
+        if !(z.im < 0.0) { s.push("+") }
+        s.push("${if z.im == 0.0 { 0.0 } else { z.im }}i")
+    }
+}
+
+/// Reads `a+bi`, `bi+a`, `a` or `bi`, with `j` allowed for `i`.
+pub fn parse(s: str) -> Complex fails { std.Malformed } {
+    let unit = if s.contains("j") { "j" } else { "i" }
+    let bytes: [u8] = s
+    // 符号で 2 つに分ける。先頭の符号と、指数の符号は区切りではない。
+    let cut = s.len()
+    for i in 1..s.len() {
+        if (bytes[i] == '+' || bytes[i] == '-') && bytes[i-1] != 'e' && bytes[i-1] != 'E' { cut = i; break }
+    }
+    let a = std.text.trim_end(s[..cut])
+    let b = if cut < s.len() { std.text.trim_start(s[cut+1..]) } else { "" }
+    let minus = cut < s.len() && bytes[cut] == '-'
+    if cut < s.len() && (b.is_empty() || (minus && b.starts_with("-"))) { fail std.Malformed { at: cut } }
+    let sign = if minus { -1.0 } else { 1.0 }
+    if a.ends_with(unit) {
+        return Complex.new(if b.is_empty() { 0.0 } else { sign * number(b)? }, imaginary(a)?)
+    }
+    if b.is_empty() { return Complex.new(number(a)?, 0.0) }
+    if !b.ends_with(unit) { fail std.Malformed { at: s.len() } }
+    Complex.new(number(a)?, sign * imaginary(b)?)
+}
+priv fn number(s: str) -> f64 fails { std.Malformed } { std.num.parse_f64(s)? }
+priv fn imaginary(s: str) -> f64 fails { std.Malformed } {
+    match s[..s.len()-1] {
+        "" | "+" => 1.0
+        "-" => -1.0
+        x => number(x)?
+    }
+}

@@ -1,0 +1,103 @@
+/// Small pieces that HTTP headers, mail and URLs share: tokens and quoted strings (RFC 9110), `%41` and Base64.
+namespace playground.http_text
+
+priv const MARKS: [u8; 15] = b"!#$%&'*+-.^_`|~"
+
+pub fn is_token_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || std.bytes.find_byte(MARKS, 0, 15, b) < 15 }
+
+/// Whether `s` is a token: one or more letters, digits and marks, no blanks.
+pub fn is_token(s: str) -> bool {
+    let at: u64 = 0
+    !read_token(s, mut at).is_empty() && at == s.len()
+}
+
+/// Reads the token at `at`; it is empty when there is none.
+pub fn read_token(s: str, mut at: u64) -> view str from { s } {
+    let from = at
+    while at < s.len() && is_token_byte(s.byte(at)) { at += 1 }
+    s[from..at]
+}
+
+/// Reads the string whose opening quote is at `at`. On `.None`, `at` is where it goes wrong.
+pub fn read_quoted(s: str, mut at: u64) -> Option<str> {
+    let out: str = ""
+    let from = at + 1
+    at = from
+    while at < s.len() {
+        let c = s.byte(at)
+        if c == '"' {
+            out.push(s[from..at])
+            at += 1
+            return .Some(out)
+        }
+        if c == '\\' {
+            out.push(s[from..at])
+            at += 1
+            from = at
+            if at == s.len() { return .None }
+            c = s.byte(at)
+        }
+        if (c < 32 && c != '\t') || c == 127 { return .None }
+        at += 1
+    }
+    .None
+}
+
+/// Writes `value` as a token if it is one, otherwise between quotes.
+pub fn push_value(mut out: str, value: str) {
+    if is_token(value) { out.push(value) } else { push_quoted(mut out, value) }
+}
+
+pub fn push_quoted(mut out: str, value: str) {
+    out.push("\"")
+    out.push(value.replace("\\", "\\\\").replace("\"", "\\\""))
+    out.push("\"")
+}
+
+/// Moves past spaces and tabs.
+pub fn skip_blank(s: str, mut at: u64) {
+    while at < s.len() && (s.byte(at) == ' ' || s.byte(at) == '\t') { at += 1 }
+}
+
+/// Names of headers, parameters and media types do not mind the case; this is the spelling to compare.
+pub fn lower(s: view str) -> str {
+    let own = s.to_owned()
+    std.text.ascii_lower_str(own)
+}
+
+/// Writes one byte as `%` and two hexadecimal digits.
+pub fn push_percent(mut out: str, b: u8) {
+    out.push("%")
+    out.push_hex_u64_upper(b.to_u64(), 2)
+}
+
+/// Turns every `%` with two hexadecimal digits after it into a byte; any other `%` stays.
+pub fn percent_decode(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '%' && i + 2 < s.len() && std.enc.hex_nibble(s[i + 1]) is .Some(high) && std.enc.hex_nibble(s[i + 2]) is .Some(low) {
+            out.push(high << 4 | low)
+            i += 3
+        } else {
+            out.push(s[i])
+            i += 1
+        }
+    }
+    out
+}
+
+/// Decodes Base64 whose `=` at the end are already gone. Bits left over at the end are ignored, as most readers do.
+pub fn base64_decode(s: [u8]) -> Option<Vec<u8>> {
+    if s.len() % 4 == 1 { return .None }
+    let out: Vec<u8> = []
+    let held: u32 = 0
+    for i in 0..s.len() {
+        let c = s[i]
+        let v: u8 = if c >= 'A' && c <= 'Z' { c - 'A' } else if c >= 'a' && c <= 'z' { c - 'a' + 26 } else if c >= '0' && c <= '9' { c - '0' + 52 }
+            else if c == '+' { 62 } else if c == '/' { 63 } else { return .None }
+        held = (held << 6 | v.to_u32()) & 0xffffff
+        if i % 4 > 0 { out.push((held >> 6 - 2 * (i % 4).to_u32() & 255).to_u8()) }
+    }
+    .Some(out)
+}

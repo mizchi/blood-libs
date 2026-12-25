@@ -1,0 +1,135 @@
+/// Unicode normalization forms (UAX #15), Unicode 18.0.
+namespace playground.normalization
+
+// 1 文字の性質。0 は「どの形でも変わらず、前の文字とも結合しない」。
+// 512 未満は下位 8 ビットが結合クラス、256 のビットが「前の文字と合成しうる」。
+// 512 以上は FORMS の位置 + 512。FORMS は [正準の長さ | 互換の長さ << 8 | 互換の開始 << 16 |
+// 元の文字の結合クラス << 24] に、分解後の文字(上位 8 ビットに各自の結合クラス)が続く。
+priv fn property(c: u32) -> u64 {
+    let block = (c >> 7).to_u64()
+    if block >= CHARS_INDEX.len() { return 0 }
+    CHARS_BLOCKS[CHARS_INDEX[block].to_u64() * 128 + (c & 127).to_u64()].to_u64()
+}
+
+priv fn is_syllable(c: u32) -> bool { c >= 0xac00 && c <= 0xd7a3 }
+
+priv fn push_decomposed(mut run: Vec<u32>, c: u32, p: u64, compat: bool) {
+    if p < 512 { run.push(c | (p.to_u32() & 255) << 24); return }
+    let head = FORMS[p-512].to_u64()
+    let start = p - 511 + (if compat { head >> 16 & 255 } else { 0 })
+    for i in 0..(if compat { head >> 8 } else { head }) & 255 { run.push(FORMS[start+i]) }
+}
+
+priv fn push_jamo(mut run: Vec<u32>, c: u32) {
+    let i = c - 0xac00
+    run.push(0x1100 + i / 588)
+    run.push(0x1161 + i % 588 / 28)
+    if i % 28 != 0 { run.push(0x11a7 + i % 28) }
+}
+
+// 結合クラスが 0 でない文字の並びを、クラスの順に安定に並べ替える。
+priv fn reorder(mut run: Vec<u32>) {
+    let i: u64 = 0
+    while i < run.len() {
+        if run[i] >> 24 == 0 { i += 1; continue }
+        let start = i
+        let sorted = true
+        i += 1
+        while i < run.len() && run[i] >> 24 != 0 {
+            if run[i] >> 24 < run[i-1] >> 24 { sorted = false }
+            i += 1
+        }
+        if !sorted {
+            let marks = run.slice_mut(start, i)
+            marks.sort_by() { a, b => (a >> 24).cmp(b >> 24) }
+        }
+    }
+}
+
+priv fn composed(a: u32, b: u32) -> Option<u32> {
+    if b >= 0x1161 && b <= 0x1175 && a >= 0x1100 && a <= 0x1112 {
+        return .Some(0xac00 + ((a - 0x1100) * 21 + b - 0x1161) * 28)
+    }
+    if b >= 0x11a8 && b <= 0x11c2 && is_syllable(a) && (a - 0xac00) % 28 == 0 { return .Some(a + b - 0x11a7) }
+    let key = a.to_u64() << 21 | b.to_u64()
+    let lo: u64 = 0
+    let hi = PAIRS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let pair = PAIRS[mid] & 0x3ffffffffff
+        if pair == key { return .Some((PAIRS[mid] >> 42).to_u32()) }
+        if pair < key { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn compose(mut run: Vec<u32>) {
+    let starter: Option<u64> = .None
+    let written: u64 = 0
+    // 間に残った文字のクラス。0 は「直前が starter 自身」。
+    let last: u32 = 0
+    for i in 0..run.len() {
+        let c = run[i]
+        let class = c >> 24
+        if starter is .Some(at) && (written == at + 1 || (last != 0 && last < class)) {
+            if composed(run[at], c & 0xffffff) is .Some(both) { run[at] = both; continue }
+        }
+        if class == 0 { starter = .Some(written) }
+        run[written] = c
+        written += 1
+        last = class
+    }
+    run.truncate(written)
+}
+
+priv fn normalize(s: str, compat: bool, composing: bool) -> str {
+    let out = ""
+    let run: Vec<u32> = []
+    let copied: u64 = 0  // ここまでは out に出した
+    let before: u64 = 0  // 直前の文字の先頭。後ろの文字と合成されうるので、手前で写しを止める。
+    let chars = s.char_indices()
+    let next = chars.next()
+    while next is .Some((at, c)) {
+        let p = property(c)
+        if p == 0 && (composing || !is_syllable(c)) {
+            before = at
+            next = chars.next()
+            continue
+        }
+        // 変わりうる文字に当たったら、直前の文字から、次に性質 0 の文字が来るまでをまとめて処理する。
+        out.push(s[copied..before])
+        for d in s[before..at].chars() { push_decomposed(mut run, d, 0, compat) }
+        let end = s.len()
+        loop {
+            let .Some((here, d)) = next else { end = s.len(); break }
+            let q = property(d)
+            if !composing && is_syllable(d) { push_jamo(mut run, d) }
+            else if q == 0 { end = here; break }
+            else { push_decomposed(mut run, d, q, compat) }
+            next = chars.next()
+        }
+        reorder(mut run)
+        if composing { compose(mut run) }
+        for d in run { std.text.push_scalar(mut out, d & 0xffffff) }
+        run.clear()
+        copied = end
+        before = end
+    }
+    out.push(s[copied..])
+    out
+}
+
+/// Canonical composition: what the web and most file formats expect.
+pub fn nfc(s: str) -> str { normalize(s, false, true) }
+/// Canonical decomposition.
+pub fn nfd(s: str) -> str { normalize(s, false, false) }
+/// Compatibility composition: also folds ligatures, full-width letters, circled digits and so on.
+pub fn nfkc(s: str) -> str { normalize(s, true, true) }
+/// Compatibility decomposition.
+pub fn nfkd(s: str) -> str { normalize(s, true, false) }
+
+/// The canonical combining class: 0 for characters that start a new sequence.
+pub fn combining_class(c: u32) -> u8 {
+    let p = property(c)
+    if p < 512 { (p & 255).to_u8() } else { (FORMS[p-512] >> 24).to_u8() }
+}

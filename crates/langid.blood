@@ -1,0 +1,135 @@
+/// Unicode language identifiers such as `zh-Hant-TW`: reading, canonical text, matching and likely subtags.
+namespace playground.langid
+
+/// `language` is `und` when it is not known; `territory` is what the standard calls the region.
+/// `parse` puts every part in its canonical case and sorts `variants`.
+@derive(Eq, Hash)
+pub struct LanguageTag { language: str, script: Option<str>, territory: Option<str>, variants: Vec<str> }
+
+pub enum Error { InvalidLanguage, InvalidSubtag }
+
+impl std.Show for LanguageTag {
+    fn show(t: Self, mut out: str) {
+        out.push(t.language)
+        if t.script is .Some(script) { out.push("-$script") }
+        if t.territory is .Some(territory) { out.push("-$territory") }
+        for variant in t.variants { out.push("-$variant") }
+    }
+}
+
+priv fn letters(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_alpha(s.byte(i)) { return false } }
+    true
+}
+
+priv fn digits(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+priv fn is_variant(s: str) -> bool {
+    if s.len() < 4 || s.len() > 8 || (s.len() == 4 && !std.text.is_ascii_digit(s.byte(0))) { return false }
+    for i in 0..s.len() { if !std.text.is_ascii_alnum(s.byte(i)) { return false } }
+    true
+}
+
+priv fn titled(s: str) -> str {
+    let out = std.text.ascii_upper_str(s[..1].clone())
+    out.push(std.text.ascii_lower_str(s[1..].clone()))
+    out
+}
+
+/// Reads a tag in any case, with `-` or `_` between its parts. Extensions such as `-u-ca-buddhist` are refused.
+pub fn parse(text: str) -> LanguageTag fails { Error } {
+    let parts = text.replace("_", "-").split("-")
+    let first = parts[0]
+    if first.len() < 2 || first.len() == 4 || first.len() > 8 || !letters(first) { fail Error.InvalidLanguage }
+    let tag = LanguageTag { language: std.text.ascii_lower_str(first), script: .None, territory: .None, variants: [] }
+    let i: u64 = 1
+    if i < parts.len() && parts[i].len() == 4 && letters(parts[i]) {
+        tag.script = .Some(titled(parts[i]))
+        i += 1
+    }
+    if i < parts.len() && ((parts[i].len() == 2 && letters(parts[i])) || (parts[i].len() == 3 && digits(parts[i]))) {
+        tag.territory = .Some(std.text.ascii_upper_str(parts[i]))
+        i += 1
+    }
+    for part in parts[i..] {
+        if !is_variant(part) { fail Error.InvalidSubtag }
+        tag.variants.push(std.text.ascii_lower_str(part))
+    }
+    tag.variants.sort()
+    tag.variants.dedup()
+    tag
+}
+
+/// Whether `tag` is one of those `range` stands for: a part missing from `range` allows anything.
+pub fn LanguageTag.matches(range: LanguageTag, tag: LanguageTag) -> bool {
+    (range.language == "und" || range.language == tag.language)
+        && (range.script.is_none() || range.script == tag.script)
+        && (range.territory.is_none() || range.territory == tag.territory)
+        && (range.variants.is_empty() || range.variants == tag.variants)
+}
+
+// table は width 文字の行を辞書順に並べたもの。key で始まる行の残りを返す。
+priv fn after(table: view str, width: u64, key: str) -> Option<str> {
+    let (low, high) = (0u64, table.len() / width)
+    while low < high {
+        let middle = (low + high) / 2
+        if table[width * middle..width * middle + key.len()] < key { low = middle + 1 } else { high = middle }
+    }
+    if width * low == table.len() || table[width * low..width * low + key.len()] != key { return .None }
+    .Some(table[width * low + key.len()..width * (low + 1)].clone())
+}
+
+priv fn padded(s: str) -> str { if s.len() == 2 { "$s " } else { s.clone() } }
+
+// 足りない部分を補った、言語・文字・地域。
+priv fn likely(t: LanguageTag) -> Option<(str, str, str)> {
+    let (language, script, territory) = (t.language.clone(), t.script.clone() ?? "", t.territory.clone() ?? "")
+    // 表の行と桁のそろわない手がかりで引くと、隣の列にまで当たってしまう。
+    if language.len() < 2 || language.len() > 3 || (script != "" && script.len() != 4) || territory.len() == 1 || territory.len() > 3 { return .None }
+    if language != "und" {
+        if territory != "" {
+            if after(BY_LANGUAGE_REGION, 10, "${padded(language)}${padded(territory)}") is .Some(found) { return .Some((language, found, territory)) }
+        }
+        if script != "" {
+            if after(BY_LANGUAGE_SCRIPT, 10, "${padded(language)}$script") is .Some(found) { return .Some((language, script, found.trim())) }
+        }
+        let .Some(index) = after(BY_LANGUAGE, 5, padded(language)) else { return .None }
+        let at = 7 * (26 * (index.byte(0) - 'a').to_u64() + (index.byte(1) - 'a').to_u64())
+        let place = PLACES[at..at + 7]
+        return .Some((language, if script == "" { place[..4].clone() } else { script }, if territory == "" { place[4..].trim() } else { territory }))
+    }
+    if script != "" {
+        if territory != "" {
+            if after(BY_SCRIPT_REGION, 10, "$script${padded(territory)}") is .Some(found) { return .Some((found.trim(), script, territory)) }
+        }
+        let .Some(found) = after(BY_SCRIPT, 10, script) else { return .None }
+        return .Some((found[..3].trim(), script, if territory == "" { found[3..].trim() } else { territory }))
+    }
+    if territory == "" { return .None }
+    let .Some(found) = after(BY_REGION, 10, padded(territory)) else { return .None }
+    .Some((found[..3].trim(), found[3..].clone(), territory))
+}
+
+/// The tag with its missing language, script and territory filled in with the most likely ones (CLDR 44): `zh-TW` gives `zh-Hant-TW`.
+/// What the tables do not know stays as it is.
+pub fn LanguageTag.maximize(t: LanguageTag) -> LanguageTag {
+    if t.language != "und" && t.script.is_some() && t.territory.is_some() { return t.clone() }
+    let .Some((language, script, territory)) = likely(t) else { return t.clone() }
+    LanguageTag { language: language, script: .Some(script), territory: .Some(territory), variants: t.variants.clone() }
+}
+
+/// The shortest tag that `maximize` turns back into the same one: `zh-Hant-TW` gives `zh-TW`.
+pub fn LanguageTag.minimize(t: LanguageTag) -> LanguageTag {
+    let full = t.maximize()
+    if full.script.is_none() || full.territory.is_none() || full.language == "und" { return full }
+    let shorter = LanguageTag { language: full.language.clone(), script: .None, territory: .None, variants: full.variants.clone() }
+    if shorter.maximize() == full { return shorter }
+    shorter.territory = full.territory.clone()
+    if shorter.maximize() == full { return shorter }
+    shorter.territory = .None
+    shorter.script = full.script.clone()
+    if shorter.maximize() == full { shorter } else { full }
+}
