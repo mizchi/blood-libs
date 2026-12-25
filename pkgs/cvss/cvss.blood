@@ -100,6 +100,37 @@ priv const METRICS: [Metric; 68] = [
     Metric { name: "U", values: "Clear Green Amber Red X", weights: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
 ]
 
+// 8 バイトまでの名前や値を 1 つの数にしたもの。長いものは、どれとも等しくならない。
+@inline
+priv fn key(text: [u8]) -> u64 {
+    if text.len() > 8 { return std.u64.MAX }
+    let k: u64 = 0
+    for i in 0..text.len() {
+        if text[i] == 0 { return std.u64.MAX }
+        k |= text[i].to_u64() << 8 * i
+    }
+    k
+}
+
+priv const NAMES: [u64; 68] = names()
+
+priv fn names() -> [u64; 68] {
+    let t: [u64; 68] = [0; 68]
+    for i in 0..68 { t[i] = key(METRICS[i].name) }
+    t
+}
+
+priv const VALUES: [[u64; 6]; 68] = values()
+
+priv fn values() -> [[u64; 6]; 68] {
+    let t: [[u64; 6]; 68] = [[0; 6]; 68]
+    for i in 0..68 {
+        let k: u64 = 0
+        for v in METRICS[i].values.split(" ") { t[i][k] = key(v); k += 1 }
+    }
+    t
+}
+
 priv fn Version.rows(v: Version) -> (u64, u64) { match v { .V2 => (0, 14), .V4 => (36, 68), _ => (14, 36) } }
 priv fn Version.required(v: Version) -> u64 { match v { .V2 => 6, .V4 => 11, _ => 8 } }
 
@@ -109,38 +140,36 @@ pub fn parse(s: str) -> Cvss fails { Error } {
         else if s.starts_with("CVSS:4.0/") { (.V4, 9) } else if s.starts_with("CVSS:") { fail .Version } else { (.V2, 0) }
     let first = version.rows().0
     let chosen: [u8; 32] = [ABSENT; 32]
-    let at: u64 = 0
-    for part in s.split_views("/") {
-        if at < head { at += part.len() + 1; continue }
-        let colon = std.text.find_byte_in(part, 0, part.len(), ':')
-        if colon == part.len() { fail .Unknown { at } }
-        let i = version.index(part[0..colon]) ?? fail .Unknown { at }
+    let b: [u8] = s
+    let at = head
+    while at <= b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), '/')
+        let colon = at
+        while colon < end && b[colon] != ':' { colon += 1 }
+        if colon == end { fail .Unknown { at } }
+        let i = version.index(key(b[at..colon])) ?? fail .Unknown { at }
         if chosen[i] != ABSENT { fail .Repeated { at } }
-        chosen[i] = value_index(METRICS[first + i], part[colon + 1..part.len()]) ?? fail .Unknown { at }
-        at += part.len() + 1
+        chosen[i] = value_index(first + i, key(b[colon + 1..end])) ?? fail .Unknown { at }
+        at = end + 1
     }
     for i in 0..version.required() { if chosen[i] == ABSENT { fail .Missing } }
     Cvss { version, chosen }
 }
 
-priv fn Version.index(v: Version, name: str) -> Option<u64> {
+priv fn Version.index(v: Version, name: u64) -> Option<u64> {
     let (first, last) = v.rows()
-    for i in first..last { if METRICS[i].name == name { return .Some(i - first) } }
+    for i in first..last { if NAMES[i] == name { return .Some(i - first) } }
     .None
 }
 
-priv fn value_index(m: Metric, value: str) -> Option<u8> {
-    let i: u8 = 0
-    for v in m.values.split_views(" ") {
-        if v == value { return .Some(i) }
-        i += 1
-    }
+priv fn value_index(row: u64, value: u64) -> Option<u8> {
+    for i in 0..6 { if VALUES[row][i] == value && value != 0 { return .Some(i.to_u8()) } }
     .None
 }
 
 /// The value of a metric as written, `N` for `AV` in the example above.
 pub fn Cvss.get(c: Cvss, metric: str) -> Option<str> {
-    let i = c.version.index(metric) ?? return .None
+    let i = c.version.index(key(metric)) ?? return .None
     if c.chosen[i] == ABSENT { return .None }
     .Some(METRICS[c.version.rows().0 + i].values.split(" ")[c.chosen[i].to_u64()].clone())
 }
@@ -162,16 +191,21 @@ impl std.Show for Cvss {
 }
 
 // 値が与えられ、しかも「未定義」でないか。
-priv fn Cvss.given(c: Cvss, metric: str) -> bool {
-    match c.get(metric) { .Some(v) => v != "X" && v != "ND", .None => false }
+priv fn Cvss.given(c: Cvss, i: u64) -> bool {
+    if c.chosen[i] == ABSENT { return false }
+    let v = VALUES[c.version.rows().0 + i][c.chosen[i].to_u64()]
+    v != key("X") && v != key("ND")
 }
 
-priv fn Cvss.weight(c: Cvss, metric: str, modified: bool, unset: f64 = 0.0) -> f64 {
-    let changed = "M${metric}"
-    if modified && c.given(changed) { return c.weight(changed, false) }
-    if !c.given(metric) { return unset }
-    let i = c.version.index(metric) ?? return unset
-    METRICS[c.version.rows().0 + i].weights[c.chosen[i].to_u64()]
+@inline
+priv fn Cvss.weight(c: Cvss, metric: str, modified: bool, unset: f64 = 0.0) -> f64 { c.weight_of(key(metric), modified) ?? unset }
+
+priv fn Cvss.weight_of(c: Cvss, metric: u64, modified: bool) -> Option<f64> {
+    // 環境に合わせて変えた値は、名前の頭に M が付く。
+    if modified && c.weight_of(metric << 8 | key("M"), false) is .Some(w) { return .Some(w) }
+    let i = c.version.index(metric)?
+    if !c.given(i) { return .None }
+    .Some(METRICS[c.version.rows().0 + i].weights[c.chosen[i].to_u64()])
 }
 
 /// The score of the flaw itself, from 0.0 to 10.0.
@@ -208,7 +242,7 @@ pub fn Cvss.environmental(c: Cvss) -> f64 {
 pub fn Cvss.score(c: Cvss) -> f64 {
     let (from, to) = c.version.rows()
     let last: u64 = 0
-    for i in from..to { if c.given(METRICS[i].name) { last = i - from } }
+    for i in 0..to - from { if c.given(i) { last = i } }
     let first_local: u64 = if c.version == .V2 { 9 } else { 11 }
     if c.version == .V4 || last >= first_local { c.environmental() } else if last >= c.version.required() { c.temporal() } else { c.base() }
 }
@@ -281,6 +315,20 @@ priv fn cell(c1: i64, c2: i64, c3: i64, c4: i64, c5: i64, c6: i64) -> Option<i64
     if x == 0 { .None } else { .Some(x.to_i64()) }
 }
 
+// 類ごとの、最も重い組。1 つの類に 1 行を当てる。
+priv const TOPS1: [[i64; 6]; 6] = [
+    [0, 0, 0, 0, 0, 0],
+    [1, 0, 0, 0, 0, 0], [0, 1, 0, 0, 0, 0], [0, 0, 1, 0, 0, 0],
+    [3, 0, 0, 0, 0, 0], [1, 1, 1, 0, 0, 0],
+]
+priv const TOPS36: [[i64; 6]; 11] = [
+    [0, 0, 0, 0, 0, 0],
+    [0, 0, 1, 1, 1, 0], [0, 0, 0, 1, 1, 1],
+    [1, 0, 0, 0, 0, 0], [0, 1, 0, 0, 0, 0],
+    [1, 0, 1, 0, 1, 0], [1, 0, 0, 0, 1, 1], [0, 1, 0, 1, 0, 1], [0, 1, 1, 1, 0, 0], [1, 1, 0, 0, 0, 1],
+    [1, 1, 1, 0, 0, 0],
+]
+
 // 等価類の中で最も重い組のうち、すべての値がこの脆弱性以上に重いものまでの段数の和。
 priv fn steps(have: [i64], tops: [[i64; 6]]) -> i64 {
     for top in tops {
@@ -302,7 +350,7 @@ priv fn Cvss.v4(c: Cvss, threat: bool, local: bool) -> f64 {
     for i in 0..15 {
         // 脅威と要求の指標は、未定義なら最も重いとみなす。
         let taken = if i == 11 { threat } else { i < 11 || local }
-        if taken { level[i] = c.weight(METRICS[from + i].name, local).to_i64() }
+        if taken { level[i] = (c.weight_of(NAMES[from + i], local) ?? 0.0).to_i64() }
     }
     let (av, ac, at, pr, ui) = (level[0], level[1], level[2], level[3], level[4])
     let (vc, vi, va, sc, si, sa) = (level[5], level[6], level[7], level[8], level[9], level[10])
@@ -317,18 +365,8 @@ priv fn Cvss.v4(c: Cvss, threat: bool, local: bool) -> f64 {
     let lower3 = cell(c1, c2, c3 + 1, c4, e, c6)
     let lower6 = cell(c1, c2, c3, c4, e, c6 + 1)
     let lower36 = if c6 == 1 { lower3 } else if c3 == 1 { lower6 } else { Option.Some(std.num.max(lower3 ?? 0, lower6 ?? 0)) }
-    let tops1: Vec<[i64; 6]> = match c1 {
-        0 => [[0, 0, 0, 0, 0, 0]]
-        1 => [[1, 0, 0, 0, 0, 0], [0, 1, 0, 0, 0, 0], [0, 0, 1, 0, 0, 0]]
-        _ => [[3, 0, 0, 0, 0, 0], [1, 1, 1, 0, 0, 0]]
-    }
-    let tops36: Vec<[i64; 6]> = match (c3, c6) {
-        (0, 0) => [[0, 0, 0, 0, 0, 0]]
-        (0, _) => [[0, 0, 1, 1, 1, 0], [0, 0, 0, 1, 1, 1]]
-        (1, 0) => [[1, 0, 0, 0, 0, 0], [0, 1, 0, 0, 0, 0]]
-        (1, _) => [[1, 0, 1, 0, 1, 0], [1, 0, 0, 0, 1, 1], [0, 1, 0, 1, 0, 1], [0, 1, 1, 1, 0, 0], [1, 1, 0, 0, 0, 1]]
-        _ => [[1, 1, 1, 0, 0, 0]]
-    }
+    let tops1: [[i64; 6]] = match c1 { 0 => TOPS1[..1], 1 => TOPS1[1..4], _ => TOPS1[4..] }
+    let tops36: [[i64; 6]] = match (c3, c6) { (0, 0) => TOPS36[..1], (0, _) => TOPS36[1..3], (1, 0) => TOPS36[3..5], (1, _) => TOPS36[5..10], _ => TOPS36[10..] }
     let steps4 = sc + si + sa - (match c4 { 0 => 1, 1 => 3, _ => 6 })
     let depth36: i64 = match (c3, c6) { (0, 0) => 7, (0, _) => 6, (1, _) => 8, _ => 10 }
     let count: i64 = 0

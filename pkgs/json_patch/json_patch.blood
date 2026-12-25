@@ -297,33 +297,42 @@ priv fn compare(a: std.json.Value, b: std.json.Value, path: str, mut out: Vec<Op
 /// The document with the members of `patch` laid over it: `null` removes a member, anything else that is
 /// not an object replaces it.
 pub fn merge(document: std.json.Value, patch: std.json.Value) -> std.json.Value {
-    match patch {
-        .Object { keys, .. } => {
-            let out: std.json.Value = if document is .Object { .. } { document.clone() } else { std.json.object().finish() }
-            for k in std.buf.view_of(keys) {
-                let new = match try patch.get(k) { .Ok(v) => v, .Err(_) => std.json.Value.Null }
-                let old: Option<std.json.Value> = match try out.get(k) { .Ok(v) => .Some(v), .Err(_) => .None }
-                let under: std.json.Value = match old { .Some(v) => v.clone(), .None => .Null }
-                if !(new is .Null) { out = put(move out, k, .Add(merge(under, new))) } else if old is .Some(_) { out = put(move out, k, .Remove) }
+    let .Object { keys: named, values: news } = patch else { return patch.clone() }
+    let names = std.buf.view_of(named)
+    let place: Map<str, u64> = Map.new()
+    if names.len() > FEW { for i in 0..names.len() { let _ = place.put(names[i].clone(), i) } }
+    let used: Vec<bool> = Vec.filled(names.len(), false)
+    let (keys, values): (buf<str>, buf<std.json.Value>) = (std.buf.new(), std.buf.new())
+    let room = names.len() + (if document is .Object { keys: olds, .. } { olds.len() } else { 0 })
+    keys.reserve(room)
+    values.reserve(room)
+    if document is .Object { keys: olds, values: under } {
+        for i in 0..olds.len() {
+            let new = match last(names, place, olds[i]) {
+                .Some(at) => { used[at] = true; if news[at] is .Null { continue }; merge(under[i], news[at]) }
+                .None => under[i].clone()
             }
-            out
+            keys.push(olds[i].clone())
+            values.push(move new)
         }
-        _ => patch.clone()
     }
+    for i in 0..names.len() {
+        // 同じ名前が 2 度あれば、最初の場所に最後の値を置く。
+        if used[i] { continue }
+        let at = last(names, place, names[i]) ?? i
+        if used[at] || news[at] is .Null { continue }
+        used[at] = true
+        keys.push(names[i].clone())
+        values.push(merge(.Null, news[at]))
+    }
+    .Object { keys, values }
 }
 
-// 一番上のメンバーを変える。消すのは、あると分かっているときだけ。
-priv fn put(move object: std.json.Value, key: str, move change: Change) -> std.json.Value {
-    match move object {
-        .Object { keys, values } => {
-            let at = keys.len()
-            for i in 0..keys.len() { if keys[i] == key { at = i } }
-            match move change {
-                .Add(v) | .Replace(v) => if at < keys.len() { values[at] = move v } else { keys.push(key.clone()); values.push(move v) }
-                .Remove => { remove(mut keys, at); remove(mut values, at) }
-            }
-            .Object { keys, values }
-        }
-        other => other
-    }
+// これより多い名前は Map で探す。
+priv const FEW: u64 = 8
+
+priv fn last(names: [str], place: Map<str, u64>, name: str) -> Option<u64> {
+    if names.len() > FEW { return place.lookup_str(name) }
+    for i in 0..names.len() { if names[names.len() - 1 - i] == name { return .Some(names.len() - 1 - i) } }
+    .None
 }
