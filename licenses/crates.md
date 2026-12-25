@@ -1,8 +1,8 @@
-# 移植元の crate
+# Licences of the original crates
 
-著作権とライセンスは元の crate のもの。複数から選べるものは、そのどれでも使える。
+The copyright and licence are those of the original crate. Where a crate offers a choice of licences, any one of them can be used.
 
-| crate | 版 | ライセンス | 著作権表示 |
+| Crate | Version | Licence | Copyright notice |
 | --- | --- | --- | --- |
 | aes | 0.9.4 | MIT OR Apache-2.0 | Copyright (c) 2018-2024 The RustCrypto Project Developers<br>Copyright (c) 2018 Artyom Pavlov |
 | aes-gcm-siv | 0.12.1 | MIT OR Apache-2.0 | Copyright (c) 2019-2026 The RustCrypto Project Developers |
