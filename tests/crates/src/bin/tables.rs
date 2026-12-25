@@ -2,6 +2,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use unicode_normalization::char as norm;
+use unicode_segmentation::UnicodeSegmentation;
 
 const DIGITS: &[u8; 64] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+-";
 
@@ -163,6 +164,10 @@ fn segmentation() {
     mark("word_cat_table", &|kind| number(&WORD, kind));
     mark("emoji_cat_table", &|kind| u64::from(kind == "Extended_Pictographic") << 5);
     mark("sentence_cat_table", &|kind| number(&SENTENCE, kind) << 8);
+    // 1 文字だけの文字列が語として残るのは、文字か数字のとき。
+    for c in '\0'..=char::MAX {
+        if c.to_string().unicode_words().next().is_some() { xs[c as usize] |= 1 << 6 }
+    }
     let mut f = File::new("segmentation", "unicode-segmentation");
     f.trie("KINDS", "u16", &per_char(|c| xs[c as usize]));
     f.save("segmentation");

@@ -24,29 +24,74 @@ pub fn stem(word: str, language: Language) -> str {
 // 語尾を落としてよい範囲の始まりを、バイト位置で持つ。text が短くなっても、位置はそのまま使う。
 priv struct Word { text: str, v: u64 = 0, p1: u64 = 0, p2: u64 = 0 }
 
+// 語尾 1 つ。最後の 8 バイトを low に、その前の 8 バイトを high に詰める。最後のバイトが一番下の桁に来る。
+@derive(Copy)
+priv struct Ending { low: u64, high: u64, size: u64, rule: u64 }
+
+// 長い順に並べた語尾。last は最後のバイトの下 6 ビットの集合で、どれにも合わない語をすぐに見分ける。
+priv struct Endings { all: Vec<Ending>, to: Vec<str>, last: u64 }
+
+// 規則は (空白で区切った語尾, 置き換え)。語尾は 16 バイトまで。定数の表を作るためのもの。
+priv fn endings(rules: [(str, str)]) -> Endings {
+    let out = Endings { all: [], to: [], last: 0 }
+    for i in 0..rules.len() {
+        for suffix in rules[i].0.split(" ") {
+            let text: [u8] = suffix
+            let size = text.len()
+            out.all.push(Ending { low: tail(text), high: if size > 8 { tail(text[..size - 8]) } else { 0 }, size, rule: i })
+            out.last |= 1 << (text[size - 1] & 63).to_u64()
+        }
+        out.to.push(rules[i].1.clone())
+    }
+    out.all.sort_by { a, b => b.size.cmp(a.size) }
+    out
+}
+
+// 最後の 8 バイト。足りない上の桁は 0。
+@inline
+priv fn tail(text: [u8]) -> u64 {
+    if text.len() >= 8 { return std.bytes.load_u64_be(text, text.len() - 8) }
+    let out: u64 = 0
+    for b in text { out = out << 8 | b.to_u64() }
+    out
+}
+
 // 合った語尾の始まりと、規則の番号。
 @derive(Copy)
 priv struct Hit { at: u64, rule: u64 }
 
-// 空白で区切った語尾のうち、from 以降に収まる最も長いものの始まり。
+// from 以降に収まる最も長い語尾。
+priv fn ending(text: str, endings: Endings, from: u64) -> Option<Hit> {
+    let text: [u8] = text
+    let n = text.len()
+    if n == 0 || endings.last >> (text[n - 1] & 63).to_u64() & 1 == 0 { return .None }
+    let low = tail(text)
+    for e in endings.all {
+        let same = if e.size <= 8 { (low ^ e.low) << 64 - 8 * e.size == 0 } else { low == e.low && (tail(text[..n - 8]) ^ e.high) << 128 - 8 * e.size == 0 }
+        if same && e.size + from <= n { return .Some(Hit { at: n - e.size, rule: e.rule }) }
+    }
+    .None
+}
+
+// 空白で区切った語尾のうち、from 以降に収まる最も長いものの始まり。表にするまでもない短い並びに使う。
 priv fn longest(text: str, suffixes: str, from: u64) -> Option<u64> {
-    let best = text.len() + 1
-    for suffix in suffixes.split(" ") {
-        if suffix.len() + from <= text.len() && text.len() - suffix.len() < best && text.ends_with(suffix) { best = text.len() - suffix.len() }
+    let text: [u8] = text
+    let list: [u8] = suffixes
+    let size: u64 = 0
+    let start: u64 = 0
+    for i in 0..=list.len() {
+        if i < list.len() && list[i] != ' ' { continue }
+        if i - start > size && i - start + from <= text.len() && std.bytes.ends_with(text, list[start..i]) { size = i - start }
+        start = i + 1
     }
-    if best > text.len() { .None } else { .Some(best) }
+    if size == 0 { .None } else { .Some(text.len() - size) }
 }
 
-// 規則は (空白で区切った語尾, 置き換え)。どの規則の語尾よりも長いものを選ぶ。
-priv fn ending(w: Word, rules: [(str, str)], from: u64) -> Option<Hit> {
-    let best: Option<Hit> = .None
-    for i in 0..rules.len() {
-        if longest(w.text, rules[i].0, from) is .Some(at) { if best is .None || (best is .Some(b) && at < b.at) { best = .Some(Hit { at, rule: i }) } }
-    }
-    best
+priv fn cut(mut w: Word, at: u64, to: str) {
+    let text = w.text[0..at].clone()
+    text.push(to)
+    w.text = move text
 }
-
-priv fn cut(mut w: Word, at: u64, to: str) { w.text = "${w.text[0..at]}$to" }
 
 // 最も長い語尾が from 以降で始まるなら、落とす。
 priv fn drop_ending(mut w: Word, suffixes: str, from: u64) -> bool {
@@ -54,6 +99,24 @@ priv fn drop_ending(mut w: Word, suffixes: str, from: u64) -> bool {
         .Some(at) if at >= from => { cut(mut w, at, ""); true }
         _ => false
     }
+}
+
+// 母音の集合。ASCII の後ろの半分と、0xc0 からのラテン文字と、0x400 からのキリル文字を、64 文字ずつのビットで持つ。
+priv struct Letters { bits: [u64; 4] }
+
+priv fn letters(set: str) -> Letters {
+    let out = Letters { bits: [0; 4] }
+    for c in set.chars() { out.bits[group(c)] |= 1 << (c & 63).to_u64() }
+    out
+}
+
+@inline
+priv fn group(c: u32) -> u64 { match c >> 6 { 1 => 0, 3 => 1, 16 => 2, 17 => 3, _ => 4 } }
+
+@inline
+priv fn holds(l: Letters, c: u32) -> bool {
+    let g = group(c)
+    g < 4 && l.bits[g] >> (c & 63).to_u64() & 1 == 1
 }
 
 priv fn has(set: str, c: u32) -> bool {
@@ -65,26 +128,28 @@ priv fn has(set: str, c: u32) -> bool {
 priv fn before(s: str, at: u64) -> u32 { if at == 0 { 0 } else { std.text.decode_char(s, previous(s, at)).c } }
 
 priv fn previous(s: str, at: u64) -> u64 {
+    let text: [u8] = s
     let i = at - 1
-    while i > 0 && !s.is_char_boundary(i) { i -= 1 }
+    while i > 0 && text[i] & 0xc0 == 0x80 { i -= 1 }
     i
 }
 
 priv fn follows(w: Word, at: u64, set: str) -> bool { has(set, before(w.text, at)) }
-priv fn follows_other(w: Word, at: u64, set: str) -> bool { at > 0 && !follows(w, at, set) }
+priv fn follows_vowel(w: Word, at: u64, vowels: Letters) -> bool { holds(vowels, before(w.text, at)) }
+priv fn follows_other(w: Word, at: u64, vowels: Letters) -> bool { at > 0 && !follows_vowel(w, at, vowels) }
 
 // from から先で、母音(か、そうでない文字)を 1 つ見つけた次の位置。なければ末尾。
-priv fn past(s: str, from: u64, vowels: str, vowel: bool) -> u64 {
+priv fn past(s: str, from: u64, vowels: Letters, vowel: bool) -> u64 {
     let at = from
     while at < s.len() {
         let c = std.text.decode_char(s, at)
         at += c.len
-        if has(vowels, c.c) == vowel { return at }
+        if holds(vowels, c.c) == vowel { return at }
     }
     at
 }
 
-priv fn past_syllable(s: str, from: u64, vowels: str) -> u64 { past(s, past(s, from, vowels, true), vowels, false) }
+priv fn past_syllable(s: str, from: u64, vowels: Letters) -> u64 { past(s, past(s, from, vowels, true), vowels, false) }
 
 priv fn skip(s: str, count: u64) -> u64 {
     let at: u64 = 0
@@ -93,7 +158,7 @@ priv fn skip(s: str, count: u64) -> u64 {
 }
 
 // 母音に挟まれて子音として働く文字を、大文字にして区別する。
-priv fn mark_between(s: str, vowels: str, letters: str) -> str {
+priv fn mark_between(s: str, vowels: Letters, letters: str) -> str {
     let out = str.with_capacity(s.len())
     let last: u32 = 0
     let at: u64 = 0
@@ -101,7 +166,7 @@ priv fn mark_between(s: str, vowels: str, letters: str) -> str {
         let c = std.text.decode_char(s, at)
         at += c.len
         let next: u32 = if at < s.len() { std.text.decode_char(s, at).c } else { 0 }
-        last = if has(letters, c.c) && has(vowels, last) && has(vowels, next) { std.text.upper_char(c.c) } else { c.c }
+        last = if has(letters, c.c) && holds(vowels, last) && holds(vowels, next) { std.text.upper_char(c.c) } else { c.c }
         out.push_char(std.text.Char.check(last) ?? c.c)
     }
     out
@@ -120,37 +185,49 @@ priv fn replaced(s: str, from: str, to: str) -> str {
     out
 }
 
-priv const ENGLISH_VOWELS: str = "aeiouy"
-priv const ENGLISH_WHOLE: [(str, str); 18] = [
+priv const ENGLISH_VOWELS: Letters = letters("aeiouy")
+priv const ENGLISH_WHOLE: Endings = endings([
     ("skis", "ski"), ("skies", "sky"), ("dying", "die"), ("lying", "lie"), ("tying", "tie"), ("idly", "idl"), ("gently", "gentl"), ("ugly", "ugli"), ("early", "earli")
     ("only", "onli"), ("singly", "singl"), ("andes", "andes"), ("atlas", "atlas"), ("bias", "bias"), ("cosmos", "cosmos"), ("howe", "howe"), ("news", "news"), ("sky", "sky")
-]
-priv const ENGLISH_2: [(str, str); 15] = [
+])
+priv const ENGLISH_2: Endings = endings([
     ("li", ""), ("ogi", "og"), ("tional", "tion"), ("enci", "ence"), ("anci", "ance"), ("abli", "able"), ("entli", "ent"), ("izer ization", "ize"), ("ational ation ator", "ate")
     ("alism aliti alli", "al"), ("fulness fulli", "ful"), ("ousli ousness", "ous"), ("iveness iviti", "ive"), ("biliti bli", "ble"), ("lessli", "less")
-]
-priv const ENGLISH_3: [(str, str); 6] = [("ative", ""), ("tional", "tion"), ("ational", "ate"), ("alize", "al"), ("icate iciti ical", "ic"), ("ful ness", "")]
+])
+priv const ENGLISH_3: Endings = endings([("ative", ""), ("tional", "tion"), ("ational", "ate"), ("alize", "al"), ("icate iciti ical", "ic"), ("ful ness", "")])
+
+priv const ENGLISH_KEPT: Endings = endings([("inning outing canning herring earring proceed exceed succeed", "")])
+priv const ENGLISH_POSSESSIVE: Endings = endings([("' 's 's'", "")])
+priv const ENGLISH_PLURAL: Endings = endings([("sses", "ss"), ("ied ies", "i"), ("s", ""), ("us ss", "")])
+priv const ENGLISH_PAST: Endings = endings([("eed eedly", "ee"), ("ed edly ing ingly", "")])
+priv const ENGLISH_LEFT: Endings = endings([("at bl iz", ""), ("bb dd ff gg mm nn pp rr tt", "")])
+priv const ENGLISH_4: Endings = endings([("al ance ence er ic able ible ant ement ment ent ism ate iti ous ive ize", ""), ("ion", "")])
 
 priv fn english(word: str) -> str {
-    for (whole, to) in ENGLISH_WHOLE { if word == whole { return to.clone() } }
+    if ending(word, ENGLISH_WHOLE, 0) is .Some(h) { if h.at == 0 { return ENGLISH_WHOLE.to[h.rule].clone() } }
     if skip(word, 2) == word.len() { return word.clone() }
-    let text = ""
-    let quote: u64 = if word.starts_with("'") { 1 } else { 0 }
-    for c in word[quote..word.len()].chars() {
-        text.push_char(if c == 'y' && (text.is_empty() || has(ENGLISH_VOWELS, before(text, text.len()))) { std.text.Char('Y') } else { c })
-    }
-    let w = Word { text }
+    let w = Word { text: mark_y(word) }
     w.p1 = past_syllable(w.text, 0, ENGLISH_VOWELS)
     for start in ["gener", "commun", "arsen"] { if w.text.starts_with(start) { w.p1 = start.len() } }
     w.p2 = past_syllable(w.text, w.p1, ENGLISH_VOWELS)
     english_plural(mut w)
-    if !["inning", "outing", "canning", "herring", "earring", "proceed", "exceed", "succeed"].any({ x => x == w.text }) { english_suffixes(mut w) }
-    replaced(w.text, "Y", "y")
+    if !(ending(w.text, ENGLISH_KEPT, 0) is .Some(h) && h.at == 0) { english_suffixes(mut w) }
+    if w.text.contains("Y") { std.text.replace_ascii_byte(w.text, 'Y', 'y') } else { w.text }
+}
+
+// 語の頭のアポストロフィを落とし、子音として働く y を大文字にする。
+priv fn mark_y(word: str) -> str {
+    let quote: u64 = if word.starts_with("'") { 1 } else { 0 }
+    let text = word[quote..word.len()].clone()
+    if !text.contains("y") { return text }
+    let text = std.bytes.of_str(text)
+    for i in 0..text.len() { if text[i] == 'y' && (i == 0 || holds(ENGLISH_VOWELS, text[i - 1].to_u32())) { text[i] = 'Y' } }
+    text.into_str() ?? ""
 }
 
 priv fn english_plural(mut w: Word) {
-    drop_ending(mut w, "' 's 's'", 0)
-    let h = match ending(w, [("sses", "ss"), ("ied ies", "i"), ("s", ""), ("us ss", "")], 0) { .Some(h) => h, .None => return }
+    if ending(w.text, ENGLISH_POSSESSIVE, 0) is .Some(h) { cut(mut w, h.at, "") }
+    let h = match ending(w.text, ENGLISH_PLURAL, 0) { .Some(h) => h, .None => return }
     match h.rule {
         0 => cut(mut w, h.at, "ss")
         1 => cut(mut w, h.at, if h.at > skip(w.text, 1) { "i" } else { "ie" })
@@ -162,26 +239,26 @@ priv fn english_plural(mut w: Word) {
 
 priv fn has_vowel(s: str, end: u64) -> bool {
     let at = past(s, 0, ENGLISH_VOWELS, true)
-    at <= end && has(ENGLISH_VOWELS, before(s, at))
+    at <= end && holds(ENGLISH_VOWELS, before(s, at))
 }
 
 // 短い音節で終わるか。hop の e は落とさない、という判断に使う。
 priv fn is_short(s: str, end: u64) -> bool {
     if end == 0 { return false }
     let middle = previous(s, end)
-    if has(ENGLISH_VOWELS, before(s, end)) || !has(ENGLISH_VOWELS, before(s, middle)) { return false }
+    if holds(ENGLISH_VOWELS, before(s, end)) || !holds(ENGLISH_VOWELS, before(s, middle)) { return false }
     let first = previous(s, middle)
-    first == 0 || (!has("wxY", before(s, end)) && !has(ENGLISH_VOWELS, before(s, first)))
+    first == 0 || (!has("wxY", before(s, end)) && !holds(ENGLISH_VOWELS, before(s, first)))
 }
 
 priv fn english_suffixes(mut w: Word) {
     if w.text.is_empty() { return }
-    match ending(w, [("eed eedly", "ee"), ("ed edly ing ingly", "")], 0) {
+    match ending(w.text, ENGLISH_PAST, 0) {
         .Some(h) if h.rule == 0 => if h.at >= w.p1 { cut(mut w, h.at, "ee") }
         .Some(h) if has_vowel(w.text, h.at) => {
             cut(mut w, h.at, "")
             let n = w.text.len()
-            match ending(w, [("at bl iz", ""), ("bb dd ff gg mm nn pp rr tt", "")], 0) {
+            match ending(w.text, ENGLISH_LEFT, 0) {
                 .Some(h) => if h.rule == 0 { w.text.push("e") } else { cut(mut w, n - 1, "") }
                 .None => if n == w.p1 && is_short(w.text, n) { w.text.push("e") }
             }
@@ -189,43 +266,47 @@ priv fn english_suffixes(mut w: Word) {
         _ => {}
     }
     let last = w.text.len() - 1
-    if longest(w.text, "y Y", 0).is_some() && follows_other(w, last, ENGLISH_VOWELS) && previous(w.text, last) > 0 { cut(mut w, last, "i") }
-    match ending(w, ENGLISH_2, 0) {
-        .Some(h) if h.at >= w.p1 && (h.rule > 1 || follows(w, h.at, if h.rule == 0 { "cdeghkmnrt" } else { "l" })) => cut(mut w, h.at, ENGLISH_2[h.rule].1)
+    if (w.text.byte(last) == 'y' || w.text.byte(last) == 'Y') && follows_other(w, last, ENGLISH_VOWELS) && previous(w.text, last) > 0 { cut(mut w, last, "i") }
+    match ending(w.text, ENGLISH_2, 0) {
+        .Some(h) if h.at >= w.p1 && (h.rule > 1 || follows(w, h.at, if h.rule == 0 { "cdeghkmnrt" } else { "l" })) => cut(mut w, h.at, ENGLISH_2.to[h.rule])
         _ => {}
     }
-    match ending(w, ENGLISH_3, 0) {
-        .Some(h) if h.at >= (if h.rule == 0 { w.p2 } else { w.p1 }) => cut(mut w, h.at, ENGLISH_3[h.rule].1)
+    match ending(w.text, ENGLISH_3, 0) {
+        .Some(h) if h.at >= (if h.rule == 0 { w.p2 } else { w.p1 }) => cut(mut w, h.at, ENGLISH_3.to[h.rule])
         _ => {}
     }
-    match ending(w, [("al ance ence er ic able ible ant ement ment ent ism ate iti ous ive ize", ""), ("ion", "")], 0) {
+    match ending(w.text, ENGLISH_4, 0) {
         .Some(h) if h.at >= w.p2 && (h.rule == 0 || follows(w, h.at, "st")) => cut(mut w, h.at, "")
         _ => {}
     }
-    match ending(w, [("e", ""), ("l", "")], 0) {
-        .Some(h) if h.at >= w.p2 && (h.rule == 0 || follows(w, h.at, "l")) => cut(mut w, h.at, "")
-        .Some(h) if h.rule == 0 && h.at >= w.p1 && !is_short(w.text, h.at) => cut(mut w, h.at, "")
+    let last = w.text.len() - 1
+    match w.text.byte(last) {
+        'e' if last >= w.p2 || (last >= w.p1 && !is_short(w.text, last)) => cut(mut w, last, "")
+        'l' if last >= w.p2 && follows(w, last, "l") => cut(mut w, last, "")
         _ => {}
     }
 }
 
-priv const GERMAN_VOWELS: str = "aeiouyäöü"
+priv const GERMAN_VOWELS: Letters = letters("aeiouyäöü")
 
+priv const GERMAN_1: Endings = endings([("em ern er", ""), ("e en es", ""), ("s", "")])
+priv const GERMAN_2: Endings = endings([("en er est", ""), ("st", "")])
+priv const GERMAN_3: Endings = endings([("end ung", ""), ("ig ik isch", ""), ("lich heit", ""), ("keit", "")])
 priv fn german(word: str) -> str {
     let w = Word { text: mark_between(std.text.replace(word, "ß", "ss"), GERMAN_VOWELS, "uy") }
     set_german_regions(mut w)
-    match ending(w, [("em ern er", ""), ("e en es", ""), ("s", "")], 0) {
+    match ending(w.text, GERMAN_1, 0) {
         .Some(h) if h.at >= w.p1 && (h.rule < 2 || follows(w, h.at, "bdfghklmnrt")) => {
             cut(mut w, h.at, "")
             if h.rule == 1 && w.text.ends_with("niss") { cut(mut w, h.at - 1, "") }
         }
         _ => {}
     }
-    match ending(w, [("en er est", ""), ("st", "")], 0) {
+    match ending(w.text, GERMAN_2, 0) {
         .Some(h) if h.at >= w.p1 && (h.rule == 0 || (follows(w, h.at, "bdfghklmnt") && h.at > skip(w.text, 3))) => cut(mut w, h.at, "")
         _ => {}
     }
-    match ending(w, [("end ung", ""), ("ig ik isch", ""), ("lich heit", ""), ("keit", "")], 0) {
+    match ending(w.text, GERMAN_3, 0) {
         .Some(h) if h.at >= w.p2 && !(h.rule == 1 && follows(w, h.at, "e")) => {
             cut(mut w, h.at, "")
             match h.rule {
@@ -248,7 +329,7 @@ priv fn set_german_regions(mut w: Word) {
     w.p2 = past_syllable(w.text, first, GERMAN_VOWELS)
 }
 
-priv fn nordic(word: str, vowels: str) -> Word {
+priv fn nordic(word: str, vowels: Letters) -> Word {
     let third = skip(word, 3)
     let first = past_syllable(word, 0, vowels)
     Word { text: word.clone(), p1: if first < third { third } else { first } }
@@ -259,18 +340,19 @@ priv fn undouble(mut w: Word, pairs: str) {
     if longest(w.text, pairs, w.p1) is .Some(_) { cut(mut w, w.text.len() - 1, "") }
 }
 
-priv const DANISH_MAIN: str = "hed ethed ered e erede ende erende ene erne ere en heden eren er heder erer heds es endes erendes enes ernes eres ens hedens erens ers ets erets et eret"
-priv const NORDIC_VOWELS: str = "aeiouyæåø"
+priv const DANISH_MAIN: Endings = endings([("hed ethed ered e erede ende erende ene erne ere en heden eren er heder erer heds es endes erendes enes ernes eres ens hedens erens ers ets erets et eret", ""), ("s", "")])
+priv const DANISH_OTHER: Endings = endings([("ig lig elig els", ""), ("løst", "løs")])
+priv const NORDIC_VOWELS: Letters = letters("aeiouyæåø")
 
 priv fn danish(word: str) -> str {
     let w = nordic(word, NORDIC_VOWELS)
-    match ending(w, [(DANISH_MAIN, ""), ("s", "")], w.p1) {
+    match ending(w.text, DANISH_MAIN, w.p1) {
         .Some(h) if h.rule == 0 || follows(w, h.at, "abcdfghjklmnoprtvyzå") => cut(mut w, h.at, "")
         _ => {}
     }
     undouble(mut w, "gd dt gt kt")
     if w.text.ends_with("igst") { cut(mut w, w.text.len() - 2, "") }
-    match ending(w, [("ig lig elig els", ""), ("løst", "løs")], w.p1) {
+    match ending(w.text, DANISH_OTHER, w.p1) {
         .Some(h) if h.rule == 0 => { cut(mut w, h.at, ""); undouble(mut w, "gd dt gt kt") }
         .Some(h) => cut(mut w, h.at, "løs")
         .None => {}
@@ -283,51 +365,54 @@ priv fn danish(word: str) -> str {
     w.text
 }
 
-priv const NORWEGIAN_MAIN: str = "a e ede ande ende ane ene hetene en heten ar er heter as es edes endes enes hetenes ens hetens ers ets et het ast"
+priv const NORWEGIAN_MAIN: Endings = endings([("a e ede ande ende ane ene hetene en heten ar er heter as es edes endes enes hetenes ens hetens ers ets et het ast", ""), ("s", ""), ("erte ert", "er")])
 
+priv const NORWEGIAN_OTHER: Endings = endings([("leg eleg ig eig lig elig els lov elov slov hetslov", "")])
 priv fn norwegian(word: str) -> str {
     let w = nordic(word, NORDIC_VOWELS)
-    match ending(w, [(NORWEGIAN_MAIN, ""), ("s", ""), ("erte ert", "er")], w.p1) {
+    match ending(w.text, NORWEGIAN_MAIN, w.p1) {
         .Some(h) if h.rule == 2 => cut(mut w, h.at, "er")
         .Some(h) if h.rule == 0 || follows(w, h.at, "bcdfghjlmnoprtvyz") || (follows(w, h.at, "k") && follows_other(w, h.at - 1, NORDIC_VOWELS)) => cut(mut w, h.at, "")
         _ => {}
     }
     undouble(mut w, "dt vt")
-    if longest(w.text, "leg eleg ig eig lig elig els lov elov slov hetslov", w.p1) is .Some(at) { cut(mut w, at, "") }
+    if ending(w.text, NORWEGIAN_OTHER, w.p1) is .Some(h) { cut(mut w, h.at, "") }
     w.text
 }
 
-priv const SWEDISH_MAIN: str = "a arna erna heterna orna ad e ade ande arne are aste en anden aren heten ern ar er heter or as arnas ernas ornas es ades andes ens arens hetens erns at andet het ast"
-priv const SWEDISH_OTHER: [(str, str); 3] = [("ig lig els", ""), ("löst", "lös"), ("fullt", "full")]
+priv const SWEDISH_VOWELS: Letters = letters("aeiouyäåö")
+priv const SWEDISH_MAIN: Endings = endings([("a arna erna heterna orna ad e ade ande arne are aste en anden aren heten ern ar er heter or as arnas ernas ornas es ades andes ens arens hetens erns at andet het ast", ""), ("s", "")])
+priv const SWEDISH_OTHER: Endings = endings([("ig lig els", ""), ("löst", "lös"), ("fullt", "full")])
 
 priv fn swedish(word: str) -> str {
-    let w = nordic(word, "aeiouyäåö")
-    match ending(w, [(SWEDISH_MAIN, ""), ("s", "")], w.p1) {
+    let w = nordic(word, SWEDISH_VOWELS)
+    match ending(w.text, SWEDISH_MAIN, w.p1) {
         .Some(h) if h.rule == 0 || follows(w, h.at, "bcdfghjklmnoprtvy") => cut(mut w, h.at, "")
         _ => {}
     }
     undouble(mut w, "dd gd nn dt gt kt tt")
-    if ending(w, SWEDISH_OTHER, w.p1) is .Some(h) { cut(mut w, h.at, SWEDISH_OTHER[h.rule].1) }
+    if ending(w.text, SWEDISH_OTHER, w.p1) is .Some(h) { cut(mut w, h.at, SWEDISH_OTHER.to[h.rule]) }
     w.text
 }
 
-priv const RUSSIAN_GERUND: [(str, str); 2] = [("в вши вшись", ""), ("ив ивши ившись ыв ывши ывшись", "")]
-priv const RUSSIAN_ADJECTIVE: str = "ее ие ые ое ими ыми ей ий ый ой ем им ым ом его ого ему ому их ых ую юю ая яя ою ею"
-priv const RUSSIAN_PARTICIPLE: [(str, str); 2] = [("ем нн вш ющ щ", ""), ("ивш ывш ующ", "")]
-priv const RUSSIAN_VERB: [(str, str); 2] = [
+priv const RUSSIAN_VOWELS: Letters = letters("аеиоуыэюя")
+priv const RUSSIAN_GERUND: Endings = endings([("в вши вшись", ""), ("ив ивши ившись ыв ывши ывшись", "")])
+priv const RUSSIAN_ADJECTIVE: Endings = endings([("ее ие ые ое ими ыми ей ий ый ой ем им ым ом его ого ему ому их ых ую юю ая яя ою ею", "")])
+priv const RUSSIAN_PARTICIPLE: Endings = endings([("ем нн вш ющ щ", ""), ("ивш ывш ующ", "")])
+priv const RUSSIAN_VERB: Endings = endings([
     ("ла на ете йте ли й л ем н ло но ет ют ны ть ешь нно", "")
     ("ила ыла ена ейте уйте ите или ыли ей уй ил ыл им ым ен ило ыло ено ят ует уют ит ыт ены ить ыть ишь ую ю", "")
-]
-priv const RUSSIAN_NOUN: str = "а ев ов ие ье е иями ями ами еи ии и ией ей ой ий й иям ям ием ем ам ом о у ах иях ях ы ь ию ью ю ия ья я"
+])
+priv const RUSSIAN_NOUN: Endings = endings([("а ев ов ие ье е иями ями ами еи ии и ией ей ой ий й иям ям ием ем ам ом о у ах иях ях ы ь ию ью ю ия ья я", "")])
 
 priv fn russian(word: str) -> str {
-    let vowels = "аеиоуыэюя"
+    let vowels: view Letters = RUSSIAN_VOWELS
     let w = Word { text: word.clone() }
     w.v = past(word, 0, vowels, true)
     w.p2 = past_syllable(word, past(word, w.v, vowels, false), vowels)
     if !after_a(mut w, RUSSIAN_GERUND) {
         russian_drop(mut w, "ся сь")
-        if russian_drop(mut w, RUSSIAN_ADJECTIVE) { after_a(mut w, RUSSIAN_PARTICIPLE) } else if !after_a(mut w, RUSSIAN_VERB) { russian_drop(mut w, RUSSIAN_NOUN) }
+        if russian_drop_any(mut w, RUSSIAN_ADJECTIVE) { after_a(mut w, RUSSIAN_PARTICIPLE) } else if !after_a(mut w, RUSSIAN_VERB) { russian_drop_any(mut w, RUSSIAN_NOUN) }
     }
     russian_drop(mut w, "и")
     if longest(w.text, "ост ость", w.v) is .Some(at) { if at >= w.p2 { cut(mut w, at, "") } }
@@ -338,6 +423,12 @@ priv fn russian(word: str) -> str {
     w.text
 }
 
+priv fn russian_drop_any(mut w: Word, endings: Endings) -> bool {
+    let h = match ending(w.text, endings, w.v) { .Some(h) => h, .None => return false }
+    cut(mut w, h.at, "")
+    true
+}
+
 priv fn russian_drop(mut w: Word, suffixes: str) -> bool {
     let at = match longest(w.text, suffixes, w.v) { .Some(at) => at, .None => return false }
     cut(mut w, at, "")
@@ -345,8 +436,8 @@ priv fn russian_drop(mut w: Word, suffixes: str) -> bool {
 }
 
 // 1 つ目の規則の語尾は、а か я の後でだけ落とす。
-priv fn after_a(mut w: Word, rules: [(str, str)]) -> bool {
-    match ending(w, rules, w.v) {
+priv fn after_a(mut w: Word, endings: Endings) -> bool {
+    match ending(w.text, endings, w.v) {
         .Some(h) if h.rule == 1 || (h.at > w.v && follows(w, h.at, "ая")) => { cut(mut w, h.at, ""); true }
         _ => false
     }

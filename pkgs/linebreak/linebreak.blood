@@ -53,6 +53,8 @@ priv const INITIAL: u64 = 1 << 51
 priv const FINAL: u64 = 1 << 52
 priv const PICTURE: u64 = 1 << 53
 priv const DOTTED: u64 = 1 << 54
+// 最後に吸収した結合文字が U+200D だったこと。表にはなく、読むときに付ける。
+priv const JOINED: u64 = 1 << 55
 
 priv const NEWLINE: u64 = BK | CR | LF | NL
 priv const LETTER: u64 = AL | HL
@@ -66,28 +68,33 @@ pub struct Break { at: u64, hard: bool }
 
 /// Every break of `text`, its end (always a hard one) included and its start left out.
 pub fn linebreaks(text: str) -> Vec<Break> {
-    let units = Units { kinds: [], starts: [], joined: [] }
-    for (at, c) in text.char_indices() { units.push(at, kind_of(c)) }
-    let out: Vec<Break> = []
-    // 直前の空白を飛ばした位置、数の途中か(LB25)、続いている国旗用文字の数(LB30a)。
-    let solid: Option<u64> = .None
-    let number: Number = .No
-    let flags: u64 = 0
-    for i in 0..units.kinds.len() {
-        let k = units.kinds[i]
-        if i > 0 {
-            match units.between(i, solid, number, flags) {
-                .Hard => out.push(Break { at: units.starts[i], hard: true })
-                .Allowed => out.push(Break { at: units.starts[i], hard: false })
-                .No => {}
-            }
+    if text.is_empty() { return [] }
+    let out: Vec<Break> = Vec.with_capacity(text.len() / 8 + 1)
+    let at: u64 = 0
+    let a = read(text, mut at, 0)
+    let b = read(text, mut at, a.kind)
+    let after = read(text, mut at, b.kind)
+    // 文の始まりと終わりは、規則では改行と同じに働く。
+    let s = Seen { before: BK, solid: 0, solid_before: BK, number: .No, flags: 0 }
+    loop {
+        let k = a.kind
+        if k & SP == 0 { s.solid = k; s.solid_before = s.before }
+        s.number = if k & NU != 0 { .Open } else if s.number == .Open && k & (SY | IS) != 0 { .Open }
+            else if s.number == .Open && k & (CL | CP) != 0 { .Closed } else { .No }
+        s.flags = if k & RI != 0 { s.flags + 1 } else { 0 }
+        if b.start == text.len() { break }
+        let second = read(text, mut at, after.kind)
+        match between(s, k, b.kind, after.kind, second.kind) {
+            .Hard => out.push(Break { at: b.start, hard: true })
+            .Allowed => out.push(Break { at: b.start, hard: false })
+            .No => {}
         }
-        if k & SP == 0 { solid = .Some(i) }
-        number = if k & NU != 0 { .Open } else if number == .Open && k & (SY | IS) != 0 { .Open }
-            else if number == .Open && k & (CL | CP) != 0 { .Closed } else { .No }
-        flags = if k & RI != 0 { flags + 1 } else { 0 }
+        s.before = k
+        a = b
+        b = after
+        after = second
     }
-    if text.len() > 0 { out.push(Break { at: text.len(), hard: true }) }
+    out.push(Break { at: text.len(), hard: true })
     out
 }
 
@@ -96,6 +103,13 @@ priv enum Found { No, Allowed, Hard }
 @derive(Copy, Eq)
 priv enum Number { No, Open, Closed }
 
+priv const ASCII_KINDS: [u64; 128] = make_ascii_kinds()
+priv fn make_ascii_kinds() -> [u64; 128] {
+    let out: [u64; 128] = [0; 128]
+    for c in 0u32..128 { out[c.to_u64()] = kind_of(c) }
+    out
+}
+
 priv fn kind_of(c: u32) -> u64 {
     let block = (c >> 7).to_u64()
     if block >= CLASSES_INDEX.len() { return AL }
@@ -103,46 +117,61 @@ priv fn kind_of(c: u32) -> u64 {
     1u64 << (x & 63) | x >> 6 << 50
 }
 
-// 結合文字を前の文字に吸収させた列(LB9)。joined は、最後が U+200D だったか。
-priv struct Units { kinds: Vec<u64>, starts: Vec<u64>, joined: Vec<bool> }
+// 結合文字を吸収させた文字(LB9)。
+@derive(Copy)
+priv struct Unit { kind: u64, start: u64 }
 
-priv fn Units.push(mut u: Units, at: u64, kind: u64) {
-    let n = u.kinds.len()
-    if kind & (CM | ZWJ) != 0 && n > 0 && u.kinds[n-1] & (NEWLINE | SP | ZW) == 0 {
-        u.joined[n-1] = kind & ZWJ != 0
-        return
-    }
-    u.kinds.push(if kind & (CM | ZWJ) != 0 { AL } else { kind })  // LB10
-    u.starts.push(at)
-    u.joined.push(kind & ZWJ != 0)
+// at の文字の種別。at は次の文字へ進む。
+@inline(always)
+priv fn next_kind(text: str, mut at: u64) -> u64 {
+    let b = text.byte(at)
+    if b < 128 { at += 1; return ASCII_KINDS[b.to_u64()] }
+    let c = std.text.decode_char(text, at)
+    at += c.len
+    kind_of(c.c)
 }
 
-// 規則は先に当たったものが勝つので、順番に意味がある。a × b が切らない、a ÷ b が切ってよい。
-priv fn Units.between(u: Units, i: u64, solid: Option<u64>, number: Number, flags: u64) -> Found {
-    let n = u.kinds.len()
-    let a = u.kinds[i-1]
-    let b = u.kinds[i]
-    // 無い所は 0。端かどうかを見る規則は、別に調べる。
-    let before = if i >= 2 { u.kinds[i-2] } else { 0 }
-    let after = if i + 1 < n { u.kinds[i+1] } else { 0 }
-    let second = if i + 2 < n { u.kinds[i+2] } else { 0 }
-    let first = i == 1
-    let last = i + 1 == n
-    // 空白を飛ばした手前の文字と、さらにその前。
-    let p = if solid is .Some(s) { u.kinds[s] } else { 0 }
-    let p_before = if solid is .Some(s) && s > 0 { u.kinds[s-1] } else { 0 }
+@inline(always)
+priv fn read(text: str, mut at: u64, previous: u64) -> Unit {
+    let (start, next) = (at, at)
+    if at == text.len() { return Unit { kind: BK, start } }
+    let kind = next_kind(text, mut next)
+    // 普通の文字が 3 つ以上続くと、真ん中はどの規則にも関わらないので飛ばす。
+    if kind == AL && previous == AL { while next < text.len() && text.byte(next) < 128 && ASCII_KINDS[text.byte(next).to_u64()] == AL { next += 1 } }
+    if kind & (CM | ZWJ) != 0 { kind = AL | if kind & ZWJ != 0 { JOINED } else { 0 } }  // LB10
+    if kind & (NEWLINE | SP | ZW) == 0 {
+        while next < text.len() {
+            let after = next
+            let k = next_kind(text, mut after)
+            if k & (CM | ZWJ) == 0 { break }
+            kind = kind & ~JOINED | if k & ZWJ != 0 { JOINED } else { 0 }
+            next = after
+        }
+    }
+    at = next
+    Unit { kind, start }
+}
 
+// a までに見たもの: a の前の文字、a までで空白でない最後の文字とその前、数の途中か(LB25)、続いている国旗用文字の数(LB30a)。
+priv struct Seen { before: u64, solid: u64, solid_before: u64, number: Number, flags: u64 }
+
+// a と b の間で切れるか。after と second は b に続く文字。
+// 規則は先に当たったものが勝つので、順番に意味がある。a × b が切らない、a ÷ b が切ってよい。
+priv fn between(s: Seen, a: u64, b: u64, after: u64, second: u64) -> Found {
+    let (before, p, p_before, number) = (s.before, s.solid, s.solid_before, s.number)
+    // 先の規則はどれも当たらないので、最も多い組を先に片づける。
+    if a & LETTER != 0 && b & LETTER != 0 { return .No }                                 // LB28
     if a & CR != 0 && b & LF != 0 { return .No }                                         // LB5
     if a & NEWLINE != 0 { return .Hard }                                                 // LB4, LB5
     if b & (NEWLINE | SP | ZW) != 0 { return .No }                                       // LB6, LB7
     if p & ZW != 0 { return .Allowed }                                                   // LB8
-    if u.joined[i-1] { return .No }                                                      // LB8a
+    if a & JOINED != 0 { return .No }                                                     // LB8a
     if (a | b) & WJ != 0 || a & GL != 0 { return .No }                                   // LB11, LB12
     if b & GL != 0 && a & (SP | BA | HY | HH) == 0 { return .No }                        // LB12a
     if b & (CL | CP | EX | SY) != 0 { return .No }                                       // LB13
     if p & OP != 0 { return .No }                                                        // LB14
-    if p & QU != 0 && p & INITIAL != 0 && (solid == .Some(0) || p_before & (NEWLINE | OP | QU | GL | SP | ZW) != 0) { return .No }  // LB15a
-    if b & QU != 0 && b & FINAL != 0 && (last || after & (SP | GL | WJ | CL | QU | CP | EX | IS | SY | NEWLINE | ZW) != 0) { return .No }  // LB15b
+    if p & QU != 0 && p & INITIAL != 0 && p_before & (NEWLINE | OP | QU | GL | SP | ZW) != 0 { return .No }  // LB15a
+    if b & QU != 0 && b & FINAL != 0 && after & (SP | GL | WJ | CL | QU | CP | EX | IS | SY | NEWLINE | ZW) != 0 { return .No }  // LB15b
     if a & SP != 0 && b & IS != 0 && after & NU != 0 { return .Allowed }                 // LB15c
     if b & IS != 0 { return .No }                                                        // LB15d
     if p & (CL | CP) != 0 && b & NS != 0 { return .No }                                  // LB16
@@ -150,10 +179,10 @@ priv fn Units.between(u: Units, i: u64, solid: Option<u64>, number: Number, flag
     if a & SP != 0 { return .Allowed }                                                   // LB18
     if b & QU != 0 && b & INITIAL == 0 { return .No }                                    // LB19
     if a & QU != 0 && a & FINAL == 0 { return .No }
-    if b & QU != 0 && (a & EAST == 0 || last || after & EAST == 0) { return .No }        // LB19a
-    if a & QU != 0 && (b & EAST == 0 || first || before & EAST == 0) { return .No }
+    if b & QU != 0 && (a & EAST == 0 || after & EAST == 0) { return .No }        // LB19a
+    if a & QU != 0 && (b & EAST == 0 || before & EAST == 0) { return .No }
     if (a | b) & CB != 0 { return .Allowed }                                             // LB20
-    if a & (HY | HH) != 0 && b & LETTER != 0 && (first || before & (NEWLINE | SP | ZW | CB | GL) != 0) { return .No }  // LB20a
+    if a & (HY | HH) != 0 && b & LETTER != 0 && before & (NEWLINE | SP | ZW | CB | GL) != 0 { return .No }  // LB20a
     if b & (BA | HH | HY | NS) != 0 || a & BB != 0 { return .No }                        // LB21
     if before & HL != 0 && a & (HY | HH) != 0 && b & HL == 0 { return .No }              // LB21a
     if a & SY != 0 && b & HL != 0 { return .No }                                         // LB21b
@@ -169,7 +198,6 @@ priv fn Units.between(u: Units, i: u64, solid: Option<u64>, number: Number, flag
     if a & (JV | H2) != 0 && b & (JV | JT) != 0 { return .No }
     if a & (JT | H3) != 0 && b & JT != 0 { return .No }
     if (a & HANGUL != 0 && b & PO != 0) || (a & PR != 0 && b & HANGUL != 0) { return .No }  // LB27
-    if a & LETTER != 0 && b & LETTER != 0 { return .No }                                 // LB28
     if a & AP != 0 && b & AKSARA != 0 { return .No }                                     // LB28a
     if a & AKSARA != 0 && b & (VF | VI) != 0 { return .No }
     if before & AKSARA != 0 && a & VI != 0 && b & (AK | DOTTED) != 0 { return .No }
@@ -177,7 +205,7 @@ priv fn Units.between(u: Units, i: u64, solid: Option<u64>, number: Number, flag
     if a & IS != 0 && b & LETTER != 0 { return .No }                                     // LB29
     if a & (LETTER | NU) != 0 && b & OP != 0 && b & EAST == 0 { return .No }             // LB30
     if a & CP != 0 && a & EAST == 0 && b & (LETTER | NU) != 0 { return .No }
-    if a & RI != 0 && b & RI != 0 && flags % 2 == 1 { return .No }                       // LB30a
+    if a & RI != 0 && b & RI != 0 && s.flags % 2 == 1 { return .No }                       // LB30a
     if b & EM != 0 && a & (EB | PICTURE) != 0 { return .No }                             // LB30b
     .Allowed                                                                             // LB31
 }

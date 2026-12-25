@@ -1,6 +1,6 @@
 namespace diagnostic
 
-/// `text` is cleaned; `from..to` are its bytes in the source and `next` begins the next line.
+/// `from..to` are its bytes in the source and `next` begins the next line. `text` is cleaned, and only there for lines that are shown.
 priv struct Line { text: str, from: u64, to: u64, next: u64 }
 
 /// `column` counts characters of the source, `cell` columns on the screen.
@@ -37,11 +37,13 @@ priv fn lines_of(source: str) -> Vec<Line> {
         let ended = feed < source.len()
         let to = if ended && feed > from && bytes[feed - 1] == '\r' { feed - 1 } else { feed }
         let next = if ended { feed + 1 } else { feed }
-        out.push(Line { text: clean(source[from..to]), from: from, to: to, next: next })
+        out.push(Line { text: "", from: from, to: to, next: next })
         from = next
     }
     out
 }
+
+priv fn text_of(source: str, line: Line) -> str { clean(source[line.from..line.to]) }
 
 priv fn place(source: str, lines: Vec<Line>, byte: u64) -> Place {
     let at: u64 = 0
@@ -76,8 +78,9 @@ priv fn layout(part: Part) -> Layout {
         }
     }
     let depth = nest(mut reaches)
-    for r in reaches { spread(mut marks, lines, r) }
+    for r in reaches { spread(mut marks, e.source, lines, r) }
     let shown: Vec<u64> = [i for i in 0..lines.len() if kept[i] || marks[i].len() > 0]
+    for i in shown { lines[i].text = text_of(e.source, lines[i]) }
     let last = if shown.len() > 0 { shown[shown.len() - 1] } else { lines.len() - 1 }
     Layout { lines, marks, shown, depth, digits: "${e.line + last}".len() }
 }
@@ -120,18 +123,18 @@ priv fn nest(mut reaches: Vec<Reach>) -> u64 {
 }
 
 /// Puts a range on its lines. Of a long one, only the first few and the last lines are shown.
-priv fn spread(mut marks: Vec<Vec<Mark>>, lines: Vec<Line>, r: Reach) {
+priv fn spread(mut marks: Vec<Vec<Mark>>, source: str, lines: Vec<Line>, r: Reach) {
     let (first, last) = (r.from.line, r.to.line)
     if !r.twin {
         let next = Place { line: first, column: r.from.column + 1, cell: r.from.cell + 1, byte: r.from.byte + 1 }
         marks[first].push(Mark { from: r.from, to: next, main: r.main, text: "", shape: .Opens(r.depth) })
         let near = std.num.min(first + 4, last)
         let until = near
-        while until > first && !tells(lines[until - 1].text) { until -= 1 }
+        while until > first && !tells(text_of(source, lines[until - 1])) { until -= 1 }
         let nowhere = Place { line: 0, column: 0, cell: 0, byte: 0 }
         let through = Mark { from: nowhere, to: nowhere, main: r.main, text: "", shape: .Passes(r.depth) }
         for i in first + 1..until { marks[i].push(through.clone()) }
-        if near < last - 1 && tells(lines[last - 1].text) { marks[last - 1].push(through) }
+        if near < last - 1 && tells(text_of(source, lines[last - 1])) { marks[last - 1].push(through) }
     }
     let end = r.to
     let from = Place { line: last, column: end.column.saturating_sub(1), cell: end.cell.saturating_sub(1), byte: end.byte - 1 }

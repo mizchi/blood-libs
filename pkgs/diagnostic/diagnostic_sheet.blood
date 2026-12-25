@@ -57,9 +57,11 @@ priv fn name(level: Level) -> str {
     match level { .Error => "error", .Warning => "warning", .Info => "info", .Note => "note", .Help => "help" }
 }
 
+// ASCII の副と主、罫線の副と主。
+priv const PENS: Vec<Vec<std.text.Char>> = [[c for c in set.chars()] for set in ["--||_/-- |||", "^^||_/^^ |||", "─┬││─┌│┘┌└┘┤", "━┯│┃━┏╿┛┏┗┙┥"]]
 priv fn pen(s: Sheet, m: Mark) -> Pen {
-    let set = match (s.unicode, m.main) { (true, true) => "━┯│┃━┏╿┛┏┗┙┥", (true, false) => "─┬││─┌│┘┌└┘┤", (_, true) => "^^||_/^^ |||", _ => "--||_/-- |||" }
-    let c: Vec<std.text.Char> = [c for c in set.chars()]
+    let kind: u64 = match (s.unicode, m.main) { (false, false) => 0, (false, true) => 1, (true, false) => 2, _ => 3 }
+    let c: [std.text.Char] = PENS[kind]
     Pen {
         ink: if m.main { s.tone } else { FRAME }
         line: c[0], head: c[1], stem: c[2], bar: c[3], run: c[4], whole: c[5], turn: c[6], flat: c[7]
@@ -68,7 +70,7 @@ priv fn pen(s: Sheet, m: Mark) -> Pen {
 }
 
 priv fn put_char(mut s: Sheet, y: u64, x: u64, c: std.text.Char, ink: u64) {
-    while s.rows.len() <= y { s.rows.push([]) }
+    while s.rows.len() <= y { s.rows.push(Vec.with_capacity(64)) }
     while s.rows[y].len() <= x { s.rows[y].push(Cell { glyph: std.text.Char(' '), ink: PLAIN }) }
     s.rows[y][x] = Cell { glyph: c, ink: ink }
 }
@@ -125,32 +127,34 @@ priv fn shorten(mut s: Sheet, y: u64, from: u64, to: u64) {
     for cell in row[to..row.len()] { s.rows[y].push(cell) }
 }
 
-priv fn write_to(s: Sheet, mut out: str, color: bool) {
+priv fn write_to(s: Sheet, mut out: std.bytes.Bytes, color: bool) {
     for y in 0..s.rows.len() {
-        if y > 0 { out.push("\n") }
+        if y > 0 { out.push_str("\n") }
         let ink = PLAIN
         for cell in s.rows[y] {
             if color && cell.ink != ink {
-                if ink != PLAIN { out.push("\u{1b}[0m") }
-                if cell.ink != PLAIN { out.push("\u{1b}[1m") }
-                if cell.ink > BOLD { out.push("\u{1b}[${cell.ink}m") }
+                if ink != PLAIN { out.push_str("\u{1b}[0m") }
+                if cell.ink != PLAIN { out.push_str("\u{1b}[1m") }
+                if cell.ink > BOLD { out.push_str("\u{1b}[${cell.ink}m") }
                 ink = cell.ink
             }
-            out.push_char(cell.glyph)
+            if cell.glyph < 0x80 { out.push_byte(cell.glyph.to_u8()) } else { out.push_str(std.text.from_scalar(cell.glyph)) }
         }
-        if ink != PLAIN { out.push("\u{1b}[0m") }
+        if ink != PLAIN { out.push_str("\u{1b}[0m") }
     }
 }
 
 priv fn cells(text: str) -> u64 {
     let sum = 0
-    for c in text.chars() { sum += std.text.char_width(c) }
+    for c in text.chars() { sum += if c >= ' ' && c < 0x7f { 1 } else { std.text.char_width(c) } }
     sum
 }
 
 /// Spaces for tabs, and visible symbols for the characters that would act on the terminal.
 priv fn clean(text: str) -> str {
+    let bytes: [u8] = text
     let out = ""
+    if bytes.all({ b => b >= ' ' && b < 0x7f || b == '\n' }) { out.push(text); return out }
     for c in text.chars() {
         match c {
             '\t' => out.push("    ")
