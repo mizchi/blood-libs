@@ -1,54 +1,54 @@
-# 物理エンジンの計測
+# Measuring the physics engines
 
-[使い方と設計](../PHYSICS.md)
+[How to use them, and how they are designed](../PHYSICS.md)
 
 ```sh
-just physics-bench                     # Blood 版だけ (約 15 秒)
-just physics-bench sand voxel          # 種類を選ぶ
+just physics-bench                     # only the Blood versions (about 15 seconds)
+just physics-bench sand voxel          # choose which kinds
 just physics-bench rigid2 rigid3 --threads 4 --box2d ../box2d --box3d ../box3d
 just physics-bench --rounds 2 --rapier --js --label \
     --box2d ../box2d --box3d ../box3d --sandengine ../sandengine --pixel-lab ../pixel-lab
 ```
 
-[計測スクリプト](physics.py) が Blood 版と、引数で指定した既存エンジンを同じ場面で動かす。結果は `dist/physics-bench.json` に入る。`--rounds` を増やすと、場面ごとに平均が最も短い周を採る。既存エンジン側の [ハーネス](physics) は、[Blood 側の場面](physics.blood) と物体の数・大きさ・位置・摩擦をそろえてある。
+[The measuring script](physics.py) runs the Blood versions and the existing engines given as arguments in the same scenes. The results go to `dist/physics-bench.json`. With more `--rounds`, the round with the shortest mean is taken for each scene. [The harnesses](physics) for the existing engines match [the scenes on the Blood side](physics.blood) in the number, size, position and friction of the bodies.
 
-## 結論
+## Conclusions
 
-目標は「既存のものより 10 倍速く」。「4 本どうし」と書いた行のほかは、どちらも 1 スレッドで 1 step の時間を比べた。
+The goal was "10 times as fast as what exists". Apart from the rows that say "4 threads each", both sides ran on 1 thread, and the time per step was compared.
 
-| 種類 | 比較相手 | 倍率 | 10 倍 |
+| Kind | Compared with | Ratio | 10 times |
 |---|---|---:|---|
-| 落下粒子 | sandengine (Rust) | 13〜42 倍 | 達成 |
-| 落下粒子 | pixel-lab (wasm SIMD / 動く範囲だけ処理) | 24 倍 / 15 倍 | 達成 |
-| ボクセル | Rapier のボクセル形状 (Rust) | 190 倍 | 達成 |
-| ボクセルの切り離し | cc3d / SciPy のラベリングだけ | 4.7 倍 / 11 倍 | cc3d には届かない |
-| 2D 剛体 | matter.js、planck、Rapier (wasm) | 31〜440 倍 | 達成 |
-| 2D 剛体 | Rapier (Rust) | 9.3〜12.9 倍 | 場面による |
-| 2D 剛体 | Box2D v3 (C)、全員を解き続ける | 3.0〜3.3 倍 | 届かない |
-| 2D 剛体 | Box2D v3 (C)、止まったら休ませる | 3.4〜9.4 倍 | 届かない |
-| 2D 剛体 | Box2D v3 (C)、4 本どうし | 2.4〜6.3 倍 | 届かない |
-| 3D 剛体 | Rapier (wasm)、cannon-es | 24〜430 倍 | 達成 |
-| 3D 剛体 | Rapier (Rust) | 9.8〜11.8 倍 | 場面による |
-| 3D 剛体 | Box3D (C)、全員を解き続ける | 4.0〜4.7 倍 | 届かない |
-| 3D 剛体 | Box3D (C)、止まったら休ませる | 5.5〜13.1 倍 | 100 段のピラミッドだけ |
-| 3D 剛体 | Box3D (C)、4 本どうし | 3.4〜8.4 倍 | 届かない |
+| Falling particles | sandengine (Rust) | 13–42× | Reached |
+| Falling particles | pixel-lab (wasm SIMD / only the moving area) | 24× / 15× | Reached |
+| Voxels | Voxel shapes in Rapier (Rust) | 190× | Reached |
+| Splitting off voxels | cc3d / SciPy, labelling only | 4.7× / 11× | Not reached against cc3d |
+| 2D rigid bodies | matter.js, planck, Rapier (wasm) | 31–440× | Reached |
+| 2D rigid bodies | Rapier (Rust) | 9.3–12.9× | Depends on the scene |
+| 2D rigid bodies | Box2D v3 (C), always solving everything | 3.0–3.3× | Not reached |
+| 2D rigid bodies | Box2D v3 (C), resting when stopped | 3.4–9.4× | Not reached |
+| 2D rigid bodies | Box2D v3 (C), 4 threads each | 2.4–6.3× | Not reached |
+| 3D rigid bodies | Rapier (wasm), cannon-es | 24–430× | Reached |
+| 3D rigid bodies | Rapier (Rust) | 9.8–11.8× | Depends on the scene |
+| 3D rigid bodies | Box3D (C), always solving everything | 4.0–4.7× | Not reached |
+| 3D rigid bodies | Box3D (C), resting when stopped | 5.5–13.1× | Only the pyramid of 100 layers |
+| 3D rigid bodies | Box3D (C), 4 threads each | 3.4–8.4× | Not reached |
 
-Box2D v3 と Box3D は、色分けした接触を SIMD で解く同じ系統の設計で、すでによく最適化されている。Blood 版は 2D の `pyramid100` で時間の約 3/4 を接触の反復計算に使っており、同じ 4 分割・1 スレッドのまま休ませずに 10 倍へ届かせる手は見つかっていない。スレッドを増やすと相手も同じくらい速くなるので、本数をそろえた比較では差が開かない。
+Box2D v3 and Box3D have the same kind of design, which solves coloured contacts with SIMD, and are already well optimised. In `pyramid100` in 2D, the Blood version spends about 3/4 of its time on the iterations over contacts. No way has been found to reach 10 times with the same 4 substeps on 1 thread and without resting. Adding threads speeds up the others about as much, so the gap does not widen when the numbers of threads are equal.
 
-## 条件
+## Conditions
 
-- Intel Xeon 2.10 GHz (仮想マシン、4 コア)、Linux、Blood 0.0.22 `--release --opt 3`。
-- Box2D `1b7aa84`、Box3D `804557e` は Clang の Release 設定。実行時の判定で AVX2 の 8 レーン版が動く。`subStepCount` は Blood 版と同じ 4。
-- Rapier 0.34.0 は `simd-stable`、LTO、`target-cpu=x86-64-v3`。反復回数は既定値。wasm 版は `@dimforge/rapier2d-compat` と `rapier3d-compat` の 0.21.0。
-- matter-js 0.20.0、planck 1.4.2、cannon-es 0.20.0、Node.js 24。
-- sandengine `ade2c25`、pixel-lab `acde968`。
-- 「複数スレッド」と書いた節のほかは 1 スレッド。1/60 秒刻み。600 step の平均。JavaScript のエンジンだけは最初の 30 step の中央値を、Blood 版の中央値と比べた。
-- 剛体は 2 通り測る。名前に何も付かない行は、どのエンジンもスリープを切った。`+rest` の行は、Blood 版の休止と Box2D / Box3D のスリープを入れた。
-- 剛体は全体を 5 周、ほかは 3 周し、場面ごとに最も速い周を採った。この機械では同じ実行ファイルでも時間帯により 5 割ほど揺れる。
+- Intel Xeon 2.10 GHz (virtual machine, 4 cores), Linux, Blood 0.0.22 `--release --opt 3`.
+- Box2D `1b7aa84` and Box3D `804557e` are built with the Release settings of Clang. They detect AVX2 at run time and use their 8-lane versions. `subStepCount` is 4, the same as in the Blood versions.
+- Rapier 0.34.0 uses `simd-stable`, LTO and `target-cpu=x86-64-v3`, with the default number of iterations. The wasm versions are 0.21.0 of `@dimforge/rapier2d-compat` and `rapier3d-compat`.
+- matter-js 0.20.0, planck 1.4.2, cannon-es 0.20.0, Node.js 24.
+- sandengine `ade2c25`, pixel-lab `acde968`.
+- 1 thread, except in the sections called "Several threads". Steps of 1/60 second. Means over 600 steps. Only for the JavaScript engines, the median of the first 30 steps was compared with the median of the Blood version.
+- Rigid bodies are measured in two ways. In rows with nothing after the name, sleeping was off in every engine. In `+rest` rows, resting in the Blood version and sleeping in Box2D and Box3D were on.
+- Rigid bodies were run for 5 rounds and the rest for 3, and the fastest round was taken for each scene. On this machine, even the same executable varies by about 50% with the time of day.
 
-## 剛体
+## Rigid bodies
 
-1 step の平均 (ms)。`pyramid100` は 1 m の箱 5,050 個を 100 段に積む。`pile5000` は向きがばらばらの 5,000 個を枠に落とす (3D は 4 個に 1 個が球)。
+Mean per step (ms). `pyramid100` stacks 5,050 boxes of 1 m in 100 layers. `pile5000` drops 5,000 bodies in random orientations into a frame (in 3D, 1 in 4 is a ball).
 
 | 2D | Blood | Box2D v3 | Rapier |
 |---|---:|---:|---:|
@@ -68,11 +68,11 @@ Box2D v3 と Box3D は、色分けした接触を SIMD で解く同じ系統の�
 | pyramid100+rest | 0.656 | 8.606 | |
 | pile5000+rest | 1.888 | 10.317 | |
 
-`pyramid100+rest` の差が大きいのは、休ませ方が違うため。Blood 版は止まった物体から 1 個ずつ休ませ、2D は 350 step、3D は 300 step までに全員が休む。Box2D と Box3D は、つながった物体がすべて止まるまで休ませないので、600 step の最後まで全員が起きていた。だから、この倍率は測る step 数で変わる。全員が休んだ後の 1 step は Blood 版が約 0.04 µs、Box2D と Box3D が約 0.4 µs。
+The difference in `pyramid100+rest` is large because resting works differently. The Blood version puts bodies to rest one by one as they stop, and all of them are resting by step 350 in 2D and step 300 in 3D. Box2D and Box3D put nothing to rest until all connected bodies have stopped, so everything was still awake at the end of the 600 steps. This ratio therefore depends on how many steps are measured. Once everything is resting, a step takes about 0.04 µs in the Blood version and about 0.4 µs in Box2D and Box3D.
 
-`pile5000` は物体が落ち続ける時間が長く、休止の効果は小さい。休んでいる物体は 300 step の時点で 2D が 12 個、3D が 502 個、600 step の時点で 2,287 個と 4,799 個だった。
+In `pile5000`, bodies keep falling for a long time, so resting has little effect. At step 300, 12 bodies were resting in 2D and 502 in 3D. At step 600 it was 2,287 and 4,799.
 
-| pyramid100 (中央値) | 2D | 3D |
+| pyramid100 (median) | 2D | 3D |
 |---|---:|---:|
 | Blood | 0.664 | 2.025 |
 | matter.js | 21.084 | |
@@ -80,17 +80,17 @@ Box2D v3 と Box3D は、色分けした接触を SIMD で解く同じ系統の�
 | Rapier (wasm) | 20.525 | 49.602 |
 | cannon-es | | 872.394 |
 
-速さのために精度を落としていないかも確かめた。値は 600 step 後のもの。
+It was also checked that speed was not bought with accuracy. The values are those after 600 steps.
 
-- `pyramid100` の頂上の高さは、2D が 98.77 m (Box2D 98.76 m)、3D が 98.83 m (Box3D 98.82 m)。休止を入れても 98.77 m と 98.82 m。
-- 2D の `pile5000` の最大のめり込みは、休止なしで 0.270 m、休止ありで 0.300 m。Box2D は 0.248 m なので、Blood 版のほうが少し深い。
-- 3D の `pyramid100` では、Rapier (Rust) のピラミッドは途中で崩れた。その行は同じ状態どうしの比較になっていない。matter.js も 30 step を過ぎると崩れるので、崩れる前だけを測っている。
+- The top of `pyramid100` is at 98.77 m in 2D (Box2D 98.76 m) and 98.83 m in 3D (Box3D 98.82 m). With resting it is 98.77 m and 98.82 m.
+- The deepest overlap in `pile5000` in 2D is 0.270 m without resting and 0.300 m with it. Box2D has 0.248 m, so the Blood version is slightly deeper.
+- In `pyramid100` in 3D, the pyramid of Rapier (Rust) collapsed on the way, so that row does not compare the same states. matter.js also collapses after 30 steps, so only the time before that is measured.
 
-### 複数スレッド
+### Several threads
 
-1 step の平均 (ms)。スレッド数は、Blood 版が `BLOOD_THREADS`、Box2D と Box3D が `workerCount`。1 本の列も同じ日に測り直したので、上の表とは少し違う。
+Mean per step (ms). The number of threads is set with `BLOOD_THREADS` for the Blood versions and with `workerCount` for Box2D and Box3D. The columns for 1 thread were measured again on the same day, so they differ slightly from the tables above.
 
-| 2D | Blood 1 本 | 2 本 | 4 本 | Box2D 1 本 | 2 本 | 4 本 | 倍率 (4 本どうし) |
+| 2D | Blood, 1 thread | 2 threads | 4 threads | Box2D, 1 thread | 2 threads | 4 threads | Ratio (4 threads each) |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | pyramid40 | 0.087 | 0.079 | 0.080 | 0.280 | 0.281 | 0.230 | 2.9 |
 | pyramid100 | 0.591 | 0.407 | 0.238 | 2.152 | 1.344 | 0.848 | 3.6 |
@@ -99,7 +99,7 @@ Box2D v3 と Box3D は、色分けした接触を SIMD で解く同じ系統の�
 | pyramid100+rest | 0.219 | 0.180 | 0.134 | 2.152 | 1.334 | 0.839 | 6.3 |
 | pile5000+rest | 0.678 | 0.608 | 0.441 | 2.204 | 1.796 | 1.224 | 2.8 |
 
-| 3D | Blood 1 本 | 2 本 | 4 本 | Box3D 1 本 | 2 本 | 4 本 | 倍率 (4 本どうし) |
+| 3D | Blood, 1 thread | 2 threads | 4 threads | Box3D, 1 thread | 2 threads | 4 threads | Ratio (4 threads each) |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | pyramid40 | 0.218 | 0.161 | 0.156 | 0.938 | 0.775 | 0.603 | 3.9 |
 | pyramid100 | 1.765 | 1.084 | 0.554 | 7.293 | 4.107 | 2.339 | 4.2 |
@@ -108,81 +108,81 @@ Box2D v3 と Box3D は、色分けした接触を SIMD で解く同じ系統の�
 | pyramid100+rest | 0.548 | 0.402 | 0.274 | 7.348 | 4.092 | 2.314 | 8.4 |
 | pile5000+rest | 1.653 | 1.441 | 1.023 | 8.926 | 5.536 | 3.561 | 3.5 |
 
-- 5,050 個のピラミッドは、4 本で 2D が 2.5 倍、3D が 3.2 倍速くなった。Box2D の 2.5 倍、Box3D の 3.1 倍とほぼ同じ伸び。山 (`pile5000`) は 1.7 倍と 2.1 倍で、Box2D の 1.8 倍、Box3D の 2.4 倍より伸びない。
-- 1 本の Box2D / Box3D と比べると、Blood 版の 4 本は休止なしで 2D が 3.5〜9.1 倍、3D が 6.0〜13.2 倍。
-- `pyramid40` は動く物体が 820 個で帯が 2 つしかできず、2 本より増やしても速くならない。大半が休む `+rest` では、スレッドを起こす手間のほうが大きく、1 本より遅くなる。
-- 4 コアを 4 本ずつの 2 つのプログラムで取り合わせると、`pyramid100` は 2D が 0.70 ms、3D が 1.57 ms まで遅くなり、1 本のときと変わらない。
-- 1 本のときは `World2` / `World3`、2 本以上では `Bands2` / `Bands3` を使う。帯に分ける手間で、計算の総量は 2D と 3D のピラミッドで約 2 割、3D の山で約 4 割増える。
+- The pyramid of 5,050 boxes became 2.5 times as fast in 2D and 3.2 times in 3D with 4 threads. That is about the same gain as Box2D with 2.5 times and Box3D with 3.1 times. The pile (`pile5000`) gained 1.7 and 2.1 times, less than Box2D with 1.8 and Box3D with 2.4.
+- Against Box2D and Box3D on 1 thread, the Blood version on 4 threads is 3.5–9.1 times as fast in 2D and 6.0–13.2 times in 3D, without resting.
+- `pyramid40` has 820 moving bodies, which makes only 2 bands, so more than 2 threads do not make it faster. In `+rest`, where most of it rests, waking the threads costs more than it saves, and it is slower than 1 thread.
+- When two programs with 4 threads each compete for the 4 cores, `pyramid100` slows down to 0.70 ms in 2D and 1.57 ms in 3D, no better than with 1 thread.
+- With 1 thread, `World2` and `World3` are used, and with 2 or more, `Bands2` and `Bands3`. Because of the work of dividing into bands, the total computation grows by about 20% for the pyramids in 2D and 3D, and by about 40% for the pile in 3D.
 
-帯に分けても積み上がり方は変わらない。`pyramid100` の頂上の高さは 2D が 98.79 m、3D が 98.83 m。最大のめり込みは、2D の `pile5000` が 0.279 m と 0.251 m (休止なし、あり)。3D の `pile5000` は 0.187 m と 0.225 m で、1 本の 0.156 m と 0.131 m より深い。
+Dividing into bands does not change how things stack. The top of `pyramid100` is at 98.79 m in 2D and 98.83 m in 3D. The deepest overlap in `pile5000` in 2D is 0.279 m and 0.251 m (without and with resting). In `pile5000` in 3D it is 0.187 m and 0.225 m, deeper than 0.156 m and 0.131 m with 1 thread.
 
-## 落下粒子
+## Falling particles
 
-1 tick の平均 (ms)。
+Mean per tick (ms).
 
-| 場面 | Blood | sandengine | 倍率 |
+| Scene | Blood | sandengine | Ratio |
 |---|---:|---:|---:|
-| 640 × 360 円 | 0.0116 | 0.291 | 25 |
-| 640 × 360 砂時計 | 0.0173 | 0.229 | 13 |
-| 640 × 360 ダム | 0.0053 | 0.119 | 22 |
-| 1280 × 720 円 | 0.0337 | 1.148 | 34 |
-| 1280 × 720 砂時計 | 0.0322 | 0.655 | 20 |
-| 1280 × 720 ダム | 0.0135 | 0.565 | 42 |
+| 640 × 360 circle | 0.0116 | 0.291 | 25 |
+| 640 × 360 hourglass | 0.0173 | 0.229 | 13 |
+| 640 × 360 dam | 0.0053 | 0.119 | 22 |
+| 1280 × 720 circle | 0.0337 | 1.148 | 34 |
+| 1280 × 720 hourglass | 0.0322 | 0.655 | 20 |
+| 1280 × 720 dam | 0.0135 | 0.565 | 42 |
 
-| pixel-lab の初期配置 | Blood | js | wasm-simd | wasm-active |
+| Initial layout of pixel-lab | Blood | js | wasm-simd | wasm-active |
 |---|---:|---:|---:|---:|
 | 512 × 320 | 0.0258 | 0.998 | 0.606 | 0.402 |
 | 1024 × 640 | 0.1030 | 4.231 | 2.426 | 1.536 |
 
-画面の半分が砂と水で埋まり、全体が動き続ける 1280 × 720 の場面 (`storm`) でも 0.184 ms で収まる。規則はエンジンごとに違うので、粒子の並びまでは一致しない。
+Even the 1280 × 720 scene (`storm`), where sand and water fill half the screen and everything keeps moving, takes only 0.184 ms. Each engine has its own rules, so the exact arrangement of the particles does not match.
 
-## ボクセル
+## Voxels
 
-| 場面 | 内容 | Blood 平均 | Rapier 平均 |
+| Scene | What happens | Blood mean | Rapier mean |
 |---|---|---:|---:|
-| rubble200 | 448 ボクセルの塊 200 個を井戸に落とす | 0.403 ms | 76.504 ms |
-| rubble1000 | 同じ塊 1,000 個 (448,000 ボクセル) | 4.114 ms | 未計測 |
-| building | 約 86,000 ボクセルのビルを鉄球 3 個で壊す | 0.610 ms (95% 点 1.563 ms) | 壊す機能がない |
+| rubble200 | 200 chunks of 448 voxels are dropped into a well | 0.403 ms | 76.504 ms |
+| rubble1000 | 1,000 of the same chunks (448,000 voxels) | 4.114 ms | Not measured |
+| building | A building of about 86,000 voxels is broken with 3 wrecking balls | 0.610 ms (95th percentile 1.563 ms) | Cannot break things |
 
-`rubble200` は Blood 版のほうが 6% ほど緩く積もる (平均の高さ 3.75 m、Rapier は 3.53 m)。Blood 版は 400 step までに静止した。
+`rubble200` settles about 6% more loosely in the Blood version (mean height 3.75 m, against 3.53 m in Rapier). The Blood version came to a stop by step 400.
 
-壊す前のビルの床を小さく爆破する処理 (`split`) は中央値 0.238 ms。砕く範囲の決定、連結判定、切り出し、質量の計算をすべて含む。同じ形の連結成分ラベリングだけで cc3d は 1.117 ms、SciPy は 2.667 ms かかる。
+Blowing a small hole in a floor of the building before it breaks (`split`) takes a median of 0.238 ms. That includes deciding what shatters, finding connected parts, cutting them out and computing mass. Labelling the connected components of the same shape alone takes cc3d 1.117 ms and SciPy 2.667 ms.
 
-### 複数スレッド
+### Several threads
 
-`step_parallel` での 1 step の時間 (ms)。5 周のうち、平均が最も小さい周を採った。1 本の列も同じ日に測り直したので、上の表とは少し違う。
+Time per step with `step_parallel` (ms). Of 5 rounds, the one with the smallest mean was taken. The columns for 1 thread were measured again on the same day, so they differ slightly from the table above.
 
-| 場面 | 平均 1 本 | 2 本 | 4 本 | 1 本との比 | 95% 点 1 本 | 4 本 | 1 本との比 |
+| Scene | Mean, 1 thread | 2 threads | 4 threads | Speed against 1 thread | 95th percentile, 1 thread | 4 threads | Speed against 1 thread |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| rubble200 | 0.451 | 0.366 | 0.298 | 1.5 倍速い | 1.378 | 0.541 | 2.5 倍速い |
-| rubble1000 | 4.239 | 2.420 | 1.430 | 3.0 倍速い | 8.282 | 2.608 | 3.2 倍速い |
-| building | 0.728 | 0.553 | 0.359 | 2.0 倍速い | 1.746 | 0.813 | 2.1 倍速い |
+| rubble200 | 0.451 | 0.366 | 0.298 | 1.5× | 1.378 | 0.541 | 2.5× |
+| rubble1000 | 4.239 | 2.420 | 1.430 | 3.0× | 8.282 | 2.608 | 3.2× |
+| building | 0.728 | 0.553 | 0.359 | 2.0× | 1.746 | 0.813 | 2.1× |
 
-- 平均より、塊が次々にぶつかる重い step のほうがよく縮む。静まった後の step は軽く、分け合う仕事があまりない。
-- どの場面も、スレッド数によらず最後の状態は同じ。
-- 接触を解く計算も手分けするのは、接触面が 1,200 枚以上あるとき。`rubble1000` は、判定だけを手分けしていた版と交互に走らせて比べると、4 本で 13〜17% 速くなった。`rubble200` と `building` は面が少なく、ほとんど 1 本で解くので変わらない。
-- 近づいた組を探す仕事や、物体を帯に振り分ける準備は 1 本で進む。`rubble1000` では 4 本のときの 1 step の約 1 割。
-- 塊が 32 個以下の井戸では判定が少なく、4 本を使える設定でもほとんど 1 本で進むので、`step` と同じ時間で済む。64 個では 0.12 ms が 0.09 ms になる。
-- コア 1 つに 4 本を詰め込むと、1 本のときより 2〜4 割遅くなる。
+- Heavy steps, in which chunks hit one after another, shrink more than the mean. Steps after things have settled are light and have little work to share.
+- In every scene, the final state is the same for any number of threads.
+- Solving the contacts is also shared when there are 1,200 or more contact surfaces. Run in turns with a version that shared only the detection, `rubble1000` got 13–17% faster with 4 threads. `rubble200` and `building` have few surfaces and are mostly solved by 1 thread, so they do not change.
+- Finding pairs that have come close, and preparing to assign the bodies to bands, run on 1 thread. In `rubble1000` they take about 10% of a step with 4 threads.
+- In a well with 32 or fewer chunks there is little to detect, and it runs mostly on 1 thread even if 4 are allowed, so it takes the same time as `step`. With 64 chunks, 0.12 ms becomes 0.09 ms.
+- With 4 threads squeezed onto 1 core, it is 20–40% slower than with 1 thread.
 
-ボクセルを壊せる C のエンジン [maul3d](https://github.com/rawframe-project/maul3d) は、ビルドも計測もしていない。
+[maul3d](https://github.com/rawframe-project/maul3d), an engine in C that can break voxels, was neither built nor measured.
 
-## 効いたもの
+## What worked
 
-- 物体の並びと 8 レーンの並びとの変換を、バイト列の並べ替えで書く。LLVM が要素ごとに分解しなくなり、2D の反復計算が約 3 割速くなり、3D の反復計算の命令数が 3〜4 割減った。
-- 止まった物体を 1 個ずつ休ませる。
-- 前の step の力積を物体ごとの合計で引き継ぎ、接触ごとの加え直しをやめる。
-- 3D の接触面を 2 点ずつ同時に解く。接触点が 1 つの球は専用の式で解く。
-- 複数スレッドでは、スレッドを毎回同じ帯に就かせ、よその帯は長く待ってからしか手伝わせない。すぐ手伝わせると帯のデータがコアの間を往復し、計算の総量が 2 割増えていた。
-- ボクセルでは、壊れる場所を探すのと同時に衝突判定も進め、壊れると分かったときだけ判定を取り消してやり直す。やり直すのは `building` でも 7 step に 1 回ほどで、スレッドを起こす回数が 1 step に 3 回から 1 回へ減った。
-- ボクセルの組を百数十個の区切りに分け、同じスレッドに毎回同じ区切りを渡す。接触面に色を割り当てる仕事は、それを解くスレッドに任せる。どのスレッドも空いた順に取っていくやり方に比べ、4 本の `rubble200` の 1 step が 0.38 ms から 0.29 ms になった。
-- ボクセルの接触を帯に分けて解くとき、前の step の接触面の数に合わせて帯の境を少しずつ動かす。物体の数で等分するのに比べ、4 本の `rubble1000` の 1 step が 1.57 ms から 1.48 ms になった。
-- 歳差 (ジャイロ) の計算から非正規化数をなくす。止まりかけの物体で、位置の更新が約 3 倍遅くなっていた。
+- Writing the conversion between the order of the bodies and the order of the 8 lanes as a rearrangement of bytes. LLVM no longer breaks it up element by element. The iterations got about 30% faster in 2D, and the number of instructions in the 3D iterations fell by 30–40%.
+- Putting stopped bodies to rest one by one.
+- Carrying over the impulses of the previous step as a sum for each body, instead of applying them again contact by contact.
+- Solving a 3D contact surface 2 points at a time, and using a separate formula for balls, which have a single contact point.
+- With several threads, giving each thread the same band every time, and letting it help with another band only after a long wait. When they helped right away, the data of the bands moved back and forth between cores and the total computation grew by 20%.
+- For voxels, running collision detection at the same time as the search for places that break, and undoing and repeating the detection only when something is found to break. Even in `building` that happens about once in 7 steps, and threads are now woken once per step instead of 3 times.
+- Dividing the voxel pairs into somewhat more than 100 segments, and giving each thread the same segments every time. Assigning colours to contact surfaces is left to the thread that solves them. Compared with threads taking the next segment as they become free, a step of `rubble200` with 4 threads went from 0.38 ms to 0.29 ms.
+- When solving voxel contacts in bands, moving the edges of the bands a little at a time to match the number of contact surfaces in the previous step. Compared with splitting the bodies evenly, a step of `rubble1000` with 4 threads went from 1.57 ms to 1.48 ms.
+- Removing denormal numbers from the computation of precession (gyroscopic motion). For bodies about to stop, they made updating positions about 3 times as slow.
 
-## 試したが採らなかったもの
+## Tried but not adopted
 
-- 剛体を色ごとに並列化し、毎回全員で待ち合わせる方法。分岐と合流に、間が空くと 1 回 20〜60 µs かかり、5,000 個程度では割に合わない。帯に分ければ 1 step に 1〜2 回の分岐で済み、待ち合わせも隣どうしだけになる。
-- 剛体の帯の境を接触の数で決める方法。積み上がる途中で接触の数が大きく変わり、起きている物体の数で決めるより遅かった。
-- ボクセルの接触を、少ない面でも帯に分ける方法。1 帯 300 枚まで細かくすると、8 レーンがそろわない束と継ぎ目の待ち合わせが増え、4 本でも `rubble200` は 1 割以上遅くなった。
-- 触れていない組について「あとどれだけ近づけば触れうるか」を覚えて判定を省く方法。ボクセルでは効いたが、箱と球では判定そのものが軽く、差は計測の揺れに埋もれた。
-- 接触の行をキャッシュ行の境界にそろえる方法、LTO、AABB を先読みする step 数の変更。差は計測の揺れに埋もれた。
+- Running rigid bodies in parallel colour by colour, with everyone waiting for everyone each time. Forking and joining take 20–60 µs each time if there is a gap in between, which does not pay off for about 5,000 bodies. With bands, 1 or 2 forks per step are enough, and only neighbours wait for each other.
+- Placing the edges of the bands for rigid bodies by the number of contacts. The number changes a lot while things pile up, and this was slower than going by the number of bodies that are awake.
+- Solving voxel contacts in bands even when there are few surfaces. Going down to 300 per band meant more bundles that do not fill the 8 lanes and more waiting at the seams, and `rubble200` got more than 10% slower even with 4 threads.
+- Remembering, for pairs that do not touch, "how much closer they have to get before they can touch", to skip detection. It worked for voxels, but for boxes and balls the detection itself is cheap, and the difference was lost in the noise.
+- Aligning the rows of contacts to cache lines, LTO, and changing how many steps ahead the AABBs look. The differences were lost in the noise.

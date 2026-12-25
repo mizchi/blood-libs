@@ -1,10 +1,10 @@
-# MoonBit のライブラリを Blood で試す
+# Trying MoonBit libraries in Blood
 
-4 つとも Blood 0.0.22 で動く。実行時に MoonBit、libpng、DuckDB は不要。元のパッケージとの比較にだけ使う。
+All 4 run on Blood 0.0.22. MoonBit, libpng and DuckDB are not needed at run time: they are only used to compare with the original packages.
 
-## ripple で再計算の範囲を見る
+## Seeing how much ripple recomputes
 
-`just ripple` は入力を 7 回更新する。[デモ](ripple_demo.blood) は左右の入力から片方を選び（Pick）、10 で割って整数にし（Decade）、10 倍する（Total）。CSV の先頭列が結果で、残りは各クエリの累積実行回数。
+`just ripple` updates the inputs 7 times. [The demo](ripple_demo.blood) picks one of a left and a right input (Pick), divides it by 10 into an integer (Decade), and multiplies that by 10 (Total). The first column of the CSV is the result, and the others are how many times each query has run so far.
 
 ```csv
 value,pick,decade,total
@@ -17,13 +17,13 @@ value,pick,decade,total
 30,5,5,3
 ```
 
-3 回目は左の入力を 10 から 11 に変える。Decade は再計算しても値が 1 のままなので、Total の実行回数は増えない。5 回目で参照先を右に切り替えると、6 回目で左を更新してもクエリは一つも走らない。
+The third update changes the left input from 10 to 11. Decade is recomputed but is still 1, so Total does not run again. The fifth switches to the right input, so updating the left one in the sixth runs no query at all.
 
-[`playground.ripple`](ripple.blood) の `Database<K, V>` ではキー型に `Query<V>` を実装する。`set` で入力を更新し、`fetch` で結果を取得する。`compute` の中で呼んだ `get` と `fetch` が次回の検証対象になる。クエリの値は読み取った入力と子クエリだけで決める。計算中の書き込みは `WriteDuringQuery`、循環参照は `Cycle` を返す。
+For the `Database<K, V>` of [`playground.ripple`](ripple.blood), the key type implements `Query<V>`. `set` updates an input and `fetch` gets a result. Each `get` and `fetch` called inside `compute` is checked the next time. The value of a query must depend only on the inputs and child queries it reads. Writing during a computation returns `WriteDuringQuery`, and a circular reference returns `Cycle`.
 
-1 つの DB で扱うキー型と値型はそれぞれ 1 種類。元実装にある循環時の代替値、値のインターン、診断の集約、durability による検証の省略は未移植。
+One database has a single key type and a single value type. Of the original, these are not ported: fallback values for cycles, interning of values, gathering diagnostics, and skipping checks by durability.
 
-## pixelmatch で RGBA8 を比較する
+## Comparing RGBA8 images with pixelmatch
 
 ```sh
 just pixelmatch
@@ -32,11 +32,11 @@ BLOOD_THREADS=4 just pixelmatch 640 480 a.rgba b.rgba
 just pixelmatch 640 480 a.rgba b.rgba '{"threshold":0.05,"include_aa":true}' --diff > diff.rgba
 ```
 
-ファイルは左上から行順に R、G、B、A を各 1 バイトで並べる。入力は幅 × 高さ × 4 バイト。通常は差分画素数を出力し、`--diff` を付けると同じ寸法の生 RGBA8 を出力する。PNG の読み書き、位置ずれの補正、差分領域のレポートは含まない。
+The files hold R, G, B and A, 1 byte each, row by row from the top left. The input is width × height × 4 bytes. Normally it prints the number of pixels that differ, and with `--diff` it writes raw RGBA8 of the same size. Reading and writing PNG, correcting shifts and reporting on areas that differ are not included.
 
-[`playground.pixelmatch`](pixelmatch.blood) の `Image.new` は入力を借用する。`count` は一致する行を飛ばし、差分画像のメモリを確保しない。`diff` は差分画素数、除外したアンチエイリアス画素数、出力バイト列を返す。既定のしきい値は 0.1。アンチエイリアスは黄色、差分は赤で表示する。`diff_mask` を有効にすると差分以外が透明になる。
+`Image.new` in [`playground.pixelmatch`](pixelmatch.blood) borrows its input. `count` skips rows that match and allocates no memory for a difference image. `diff` returns the number of pixels that differ, the number left out as anti-aliasing, and the output bytes. The default threshold is 0.1. Anti-aliasing is shown in yellow and differences in red. With `diff_mask` on, everything but the differences is transparent.
 
-`count` と `diff` は単一スレッドで [SIMD](pixelmatch_simd.blood) を使う。[`count_parallel` と `diff_parallel`](pixelmatch_parallel.blood) は同じ計算を行単位で分割する。CLI はファイル入力時に並列版を呼ぶ。Blood から使うときはエントリーポイントで `std.tasks.PoolTasks` を提供する。
+`count` and `diff` use [SIMD](pixelmatch_simd.blood) on a single thread. [`count_parallel` and `diff_parallel`](pixelmatch_parallel.blood) split the same computation by rows. The CLI calls the parallel versions when given files. When using them from Blood, provide `std.tasks.PoolTasks` at the entry point.
 
 ```blood
 provide { std.tasks.PoolTasks } {
@@ -46,9 +46,9 @@ provide { std.tasks.PoolTasks } {
 }
 ```
 
-入力が 65,536 画素未満、1 行だけ、またはプール幅が 1 の場合は単一スレッドで実行する。入力全体を読み取り専用で共有するため、担当範囲の上下でもアンチエイリアス判定に必要な画素を参照できる。出力先はタスクごとに重ならない。[`just ports-bench` の結果と計測方法](bench/PORTS.md) も参照。
+It runs on a single thread if the input has fewer than 65,536 pixels or only 1 row, or if the pool is 1 wide. The whole input is shared read-only, so the pixels needed to detect anti-aliasing can be read above and below the rows of a task as well. The outputs of the tasks do not overlap. See also [the results of `just ports-bench` and how they are measured](bench/PORTS.md).
 
-## image の PNG 処理と pixelmatch を組み合わせる
+## Combining the PNG part of image with pixelmatch
 
 ```sh
 just png decode before.png > before.rgba
@@ -61,29 +61,29 @@ just png-test
 just png-bench --threads 10
 ```
 
-[`playground.png`](png.blood) は [mizchi/image 0.5.0](https://mooncakes.io/docs/mizchi/image@0.5.0) の PNG 処理を Blood に移植したもの。元実装のライセンスは [Apache-2.0](licenses/Apache-2.0.txt)。
+[`playground.png`](png.blood) is a port to Blood of the PNG part of [mizchi/image 0.5.0](https://mooncakes.io/docs/mizchi/image@0.5.0). The licence of the original is [Apache-2.0](licenses/Apache-2.0.txt).
 
-- `decode(bytes)` は非インターレースの 8 ビット PNG を読み、幅、高さ、RGBA8 の `Vec<u8>` を持つ `Image` を返す。グレー、RGB、パレット、グレー＋アルファ、RGBA に対応する。パレットのインデックスは 8 ビットに限る。`tRNS`、連続する複数の IDAT、全チャンクの CRC と zlib のチェックサムを扱う。色管理や APNG のフレーム再生は行わない。
-- `encode(image, kernel)` は RGBA8 の PNG を出力する。入力は左上から行順で 1 画素 4 バイト。最大幅は 1,048,576、最大画素数は 67,108,864。展開するバイト数もヘッダーから求めた行長と高さで制限する。
-- `encode_with(image, kernel, mode)` は圧縮方式を指定できる。`encode` と CLI の既定は `.Balanced`（レベル 5）、`--fast` は `.Fast`（レベル 3）、`--standard` は `.Standard`（従来のレベル 6）。どれも可逆圧縮で、同一画像のフィルタ番号と残差も同じになる。`--fast` ではファイルが大きくなる場合がある。
-- `filter_rows(image, kernel)` は各行の先頭にフィルタ番号を付けた圧縮前のデータを返す。`.Scalar`、`.Simd`、`.Parallel` の 3 通りで同じ結果になる。`encode` と `filter_rows` には `std.tasks.Tasks` を提供する。CLI は `PoolTasks` と `.Parallel` を使う。
-- [CLI](png_cli.blood) の `count` と `diff` は両画像を展開してから、RGBA 配列を借用して既定の pixelmatch を実行する。画像全体をメモリに保持する。`count` は差分画像を確保しない。寸法が異なると終了コード 2 を返す。
+- `decode(bytes)` reads a non-interlaced 8-bit PNG and returns an `Image` with the width, the height and a `Vec<u8>` of RGBA8. It supports grey, RGB, palette, grey with alpha, and RGBA. Palette indexes must be 8 bits. It handles `tRNS`, several IDAT chunks in a row, the CRC of every chunk and the zlib checksum. It does no colour management and does not play APNG frames.
+- `encode(image, kernel)` writes an RGBA8 PNG. The input has 4 bytes per pixel, row by row from the top left. The width can be up to 1,048,576 and the number of pixels up to 67,108,864. The number of bytes to decompress is also limited, by the row length and height worked out from the header.
+- `encode_with(image, kernel, mode)` lets you choose how to compress. `encode` and the CLI use `.Balanced` (level 5) by default, `--fast` is `.Fast` (level 3), and `--standard` is `.Standard` (level 6, as before). All are lossless, and give the same filter numbers and residuals for the same image. With `--fast` the file can be larger.
+- `filter_rows(image, kernel)` returns the data before compression, with the filter number at the start of each row. `.Scalar`, `.Simd` and `.Parallel` all give the same result. Provide `std.tasks.Tasks` to `encode` and `filter_rows`. The CLI uses `PoolTasks` and `.Parallel`.
+- `count` and `diff` in [the CLI](png_cli.blood) decompress both images, borrow the RGBA arrays and run pixelmatch with its defaults. The whole images are kept in memory. `count` does not allocate a difference image. If the sizes differ, the exit code is 2.
 
-[行フィルタ](png_filter.blood) は各行で None、Sub、Up、Average、Paeth の符号付き残差の絶対値を合計する。同点なら先の候補を選ぶ。[SIMD 版](png_simd.blood) は 16 バイトずつ 5 通りを採点し、選んだ 1 通りだけを書き込む。前行と同じで先頭画素の 4 バイトのうち 1 つでも非ゼロなら、Up が必ず選ばれるため採点を省く。並列化するのはエンコード時の行フィルタで、各タスクは元の画像の直前行を参照できる。
+[The row filter](png_filter.blood) adds up the absolute values of the signed residuals of None, Sub, Up, Average and Paeth for each row. On a tie, the earlier one is chosen. [The SIMD version](png_simd.blood) scores all 5 for 16 bytes at a time and writes only the one chosen. If a row is the same as the one before and any of the 4 bytes of its first pixel is not zero, Up is sure to be chosen, so the scoring is skipped. What runs in parallel is the row filter when encoding, and each task can read the row of the original image just before its own.
 
-圧縮には Blood 標準の `std.compress.deflate` を使う。フィルタ後のデータが 64 KiB 以上なら、既定と速度優先の両モードで中央の 8 KiB をレベル 1 で試しに圧縮する。圧縮後に元の 31/32 以上のサイズが残れば、圧縮しにくい区間の探索を省けるレベル 6 に切り替える。中央のサンプルが画像全体を代表しない場合もある。
+Compression uses the standard `std.compress.deflate` of Blood. If the filtered data is 64 KiB or more, both the default and the fast mode first try compressing the middle 8 KiB at level 1. If 31/32 or more of the size is left, they switch to level 6, which can skip searching in parts that are hard to compress. The sample from the middle does not always represent the whole image.
 
-復元時は、RGBA の Paeth 行が 4 行連続するときに、各行で 1 画素ずつ位置をずらしてまとめて処理する。左と左上の成分が一致すると Paeth は真上の値を予測する。その状態で残差がゼロの区間では、直前の行から 48 バイト単位でコピーできる。展開用バッファは RGBA8 への変換を考慮して初回の確保を最大 16 MiB に制限し、必要に応じて拡張する。
+When decoding, if 4 RGBA rows in a row use Paeth, they are processed together, each shifted by one pixel from the last. Where the left and upper left components are equal, Paeth predicts the value right above. In a stretch where that holds and the residuals are zero, the previous row can be copied 48 bytes at a time. The first allocation of the decompression buffer allows for the conversion to RGBA8 and is limited to 16 MiB. It grows as needed.
 
-`just png-test` は MoonBit の公開パッケージと libpng の両方で読み書きを照合する。Python 3.9 以降、`moon`、`cc`、`pkg-config`、libpng の開発ファイルが必要。[計測結果と出力サイズ](bench/PNG.md) も参照。
+`just png-test` checks reading and writing against both the published MoonBit package and libpng. It needs Python 3.9 or later, `moon`, `cc`, `pkg-config` and the development files of libpng. See also [the measurements and output sizes](bench/PNG.md).
 
-## parquet で整数列を読み書きする
+## Reading and writing integer columns with parquet
 
 ```sh
 sample=$(mktemp)
 just parquet encode examples/columns.json > "$sample"
-just parquet "$sample"             # 行数と列のメタデータ
-just parquet "$sample" amount id   # 1 列ずつ JSON を出力
+just parquet "$sample"             # number of rows, and metadata of the columns
+just parquet "$sample" amount id   # print JSON, one column at a time
 ```
 
 ```jsonl
@@ -91,21 +91,21 @@ just parquet "$sample" amount id   # 1 列ずつ JSON を出力
 {"name":"id","values":[1,2,3,4]}
 ```
 
-- [読み込み](parquet.blood) では `open` がファイル全体のバイト列を借りてフッターを解析する。[`File.integers`](parquet_pages.blood) は選択した列の全行グループを順に復元し、`Vec<Option<i64>>` で返す。`physical` が 1 なら INT32、2 なら INT64。論理型の変換は行わない。列名は元実装に合わせて前後の空白と末尾の `:` を取り除く。
-- [ページの復元](parquet_encoding.blood) は DataPage V1/V2、非圧縮、Snappy、Zstd、[PLAIN、辞書、RLE とビットパックの組み合わせ、DELTA_BINARY_PACKED](https://parquet.apache.org/docs/file-format/data-pages/encodings/) に対応する。1 ページあたり最大 16,777,216 値、展開後 256 MiB。Zstd の展開には Blood 標準の `std.compress.zstd` を使う。
-- [書き込み](parquet_writer.blood) では `encode` に同じ行数の整数列を渡す。[JSON 例](examples/columns.json) の `bits` は 32 または 64 で、省略すると 64。NULL を含む列は optional になる。出力は 1 行グループ、各列 1 ページ、非圧縮 PLAIN。
-- フラットなスキーマに限る。文字列や浮動小数点の列が混在しても整数列を取得できる。ネスト、繰り返し列、整数以外の値の復元、Gzip などほかの圧縮方式は未対応。
+- For [reading](parquet.blood), `open` borrows the bytes of the whole file and parses the footer. [`File.integers`](parquet_pages.blood) restores all row groups of the chosen column in order and returns a `Vec<Option<i64>>`. A `physical` of 1 is INT32 and 2 is INT64. Logical types are not converted. As in the original, blanks around column names and a trailing `:` are removed.
+- [Restoring pages](parquet_encoding.blood) supports DataPage V1 and V2, uncompressed, Snappy and Zstd, and [PLAIN, dictionaries, the combination of RLE and bit packing, and DELTA_BINARY_PACKED](https://parquet.apache.org/docs/file-format/data-pages/encodings/). A page can have up to 16,777,216 values and 256 MiB after decompression. Zstd is decompressed with `std.compress.zstd` from the standard library of Blood.
+- For [writing](parquet_writer.blood), pass `encode` integer columns with the same number of rows. `bits` in [the JSON example](examples/columns.json) is 32 or 64, and 64 if left out. A column that contains NULL becomes optional. The output is 1 row group with 1 page per column, uncompressed PLAIN.
+- Only flat schemas are supported. Integer columns can be read even if there are string or floating point columns too. Nesting, repeated columns, restoring values other than integers, and other compression formats such as Gzip are not supported.
 
-## 比較を再現する
+## Reproducing the comparison
 
-`just test` で Blood 単体のテストが走る。`just ports-test` は移植分のテストをネイティブで実行した後、[比較スクリプト](tests/ports/check.py) が兄弟ディレクトリの MoonBit コードを一時ディレクトリにコピーし、JS ターゲットで実行する。Python 3、MoonBit の `moon`、Node.js が必要。
+`just test` runs the tests of the Blood side alone. `just ports-test` runs the tests of the ports as native code, and then [the comparison script](tests/ports/check.py) copies the MoonBit code in sibling directories to a temporary directory and runs it on the JS target. It needs Python 3, the `moon` command of MoonBit, and Node.js.
 
-| 参照元と配置 | 照合する内容 |
+| Original, and where to put it | What is compared |
 | --- | --- |
-| [mizchi/ripple](https://github.com/mizchi/ripple) 0.1.4 · `../ripple` | 7 回の更新ごとの結果と 3 クエリの実行回数 |
-| [mizchi/pixelmatch](https://github.com/mizchi/pixelmatch-mbt) 0.6.2 · `../pixelmatch-mbt` | 6 種類の画像 × 3 設定で差分画素数と RGBA 全バイト |
-| [mizchi/parquet](https://github.com/mizchi/parquet-mbt) 0.2.3 · `../parquet-mbt` | 同梱の Apache テストファイル 6 件で整数 95 列、NULL を含む 16,050 値 |
+| [mizchi/ripple](https://github.com/mizchi/ripple) 0.1.4 · `../ripple` | The result and the run counts of 3 queries after each of 7 updates |
+| [mizchi/pixelmatch](https://github.com/mizchi/pixelmatch-mbt) 0.6.2 · `../pixelmatch-mbt` | The number of differing pixels and every RGBA byte, for 6 kinds of images × 3 settings |
+| [mizchi/parquet](https://github.com/mizchi/parquet-mbt) 0.2.3 · `../parquet-mbt` | 95 integer columns in the 6 Apache test files it includes, 16,050 values including NULLs |
 
-`python3 tests/ports/check.py parquet` のように 1 件だけ照合できる。`duckdb` コマンドがあれば、Blood の出力を DuckDB で読み、逆方向は DuckDB の `PARQUET_VERSION` を V1 と V2、圧縮を Snappy と Zstd に変えて作った 4 ファイルを各 6,000 行比較する。
+You can compare just one of them, as in `python3 tests/ports/check.py parquet`. If the `duckdb` command is available, the output of Blood is read with DuckDB. The other way round, it compares 6,000 rows from each of the 4 files made by DuckDB with `PARQUET_VERSION` set to V1 and V2, and compression set to Snappy and Zstd.
 
-移植元のライセンス表記は ripple が MIT、pixelmatch と parquet が [Apache-2.0](licenses/Apache-2.0.txt)。pixelmatch の元のアルゴリズムは [mapbox/pixelmatch](https://github.com/mapbox/pixelmatch) による。各ライブラリの対象機能を Blood で書き直した。
+The originals are licensed as follows: ripple under MIT, pixelmatch and parquet under [Apache-2.0](licenses/Apache-2.0.txt). The original algorithm of pixelmatch comes from [mapbox/pixelmatch](https://github.com/mapbox/pixelmatch). The features covered here were rewritten in Blood.
