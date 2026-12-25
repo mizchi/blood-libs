@@ -2,7 +2,7 @@
 
 Strips the endings of words so that a search can group them (Snowball). English, French, German, Spanish, Italian, Portuguese, Russian, Danish, Norwegian and Swedish.
 
-A port of the Rust crate [`rust-stemmers`](https://crates.io/crates/rust-stemmers) 1.2.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`rust-stemmers`](https://crates.io/crates/rust-stemmers) 1.2.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@stemmer-v0.1.0 --path pkgs/stemmer

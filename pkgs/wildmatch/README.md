@@ -2,7 +2,7 @@
 
 Matching with only `*` and `?`. The symbols can be chosen. Matching of paths is in the glob of `pkg/walk`, so this looks at the whole text.
 
-A port of the Rust crate [`wildmatch`](https://crates.io/crates/wildmatch) 2.7.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`wildmatch`](https://crates.io/crates/wildmatch) 2.7.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@wildmatch-v0.1.0 --path pkgs/wildmatch

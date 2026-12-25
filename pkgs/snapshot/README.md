@@ -2,7 +2,7 @@
 
 Writes the contents of [`kv_store`](../kv_store) as a FlatBuffers file, and looks keys up without restoring the rest.
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
+Written for [Blood](https://blood-lang.org/) 0.0.23. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
 ```sh
 blood pkg add github:mizchi/blood_libs@snapshot-v0.1.0 --path pkgs/snapshot

@@ -2,7 +2,7 @@
 
 Error reports that point at places in the source text. Drawn in the same form as rustc.
 
-A port of the Rust crate [`annotate-snippets`](https://crates.io/crates/annotate-snippets) 0.12.18. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`annotate-snippets`](https://crates.io/crates/annotate-snippets) 0.12.18. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@diagnostic-v0.1.0 --path pkgs/diagnostic

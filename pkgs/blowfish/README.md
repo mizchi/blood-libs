@@ -3,7 +3,7 @@
 - `blowfish`: Blowfish. Keys are 4 to 56 bytes.
 - `bcrypt`: Password hashes. For new work, the standard `argon2id` is recommended.
 
-Ports of the Rust crates [`blowfish`](https://crates.io/crates/blowfish) 0.10.0 and [`bcrypt`](https://crates.io/crates/bcrypt) 0.19.3. Written for [Blood](https://blood-lang.org/) 0.0.22.
+Ports of the Rust crates [`blowfish`](https://crates.io/crates/blowfish) 0.10.0 and [`bcrypt`](https://crates.io/crates/bcrypt) 0.19.3. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@blowfish-v0.1.0 --path pkgs/blowfish

@@ -2,7 +2,7 @@
 
 The SCALE of Polkadot. Writes lengths and integers marked as compact in as few bytes as they fit in.
 
-A port of the Rust crate [`parity-scale-codec`](https://crates.io/crates/parity-scale-codec) 3.8.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`parity-scale-codec`](https://crates.io/crates/parity-scale-codec) 3.8.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@scale-v0.1.0 --path pkgs/scale

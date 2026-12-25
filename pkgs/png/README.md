@@ -2,7 +2,7 @@
 
 Reads and writes PNG images, with SIMD and threads. A port of the PNG part of the MoonBit library [mizchi/image](https://mooncakes.io/docs/mizchi/image@0.5.0) 0.5.0.
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
+Written for [Blood](https://blood-lang.org/) 0.0.23. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
 ```sh
 blood pkg add github:mizchi/blood_libs@png-v0.1.0 --path pkgs/png --caps Scheduler

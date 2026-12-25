@@ -2,7 +2,7 @@
 
 Looks up the country or organization of an IP address in `.mmdb` files such as GeoLite2. It can list the networks too.
 
-A port of the Rust crate [`maxminddb`](https://crates.io/crates/maxminddb) 0.34.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`maxminddb`](https://crates.io/crates/maxminddb) 0.34.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@maxminddb-v0.1.0 --path pkgs/maxminddb

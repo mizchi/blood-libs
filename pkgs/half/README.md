@@ -2,7 +2,7 @@
 
 16-bit floating point numbers (IEEE 754 binary16 and bfloat16).
 
-A port of the Rust crate [`half`](https://crates.io/crates/half) 2.7.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`half`](https://crates.io/crates/half) 2.7.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@half-v0.1.0 --path pkgs/half

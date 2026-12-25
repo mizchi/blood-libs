@@ -2,7 +2,7 @@
 
 JSON for writing by hand. Reads comments, unquoted keys, single quotes and trailing commas, and returns a `std.json.Value`.
 
-A port of the Rust crate [`json5`](https://crates.io/crates/json5) 1.3.8. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`json5`](https://crates.io/crates/json5) 1.3.8. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@json5-v0.1.0 --path pkgs/json5

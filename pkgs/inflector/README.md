@@ -2,7 +2,7 @@
 
 English plurals, singulars and ordinals, and the names of tables, classes and foreign keys. Styles such as snake_case are in `heck`.
 
-A port of the Rust crate [`Inflector`](https://crates.io/crates/Inflector) 0.11.4. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`Inflector`](https://crates.io/crates/Inflector) 0.11.4. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@inflector-v0.1.0 --path pkgs/inflector

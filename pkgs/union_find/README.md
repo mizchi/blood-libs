@@ -2,7 +2,7 @@
 
 A disjoint-set structure with a value for each set. You can merge as an experiment and go back to a snapshot if it does not work out.
 
-A port of the Rust crate [`ena`](https://crates.io/crates/ena) 0.14.4. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`ena`](https://crates.io/crates/ena) 0.14.4. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@union_find-v0.1.0 --path pkgs/union_find

@@ -2,7 +2,7 @@
 
 Parsers for a syntax, built by combining small ones.
 
-A port of the Rust crates [`winnow`](https://crates.io/crates/winnow) 1.0.5 and [`nom`](https://crates.io/crates/nom) 8.0.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crates [`winnow`](https://crates.io/crates/winnow) 1.0.5 and [`nom`](https://crates.io/crates/nom) 8.0.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@winnow-v0.1.0 --path pkgs/winnow

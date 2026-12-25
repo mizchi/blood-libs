@@ -2,7 +2,7 @@
 
 Compares while ignoring case, as Unicode defines it. `std.text.eq_fold` only looks at characters that map one to one.
 
-A port of the Rust crate [`caseless`](https://crates.io/crates/caseless) 0.2.2. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`caseless`](https://crates.io/crates/caseless) 0.2.2. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@caseless-v0.1.0 --path pkgs/caseless

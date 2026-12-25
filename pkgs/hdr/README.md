@@ -2,7 +2,7 @@
 
 A histogram that counts values over a wide range with a fixed number of significant digits. Quantiles, merging, subtraction, and the V2 format (also compressed with zlib).
 
-A port of the Rust crate [`hdrhistogram`](https://crates.io/crates/hdrhistogram) 7.6.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`hdrhistogram`](https://crates.io/crates/hdrhistogram) 7.6.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@hdr-v0.1.0 --path pkgs/hdr

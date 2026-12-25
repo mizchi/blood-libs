@@ -2,7 +2,7 @@
 
 NFC, NFD, NFKC and NFKD.
 
-A port of the Rust crates [`icu_normalizer`](https://crates.io/crates/icu_normalizer) 2.4.0 and [`unicode-normalization`](https://crates.io/crates/unicode-normalization) 0.1.26. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crates [`icu_normalizer`](https://crates.io/crates/icu_normalizer) 2.4.0 and [`unicode-normalization`](https://crates.io/crates/unicode-normalization) 0.1.26. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@normalization-v0.1.0 --path pkgs/normalization

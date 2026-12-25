@@ -2,7 +2,7 @@
 
 Reads and writes source maps, the tables that lead from places in minified JavaScript or CSS to the original.
 
-A port of the Rust crate [`sourcemap`](https://crates.io/crates/sourcemap) 9.3.2. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`sourcemap`](https://crates.io/crates/sourcemap) 9.3.2. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@sourcemap-v0.1.0 --path pkgs/sourcemap
