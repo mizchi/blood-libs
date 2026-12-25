@@ -145,7 +145,9 @@ class Blood:
         chunks = []
         end = time.monotonic() + TIMEOUT
         while not (chunks and chunks[-1].endswith(b"\n")):
-            ready = {key.fileobj for key, _ in self.poll.select(max(0, end - time.monotonic()))}
+            left = end - time.monotonic()
+            # 出力が続いていても、期限が来たら打ち切る。
+            ready = {key.fileobj for key, _ in self.poll.select(left)} if left > 0 else set()
             if not ready:
                 self.proc.kill()
                 self.proc.wait()
