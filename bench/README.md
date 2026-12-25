@@ -1,16 +1,16 @@
-# KV スナップショットのベンチマーク
+# KV snapshot benchmark
 
-[Blood で速くする方法](../PERFORMANCE.md) に、測定区間の分け方、借用と検査の使い分け、インライン化の効果とコードサイズをまとめた。
+[How to make Blood code fast](../PERFORMANCE.md) covers how to divide what is measured, when to borrow and when to check, and what inlining does to speed and code size.
 
-リポジトリのルートで `just flat-bench` を実行する。Blood、Python 3、Clang または GCC、同じバージョンの `flatc` と FlatBuffers の C++ ヘッダーが必要。macOS では `brew install flatbuffers` でコンパイラとヘッダーをまとめて導入できる。別の場所にある場合は `CXX`、`FLATC`、`FLATBUFFERS_INCLUDE` を指定する。最後の変数は `flatbuffers/flatbuffers.h` を含むディレクトリを指す。
+Run `just flat-bench` at the root of the repository. It needs Blood, Python 3, Clang or GCC, and `flatc` and the C++ headers of FlatBuffers in the same version. On macOS, `brew install flatbuffers` installs both the compiler and the headers. If they are somewhere else, set `CXX`, `FLATC` and `FLATBUFFERS_INCLUDE`. The last one is the directory that contains `flatbuffers/flatbuffers.h`.
 
-計測値は 1 操作あたりのマイクロ秒。コマンドは中央値と第 1・第 3 四分位数、Blood のヒープ確保回数を表示する。全サンプルは `dist/flat-bench.json` の `ns_per_op` にナノ秒単位で保存する。
+The measurements are in microseconds per operation. The command shows the median, the first and third quartiles, and the number of heap allocations in Blood. Every sample is saved in nanoseconds, in `ns_per_op` of `dist/flat-bench.json`.
 
-## 実測例
+## Example measurements
 
-Apple M5、macOS 26.6.2、Blood 0.0.22、Apple Clang 21.0.0、flatc 26.12.11。下表は 60 バッチの中央値。キーは 8 バイトで、各行の「値」は 1 件あたりのバイト数。
+Apple M5, macOS 26.6.2, Blood 0.0.22, Apple Clang 21.0.0, flatc 26.12.11. The table shows medians of 60 batches. Keys are 8 bytes, and "Value" is the number of bytes per entry.
 
-| 件数 | 値 | 形式 | 出力バイト数 | 書き込み µs | 全件復元 µs | 先頭検索 µs | 末尾検索 µs |
+| Entries | Value | Format | Output bytes | Write µs | Restore all µs | Find first µs | Find last µs |
 |---:|---:|---|---:|---:|---:|---:|---:|
 | 1,000 | 64 | Blood FlatBuffers | 104,044 | 11.45 | 28.58 | 0.015 | 4.03 |
 | 1,000 | 64 | Blood JSON | 94,035 | 19.19 | 33.08 | 32.81 | 34.23 |
@@ -22,61 +22,61 @@ Apple M5、macOS 26.6.2、Blood 0.0.22、Apple Clang 21.0.0、flatc 26.12.11。�
 | 1,000 | 1,024 | Blood JSON | 1,054,035 | 75.05 | 83.63 | 80.63 | 82.12 |
 | 1,000 | 1,024 | C++ FlatBuffers | 1,064,048 | 72.32 | 53.54 | 3.51 | 5.38 |
 
-上表の検索はすべて先頭から順に探す。1 万件の末尾検索で、JSON を一度復元して保持した場合は 14.87 µs、C++ で一度検証したバッファを再利用した場合は 16.29 µs。この 2 つは初回処理を計測から外した値。
+All lookups in the table search in order from the start. For finding the last of 10,000 entries, it took 14.87 µs when the JSON had been restored once and kept, and 16.29 µs when a buffer verified once was reused in C++. These two leave the first pass out of the measurement.
 
-この入力では文字列にエスケープが要らず、空白なしの JSON が最小だった。64 バイトの値では Blood FlatBuffers が約 10.6% 大きく、1,024 バイトの値では差が約 0.95% に縮んだ。
+With this input no string needs escaping, and JSON without blanks was the smallest. Blood FlatBuffers was about 10.6% larger with 64-byte values, and the difference shrank to about 0.95% with 1,024-byte values.
 
-## ソート済みキーの二分探索
+## Binary search over sorted keys
 
-単位は µs。8 バイトの重複しない ASCII キーを使い、配列を 64 等分した各区間の中央を順不同で 1 回ずつ探した。すべてヒットする。`check` はバッファを開いて整列を確認する時間。`batch64` は確認を 1 回含む 64 キーの合計。`warm64` は確認済みのビューを再利用した合計。それぞれ独立に計測した。
+The unit is µs. The keys are distinct 8-byte ASCII strings. The array was divided into 64 equal parts, and the middle of each was looked up once, in shuffled order. Every lookup finds its key. `check` is the time to open the buffer and check the order. `batch64` is the total for 64 keys including one check. `warm64` is the total when reusing a view that has been checked. Each was measured independently.
 
-| 件数 | 値 B | 確認 Blood | 確認 C++ | 確認込み Blood | 確認込み C++ | 再利用 Blood | 再利用 C++ |
+| Entries | Value B | Check, Blood | Check, C++ | With check, Blood | With check, C++ | Reused, Blood | Reused, C++ |
 |---:|---:|---:|---:|---:|---:|---:|---:|
 | 1,000 | 64 | 4.39 | 5.25 | 6.00 | 9.74 | 1.63 | 4.44 |
 | 10,000 | 64 | 44.14 | 52.64 | 46.79 | 60.82 | 2.76 | 6.80 |
 | 1,000 | 1,024 | 4.53 | 5.43 | 6.86 | 10.19 | 2.14 | 4.54 |
 
-1 万件では確認込みで Blood が 46.79 µs、C++ が 60.82 µs。中央 50% はそれぞれ 46.35〜47.48 µs と 59.79〜61.52 µs だった。Blood での線形探索は同じ 64 キーで 1,292.43 µs。Blood の検索はいずれもヒープ確保 0 回。
+With 10,000 entries, including the check, Blood took 46.79 µs and C++ took 60.82 µs. The middle 50% were 46.35–47.48 µs and 59.79–61.52 µs. A linear search in Blood took 1,292.43 µs for the same 64 keys. All the lookups in Blood made 0 heap allocations.
 
-- Blood の `sorted.*` は全キーの参照先、終端、UTF-8、順序を確認し、値は一致した行だけを検査する。テーブルと文字列の読み取り処理をインライン化した。全件復元では配列の容量を先に確保し、文字列の妥当性を `str` 変換時に検査する。
-- C++ の `cpp.sorted.*` は `VerifySnapshotBuffer` でバッファ全体の構造を検証し、`std::is_sorted` で順序を確認する。検索専用に同じスキーマのキーへ `(key)` を付けて生成した `LookupByKey` を使う。書き込みには元のスキーマを使う。C++ 側は UTF-8 検査を行わない。
+- `sorted.*` in Blood checks where every key points, its terminator, its UTF-8 and the order, and checks values only in rows that match. Reading tables and strings was inlined. When restoring everything, the capacity of the array is reserved first, and strings are checked for validity as they are converted to `str`.
+- `cpp.sorted.*` in C++ verifies the structure of the whole buffer with `VerifySnapshotBuffer` and checks the order with `std::is_sorted`. For lookups only, it uses the `LookupByKey` generated from the same schema with `(key)` added to the key. Writing uses the original schema. The C++ side does not check UTF-8.
 
-### インライン化の効果
+### The effect of inlining
 
-変更前後の Blood を同一実行ファイルに入れ、順番を交互にした 60 組の中央値。`just flat-bench` とは別に、1 万件・値 64 バイトで測った。確認込みの 64 キー検索はキー長 8 バイトで 71.33 → 45.43 µs、256 バイトで 92.81 → 65.74 µs。両方とも 60 組すべてで短縮した。
+Medians of 60 pairs, with the Blood versions before and after the change in one executable and run in alternating order. Measured separately from `just flat-bench`, with 10,000 entries and 64-byte values. Looking up 64 keys including the check went from 71.33 to 45.43 µs with 8-byte keys, and from 92.81 to 65.74 µs with 256-byte keys. In both cases all 60 pairs got faster.
 
-### 参考記録　インライン化前にキーの再検査を省いた効果
+### For reference: the effect of not checking keys again, before inlining
 
-変更前後を同じ実行ファイルに入れ、実行順を交互にした 60 組の中央値（µs）。1 万件、値 64 バイト。256 バイトのキーは、先頭 8 バイトの連番に同じ文字を 248 バイト追加した。すべての検索がヒットする。各列は別々に計測した。
+Medians of 60 pairs (µs), with the versions before and after the change in one executable and run in alternating order. 10,000 entries, 64-byte values. The 256-byte keys are the 8-byte serial numbers followed by 248 bytes of the same character. Every lookup finds its key. Each column was measured separately.
 
-| キー長 | 全キーの確認のみ | 確認と 64 キーの検索 | 確認済みの 64 キー検索 |
+| Key length | Checking all keys only | Checking, and looking up 64 keys | Looking up 64 keys after the check |
 |---:|---:|---:|---:|
 | 8 B | 62.97 → 64.24 | 72.18 → 69.30 | 8.52 → 3.92 |
 | 256 B | 88.54 → 92.33 | 100.39 → 95.42 | 11.94 → 4.35 |
 
-全行に共通のキー位置を調べるため、初回の確認にかかる時間は約 2〜4% 増えた。ビュー再利用時は両方のキー長で 60 組すべてが短縮した。キーの参照先、終端、UTF-8 の再検査を省き、見つかった値は毎回検査する。
+Because it looks for a key position shared by all rows, the first check takes about 2–4% longer. When the view is reused, all 60 pairs got faster with both key lengths. Checking again where a key points, its terminator and its UTF-8 is skipped. A value that is found is checked every time.
 
-当時の実装で公式 C++ の `LookupByKey` とも別途比較した。1 万件、重複のない 8 バイトの ASCII キー、同じ 64 キー、60 バッチの中央値。確認済みの検索は Blood 4.45 µs、C++ 6.77 µs。確認込みでは Blood 75.52 µs、C++ 61.31 µs。C++ はバッファ全体の構造と整列を確認する。Blood は全キーの UTF-8 と整列を確認し、値は一致した行だけを検査する。変更前後と C++ の比較はそれぞれ専用の実行ファイルを使い、上の `just flat-bench` と独立に計測した。
+That implementation was also compared separately with `LookupByKey` of the official C++ version: 10,000 entries, distinct 8-byte ASCII keys, the same 64 keys, medians of 60 batches. A lookup after the check took 4.45 µs in Blood and 6.77 µs in C++. Including the check, it took 75.52 µs in Blood and 61.31 µs in C++. C++ checks the structure of the whole buffer and the order. Blood checks the UTF-8 of all the keys and the order, and values only in rows that match. The comparison before and after the change and the one with C++ each used their own executable, and were measured independently of `just flat-bench` above.
 
-## 比較条件
+## Conditions of the comparison
 
-- [比較スクリプト](compare.py) は連番のキーと、末尾に連番を持つ ASCII の値を作る。入力の作成、コンパイル、起動、ファイル I/O は計測外。各回の書き込みには新しいバッファを用意する。
-- [Blood](flat.blood) は `--release --opt 3` でビルドする。`flat` は生成した読み書きと手書きの `open`、`lookup` を使う。検索は通過したキーと一致した値の範囲・UTF-8 を検査する。`json` は `std.Json` で全件を復元してから探す。`parsed` は復元済みの配列を探す。
-- [C++](flat.cpp) は `-O3 -DNDEBUG` と [公式の Object API と検証器](https://flatbuffers.dev/languages/cpp/) を使う。`cpp.first`、`cpp.last`、`cpp.decode` は読み取りごとにバッファ全体を検証し、全件復元ではさらに `UnPack` する。`verified` は事前検証済みのバッファを直接検索する。Blood と C++ では検証の範囲、文字列の検査、復元後のデータ構造が異なる。
-- 両方の FlatBuffers リーダーに同じ Blood 生成バッファを渡す。計測前にそれぞれで往復結果を照合する。各バッチでは結果の長さや取得値を消費し、最後の結果を照合する。
-- Blood は `std.perf.Bencher`、C++ は `steady_clock` を使い、約 5 ms を目標に反復数を調整する。3 バッチのウォームアップ後に 15 バッチ計測する。Blood → C++ → C++ → Blood の順を 2 周する。
+- [The comparison script](compare.py) makes keys that are serial numbers and ASCII values that end in a serial number. Making the input, compiling, starting up and file I/O are not measured. Every write gets a new buffer.
+- [Blood](flat.blood) is built with `--release --opt 3`. `flat` uses the generated reading and writing and the hand-written `open` and `lookup`. A lookup checks the range and the UTF-8 of the keys it passes and of the value that matches. `json` restores everything with `std.Json` before searching. `parsed` searches an array that has already been restored.
+- [C++](flat.cpp) uses `-O3 -DNDEBUG` and [the official Object API and verifier](https://flatbuffers.dev/languages/cpp/). `cpp.first`, `cpp.last` and `cpp.decode` verify the whole buffer on every read, and restoring everything also runs `UnPack`. `verified` searches a buffer that was verified beforehand. Blood and C++ differ in how much they verify, in how they check strings, and in the data structures they restore to.
+- Both FlatBuffers readers are given the same buffer made by Blood. Before measuring, the result of a round trip is compared for each. Each batch consumes the lengths of the results or the values it got, and the last result is compared.
+- Blood uses `std.perf.Bencher` and C++ uses `steady_clock`, and both adjust the number of repetitions to aim at about 5 ms. After 3 batches of warm-up, 15 batches are measured. The order Blood → C++ → C++ → Blood is run twice.
 
-## コンパイル時のレイアウト特殊化
+## Layout specialised at compile time
 
-変更前後の生成版を同じ実行ファイルに入れ、1,000 件・値 64 バイトを 256 回ずつ書き込んだ。実行順を交互に変えた 60 組のすべてで特殊化後が速く、出力バイト列は一致した。中央値は 14.76 µs から 11.61 µs、各組の時間比の中央値は 0.784 倍。以下の手書き版との比較も含め、変更前後の比較は `just flat-bench` とは別に測った。
+The generated versions before and after the change were put in one executable, and each wrote 1,000 entries with 64-byte values 256 times. In all 60 pairs, run in alternating order, the specialised version was faster, and the output bytes were the same. The median went from 14.76 µs to 11.61 µs, and the median of the time ratio within each pair was 0.784. Comparisons before and after a change, including the one with the hand-written version below, were measured separately from `just flat-bench`.
 
-## 参考記録　特殊化前の生成版と手書き版
+## For reference: the generated version before specialisation, and the hand-written version
 
-`@derive` 導入前のコードを一時パッケージに入れ、生成版と同じ実行ファイルで計測した。1,000 件・値 64 バイト、各組で実行順を反転して 60 組。出力はバイト単位で一致した。
+The code from before `@derive` was introduced was put in a temporary package and measured in the same executable as the generated version. 1,000 entries with 64-byte values, 60 pairs with the order reversed each time. The output was the same byte for byte.
 
-| 操作 | 手書き版の中央値 | 生成版の中央値 | 各組の所要時間比の中央値（生成版 ÷ 手書き版） |
+| Operation | Median, hand-written | Median, generated | Median time ratio within pairs (generated ÷ hand-written) |
 |---|---:|---:|---:|
-| 書き込み | 10.63 µs | 13.82 µs | 1.31 |
-| 全件復元 | 39.21 µs | 39.21 µs | 1.00 |
+| Writing | 10.63 µs | 13.82 µs | 1.31 |
+| Restoring everything | 39.21 µs | 39.21 µs | 1.00 |
 
-こちらは別計測で、`just flat-bench` は現行実装のみを対象にする。手書き版の方が書き込みが速かったのは 60 組中 59 組。全件復元は時間比の中央 50% が 0.985〜1.019 倍だった。
+This is a separate measurement: `just flat-bench` covers only the current implementation. The hand-written version was faster at writing in 59 of the 60 pairs. For restoring everything, the middle 50% of the time ratios were 0.985–1.019.

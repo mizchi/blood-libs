@@ -1,26 +1,26 @@
-# Blood で書いた物理エンジン
+# Physics engines written in Blood
 
-2D 剛体、3D 剛体、Noita 風の落下粒子、壊れる 3D ボクセルの 4 種類。Blood の標準ライブラリだけで動く。
+There are 4 kinds: 2D rigid bodies, 3D rigid bodies, falling particles in the style of Noita, and breakable 3D voxels. They need only the standard library of Blood.
 
 ```sh
-just physics-demo sand > sand.png      # 砂・水・油・溶岩・火薬と爆発
-just physics-demo rigid2 > rigid2.png  # ピラミッドに球を打ち込む
-just physics-demo voxel > voxel.png    # ビルを鉄球で撃ち、根元を爆破して倒す
-just physics-test                      # 4 種類のテスト
-just physics-bench                     # Blood 版だけを計測
+just physics-demo sand > sand.png      # sand, water, oil, lava, gunpowder and an explosion
+just physics-demo rigid2 > rigid2.png  # shoot a ball into a pyramid
+just physics-demo voxel > voxel.png    # hit a building with a wrecking ball, then blow up its base to topple it
+just physics-test                      # 4 kinds of tests
+just physics-bench                     # measure only the Blood versions
 ```
 
-既存エンジンとの比較結果と測り方は [bench/PHYSICS.md](bench/PHYSICS.md) にまとめた。
+[bench/PHYSICS.md](bench/PHYSICS.md) has the comparison with existing engines and how it was measured.
 
-## 落下粒子
+## Falling particles
 
-![砂、水、溶岩、爆発](physics/images/sand.png)
+![Sand, water, lava and an explosion](physics/images/sand.png)
 
-[`playground.sand`](physics/sand.blood) は 1 セルを 1 バイトで持つ。下位 4 ビットが物質、上位 4 ビットが寿命か色むらを表す。物質は空気、火、蒸気、煙、油、水、酸、溶岩、砂、燃えさし、火薬、木、石、金属など 16 種類。
+[`playground.sand`](physics/sand.blood) keeps each cell in 1 byte. The low 4 bits are the material, and the high 4 bits are its lifetime or a variation in colour. There are 16 materials, including air, fire, steam, smoke, oil, water, acid, lava, sand, embers, gunpowder, wood, stone and metal.
 
 ```blood
 provide { std.tasks.PoolTasks } {
-    let w = playground.sand.World.new(640, 360, 1)  // 幅, 高さ, 乱数の種
+    let w = playground.sand.World.new(640, 360, 1)  // width, height, random seed
     w.fill_rect(0, 340, 640, 360, playground.sand.STONE)
     w.fill_circle(320, 80, 40, playground.sand.SAND)
     w.explode(320, 300, 30, 4.0)
@@ -29,97 +29,97 @@ provide { std.tasks.PoolTasks } {
 }
 ```
 
-- 移動は「重さの違う 2 セルの交換」だけで表す。反応と爆発を除いて粒子は増えも減りもしない。
-- 32 × 32 セルのチャンクごとに、前の tick で変化した場所とその周囲だけを処理する。すべて止まれば費用はほぼ 0 になる。
-- 1 行 32 セルを SIMD で同時に動かす。まず全体を落とし、次に塞がった粒子だけを斜めと横へ動かす。
-- 動いているチャンクが 256 個以上あり、`BLOOD_THREADS` が 2 以上なら、64 行ずつの帯に分けて並列に進める。スレッド数を変えても結果は同じ。
+- The only kind of movement is "swap 2 cells of different weight". Apart from reactions and explosions, particles are neither added nor lost.
+- For each chunk of 32 × 32 cells, only the places that changed in the last tick and their surroundings are processed. When everything has stopped, the cost is almost 0.
+- The 32 cells of a row move at the same time with SIMD. First everything falls, and then only the particles that are blocked move diagonally and sideways.
+- If 256 or more chunks are moving and `BLOOD_THREADS` is 2 or more, the world is split into bands of 64 rows that run in parallel. The result is the same for any number of threads.
 
-## 2D 剛体
+## 2D rigid bodies
 
-![ピラミッドに球を打ち込む](physics/images/rigid2.png)
+![A ball is shot into a pyramid](physics/images/rigid2.png)
 
-[`World2`](physics/rigid2d.blood) の形は「角を丸めた箱」1 種類で、箱・円・カプセルを表す。
+[`World2`](physics/rigid2d.blood) has a single shape, "a box with rounded corners", which stands for boxes, circles and capsules.
 
 ```blood
 let w = playground.rigid.World2.new(0.0, -10.0)
 let _ = w.add(playground.rigid.Body2.fixed(0.0, -1.0, 50.0, 1.0))
 let box = w.add(playground.rigid.Body2.box(0.0, 5.0, 0.5, 0.5))
 let ball = w.add(playground.rigid.Body2 { restitution: 0.5, ..playground.rigid.Body2.circle(2.0, 5.0, 0.4) })
-w.pin(box, ball, 1.0, 5.0)  // 2 つの物体を 1 点でつなぐ
+w.pin(box, ball, 1.0, 5.0)  // join 2 bodies at a point
 w.step(1.0 / 60.0)
 let (x, y) = w.position(box)
 ```
 
-## 3D 剛体
+## 3D rigid bodies
 
-[`World3`](physics/rigid3d.blood) は箱と球を扱う。使い方は 2D と同じで、`Body3.box`、`Body3.ball`、`Body3.fixed` を `add` する。`remove` した番号は再利用する。
+[`World3`](physics/rigid3d.blood) handles boxes and balls. It is used in the same way as in 2D: `add` a `Body3.box`, `Body3.ball` or `Body3.fixed`. The number of a body taken out with `remove` is used again.
 
-2D と 3D は同じ組み立て方をしている。
+2D and 3D are built in the same way.
 
-- 接触を「同じ物体が 2 度出てこない」色に分け、8 組ずつ束ねる。衝突判定から反復計算、位置の更新まで、AVX2 の 8 レーンをそのまま使う。
-- 1 step を 4 つに刻み、[Box2D v3 の Soft Step](https://box2d.org/posts/2024/02/solver2d/) と同じ考え方で「弱いばねで解く → 進める → ばねなしで解き直す」を繰り返す。
-- 余白つき AABB が重なっただけの組は待ち行列に置き、触れてから色に入れる。
-- 相対的にほとんど動いていない接触面は、作り直さずに使い回す ([Box2D / Box3D の Contact Recycling](https://box2d.org/posts/2026/10/contact-recycling/) と同じ考え方)。
-- 前の step の力積は、接触ごとに加え直さず、物体ごとの合計として次の step の初速に足す。接触面を作り直したときは差だけを足す。
-- 3D の接触面は 4 点を 2 点ずつ同時に解く。球は接触点が 1 つなので、専用の短い式で解く。
-- 物体の並びと 8 レーンの並びとの変換は、バイト列の並べ替え (`u8x32.swizzle`) で書く。`f32x8.from_array` で書くと要素ごとに分解され、命令数が約 3 倍になる。
+- Contacts are divided into colours in which "no body appears twice", and bundled 8 pairs at a time. From collision detection through the iterations to updating positions, the 8 lanes of AVX2 are used as they are.
+- 1 step is cut into 4, and the same idea as [Soft Step in Box2D v3](https://box2d.org/posts/2024/02/solver2d/) is repeated: "solve with weak springs → advance → solve again without springs".
+- Pairs that only overlap in their AABBs with a margin wait in a queue, and get a colour once they touch.
+- Contact surfaces that have hardly moved relative to each other are reused instead of being made again (the same idea as [Contact Recycling in Box2D and Box3D](https://box2d.org/posts/2026/10/contact-recycling/)).
+- The impulses of the previous step are not applied again contact by contact. Their sum for each body is added to its velocity at the start of the next step. When a contact surface has been made again, only the difference is added.
+- For a 3D contact surface, the 4 points are solved 2 at a time. A ball has a single contact point, so it is solved with a short formula of its own.
+- Converting between the order of the bodies and the order of the 8 lanes is written as a rearrangement of bytes (`u8x32.swizzle`). With `f32x8.from_array` it is broken up element by element and takes about 3 times as many instructions.
 
-### 休止
+### Resting
 
-止まった物体は 1 個ずつ休ませ、休んだものどうしの接触は解かない。既存のエンジンの多くは、つながった物体の塊 (アイランド) がすべて止まるまで休ませない。
+Bodies that have stopped are put to rest one by one, and contacts between resting bodies are not solved. Many existing engines put nothing to rest until every body in a connected group (an island) has stopped.
 
-- 休んでいる物体も、動いている隣から受ける力積の合計は計算し続ける。合計が休み始めたときから 1 割ほど変わるか、強くぶつかられると起きる。支えが抜けたときも、荷重を静かに載せたときも、この仕組みで動き出す。
-- `w.resting()` で休んでいる数が分かる。`w.rest = false` にすると誰も休ませない。
+- For a resting body, the sum of the impulses it receives from neighbours that are still moving goes on being computed. It wakes up if the sum changes by about 10% from when it came to rest, or if something hits it hard. This is also how things start to move when a support is taken away, or when a load is put on gently.
+- `w.resting()` tells how many are resting. With `w.rest = false`, nothing is put to rest.
 
-### 複数スレッド
+### Several threads
 
-[`Bands2`](physics/bands2d.blood) と [`Bands3`](physics/bands3d.blood) は、`World2` / `World3` と同じ使い方のまま、`step` を複数のスレッドで進める。
+[`Bands2`](physics/bands2d.blood) and [`Bands3`](physics/bands3d.blood) are used in the same way as `World2` and `World3`, but run `step` on several threads.
 
 ```blood
 provide { std.tasks.PoolTasks } {
-    let w = playground.rigid.Bands3.new(0.0, -10.0, 0.0)  // Bands3.of(world) で、今ある世界も引き継げる
+    let w = playground.rigid.Bands3.new(0.0, -10.0, 0.0)  // Bands3.of(world) takes over a world you already have
     let _ = w.add(playground.rigid.Body3.fixed(0.0, -1.0, 0.0, 100.0, 1.0, 100.0))
     for i in 0..5000u64 { let _ = w.add(playground.rigid.Body3.box((i % 50).to_f32(), (i / 50).to_f32() + 0.5, 0.0, 0.5, 0.5, 0.5)) }
     w.step(1.0 / 60.0)
-    let world = playground.rigid.Bands3.into_world(move w)  // 1 つの世界に戻す
+    let world = playground.rigid.Bands3.into_world(move w)  // back to a single world
 }
 ```
 
-- 動く物体が 800 個以上あれば、物体が長く広がっている軸に沿って最大 8 個の帯に切り、帯ごとに `World2` / `World3` を 1 つ持つ。800 個未満なら分けずに、1 スレッドで進める。
-- 隣り合う帯の間の接触は「継ぎ目」が、両側の物体の写しを使って解く。待ち合わせるのは隣どうしだけで、全員がそろうのを待つのは、離れた帯どうしが触れている間に限る。
-- スレッド数は環境変数 `BLOOD_THREADS` か `w.threads` で決める。変えても結果は 1 ビットも変わらない。ただし接触を解く順が違うので、`World2` / `World3` の結果とは少しずれる。
-- 分けて持つ手間があるので、1 スレッドで動かすなら `World2` / `World3` のほうが速い。
-- 空いているコアより多いスレッドを使うと、待ち合わせが長引いて 1 スレッドより遅くなることがある。描画などほかの処理が同時に走るなら、その分 `threads` を減らす。
+- With 800 or more moving bodies, the world is cut into up to 8 bands along the axis on which the bodies spread the furthest, and each band has its own `World2` or `World3`. With fewer than 800 it is not divided, and runs on 1 thread.
+- Contacts between neighbouring bands are solved by a "seam", using copies of the bodies on both sides. Only neighbours wait for each other. All of them wait for everyone only while bands that are not neighbours touch.
+- The number of threads is set by the environment variable `BLOOD_THREADS` or by `w.threads`. Changing it does not change a single bit of the result. The order in which contacts are solved is different, though, so the result differs slightly from that of `World2` and `World3`.
+- Keeping things divided has a cost, so on 1 thread `World2` and `World3` are faster.
+- With more threads than free cores, the waiting gets longer and it can be slower than 1 thread. If other work such as drawing runs at the same time, lower `threads` by that much.
 
-## 壊れるボクセル
+## Breakable voxels
 
-![ビルを鉄球で撃ち、根元を爆破する](physics/images/voxel.png)
+![A building is hit by a wrecking ball and blown up at its base](physics/images/voxel.png)
 
-[`VoxelWorld`](physics/voxel.blood) は `World3` の上で動き、箱や球とも一緒に使える。強くぶつかった場所を砕き、つながりが切れた部分は別の物体として動き出す。
+[`VoxelWorld`](physics/voxel.blood) runs on top of `World3` and can be used together with boxes and balls. Places that are hit hard shatter, and parts that are no longer connected start moving as separate bodies.
 
 ```blood
-let w = playground.rigid.VoxelWorld.new(0.1, 0.0, -10.0, 0.0)  // 1 ボクセルの大きさ (m), 重力
+let w = playground.rigid.VoxelWorld.new(0.1, 0.0, -10.0, 0.0)  // size of a voxel (m), gravity
 let _ = w.add_body(playground.rigid.Body3.fixed(0.0, -1.0, 0.0, 50.0, 1.0, 50.0))
 let wall = playground.rigid.Model.block(40, 30, 4)
-wall.fill((15, 10, 0), (25, 20, 4), false)  // 窓を開ける
+wall.fill((15, 10, 0), (25, 20, 4), false)  // cut out a window
 let id = w.add(wall, playground.rigid.Voxels { x: 0.0, y: 1.5, z: 0.0, rooted: true, strength: 12.0 })
 let _ = w.add_body(playground.rigid.Body3 { vz: 30.0, density: 8.0, ..playground.rigid.Body3.ball(0.0, 0.6, -5.0, 0.4) })
-w.explode(1.5, 1.0, 0.0, 0.5, 6.0)  // 位置, 半径, 破片を飛ばす速さ
+w.explode(1.5, 1.0, 0.0, 0.5, 6.0)  // position, radius, speed at which fragments fly off
 w.step(1.0 / 60.0)
 ```
 
-- 砕ける量は、衝突で失われるエネルギーと材料の強さ `strength` (m/s) で決まる。支えきれない重みが 2 step 続けてかかった場所も潰れる。
-- 形は 1 行を 64 ビット整数 1 個で持つ。連結判定も質量と慣性の計算も、行ごとのビット演算で進める。
-- 衝突判定は、縁にあるボクセルに 0.25 ボクセルの小さな球を置き、相手の格子に当てる。相対的に動ける距離から「次に調べ直すまでの余裕」を求め、触れえない組は飛ばす。
-- 描画には `model(i)` と `lattice(i)` を使う。形と、格子の原点・3 軸の世界座標が取れる。
-- `step` の代わりに `step_parallel` を呼ぶと、複数のスレッドで進む。`provide { std.tasks.PoolTasks }` の中で呼ぶ。結果は `step` と 1 ビットも違わないので、途中で切り替えてもよい。
-- `step_parallel` が分け合うのは、衝突判定、壊れる場所を探す仕事、接触を解く計算。解く計算は、接触面が 1,200 枚以上あれば、物体を最大 4 つの帯に分けて手分けする。それより少なければ 1 スレッドで解く。仕事が少ない step では、自動で使うスレッドを減らす。上限は環境変数 `BLOOD_THREADS` か `w.threads` で決める。
+- How much shatters depends on the energy lost in the collision and on `strength` (m/s), the strength of the material. A place that carries more weight than it can bear for 2 steps in a row is crushed as well.
+- A shape holds each row in a single 64-bit integer. Finding connected parts and computing mass and inertia are all done with bit operations on rows.
+- For collision detection, small balls of 0.25 voxels are placed on the voxels at the edge and tested against the grid of the other body. From how far the two can move relative to each other, it works out "how long until this needs to be looked at again", and skips pairs that cannot touch.
+- For drawing, use `model(i)` and `lattice(i)`. They give the shape, and the origin and 3 axes of the grid in world coordinates.
+- Calling `step_parallel` instead of `step` runs on several threads. Call it inside `provide { std.tasks.PoolTasks }`. The result does not differ from `step` by a single bit, so you can switch between them at any time.
+- `step_parallel` shares out collision detection, the search for places that break, and solving the contacts. For solving, if there are 1,200 or more contact surfaces, the bodies are divided into up to 4 bands. With fewer, 1 thread solves them. In steps with little work, it uses fewer threads by itself. The upper limit is set by the environment variable `BLOOD_THREADS` or by `w.threads`.
 
-## 制限
+## Limits
 
-- 1 物体の幅 (x 方向) は 62 ボクセルまで。高さと奥行きに上限はない。
-- 固定した建物は、つながっている限り倒れない。重みでたわんで折れる計算はしていない。
-- 剛体の形は箱・円・カプセル (2D) と箱・球 (3D) だけで、凸多角形やメッシュは扱わない。3D には関節がない。
-- ボクセルの爆破や切り離しは 1 スレッドで動く。`Bands2.pin` は帯に分けた世界をいったん 1 つに戻すので、毎 step 呼ぶと遅い。関節でつないだ物体と、`VoxelWorld` の中の物体は休ませない。
-- 落下粒子に速度はなく、1 tick に 1 セルずつ落ちる (塊が帯の境目を越えるときは 2 セル落ちることがある)。
-- 速さは x86-64 の AVX2 で確かめた。ほかの CPU では測っていない。
+- A body can be up to 62 voxels wide (in x). There is no limit on height and depth.
+- A building fixed to the ground does not fall as long as it is connected. Bending and breaking under its own weight is not computed.
+- Rigid bodies can only be boxes, circles and capsules (2D) or boxes and balls (3D). There are no convex polygons or meshes. There are no joints in 3D.
+- Blowing up and splitting off voxels runs on 1 thread. `Bands2.pin` puts a world divided into bands back into one first, so calling it every step is slow. Bodies joined together and bodies in a `VoxelWorld` are not put to rest.
+- Falling particles have no velocity and fall 1 cell per tick (a mass that crosses the edge of a band can fall 2 cells).
+- Speed was confirmed with AVX2 on x86-64. It has not been measured on other CPUs.
