@@ -154,10 +154,23 @@ wasm-rt-test:
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --strict
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --ordered
     python3 tests/wasm/wasi.py --wasm "$tools/wasm"
-    if [[ $(uname -sm) == "Linux x86_64" ]]; then
-        python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --fast --opt 0
-        python3 tests/wasm/wasi.py --wasm "$tools/wasm" --quick
-    fi
+    case "$(uname -sm)" in
+        "Linux x86_64") first=--quick ;;
+        "Linux aarch64" | "Darwin arm64") first=--run ;;
+        *) exit ;;
+    esac
+    python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --fast --opt 0
+    python3 tests/wasm/wasi.py --wasm "$tools/wasm" $first
+
+# x86-64 の Linux で、AArch64 の機械語をエミュレーターで試す
+wasm-rt-test-arm:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tools=$(mktemp -d)
+    trap 'rm -rf "$tools"' EXIT
+    blood build playground.wasm.wast.main --release -o "$tools/wast"
+    python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --arm --opt 0
+    python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --arm --opt 0 --fast
 
 wasm-rt-bench *args:
     python3 bench/wasm.py "$@"

@@ -1,13 +1,14 @@
 # Wasm ランタイムの計測
 
 ```sh
-just wasm-rt-bench '^shootout-'    # PATH にあるランタイムと、同じ .wasm で比べる
-just wasm-rt-bench-async           # 非同期の呼び出しとストリームを Wasmtime と比べる
+just wasm-rt-bench '^shootout-'            # PATH にあるランタイムと、同じ .wasm で比べる
+just wasm-rt-bench --first '^shootout-'    # 初回の実行にかかる時間を Wasmtime と比べる
+just wasm-rt-bench-async                   # 非同期の呼び出しとストリームを Wasmtime と比べる
 ```
 
 [Sightglass](https://github.com/bytecodealliance/sightglass)（f0d2040）の `.wasm` をそのまま使った。コア 97 本とコンポーネント 5 本の実行時間は、どの組も幾何平均で blood 版が最も短い。Wasmtime と Wasmer には全数で、WasmEdge・WAMR・WAVM には 4〜8 本を除いて勝った。初回の実行も、コアでは Wasmtime の約 3 分の 1 の時間で終わる。遅いのは、最適化した版を作る時間と、小さなコンポーネントの初回。
 
-Intel Xeon 2.10 GHz（Sapphire Rapids、4 コアの仮想マシン）、Linux 6.18、Blood 0.0.22、Clang 18.1.3 で 2026 年 12 月 24 日に測った（初回の実行は 25 日）。**この 1 台だけの結果で、AArch64 と macOS では測っていない。**
+Intel Xeon 2.10 GHz（Sapphire Rapids、4 コアの仮想マシン）、Linux 6.18、Blood 0.0.22、Clang 18.1.3 で 2026 年 12 月 24 日に測った（初回の実行は 25 日）。**この 1 台だけの結果で、AArch64 と macOS では測っていない。** AArch64 の初回用の版は、エミュレーターで動作だけを確かめた。
 
 | 相手 | 版 | 設定 |
 | --- | --- | --- |

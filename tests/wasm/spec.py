@@ -4,7 +4,7 @@
 ファイルを省くと、../webassembly に置いた testsuite と component-model の全テストを走らせる。
 blood、clang、wasm-tools を PATH に入れておく。
 """
-import argparse, concurrent.futures, os, pathlib, re, subprocess, sys, tempfile
+import argparse, concurrent.futures, os, pathlib, platform, re, subprocess, sys, tempfile
 
 SUITES = pathlib.Path(__file__).resolve().parents[3] / "webassembly"
 DEFAULT = ["testsuite/*.wast", "testsuite/proposals/wide-arithmetic/*.wast",
@@ -38,19 +38,22 @@ if not args.tool:
     subprocess.run(["blood", "build", "playground.wasm.wast.main", "--release", "-o", args.tool], check=True,
                    cwd=pathlib.Path(__file__).resolve().parents[2], stdout=sys.stderr)
 
-FLAGS = ["-x", "c", "-std=gnu11", "-w", "-ffp-contract=off", "-fwrapv", "-fno-math-errno", "-march=native",
-         "-mllvm", "-slp-max-reg-size=128", "-fno-pie", "-no-pie", "-DHARNESS", "-fno-optimize-sibling-calls"]
-
-RUNNER = []
+FLAGS = ["-x", "c", "-std=gnu11", "-w", "-ffp-contract=off", "-fwrapv", "-fno-math-errno",
+         "-mllvm", "-slp-max-reg-size=128", "-DHARNESS", "-fno-optimize-sibling-calls"]
+ARM = args.arm or platform.machine() in ("aarch64", "arm64")
 if args.arm:
-    FLAGS = [f for f in FLAGS if f != "-march=native"] + ["--target=aarch64-linux-gnu", "-mcpu=apple-m1", "-static"]
-    RUNNER = ["qemu-aarch64-static"]
-    if args.fast:
-        FLAGS += ["-DNULL_ENTRY", "-ffixed-x27", "-ffixed-x28"]
-if args.fast and not args.arm:
-    # 固定番地に置く塊。番地は wasm_fast.blood の STATE_BASE などと同じ。
-    FLAGS += ["-DNULL_ENTRY", "-Wl,--section-start=.wasm_state=0x10000000,--section-start=.wasm_pool=0x18000000,"
-              "--section-start=.wasm_code=0x20000000,--section-start=.wasm_high=0x100000000000"]
+    FLAGS += ["--target=aarch64-linux-gnu", "-mcpu=apple-m1", "-static"]
+elif ARM:
+    FLAGS += ["-mcpu=native"]
+else:
+    FLAGS += ["-march=native", "-fno-pie", "-no-pie"]
+RUNNER = ["qemu-aarch64-static"] if args.arm else []
+if args.fast:
+    # 機械語が前提にするレジスタを空けるか、固定番地に塊を置く。どちらも wasm_first.blood の台と同じ。
+    FLAGS += ["-DNULL_ENTRY"] + (["-ffixed-x27", "-ffixed-x28"] if ARM else [
+        "-Wl,--section-start=.wasm_state=0x10000000,--section-start=.wasm_pool=0x18000000,"
+        "--section-start=.wasm_code=0x20000000,--section-start=.wasm_high=0x100000000000"])
+MODE = ["ordered"] if args.ordered else ["arm" if ARM else "fast"] if args.fast else []
 
 
 def run(command, **options):
@@ -65,7 +68,7 @@ def test(path):
     done = run(["wasm-tools", "json-from-wast", path.resolve(), "-o", json, "--wasm-dir", work])
     if done.returncode:
         return path.stem, 0, 0, 0, "wasm-tools: " + done.stderr.strip().splitlines()[0]
-    done = run([args.tool, json, work, work / "script.c"] + (["ordered"] if args.ordered else ["arm" if args.arm else "fast"] if args.fast else []))
+    done = run([args.tool, json, work, work / "script.c", *MODE])
     if done.returncode:
         return path.stem, 0, 1, 0, "translate: " + (done.stderr or done.stdout).strip()[-400:]
     passed, failed, skipped = map(int, re.findall(r"static: (\d+) passed, (\d+) failed, (\d+) skipped", done.stdout)[0])

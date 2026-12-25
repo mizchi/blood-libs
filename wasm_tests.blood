@@ -195,6 +195,41 @@ test "Wasm first tier turns a core module into machine code and nothing else" {
     assert (try draft(data, x64_target())) is .Err(_)
 }
 
+test "Wasm first tier keeps AArch64 code in a file that the loader maps" {
+    let data = bytes(["0061736d01000000", "0104", "01600000", "0302", "0100", "070a", "01065f73746172740000", "0a04", "0102000b"])
+    let d = draft(data, a64_target())?
+    let blob = finish_blob(d)
+    assert blob_base(blob) == .Some("core")
+    assert blob.len() == 64 + d.blob.state.len() + d.blob.pool.len() + d.blob.code.len()
+    // コードの番地は、読み込むまで先頭からの距離のまま。
+    assert std.bytes.load_u64_le(d.blob.state.view_of(), HEAD_AT) < d.blob.code.len()
+    // 命令の大きさにそろい、本体のない関数は ret だけで終わる。
+    assert d.blob.code.len() % 4 == 0
+    assert std.bytes.load_u32_le(d.blob.code.view_of(), d.blob.entries[0]) == 0xd65f03c0
+    // 1 つのファイルにすると、末尾に塊の位置が付く。
+    let whole = append_blob([1, 2, 3], d)
+    assert std.bytes.load_u64_le(whole, whole.len() - 16) == 16
+    assert whole[16..16 + blob.len()] == blob[..]
+    assert blob_base(blob[0..63]) is .None
+    assert blob_base(whole) is .None
+}
+
+test "Wasm AArch64 immediates use the shortest encoding" {
+    // 並びは objdump の逆アセンブルと照らし合わせたもの。
+    for (value, want) in [(0u64, [0xd2800000u32]), (0xffffffffffffffff, [0x92800000]), (0xffff, [0xd29fffe0]), (0xffffffff, [0xb2407fe0]),
+        (0x5555555555555555, [0xb200f3e0]), (0x8000000000000001, [0xb24107e0]), (0xffff1234, [0x129db960])] {
+        let f = Fast { target: a64_target() }
+        a64_imm(mut f, 0, value)
+        assert f.code.len() == want.len() * 4
+        for i in 0..want.len() { assert std.bytes.load_u32_le(f.code.view_of(), i * 4) == want[i] }
+    }
+    assert logical(0) is .None
+    assert logical(0x1234) is .None
+    assert imm_float(F64, 0x3ff0000000000000) == .Some(0x70)
+    assert imm_float(F32, 0xc0000000) == .Some(0x80)
+    assert imm_float(F64, 0x3fb999999999999a) is .None
+}
+
 test "Wasm first tier leaves only the adapters of a component to Clang" {
     let d = draft(bytes(TWO_COMPONENTS), x64_target())?
     assert base_name(d) == "component-p2"

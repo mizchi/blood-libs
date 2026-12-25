@@ -17,7 +17,13 @@ just wasm-rt run shout.wasm                       # HELLO, COMPONENT MODEL!
 
 `run` は、初めての入力では機械語へ直接変換してすぐに動かし、最適化した版を裏で作る。次からは最適化した版を使い、起動だけで済む。初回が長くかかるプログラムも最後まで初回用の版で走るので、最初から最速で動かしたいときは `BLOOD_WASM_TIER=best` を指定する。どちらも `~/.cache/blood-wasm` に置き、入力・Clang・設定が同じ間は使い回す。
 
-機械語への直接変換は、AVX2 と BMI2 を持つ x86-64（`x86-64-v3`）の Linux でだけ使う。macOS と AArch64 では、初回も Clang（`-O0`）で作る。計測に使った x86-64 の機械では、この方法だと 0.2〜1.1 秒かかった。
+機械語への直接変換は、次の環境で使う。それ以外では初回も Clang（`-O0`）で作り、計測に使った機械では 0.2〜1.1 秒かかった。
+
+| CPU | OS | 確かめ方 |
+| --- | --- | --- |
+| x86-64（AVX2 と BMI2 を持つ `x86-64-v3` 以上） | Linux | 実機で全テスト |
+| AArch64（内積命令を持つもの。Apple Silicon は全機種） | Linux | QEMU のエミュレーションで全テスト |
+| AArch64 | macOS | **未実行。** 生成した C が macOS のヘッダでコンパイルできることだけを確かめた |
 
 [計測結果](bench/WASM.md) に、Wasmtime、Wasmer、WasmEdge、WAMR、WAVM との比較をまとめた。
 
@@ -35,20 +41,20 @@ Rust で WASI 0.3 のコンポーネントを作ると、標準ライブラリ�
 
 コンポーネントの型検査は、リンクと変換に必要な範囲だけを行う。仕様上は正しくないコンポーネントを受け入れることがあるので、信頼できない入力は `wasm-tools validate` に先に通す。コアモジュールの検証は仕様どおり行う。
 
-動作を確かめたのは x86-64 の Linux だけ。macOS と AArch64 向けの分岐は書いてあるが、実行していない。
-
 ## しくみ
 
 ```text
-.wasm ─ 解析と検証 ─ コンポーネントなら組み立て ─┬─ 機械語 ─ 台に足す ─────── 初回の実行ファイル
-                                                  └─ C ─ clang -O3 ───────── 次からの実行ファイル
+.wasm ─ 解析と検証 ─ コンポーネントなら組み立て ─┬─ 機械語 ─ 台と組み合わせる ─ 初回の実行
+                                                  └─ C ─ clang -O3 ─────────── 次からの実行ファイル
 ```
 
-**メモリ。** 線形メモリ 1 つに 8 GiB のアドレス空間を割り当て、有効な範囲だけを読み書きできるようにする。32 ビットの番地と 32 ビットのオフセットの和はここに収まるため、範囲外への参照は MMU が検出し、境界を調べる命令は要らない。先頭番地は定数にしてあるので、メモリの基準をレジスタに持たずに済む。
+**メモリ。** 線形メモリ 1 つに 8 GiB のアドレス空間を割り当て、有効な範囲だけを読み書きできるようにする。32 ビットの番地と 32 ビットのオフセットの和はここに収まるため、範囲外への参照は MMU が検出し、境界を調べる命令は要らない。先頭番地は定数にしてあるので、メモリの基準をレジスタに持たずに済む。例外は AArch64 の初回用の機械語で、64 ビットの定数を 1 命令に書けないため、先頭番地をレジスタ 1 つに入れたままにする。
 
-**初回の変換。** [関数本体を先頭から 1 回読みながら](wasm_fast.blood)、そのまま x86-64 の機械語を書く。スタックの値はレジスタ、定数、ローカル変数のどれかとして覚えておき、使うときに初めて命令にする。よく使うローカル変数は、先に関数を 1 度検証したときに数えておき、レジスタに置き続ける。比較の直後の分岐や、番地への定数の加算は 1 つの命令にまとめる。
+**初回の変換。** [関数本体を先頭から 1 回読みながら](wasm_fast.blood)、そのまま機械語を書く。スタックの値はレジスタ、定数、ローカル変数のどれかとして覚えておき、使うときに初めて命令にする。よく使うローカル変数は、先に関数を 1 度検証したときに数えておき、レジスタに置き続ける。比較の直後の分岐や、番地への定数の加算は 1 つの命令にまとめる。レジスタの割り当てまでは x86-64 と AArch64 で共通で、[命令を選ぶところから先](wasm_target.blood) だけを CPU ごとに書いた。
 
 **台。** WASI などの実行環境は入力によらないので、[空の区画を固定番地に置いた実行ファイル](wasm_first.blood) として一度だけ Clang で作る。2 本目からは、台の写しに機械語を足して ELF のヘッダを書き換えるだけで済み、Clang もリンカーも動かさない。コンポーネントの受け渡しをする関数だけは C なので、解析済みのヘッダを使って `clang -O0` を 1 回動かし、[できたオブジェクトファイルを自分で配置する](wasm_elf.blood)。
+
+AArch64 では台を写さず、機械語を別のファイルに置いて、台が起動時に読み込む。macOS では、署名した実行ファイルを書き換えると起動できなくなり、低い番地も使えないため。コードの番地は実行するまで決まらないので、コードの中は相対の分岐だけでつなぎ、関数を指す値には読み込むときに先頭の番地を足す。コンポーネントの受け渡しをする関数は共有ライブラリにする。
 
 **最適化するコンパイル。** 1 つの C を、大きさがそろうように分けて全コアで同時にコンパイルする。短い関数は全員に見せ、分割をまたいで展開できるようにする。
 
@@ -65,8 +71,10 @@ Rust で WASI 0.3 のコンポーネントを作ると、標準ライブラリ�
 | [`wasm_reader`](wasm_reader.blood)、[`wasm_module`](wasm_module.blood)、[`wasm_layout`](wasm_layout.blood) | バイナリの解析と、プログラム全体での番号付け |
 | [`wasm_code`](wasm_code.blood)、[`wasm_simd`](wasm_simd.blood)、[`wasm_wide`](wasm_wide.blood) | 関数本体の検証と C への変換、128 ビットの積の検出 |
 | [`wasm_program`](wasm_program.blood)、[`wasm_runtime`](wasm_runtime.blood) | C 全体の組み立てと実行時の部品 |
-| [`wasm_check`](wasm_check.blood)、[`wasm_fast`](wasm_fast.blood)、[`wasm_x64_ops`](wasm_x64_ops.blood)、[`wasm_x64_simd`](wasm_x64_simd.blood) | 初回の変換。関数本体の検証と集計、x86-64 への変換 |
-| [`wasm_x64`](wasm_x64.blood)、[`wasm_blob`](wasm_blob.blood)、[`wasm_first`](wasm_first.blood)、[`wasm_elf`](wasm_elf.blood) | 命令の符号化、番地の割り当て、台、実行ファイルの組み立て |
+| [`wasm_check`](wasm_check.blood)、[`wasm_fast`](wasm_fast.blood)、[`wasm_target`](wasm_target.blood) | 初回の変換。関数本体の検証と集計、レジスタの割り当て、CPU の切り替え |
+| [`wasm_x64`](wasm_x64.blood)、[`wasm_x64_ops`](wasm_x64_ops.blood)、[`wasm_x64_simd`](wasm_x64_simd.blood) | x86-64 の命令の選択と符号化 |
+| [`wasm_a64`](wasm_a64.blood)、[`wasm_a64_ops`](wasm_a64_ops.blood)、[`wasm_a64_simd`](wasm_a64_simd.blood) | AArch64 の命令の選択と符号化 |
+| [`wasm_blob`](wasm_blob.blood)、[`wasm_first`](wasm_first.blood)、[`wasm_elf`](wasm_elf.blood) | 番地の割り当て、台、実行ファイルの組み立て |
 | [`wasm_component`](wasm_component.blood)、[`wasm_adapter`](wasm_adapter.blood)、[`wasm_async`](wasm_async.blood) | コンポーネントのリンク、受け渡し、非同期 |
 | [`wasm_wasi`](wasm_wasi.blood)、[`wasm_host`](wasm_host.blood)、[`wasm_wasi2`](wasm_wasi2.blood)、[`wasm_wasi3`](wasm_wasi3.blood) | WASI のホスト |
 | [`wasm_engine`](wasm_engine.blood)、[`wasm_cli`](wasm_cli.blood) | Clang の起動とコマンド |
@@ -76,8 +84,8 @@ Rust で WASI 0.3 のコンポーネントを作ると、標準ライブラリ�
 | 環境変数 | 既定 | 意味 |
 | --- | --- | --- |
 | `BLOOD_CC` | `clang` | 使う Clang |
-| `BLOOD_WASM_CPU` | `native` | `-march` の値。別の機械で動かす実行ファイルには `x86-64-v3` などを指定する |
-| `BLOOD_WASM_TIER` | なし | `best` なら、初回も最適化が終わるまで待ってから動かす。`quick` なら最適化した版を作らず、`compile` も初回用の版を出力する |
+| `BLOOD_WASM_CPU` | `native` | `-march`（AArch64 では `-mcpu`）の値。別の機械で動かす実行ファイルには `x86-64-v3` などを指定する |
+| `BLOOD_WASM_TIER` | なし | `best` なら、初回も最適化が終わるまで待ってから動かす。`quick` なら最適化した版を作らず、`compile` も初回用の版を出力する（AArch64 のコンポーネントは 1 つのファイルにできないので、Clang で作る） |
 | `BLOOD_WASM_OPT` | `3` | 最適化レベル。`1` ならコンパイルが速い |
 | `BLOOD_WASM_STRICT` | なし | 値があれば、結果を使わない読み込みも必ず行う |
 | `BLOOD_WASM_CHUNK` | `80000` | 並列にコンパイルする単位（生成した C のバイト数）。`0` なら分けない |
@@ -91,12 +99,13 @@ Rust で WASI 0.3 のコンポーネントを作ると、標準ライブラリ�
 ## テスト
 
 ```sh
-just wasm-rt-test
+just wasm-rt-test        # この機械の CPU で
+just wasm-rt-test-arm    # x86-64 の Linux で、AArch64 の機械語を QEMU で
 ```
 
-`../webassembly` に [testsuite](https://github.com/WebAssembly/testsuite)、[component-model](https://github.com/WebAssembly/component-model)、[wasi-testsuite](https://github.com/WebAssembly/wasi-testsuite)（`prod/testsuite-base` ブランチ）を clone し、Clang、`wasm-tools`、Rust の `wasm32-wasip2` ターゲットを入れておく。
+`../webassembly` に [testsuite](https://github.com/WebAssembly/testsuite)、[component-model](https://github.com/WebAssembly/component-model)、[wasi-testsuite](https://github.com/WebAssembly/wasi-testsuite)（`prod/testsuite-base` ブランチ）を clone し、Clang、`wasm-tools`、Rust の `wasm32-wasip2` ターゲットを入れておく。`wasm-rt-test-arm` には `qemu-aarch64-static` と AArch64 用の libc（Ubuntu なら `qemu-user-static` と `libc6-dev-arm64-cross`）も要る。
 
-コアとコンポーネントの仕様テストは、初回の変換と C を経る変換のどちらでも 59,070 件が成功、失敗は 0 件。残る 5,905 件は、未対応の機能を使うなどの理由で実行しない。
+コアとコンポーネントの仕様テストは、x86-64 と AArch64、初回の変換と C を経る変換の 4 通りのどれでも 59,070 件が成功、失敗は 0 件。残る 5,905 件は、未対応の機能を使うなどの理由で実行しない。
 
-このほかに、`wasm-tools smith` で作ったランダムなモジュールを両方の変換で動かし、戻り値と停止の理由を比べた。約 12 万回の呼び出しで食い違いはなかった。この比較で、C を経る変換が文法に合わない C を出す不具合が 2 件見つかり、直した。
+このほかに、`wasm-tools smith` で作ったランダムなモジュールを両方の変換で動かし、戻り値と停止の理由を比べた。x86-64 で約 12 万回、AArch64 で約 6 万回呼び出し、食い違いはなかった。この比較で、C を経る変換が文法に合わない C を出す不具合が 2 件見つかり、直した。
 

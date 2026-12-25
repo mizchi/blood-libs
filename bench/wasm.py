@@ -3,6 +3,7 @@
 
 wasm.py [PATTERN]
     PATTERN（正規表現）に合うベンチマークを、blood 版と PATH にあるランタイムで順に走らせる。
+    --first なら、初めて見る .wasm を渡してからプログラムが終わるまでの時間を、Wasmtime と比べる。
 
 ../bytecodealliance/sightglass を clone し、clang、wasm-tools、wasm-merge（binaryen）を PATH に入れておく。
 計測区間は .wasm 自身が bench.start と bench.end で決める。どちらも同じ時計を先に合成しておくので、
@@ -20,6 +21,11 @@ KNOWN = {
     "wamr": (["wamrc -o {out}.aot --opt-level=3 {in}"], "iwasm --dir=. {out}.aot"),
     "wavm": (["wavm compile --enable all {in} {out}"], "wavm run --precompiled --mount-root . --enable all {out}"),
 }
+# キャッシュを使わず、.wasm から直接走らせる。
+FIRST = {
+    "wasmtime": "wasmtime run -C cache=n --dir . {in}",
+    "winch": "wasmtime run -C cache=n -C compiler=winch --dir . {in}",
+}
 COMPONENTS = {"blood", "wasmtime"}
 RANDOM = "長さや反復回数を乱数で決めるので、実行ごとに仕事量が変わる"
 SKIP = {
@@ -36,6 +42,7 @@ parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.R
 parser.add_argument("pattern", nargs="?", default="^shootout-")
 parser.add_argument("--sightglass", type=pathlib.Path, default=ROOT.parent / "bytecodealliance" / "sightglass")
 parser.add_argument("--only", action="append", help="比べるランタイム。既定は見つかったものすべて")
+parser.add_argument("--first", action="store_true", help="初回の実行にかかる時間を測る")
 parser.add_argument("--runs", type=int, default=9)
 parser.add_argument("--jobs", type=int, default=2, help="並列にコンパイルする数。実行は常に 1 つずつ")
 parser.add_argument("--work", type=pathlib.Path, default=ROOT / "dist" / "wasm-bench", help="変換とコンパイルの結果を残す場所")
@@ -101,12 +108,11 @@ def build(job):
     return job, {"compile_s": seconds}
 
 
-def run(name, runtime):
+def run(name, command, **environment):
     source = sources[name]
-    environment = {**os.environ, "WASM_DIRS": "."}
     start = time.perf_counter()
     try:
-        done = subprocess.run(fill(runtimes[runtime][1], name, runtime), cwd=source.parent, env=environment,
+        done = subprocess.run(command, cwd=source.parent, env={**os.environ, "WASM_DIRS": ".", **environment},
                               capture_output=True, timeout=args.timeout, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return {"error": "timeout"}
@@ -120,6 +126,30 @@ def run(name, runtime):
                 return {"error": "出力が違う"}
             break
     return {"ms": sum(map(int, found)) / 1e6, "wall_ms": wall * 1e3}
+
+
+def first_runs():
+    """入力ごとの結果だけを毎回消して測る。使い回す台は、数えない 1 回目で作らせる。"""
+    cache = args.work / "first"
+    shutil.rmtree(cache, ignore_errors=True)
+    commands = {"blood": f"{engine} run --dir . {{in}}"} | (FIRST if shutil.which("wasmtime") else {})
+    print(f"{'最小値 ms':32}" + "".join(f"{c:>12}" for c in commands))
+    totals = dict.fromkeys(commands, 0)
+    for name in sources:
+        best = dict.fromkeys(commands, math.inf)
+        for k in range(args.runs + 1):
+            for c, command in commands.items():
+                for old in cache.glob("*.quick*"):
+                    old.unlink()
+                got = run(name, fill(command, name, c), BLOOD_WASM_TIER="quick", BLOOD_WASM_CACHE=str(cache))
+                if "error" in got and k == 0:
+                    print(f"! {name} {c}: {got['error'][:200]}")
+                elif k > 0:
+                    best[c] = min(best[c], got.get("wall_ms", math.inf))
+        print(f"{name:34}" + "".join(f"{ms:12.1f}" if ms < math.inf else f"{'—':>12}" for ms in best.values()), flush=True)
+        if max(best.values()) < math.inf:
+            totals = {c: totals[c] + best[c] for c in commands}
+    print(f"{'全部で動いたものの合計':25}" + "".join(f"{ms:12.1f}" for ms in totals.values()))
 
 
 sources = {}
@@ -139,6 +169,12 @@ args.work = args.work.resolve()
 args.work.mkdir(parents=True, exist_ok=True)
 engine = args.work / "engine"
 subprocess.run(["blood", "build", "playground.wasm.cli.main", "--release", "--opt", "3", "-o", engine], check=True, cwd=ROOT, stdout=sys.stderr)
+if args.first:
+    (args.work / "input").mkdir(exist_ok=True)
+    for name, source in sources.items():
+        prepare(name, source)
+    first_runs()
+    sys.exit()
 runtimes = {"blood": ([f"{engine} compile {{in}} {{out}}"], "{out}")}
 runtimes |= {k: v for k, v in KNOWN.items() if all(shutil.which(c.split()[0]) for c in [*v[0], v[1]])}
 if args.only:
@@ -162,7 +198,7 @@ for name in sources:
         for runtime in runtimes:
             cell = table[name][runtime]
             if "error" not in cell:
-                got = run(name, runtime)
+                got = run(name, fill(runtimes[runtime][1], name, runtime))
                 cell.update({k: min(v, cell.get(k, math.inf)) if k != "error" else v for k, v in got.items()})
 
 first = next(iter(runtimes))

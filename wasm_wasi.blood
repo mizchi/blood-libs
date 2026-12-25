@@ -181,6 +181,17 @@ LIB char *place_name(Place *p) {
 
 LIB struct timespec time_spec(u64 ns) { return (struct timespec){(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)}; }
 
+// ns だけ、すべてのビットが 1 ならいつまでも、どれかのファイルを待つ。
+LIB int wait_files(struct pollfd *p, u32 n, u64 ns) {
+#ifdef __APPLE__
+  u64 ms = ns / 1000000 + (ns % 1000000 != 0);
+  return poll(p, n, ns == ~0ull ? -1 : ms > INT_MAX ? INT_MAX : (int)ms);
+#else
+  struct timespec limit = time_spec(ns);
+  return ppoll(p, n, ns == ~0ull ? 0 : &limit, 0);
+#endif
+}
+
 // Sightglass の計測区間。
 SHARED(u64, bench_at,)
 COLD LIB void bench_start(void) { bench_at = clock_now(CLOCK_MONOTONIC); }
@@ -521,12 +532,7 @@ P1(poll_oneoff, u32 in, u32 to, u32 count, u32 out) {
       else { p[i].revents = POLLNVAL; wait = 0; }
     }
   }
-  struct timespec limit = time_spec(wait);
-#ifdef __APPLE__
-  int ready = poll(p, count, wait == ~0ull ? -1 : (int)((wait + 999999) / 1000000));
-#else
-  int ready = ppoll(p, count, wait == ~0ull ? 0 : &limit, 0);
-#endif
+  int ready = wait_files(p, count, wait);
   u32 done = 0;
   for (u32 i = 0; i < count; i++) {
     u8 *s = subs + 48 * i;

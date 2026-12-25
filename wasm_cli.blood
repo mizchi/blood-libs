@@ -23,7 +23,7 @@ priv fn refuse_special(output: str) needs { std.sys.Fs } fails { std.sys.IoError
 }
 
 /// 入力を実行ファイルにする。途中のファイルは同じ場所に作り、最後に名前を付け替える。
-priv fn build(path: str, output: str, o: playground.wasm.Options) needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+priv fn build(path: str, output: str, o: playground.wasm.Options) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc }
     fails { playground.wasm.Error, std.sys.IoError, std.sys.Nonzero } {
     refuse_special(output)?
     let data = std.sys.Fs.read(path)?
@@ -96,7 +96,7 @@ priv fn clang(o: playground.wasm.Options, d: playground.wasm.Draft, groups: [[st
 
 /// 台を Clang で作る。component の台には、アダプタの前に読む C を解析した結果（.h.pch）も添える。
 /// CPU が対象外なら、空のファイルを置いて次から試さない。
-priv fn build_base(path: str, d: playground.wasm.Draft, o: playground.wasm.Options) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc }
+priv fn build_base(path: str, d: playground.wasm.Draft, o: playground.wasm.Options) needs { std.sys.Fs, std.sys.Process, std.os.Libc }
     fails { std.sys.IoError, std.sys.Nonzero } {
     let (base, prefix) = playground.wasm.base_sources(d)
     let temp = "$path.${std.sys.Process.pid()}"
@@ -175,7 +175,7 @@ priv fn assemble(path: str, output: str, o: playground.wasm.Options, whole: bool
 }
 
 /// すぐ動かせる実行ファイルか塊を返す。初めての入力では速い段で済ませ、最適化した版は裏で作って次から使う。
-priv fn ready(path: str, o: playground.wasm.Options, background: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc }
+priv fn ready(path: str, o: playground.wasm.Options, background: bool) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc }
     fails { playground.wasm.Error, std.sys.IoError, std.sys.Nonzero } {
     let best = cached(path, o)?
     if std.sys.Fs.exists(best)? { return best }
@@ -188,7 +188,10 @@ priv fn ready(path: str, o: playground.wasm.Options, background: bool) -> str ne
     let made = std.sys.Fs.exists(quick)?
     // 台だけが消えていることもある。
     if made && loader_of(quick, o)? is .Some(base) { made = std.sys.Fs.exists(base)? }
-    if !made && assemble(path, quick, o, false)? is .Some(_) { build(path, quick, o)? }
+    if !made && assemble(path, quick, o, false)? is .Some(reason) {
+        if !background { std.sys.Stdio.eprintln("using Clang: $reason") }
+        build(path, quick, o)?
+    }
     if !background { return quick }
     let c = std.sys.command("/bin/sh")
     for a in ["-c", OPTIMIZE, "sh", "$best.lock", std.sys.Process.self_path()?, path.clone()] { std.sys.arg(mut c, a) }
