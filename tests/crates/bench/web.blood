@@ -1,0 +1,126 @@
+namespace oracle.bench
+
+// src/bin/bench/web.rs と対になる。
+
+priv struct Row { id: u32, name: str, ratio: f64, parts: Vec<u16>, size: Option<u64> }
+
+priv fn rows(data: [u8], format: bincode.Format) -> Vec<Row> fails { bincode.Error } {
+    let r = bincode.Reader.new(data, format)
+    let all: Vec<Row> = []
+    for _ in 0..r.len()? {
+        let (id, name, ratio) = (r.u32()?, r.str()?, r.f64()?)
+        let parts: Vec<u16> = []
+        for _ in 0..r.len()? { parts.push(r.u16()?) }
+        let size: Option<u64> = if r.bool()? { .Some(r.u64()?) } else { .None }
+        all.push(Row { id, name, ratio, parts, size })
+    }
+    r.finish()?
+    all
+}
+priv fn row_bytes(all: [Row], format: bincode.Format) -> Vec<u8> {
+    let w = bincode.Writer.new(format)
+    w.len(all.len())
+    for x in all {
+        w.u32(x.id)
+        w.str(x.name)
+        w.f64(x.ratio)
+        w.len(x.parts.len())
+        for n in x.parts { w.u16(n) }
+        w.bool(x.size is .Some(_))
+        if x.size is .Some(n) { w.u64(n) }
+    }
+    w.finish()
+}
+
+priv fn count(items: [css.Item]) -> (u64, u64) {
+    let (rules, declarations) = (0u64, 0u64)
+    for x in items {
+        match x {
+            .Declaration(d) => if d.name != "" && !d.value.is_empty() { declarations += 1 }
+            .Rule(r) => {
+                let (inside, more) = count(r.body ?? [])
+                rules += inside + if r.prelude.is_empty() { 0 } else { 1 }
+                declarations += more
+            }
+        }
+    }
+    (rules, declarations)
+}
+
+fn web(op: str, i: [Input], mut c: Clock, mut o: Out) -> bool {
+    match op {
+        "bincode.read" => { let r = time(mut c, i) { i => rows(i.b, .Standard)? } ?? return false; o.bytes(row_bytes(r, .Standard)) }
+        "bincode.write" => { let all = rows(i[0].b, .Standard) ?? return false; let r = time(mut c, [move all]) { all => row_bytes(all, .Standard) }; o.bytes(r) }
+        "bincode.postcard" => { let all = rows(i[0].b, .Standard) ?? return false; let r = time(mut c, [move all]) { all => row_bytes(all, .Postcard) }; o.bytes(r) }
+        "cesu8.encode" => { let r = time(mut c, i) { i => cesu8.encode(i.s, true) }; o.bytes(r) }
+        "cesu8.decode" => { let r = time(mut c, i) { i => cesu8.decode(i.b, true)? } ?? return false; o.text(r) }
+        "css.tokenize" => o.num(time(mut c, i) { i => css.tokenize(i.s).len() })
+        "css.parse" => {
+            let (rules, declarations) = time(mut c, i) { i =>
+                let (rules, declarations) = (0u64, 0u64)
+                for r in css.parse(i.s) {
+                    let (inside, more) = count(r.body ?? [])
+                    rules += inside + 1
+                    declarations += more
+                }
+                (rules, declarations)
+            }
+            o.num(rules)
+            o.num(declarations)
+        }
+        "graphql.parse" => { let r = time(mut c, i) { i => graphql.parse(i.s)? } ?? return false; o.text(graphql.print(r)) }
+        "graphql.print" => { let d = graphql.parse(i[0].s) ?? return false; let r = time(mut c, [move d]) { d => graphql.print(d) }; o.text(r) }
+        "html.parse" => { let r = time(mut c, i) { i => html.parse(i.s) }; o.bytes(r.to_html()) }
+        "selectors.select" => {
+            let r = time(mut c, [html.parse(i[0].s)]) { page =>
+                let all: Vec<str> = []
+                let root = page.root() ?? 0
+                for s in [".note > p b", "table.t1 td:nth-child(2)", "a[href*='?a']:not(.x)", "h2 ~ div:last-of-type, li + li"] {
+                    for n in selectors.select(selectors.parse(s)?, page, root) { if page.nodes[n].data is .Element(e) { all.push(e.name.clone()) } }
+                }
+                all
+            } ?? return false
+            o.texts(r)
+        }
+        "json_patch.apply" => {
+            let v = std.json.Value.parse(i[0].ss[0]) ?? return false
+            let p = json_patch.parse(std.json.Value.parse(i[0].ss[1]) ?? return false) ?? return false
+            let r = time(mut c, [(move v, move p)]) { x => json_patch.apply(x.0, x.1)? } ?? return false
+            o.text(r.encode())
+        }
+        "json_patch.merge" => {
+            let (a, b) = (made(i[0].xs[..200]), made(i[0].xs[200..]))
+            let r = time(mut c, [(move a, move b)]) { x => json_patch.merge(x.0, x.1) }
+            if r is .Object { keys, values } {
+                let lines: Vec<str> = ["${keys.get(k)}=${values.get(k)}" for k in 0..keys.len()]
+                lines.sort()
+                o.texts(lines)
+            }
+        }
+        "public_suffix.parse" => { let r = time(mut c, i) { i => public_suffix.Rules.parse(i.s)? } ?? return false; o.bytes(r.domain("a.b.co.jp") ?? "-") }
+        "public_suffix.domain" => {
+            let rules = public_suffix.Rules.parse(i[0].s) ?? return false
+            let r = time(mut c, [(move rules, i[0].ss.clone())]) { p => [p.0.domain(h) ?? "-" for h in p.1] }
+            o.texts(r)
+        }
+        "resolv_conf.parse" => {
+            let r = time(mut c, i) { i => resolv_conf.parse(i.b)? } ?? return false
+            o.nums([r.servers.len(), r.ndots.to_u64(), r.timeout.to_u64(), r.attempts.to_u64()])
+            o.texts(r.suffixes())
+        }
+        "demangle.demangle" => { let r = time(mut c, i) { i => [demangle.demangle(s) ?? "-" for s in i.ss] }; o.texts(r) }
+        _ => return false
+    }
+    true
+}
+
+// 5 の倍数の番号は null にして、そこでは消えることを見る。
+priv fn made(xs: [u64]) -> std.json.Value {
+    let parts: Vec<str> = []
+    for k in 0..xs.len() {
+        // 同じ見出しが 2 度あれば、後のものだけを残す。
+        if xs[k + 1..].any({ x => x == xs[k] }) { continue }
+        parts.push(if xs[k] % 5 == 0 { "\"k${xs[k]}\":null" } else { "\"k${xs[k]}\":{\"a\":${xs[k]},\"b\":[${xs[k]}]}" })
+    }
+    std.json.Value.parse("{${std.text.join(parts, ",")}}") ?? .Null
+}

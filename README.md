@@ -113,8 +113,11 @@ page.text(found[0]) // "2"
 ```sh
 just crates-test                     # tests, the examples in the READMEs, and comparison with the original crates
 python3 tests/crates/check.py html   # compare only the ones you pick
+just crates-bench                    # compare the speed with the original crates
 just crates-tables                   # regenerate the *_data.blood files, such as character tables
 ```
+
+[Speed of the ports against the original crates](bench/CRATES.md) has the measurements, and says why the slowest ports are slow.
 
 ## SQLite rewritten in Blood
 

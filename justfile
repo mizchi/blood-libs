@@ -36,6 +36,10 @@ crates-test:
 crates-tables *args:
     cd tests/crates && cargo run --release --locked --bin tables -- "$@"
 
+# 移植と元の crate の速さを、出力が同じことを確かめながら比べる
+crates-bench *args:
+    python3 bench/crates.py "$@"
+
 ports-bench *args:
     python3 bench/ports.py "$@"
 

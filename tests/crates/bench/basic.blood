@@ -1,0 +1,212 @@
+namespace oracle.bench
+
+// src/bin/bench/basic.rs と対になる。
+
+priv fn factor(mut i: winnow.Input) -> u64 fails { winnow.Miss } {
+    winnow.space(mut i)
+    let x = winnow.alt(mut i, 2) { mut i, k => match k {
+        0 => try winnow.uint(mut i)
+        _ => try {
+            winnow.literal(mut i, "(")?
+            let x = sum(mut i)?
+            winnow.literal(mut i, ")")?
+            x
+        }
+    } }?
+    winnow.space(mut i)
+    x
+}
+priv fn sum(mut i: winnow.Input) -> u64 fails { winnow.Miss } {
+    winnow.fold_left(mut i, { mut i => try factor(mut i) }, { mut i => try winnow.literal(mut i, "+") }, { a, _, b => a.wrapping_add(b) })?
+}
+
+priv fn square(a: u64, b: u64) -> u64 { let d = std.num.max(a, b) - std.num.min(a, b); d * d }
+
+fn basic(op: str, i: [Input], mut c: Clock, mut o: Out) -> bool {
+    match op {
+        "itertools.combinations" => o.num(time(mut c, i) { i =>
+            let s = 0u64
+            itertools.each_combination(i.xs, 4) { r => for x in r { s = mix(s, x) } }
+            s
+        })
+        "itertools.kmerge" => {
+            let lists: Vec<Vec<u64>> = []
+            itertools.each_chunk(i[0].xs, i[0].n) { r => let row = r.to_vec(); row.sort(); lists.push(move row) }
+            o.num(time(mut c, [move lists]) { l =>
+                let s = 0u64
+                for x in itertools.kmerge(l) { s = mix(s, x) }
+                s
+            })
+        }
+        "itertools.unique" => { let r = time(mut c, i) { i => itertools.unique(i.xs) }; o.nums(r) }
+        "smallvec.push" => { let r = time(mut c, i) { i => fill(i.xs, 4) }; o.num(r) }
+        "smallvec.spill" => { let r = time(mut c, i) { i => fill(i.xs, 8) }; o.num(r) }
+        "shlex.split" => { let r = time(mut c, i) { i => shlex.split(i.s)? } ?? return false; o.texts(r) }
+        "shlex.join" => { let r = time(mut c, i) { i => shlex.join(i.ss)? } ?? return false; o.text(r) }
+        "heck.snake" => { let r = time(mut c, i) { i => [heck.snake_case(s) for s in i.ss] }; o.texts(r) }
+        "heck.camel" => { let r = time(mut c, i) { i => [heck.upper_camel_case(s) for s in i.ss] }; o.texts(r) }
+        "strsim.levenshtein" => { let r = time(mut c, i) { i => [strsim.levenshtein(i.ss[2 * k], i.ss[2 * k + 1]) for k in 0..i.ss.len() / 2] }; o.nums(r) }
+        "strsim.damerau" => { let r = time(mut c, i) { i => [strsim.damerau_levenshtein(i.ss[2 * k], i.ss[2 * k + 1]) for k in 0..i.ss.len() / 2] }; o.nums(r) }
+        "strsim.jaro_winkler" => for x in (time(mut c, i) { i => [strsim.jaro_winkler(i.ss[2 * k], i.ss[2 * k + 1]) for k in 0..i.ss.len() / 2] }) { o.float(x) }
+        "normalization.nfc" => { let r = time(mut c, i) { i => normalization.nfc(i.s) }; o.text(r) }
+        "normalization.nfd" => { let r = time(mut c, i) { i => normalization.nfd(i.s) }; o.text(r) }
+        "normalization.nfkc_ascii" => { let r = time(mut c, i) { i => normalization.nfkc(i.s) }; o.text(r) }
+        "segmentation.words" | "segmentation.words_ascii" => o.num(time(mut c, i) { i =>
+            let s = 0u64
+            for w in segmentation.words(i.s) { s = mix(s, w.len()) }
+            s
+        })
+        "segmentation.sentences" => o.num(time(mut c, i) { i =>
+            let s = 0u64
+            for w in segmentation.split_sentences(i.s) { s = mix(s, w.len()) }
+            s
+        })
+        "humantime.parse" => { let r = time(mut c, i) { i => [humantime.parse(s)?.ns.to_u64() for s in i.ss] } ?? return false; o.nums(r) }
+        "humantime.format" => { let r = time(mut c, i) { i => [humantime.format(std.time.nanos(x * 999983)) for x in i.xs] }; o.texts(r) }
+        "winnow.sum" => { let r = time(mut c, i) { i => winnow.parse(i.s, { mut i => try sum(mut i) })? } ?? return false; o.num(r) }
+        "crc.32" => {
+            let table = crc.Crc.named("CRC-32/ISO-HDLC")
+            o.num(time(mut c, i) { i => table.checksum(i.b) })
+        }
+        "crc.16" => {
+            let table = crc.Crc.named("CRC-16/XMODEM")
+            o.num(time(mut c, i) { i => table.checksum(i.b) })
+        }
+        "encoding.sjis_decode" => { let r = time(mut c, i) { i => encoding.decode(i.b, .ShiftJis).text }; o.text(r) }
+        "encoding.sjis_encode" => { let r = time(mut c, i) { i => encoding.encode(i.s, .ShiftJis).bytes }; o.bytes(r) }
+        "encoding.latin_decode" => { let r = time(mut c, i) { i => encoding.decode(i.b, encoding.for_label("windows-1252") ?? .Utf8).text }; o.text(r) }
+        "bs58.encode" => { let r = time(mut c, i) { i => [bs58.encode(i.b[32 * k..32 * k + 32], .Bitcoin) for k in 0..i.b.len() / 32] }; o.texts(r) }
+        "bs58.decode" => for k in (time(mut c, i) { i => [bs58.decode(s)? for s in i.ss] } ?? return false) { o.bytes(k) }
+        "cobs.encode" => { let r = time(mut c, i) { i => cobs.encode(i.b) }; o.bytes(r) }
+        "cobs.decode" => { let r = time(mut c, i) { i => cobs.decode(i.b)? } ?? return false; o.bytes(r) }
+        "bzip2.compress" => { let r = time(mut c, i) { i => bzip2.compress(i.b, 9) }; o.bytes(r) }
+        "bzip2.decompress" => { let r = time(mut c, i) { i => bzip2.decompress(i.b, 1 << 20)? } ?? return false; o.bytes(r) }
+        "lzw.encode" => { let r = time(mut c, i) { i => lzw.encode(i.b, .{ order: .Lsb, size: 8, early: false })? } ?? return false; o.bytes(r) }
+        "lzw.decode" => { let r = time(mut c, i) { i => lzw.decode(i.b, .{ order: .Lsb, size: 8, early: false }, 1 << 20)? } ?? return false; o.bytes(r) }
+        "email.parse" => for a in (time(mut c, i) { i => [email.parse(s)? for s in i.ss] } ?? return false) { o.text(a.domain().to_owned()) }
+        "unit_prefix.decimal" => o.near(time(mut c, i) { i =>
+            let s = 0.0f64
+            for x in i.xs { s += unit_prefix.decimal(x.to_f64()).amount }
+            s
+        })
+        "complex.arithmetic" => {
+            let z = time(mut c, i) { i =>
+                let z = complex.Complex.new(0.5, 0.25)
+                for k in 0..i.fs.len() / 2 {
+                    let w = complex.Complex.new(i.fs[2 * k], i.fs[2 * k + 1])
+                    z = z.mul(complex.Complex.new(0.3, -0.4)).add(w).div(complex.Complex.new(1.5, 0.5))
+                }
+                z
+            }
+            o.float(z.re)
+            o.float(z.im)
+        }
+        "complex.exp" => {
+            let z = time(mut c, i) { i =>
+                let z = complex.Complex.new(0.0, 0.0)
+                for k in 0..i.fs.len() / 2 { z = z.add(complex.Complex.new(i.fs[2 * k].sin(), i.fs[2 * k + 1]).exp().ln()) }
+                z
+            }
+            o.near(z.re)
+            o.near(z.im)
+        }
+        "bidi.levels" => { let r = time(mut c, i) { i => bidi.analyze(i.s, .None).levels }; o.bytes(r) }
+        "linebreak.find" => for b in (time(mut c, i) { i => linebreak.linebreaks(i.s) }) { o.num(b.at) }
+        "smawk.online" => for (_, x) in (time(mut c, i) { i =>
+            let xs = i.xs.view_of()
+            let gap = i.n
+            smawk.online_column_minima<u64>(gap, xs.len()) { known, a, b => known[a].1 + square(xs[b], xs[a] + gap) }
+        }) { o.num(x) }
+        "textwrap.first_fit" => { let r = time(mut c, i) { i => textwrap.wrap(i.s, .{ width: 72, algorithm: .FirstFit, separator: .AsciiSpace }) }; o.texts(r) }
+        "textwrap.optimal_fit" => { let r = time(mut c, i) { i => textwrap.wrap(i.s, .{ width: 72, algorithm: .OptimalFit { penalties: .{} }, separator: .AsciiSpace }) }; o.texts(r) }
+        "half.from_f32" => o.num(time(mut c, i) { i =>
+            let s = 0u64
+            for x in i.fs { s = mix(s, half.F16.from_f32(x.to_f32()).bits.to_u64()) }
+            s
+        })
+        "half.to_f32" => o.num(time(mut c, i) { i =>
+            let s = 0u64
+            for x in i.xs { s = mix(s, half.F16 { bits: x.to_u16() }.to_f32().to_bits().to_u64()) }
+            s
+        })
+        "ucd.identifiers" => o.num(time(mut c, i) { i =>
+            let n = 0u64
+            for x in i.s.chars() {
+                if ucd.is_xid_start(x) { n += 1 }
+                if ucd.is_xid_continue(x) { n += 1 }
+            }
+            n
+        })
+        "ucd.script" => o.num(time(mut c, i) { i =>
+            let n = 0u64
+            for x in i.s.chars() { if ucd.script(x) == .Han { n += 1 } }
+            n
+        })
+        "stringprep.saslprep" => { let r = time(mut c, i) { i => [stringprep.saslprep(s)? for s in i.ss] } ?? return false; o.texts(r) }
+        "truncate.end" => o.num(time(mut c, i) { i =>
+            let n = 0u64
+            for s in i.ss { n = mix(n, truncate.end(s, i.n).len()) }
+            n
+        })
+        "rng.pcg64" => o.num(time(mut c, i) { i =>
+            let r = rng.Pcg64.seeded(i.n)
+            let s = 0u64
+            for _ in 0..10000 { s = mix(s, r.next()) }
+            s
+        })
+        "rng.xoshiro256" => o.num(time(mut c, i) { i =>
+            let r = rng.Xoshiro256.seeded(i.n)
+            let s = 0u64
+            for _ in 0..10000 { s = mix(s, r.next()) }
+            s
+        })
+        "distr.normal" => o.near(time(mut c, i) { i =>
+            let r = rng.Xoshiro256.seeded(i.n)
+            let s = 0.0f64
+            for _ in 0..10000 { s += distr.normal(mut r, 10.0, 2.0) }
+            s
+        })
+        "distr.gamma" => o.near(time(mut c, i) { i =>
+            let r = rng.Xoshiro256.seeded(i.n)
+            let s = 0.0f64
+            for _ in 0..10000 { s += distr.gamma(mut r, 2.5, 1.5) }
+            s
+        })
+        "seahash.hash" => { let r = time(mut c, i) { i => seahash.hash(i.b) }; o.num(r) }
+        "approx.near" => o.num(time(mut c, i) { i =>
+            let n = 0u64
+            for k in 0..i.fs.len() / 2 { if approx.near(i.fs[2 * k], i.fs[2 * k + 1], .{ absolute: 0.0, relative: 0.0, ulps: 5000 }) { n += 1 } }
+            n
+        })
+        "js_number.format" => { let r = time(mut c, i) { i => [js_number.to_str(x) for x in i.fs] }; o.texts(r) }
+        "color_quant.learn" => for color in (time(mut c, i) { i => color_quant.Palette.learn(i.b, 256, 10) }).colors { o.bytes(color) }
+        "ddsketch.add" => for x in (time(mut c, i) { i =>
+            let s = ddsketch.Sketch.default()
+            for x in i.fs { s.add(x) }
+            [s.quantile(0.5) ?? 0.0, s.quantile(0.9) ?? 0.0, s.quantile(0.99) ?? 0.0, s.quantile(0.999) ?? 0.0]
+        }) { o.near(x) }
+        "ndarray.dot" => {
+            let n = i[0].n
+            let a = ndarray.Array.new([n, n], i[0].fs[..n * n].to_vec()) ?? return false
+            let b = ndarray.Array.new([n, n], i[0].fs[n * n..].to_vec()) ?? return false
+            let m = time(mut c, [(move a, move b)]) { p => ndarray.dot(p.0.view(), p.1.view())? } ?? return false
+            for x in m.elements() { o.float(x) }
+        }
+        "ndarray.fold_axis" => {
+            let a = ndarray.Array.new([i[0].n, i[0].n], i[0].xs.clone()) ?? return false
+            o.nums(time(mut c, [move a]) { a => a.view().fold_axis(0, 0, { (s: u64, x: u64) -> u64 => s + x }) }.elements())
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn fill(xs: [u64], size: u64) -> u64 {
+    let s = 0u64
+    for k in 0..xs.len() / size {
+        let v: smallvec.SmallVec<u64, [u64; 4]> = smallvec.SmallVec.new()
+        for x in xs[size * k..size * (k + 1)] { v.push(x) }
+        for x in v.view_of() { s = mix(s, x) }
+    }
+    s
+}

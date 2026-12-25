@@ -248,12 +248,15 @@ These look portable but have not been started.
 ```sh
 just crates-test                     # Blood tests, the examples in the READMEs, and the comparison
 python3 tests/crates/check.py html   # compare only the ones you pick
+just crates-bench                    # compare the speed
 just crates-tables                   # regenerate the *_data.blood files
 ```
 
 [A Python script](tests/crates/check.py) generates the inputs and gives the same ones to [a program that calls the original crates](tests/crates/src/main.rs) and [a program that calls the Blood versions](tests/crates/oracle.blood), then compares the outputs. There are about 1.37 million inputs. The random seed is fixed, so the inputs are always the same. Rust and Python 3 are required.
 
 About 40,000 of the outputs are not byte-for-byte equal but count as a match. Floating point results may differ in the last few digits. Where the original crate has a mistake or departs from the specification, the port follows the specification and its README says so under "Differences". Those parts are either left out of the comparison, or compared after correcting the output of the original.
+
+[Speed of the ports against the original crates](bench/CRATES.md) compares the time of 132 of the packages, with the same outputs.
 
 Tables such as character properties and encodings are in the `*_data.blood` files. They are generated from [crates with pinned versions](tests/crates/Cargo.toml) and are not edited by hand.
 

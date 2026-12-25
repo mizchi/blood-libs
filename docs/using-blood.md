@@ -1,6 +1,6 @@
 # What it is like to use Blood
 
-Notes from writing about 108,000 lines of Blood 0.0.22 in this repository: a KV store, a rewrite of SQLite, physics engines, a Wasm runtime, and ports of 156 crates and 4 MoonBit libraries. They cover what helped, what got in the way, how to design for the language, and how to make code fast.
+Notes from writing about 108,000 lines of Blood, first on 0.0.22 and now on 0.0.23, in this repository: a KV store, a rewrite of SQLite, physics engines, a Wasm runtime, and ports of 156 crates and 4 MoonBit libraries. They cover what helped, what got in the way, how to design for the language, and how to make code fast.
 
 **In short.** Blood is at its best for libraries and tools that read untrusted bytes, have to be right, and have to be fast. Failures and side effects are part of a function's signature, so crash recovery and parallelism can be tested, not just hoped for. The price is paid at the borders of strings and views, in a few errors that point at the wrong thing, and in features you may expect from Rust that are not there. Good speed is the default. Great speed comes from the same work as in C: laying out data, SIMD, and looking at the machine code.
 
@@ -9,7 +9,7 @@ Notes from writing about 108,000 lines of Blood 0.0.22 in this repository: a KV 
 - [Designing for Blood](#designing-for-blood)
 - [Making it fast](#making-it-fast)
 
-Most of this code was written by an AI agent (Claude Code), and the error counts below come from its logs. A person may trip over other things. Everything about how the compiler behaves was tried again with small programs on 0.0.22.
+Most of this code was written by an AI agent (Claude Code), and the error counts below come from its logs. A person may trip over other things. Everything about how the compiler behaves was tried again with small programs on 0.0.23. Speeds are from 0.0.22 unless a line says otherwise.
 
 ## What helps
 
@@ -35,7 +35,7 @@ This was the most valuable feature here. With `SimDisk` in place of the disk, [t
 
 **Mistakes stop the program where they happen.** Arithmetic that overflows and indexes out of range trap, in release builds too, with the file and line. One bug in the port of `mail_word` was a search that started past the end of the input `=?x?q`. It showed up as a trap at that line, not as a wrong result later.
 
-**Everything is one command.** Checking, tests, seeds, fuzzing, sanitizers, benchmarks, a profiler, lint and the manual (`blood guide`) all come with `blood`. After the first check of this repository (13.5 s), checking again after adding a function took 1.1 s.
+**Everything is one command.** Checking, tests, seeds, fuzzing, sanitizers, benchmarks, a profiler, lint and the manual (`blood guide`) all come with `blood`. After the first check of this repository (18 s), checking again after adding a function took 1.5 s.
 
 **The standard library is wide.** JSON, deflate, Zstandard, cryptography, Unicode, SIMD and thread pools are included. The code here needs only three official packages (`regex`, `verify` and `xml`). The 156 crates ported here are what was left over.
 
@@ -96,11 +96,13 @@ pub fn spaced_part(t: str) -> str {
 - A test shares its namespace with functions, so `test "parse"` clashes with `fn parse`. Use a sentence as the name.
 - `sin`, `exp` and the like can differ from the C library in the last bit. Allow for it when comparing with another implementation.
 
-**Tests that use services run every time.** Results of pure and seeded tests are cached, but tests with a `provide` run again even if nothing changed. In this repository 190 of the 540 tests ran on every `blood test`, which takes 33 s, against 53 s for the first run (4 cores).
+**Tests that use services run every time.** Results of pure and seeded tests are cached, but tests with a `provide` run again even if nothing changed. In this repository 191 of the 545 tests ran on every `blood test`, which takes 38 s, against 103 s for the first run (4 cores).
 
-**The build store grows.** `.blood` was 137 MB after the first check of a fresh clone and 380 MB after the first tests. In a checkout used for a day of work the main store had reached 1.3 GB. `blood cache prune --max-gb N` limits the shared cache.
+**The build store grows.** Since 0.0.23 it is in `~/.cache/blood`, not in the `.blood` directory of the repository. The old directory is ignored and can be deleted. The cache was 148 MB after the first check of a fresh clone and 649 MB after the first tests. After an afternoon of builds it had reached 4.2 GB. `blood cache prune --max-gb N` limits it.
 
-**It is easy to believe something wrong.** The notes kept while porting said that conversions trap, that a closure cannot pass on a failure, and that there is no `let … else`. All three were wrong for 0.0.22. A test of five lines settles such a question faster than reading.
+**A new version can refuse code that used to compile.** Moving from 0.0.22 to 0.0.23 took changes to 3 functions here. One of them is in `ndarray`, which was already released, so `ndarray-v0.1.0` does not compile on 0.0.23 and needs a new version. New official packages can also take a name that you use: [`html`](../pkgs/html/README.md#clash-with-an-official-package) can no longer be added next to `http`.
+
+**It is easy to believe something wrong.** The notes kept while porting said that conversions trap, that a closure cannot pass on a failure, and that there is no `let … else`. All three were wrong. A test of five lines settles such a question faster than reading.
 
 ## Designing for Blood
 
@@ -165,6 +167,17 @@ Medians of 9 runs of [`bench/habits.blood`](../bench/habits.blood), on an Intel 
 
 **`Map.get` and `Vec.get` copy.** Texts of up to 23 bytes are stored in place, so with short ones the cost stays hidden. Use `get_view` or `v[i]`.
 
+**A loop over a slice of a text copies the slice.** `for c in s[at..].chars()` looks as if it borrowed, but it copies everything from `at` to the end each time. A parser that does this for every token takes time that grows with the square of its input. Giving the slice a name avoids the copy. Reading 1 character at each of 1,000 places in 64 KiB took 1.7 ms with the first form and 2.6 µs with the second, on 0.0.23.
+
+```blood
+for c in s[at..].chars() { … }   // copies the rest of `s`
+
+let rest: view str = s[at..]
+for c in rest.chars() { … }      // borrows it
+```
+
+`std.bytes.of_str(s)` copies the whole text as well. [Comparing the ports with the original crates](../bench/CRATES.md) is what brought this to light: the results were right, only slow.
+
 **Take a buffer out before filling it.** Pushing through a `mut` parameter writes the length back to memory every time. A local variable keeps it in a register.
 
 ```blood
@@ -182,7 +195,7 @@ priv fn fill(mut v: Vec<u64>, n: u64) {
 
 `@inline(always)` helps when a small function is called for every element. In [PERFORMANCE.md](../PERFORMANCE.md#5-try-inlining-where-calls-remain) it saved 25–30%. Measure each use, because it also makes the code larger.
 
-It is not a guarantee. Blood can compile one package as several object files, and a function that lands in another object stays a call even with `@inline(always)`. The split changes with things like the package name: when `rigid` became its own package, two small helpers of the innermost loop became calls and 2D physics took 1.2–2 times as long. `--lto thin` removed the calls. So did writing the two helpers out where they are used, which is what the package does now, because the people who build it may not turn LTO on. After moving code between packages, compare the speed again.
+It is not a guarantee. Blood can compile one package as several object files, and a function that lands in another object stays a call even with `@inline(always)`. The split changes with things like the package name: when `rigid` became its own package, two small helpers of the innermost loop became calls and 2D physics took 1.2–2 times as long. `--lto thin` removed the calls. So did writing the two helpers out where they are used, which is what the package does now, because the people who build it may not turn LTO on. After moving code between packages, compare the speed again. The same goes for a new version of Blood. With 0.0.23, 6 of the 201 scenes in [the comparison with the crates](../bench/CRATES.md#how-much-the-version-and-the-options-matter) took 1.5–2.4 times as long as with 0.0.22, from the same source. `--lto thin` undid that for 4 of them.
 
 ### Threads
 
