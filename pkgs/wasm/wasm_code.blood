@@ -73,6 +73,8 @@ priv struct Gen {
     tail_seen: bool = false
     // 前に動かしたときの、場所ごとの回数。なければ空。番号の付け方は count_sites を参照。
     counts: Vec<u64> = []
+    // 呼び出し先のうち、128 ビットの積を求める関数かどうかを調べたもの。
+    products: Map<u64, Option<[(u64, bool); 2]>> = Map.new()
     // この関数の最初の番号と、次の番号。
     first_site: u64 = 1
     site: u64 = 0
@@ -1010,6 +1012,17 @@ priv fn step(mut g: Gen, l: Layout, m: Module, inst: Instance, mut r: Reader) ->
         }
         0x10 => {
             let f = function_index(m, mut r)?
+            if product_called(mut g.products, m, inst, r.data, f) is .Some(stores) {
+                // 128 ビットの積は、呼ばずにその場で求める。
+                let a = pop_args(mut g, m.types[m.funcs[f].to_u64()].params)?
+                put(mut g, "{u32 p=${a[0]};u64 a=${a[1]},b=${a[2]},c=${a[3]},d=${a[4]};u128 t=(u128)a*c+((u128)(a*d+b*c)<<64);")
+                for (offset, high) in stores {
+                    let at = address(mut g, Access { memory: inst.memories[0], offset }, "p")
+                    put(mut g, "ST(u64a,$at,(u64)${if high { "(t>>64)" } else { "t" }});")
+                }
+                put(mut g, "}\n")
+                return true
+            }
             g.calls.insert(inst.funcs[f], true)
             call(mut g, "w${inst.funcs[f]}", m.types[m.funcs[f].to_u64()], "")?
         }

@@ -4,6 +4,7 @@
 コアとコンポーネントを 1 つずつ、初回用の版、裏で最適化した版、単体の実行ファイルで動かす。
 初回の変換に対応した環境では、Clang での作り直しに逃げていないことも確かめる。
 x86-64 では、初回の実行回数の記録が、最適化した版を作るのに使われることも確かめる。
+同じ入力を読み直さずに済ませる仕組みが、書き換えた入力を取り違えないことも確かめる。
 clang と wasm-tools を PATH に入れておく。
 """
 import argparse, os, pathlib, platform, subprocess, sys, tempfile, time
@@ -101,4 +102,41 @@ exec clang "$@"
             check(f"{name} 記録に合わせた実行ファイルを作る", [tool, "compile", wasm, out, counts], "")
             used_profile(f"{name} 渡した記録")
             check(f"{name} 記録に合わせた実行ファイル", [out], want)
+
+    # 一度読んだ入力は、読み直さずにファイルの番号と変更時刻から引く。書き換えた入力を、前の中身と取り違えてはいけない。
+    # 2 つのモジュールは同じ大きさで、答えだけが違う。
+    texts = {"479001600\n": CORE, " 39916800\n": CORE.replace("i64.const 12", "i64.const 11")}
+    files = {}
+    for want, text in texts.items():
+        source = work / "same.wat"
+        source.write_text(text)
+        files[want] = work / f"same{len(files)}.wasm"
+        subprocess.run(["wasm-tools", "parse", source, "-o", files[want]], check=True)
+    first, second = texts
+    path, link, times = work / "changing.wasm", work / "link.wasm", os.stat(files[first])
+    for want in (first, second, first):
+        path.write_bytes(files[want].read_bytes())
+        os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+        check("同じ場所の書き換えた入力", [tool, "run", path], want, tier="quick")
+    for want in (first, second):
+        link.unlink(missing_ok=True)
+        link.symlink_to(files[want])
+        check("別の入力を指し直したリンク", [tool, "run", link], want, tier="quick")
+    # 書き換えてから 3 秒たつと、次に見つけた置き場所を信じる。信じていることは、置き場所を入れ替えて確かめる。
+    time.sleep(3.1)
+    places = {}
+    for want in texts:
+        before = set(cache.glob("at-*"))
+        for p in before:
+            p.unlink()
+        check("落ち着いた入力", [tool, "run", files[want]], want, tier="quick")
+        places[want] = [(p, os.readlink(p)) for p in cache.glob("at-*")]
+    if [len(p) for p in places.values()] == [1, 1]:
+        place = places[second][0][0]
+        place.unlink()
+        place.symlink_to(places[first][0][1])
+        check("読み直さずに引いた入力", [tool, "run", files[second]], first, tier="quick")
+    else:
+        failed += 1
+        print(f"入力の置き場所の控えがない: {places}")
 sys.exit(bool(failed))

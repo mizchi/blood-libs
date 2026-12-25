@@ -336,8 +336,9 @@ priv fn divide(mut f: Fast, w: u64, kind: u64) {
         if kind == 1 { shift(mut f, w, 5, 0xf202f7) } else { fast_arithmetic(mut f, w, 0x23, 4, true) }
         return
     }
-    if kind == 1 && w == 0 && v != 0 && v < 0x80000000 {
-        divide_by(mut f, a, v)
+    let minus_one = if w == 0 { 0xffffffffu64 } else { 0xffffffffffffffff }
+    if v > 1 && v != minus_one && (signed || v >> (31 + w * 32) == 0) {
+        if w == 1 { divide_by_long(mut f, kind, a, v) } else if signed { divide_by_signed(mut f, kind, a, v) } else { divide_by(mut f, kind, a, v) }
         return
     }
     // 割る数を RAX と RDX の外に置く。
@@ -349,7 +350,6 @@ priv fn divide(mut f: Fast, w: u64, kind: u64) {
         rb = R11
     }
     let divisor = rm_of(mut f, b)
-    let minus_one = if w == 0 { 0xffffffffu64 } else { 0xffffffffffffffff }
     if v == 0 {
         if rb == NOREG { alu_imm(mut f.code, w, 7, divisor, 0) } else { rr(mut f.code, w, 0x85, rb, rb) }
         trap_if(mut f, CC_E, 6)
@@ -390,41 +390,138 @@ priv fn divide(mut f: Fast, w: u64, kind: u64) {
     f.stack.push(Entry { kind: K_REG, t, reg: from })
 }
 
-/// 32 ビットの符号なし整数を定数で割る。逆数を掛けて桁を落とす。
+/// 32 ビットの符号なし整数を定数で割る。逆数を掛けて桁を落とす。v は 2 の累乗ではなく、2^31 より小さい。
 @overflow(wrap)
-priv fn divide_by(mut f: Fast, a: Entry, v: u64) {
+priv fn divide_by(mut f: Fast, kind: u64, a: Entry, v: u64) {
     // 2^(32+s) / v を切り上げた m が 33 ビットに収まる最大の s を選ぶと、すべての被除数で正しい。
     let s = 31 - v.to_u32().leading_zeros().to_u64()
     let m = ((1u64 << (32 + s)) + v - 1) / v
-    let x = a
-    if m <= 0xffffffff {
-        // 誤差 m * v - 2^(32+s) が 2^s 以下なら、32 ビットの積だけで済む。
-        if m * v - (1u64 << (32 + s)) <= 1u64 << s {
-            let d = target(mut f, false, x, NONE)
-            put_in(mut f, d, x)
-            mov_imm(mut f.code, R11, m)
-            rr(mut f.code, 1, 0x1af, d, R11)
-            rr(mut f.code, 1, 0xc1, 5, d)
-            imm8(mut f.code, 32 + s)
-            result(mut f, I32, d, x, NONE)
-            return
-        }
+    let d = target(mut f, false, a, NONE)
+    put_in(mut f, d, a)
+    // 剰余では被除数を d に残し、商を R11 に作る。
+    let (q, other) = if kind == 1 { (d, R11) } else { (R11, d) }
+    // 誤差 m * v - 2^(32+s) が 2^s 以下なら、64 ビットの積だけで済む。
+    if m <= 0xffffffff && m * v - (1u64 << (32 + s)) <= 1u64 << s {
+        mov_imm(mut f.code, R11, m)
+        rr(mut f.code, 1, 0x1af, q, other)
+        shift_by(mut f.code, 1, 5, q, 32 + s)
+    } else {
+        // 1 桁増やした逆数。下位 32 ビットを掛け、最上位の 1 の分は足し算で補う。
+        let k = s + 1
+        let wide = (((1u64 << 63) / v) >> (31 - k)) + 1
+        mov_imm(mut f.code, R11, wide & 0xffffffff)
+        rr(mut f.code, 1, 0x1af, R11, d)
+        shift_by(mut f.code, 1, 5, R11, 32)
+        // 商は (r11 + 被除数) >> k。和は 33 ビットに収まる。
+        rr(mut f.code, 1, 0x03, q, other)
+        shift_by(mut f.code, 1, 5, q, k)
     }
-    // 1 桁増やした逆数。下位 32 ビットを掛け、最上位の 1 の分は足し算で補う。
-    let k = s + 1
-    let wide = (((1u64 << 63) / v) >> (31 - k)) + 1
-    let low = wide & 0xffffffff
-    let d = target(mut f, false, x, NONE)
-    put_in(mut f, d, x)
-    mov_imm(mut f.code, R11, low)
-    rr(mut f.code, 1, 0x1af, R11, d)
-    rr(mut f.code, 1, 0xc1, 5, R11)
-    imm8(mut f.code, 32)
-    // 答えは (r11 + x) >> k。和は 33 ビットに収まる。
-    rr(mut f.code, 1, 0x03, d, R11)
-    rr(mut f.code, 1, 0xc1, 5, d)
-    imm8(mut f.code, k)
-    result(mut f, I32, d, x, NONE)
+    if kind == 3 {
+        rr(mut f.code, 0, 0x69, R11, R11)
+        imm32(mut f.code, v)
+        rr(mut f.code, 0, 0x2b, d, R11)
+    }
+    result(mut f, I32, d, a, NONE)
+}
+
+/// 32 ビットの符号付き整数を定数で割る。v は 0、1、-1 のどれでもない。
+@overflow(wrap)
+priv fn divide_by_signed(mut f: Fast, kind: u64, a: Entry, v: u64) {
+    let negative = v >> 31 == 1
+    let size = if negative { 0x100000000 - v } else { v }
+    // l は size 以上で最小の 2 の累乗の指数。m = 2^(31+l) / size + 1 は 32 ビットに収まり、
+    // 積を右へ 31+l ビットずらすと、0 以上の被除数では商、負の被除数では商より 1 小さい値になる。
+    let l = 64 - (size - 1).leading_zeros()
+    let m = (1u64 << (31 + l)) / size + 1
+    let d = target(mut f, false, a, NONE)
+    put_in(mut f, d, a)
+    let q = if kind == 0 { d } else { alloc(mut f, false) }
+    mov_imm(mut f.code, R11, m)
+    rr(mut f.code, 1, 0x63, q, d)
+    rr(mut f.code, 1, 0x1af, R11, q)
+    shift_by(mut f.code, 1, 5, q, 63)
+    shift_by(mut f.code, 1, 7, R11, 31 + l)
+    rr(mut f.code, 0, 0x03, q, R11)
+    if kind == 2 {
+        rr(mut f.code, 0, 0x69, q, q)
+        imm32(mut f.code, size)
+        rr(mut f.code, 0, 0x2b, d, q)
+        f.used = f.used & ~(1u64 << q)
+    } else if negative { rr(mut f.code, 0, 0xf7, 3, q) }
+    result(mut f, I32, d, a, NONE)
+}
+
+/// 2^(64+s) / v + 1 の下位 64 ビットと s。符号付きの割り算では、v 以上で最小の 2 の累乗より 1 つ小さい指数を s にする。
+/// 符号なしでは、誤差が 2^s 以下になる最小の s を選ぶ。2^s が v より大きければ、逆数は 65 ビットある。
+@overflow(wrap)
+priv fn reciprocal(v: u64, signed: bool) -> (u64, u64) {
+    let all = 0xffffffffffffffffu64
+    let q = all / v
+    let r = all % v + 1
+    if r == v {
+        q += 1
+        r = 0
+    }
+    let last = 63 - (v - 1).leading_zeros()
+    let s: u64 = 0
+    while if signed { s < last } else { v - r > 1u64 << s } {
+        let carry = r * 2 >= v
+        q = q * 2 + if carry { 1 } else { 0 }
+        r = r * 2 - if carry { v } else { 0 }
+        s += 1
+    }
+    (q + 1, s)
+}
+
+/// 64 ビットの整数を定数で割る。被除数は R11 に置き、積の上位を RDX に得る。v の条件は 32 ビットのときと同じ。
+@overflow(wrap)
+priv fn divide_by_long(mut f: Fast, kind: u64, a: Entry, v: u64) {
+    let signed = kind & 1 == 0
+    let negative = signed && v >> 63 == 1
+    let size = if negative { 0 - v } else { v }
+    let (m, s) = reciprocal(size, signed)
+    put_in(mut f, R11, a)
+    free_entry(mut f, a)
+    claim(mut f, RAX)
+    claim(mut f, RDX)
+    mov_imm(mut f.code, RAX, m)
+    rr(mut f.code, 1, 0xf7, if signed { 5 } else { 4 }, R11)
+    if signed {
+        // m は 2^63 より大きく、負の数として掛けられている。足りない 2^64 の分を足す。
+        rr(mut f.code, 1, 0x03, RDX, R11)
+        shift_by(mut f.code, 1, 7, RDX, s)
+        mov(mut f.code, RAX, R11)
+        shift_by(mut f.code, 1, 5, RAX, 63)
+        rr(mut f.code, 1, 0x03, RDX, RAX)
+    } else if 1u64 << s > size {
+        // 商は (RDX + 被除数) >> s。和が 65 ビットになるので、先に 1 ビット落とす。
+        mov(mut f.code, RAX, R11)
+        rr(mut f.code, 1, 0x2b, RAX, RDX)
+        shift_by(mut f.code, 1, 5, RAX, 1)
+        rr(mut f.code, 1, 0x03, RDX, RAX)
+        shift_by(mut f.code, 1, 5, RDX, s - 1)
+    } else { shift_by(mut f.code, 1, 5, RDX, s) }
+    let from = if kind < 2 { RDX } else { RAX }
+    if kind >= 2 {
+        if fits32(1, size) {
+            rr(mut f.code, 1, 0x69, RDX, RDX)
+            imm32(mut f.code, size)
+        } else {
+            mov_imm(mut f.code, RAX, size)
+            rr(mut f.code, 1, 0x1af, RDX, RAX)
+        }
+        mov(mut f.code, RAX, R11)
+        rr(mut f.code, 1, 0x2b, RAX, RDX)
+    } else if negative { rr(mut f.code, 1, 0xf7, 3, RDX) }
+    f.used = f.used & ~(1u64 << RAX | 1u64 << RDX) | 1u64 << from
+    f.stack.push(Entry { kind: K_REG, t: I64, reg: from })
+}
+
+/// 即値シフト。digit は 4=shl、5=shr、7=sar。
+priv fn shift_by(mut c: std.bytes.Bytes, w: u64, digit: u64, r: u64, n: u64) {
+    if n == 0 { return }
+    rr(mut c, w, 0xc1, digit, r)
+    imm8(mut c, n)
 }
 
 /// 命令 1 つで済む 2 項の浮動小数点演算。

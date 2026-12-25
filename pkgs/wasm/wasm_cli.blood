@@ -62,13 +62,55 @@ priv fn cache_dir() -> str needs { std.sys.Env } {
     "$base/blood-wasm"
 }
 
+/// 入力の置き場所と、そこから決まる実行ファイルの置き場所。data は、置き場所を決めるために読んだときだけ入る。
+priv struct Found { best: str, data: Option<Vec<u8>> }
+
+// 入力を読まずに済ませるのは、最後の変更からこれだけたった後に見たときだけ。
+// 時刻の細かさより短い間に続けて書き換えると、変更時刻が同じまま中身が変わることがある。
+priv const SETTLED_NS: i64 = 3_000_000_000
+
+/// 普通のファイルの、書き換えれば必ず変わる目印と、最後に変わった時刻。リンクはたどる。普通のファイルでなければ空。
+priv fn identity(path: str) -> (str, i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    if st.kind == .Symlink { st = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? }
+    if st.kind != .File || st.file_id() is .None || st.changed.ns == 0 { return ("", 0) }
+    ("${st.dev} ${st.inode_hi} ${st.inode} ${st.len} ${st.modified} ${st.changed}", st.changed.ns)
+}
+
+/// 次からは読まずに引けるように、置き場所の名前をリンクに残す。
+priv fn remember(dir: str, link: str, name: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let temp = "$link.${std.sys.Process.pid()}"
+    std.sys.Fs.symlink(name, temp)?
+    std.sys.Fs.rename(temp, link)?
+}
+
 /// 入力と処理系と設定から決まる、実行ファイルの置き場所。
-priv fn cached(path: str, o: wasm.Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let h = std.crypto.Sha256.new()
-    h.update(std.sys.Fs.read(path)?.view_of())
+/// 中身のハッシュは大きい入力では時間がかかるので、ファイルの番号と変更時刻から引けるリンクを残し、次からは読まずに済ませる。
+priv fn cached(path: str, o: wasm.Options) -> Found needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let me = std.sys.Fs.stat(std.sys.Process.self_path()?)?
-    h.update("${me.len} ${me.modified} ${o.clang} ${o.cpu} ${o.level} ${o.strict} ${o.chunk} ${std.text.join(o.flags, " ")}")
-    "${cache_dir()}/${hex(h.finish())}"
+    let setting = "${me.len} ${me.modified} ${o.clang} ${o.cpu} ${o.level} ${o.strict} ${o.chunk} ${std.text.join(o.flags, " ")}"
+    let dir = cache_dir()
+    // パイプのように調べられない入力もある。読めないなら、下で失敗する。
+    let (id, changed) = if (try identity(path)) is .Ok(x) { x } else { ("", 0i64) }
+    let link = "$dir/at-${hex(std.crypto.sha256("$id $setting"))}"
+    if id != "" && (try std.sys.Fs.stat(link)) is .Ok(old) {
+        if old.kind == .Symlink && old.modified.ns - changed >= SETTLED_NS {
+            if (try std.sys.Fs.read_link(link)) is .Ok(name) { return Found { best: "$dir/$name", data: .None } }
+        }
+    }
+    let data = std.sys.Fs.read(path)?
+    let h = std.crypto.Sha256.new()
+    h.update(data.view_of())
+    h.update(setting)
+    let name = hex(h.finish())
+    // 読む間に書き換わったかもしれないときは残さない。
+    if id != "" && (try identity(path)) is .Ok((again, _)) && again == id {
+        if (try remember(dir, link, name)) is .Err(_) {
+            // 残せなくても、次も読むだけで済む。
+        }
+    }
+    Found { best: "$dir/$name", data: .Some(data) }
 }
 
 // 最適化した実行ファイルを裏で作る。同じ入力の作業が動いていれば何もしない。
@@ -145,14 +187,14 @@ priv fn loader_of(path: str, o: wasm.Options) -> Option<str> needs { std.sys.Fs,
 
 /// 関数本体を C を経ずに機械語にする。対象外の入力や環境なら、何もせずに理由を返す。
 /// 出来上がるのは実行ファイル。ただし whole でなければ、台に読み込ませる塊のこともある。count なら、実行回数を数える。
-priv fn assemble(path: str, output: str, o: wasm.Options, whole: bool, count: bool) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks }
+priv fn assemble(move data: Vec<u8>, output: str, o: wasm.Options, whole: bool, count: bool) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks }
     fails { wasm.Error, std.sys.IoError, std.sys.Nonzero } {
     let .Some(target) = wasm.first_target() else { return .Some("neither x86-64 Linux nor AArch64 Linux or macOS") }
     refuse_special(output)?
     if count { wasm.count_runs(mut target) }
     try {
         let arm = target.arm
-        let d = wasm.draft(std.sys.Fs.read(path)?, move target)?
+        let d = wasm.draft(move data, move target)?
         let at = base_path(wasm.base_name(d), o)?
         if !(std.sys.Fs.exists(at)?) {
             std.sys.Fs.make_dir_all(cache_dir())?
@@ -176,7 +218,7 @@ priv fn assemble(path: str, output: str, o: wasm.Options, whole: bool, count: bo
 /// 初めての入力では速い段で済ませ、最適化した版は裏で作って次から使う。
 priv fn ready(path: str, o: wasm.Options, background: bool) -> (str, str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks }
     fails { wasm.Error, std.sys.IoError, std.sys.Nonzero } {
-    let best = cached(path, o)?
+    let Found { best, data } = cached(path, o)?
     if std.sys.Fs.exists(best)? { return (best, "") }
     std.sys.Fs.make_dir_all(cache_dir())?
     if !o.quick {
@@ -187,9 +229,12 @@ priv fn ready(path: str, o: wasm.Options, background: bool) -> (str, str) needs 
     let made = std.sys.Fs.exists(quick)?
     // 台だけが消えていることもある。
     if made && loader_of(quick, o)? is .Some(base) { made = std.sys.Fs.exists(base)? }
-    if !made && assemble(path, quick, o, false, background)? is .Some(reason) {
-        if !background { std.sys.Stdio.eprintln("using Clang: $reason") }
-        build(path, quick, o, "")?
+    if !made {
+        let bytes = if data is .Some(x) { x } else { std.sys.Fs.read(path)? }
+        if assemble(move bytes, quick, o, false, background)? is .Some(reason) {
+            if !background { std.sys.Stdio.eprintln("using Clang: $reason") }
+            build(path, quick, o, "")?
+        }
     }
     if !background { return (quick, "") }
     // 裏の作業がもう始まっていれば、いまから記録しても使われない。
@@ -229,14 +274,14 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Proces
         "compile" if args.len() == 3 || args.len() == 4 => {
             let count = tier == "count"
             o.quick = tier == "quick" || count
-            let why = if o.quick { assemble(args[1], args[2], o, true, count)? } else { Option.Some("") }
+            let why = if o.quick { assemble(std.sys.Fs.read(args[1])?, args[2], o, true, count)? } else { Option.Some("") }
             if why is .Some(reason) {
                 if o.quick { std.sys.Stdio.eprintln("using Clang: $reason") }
                 build(args[1], args[2], o, if args.len() == 4 { args[3].clone() } else { "" })?
             }
         }
         "prepare" if args.len() == 3 => {
-            let best = cached(args[1], o)?
+            let best = cached(args[1], o)?.best
             if !(std.sys.Fs.exists(best)?) { build(args[1], best, o, args[2])? }
         }
         "emit" if args.len() == 2 => std.sys.Stdio.write_out(wasm.translate(std.sys.Fs.read(args[1])?, args[1], wasm.Split {})?.text.view_of())?

@@ -100,6 +100,8 @@ priv struct Fast {
     // pool の先頭の番地。
     pool_at: u64 = 0
     numbers: Map<u64, u64> = Map.new()
+    // 呼び出し先のうち、128 ビットの積を求める関数かどうかを調べたもの。
+    products: Map<u64, Option<[(u64, bool); 2]>> = Map.new()
     vectors: Map<(u64, u64), u64> = Map.new()
     plan: Plan = Plan {}
     // 関数番号ごとの、コードの中の位置。
@@ -1060,7 +1062,7 @@ priv fn fast_step(mut f: Fast, l: Layout, m: Module, inst: Instance, mut r: Read
         0x10 | 0x12 => {
             let id = leb32(mut r)?.to_u64()
             let t = m.types[m.funcs[id].to_u64()]
-            if op == 0x12 { tail_function(mut f, inst.funcs[id], t) } else {
+            if op == 0x12 { tail_function(mut f, inst.funcs[id], t) } else if product_inline(mut f, m, inst, r.data, id) { } else {
                 pass_values(mut f, t.params)
                 call_direct(mut f, inst.funcs[id], false)
                 take_results(mut f, t.results)
@@ -1132,6 +1134,31 @@ priv fn fast_step(mut f: Fast, l: Layout, m: Module, inst: Instance, mut r: Read
         0xfd => if f.target.arm { a64_simd(mut f, m, inst, mut r)? } else { x64_simd(mut f, m, inst, mut r)? }
         _ => fail .Malformed("illegal opcode")
     }
+    true
+}
+
+/// 上位の語が 0 どうしの 128 ビットの積なら、呼ばずに 1 つの乗算で求める。そうでなければ何もしない。
+priv fn product_inline(mut f: Fast, m: Module, inst: Instance, data: [u8], index: u64) -> bool {
+    let n = f.stack.len()
+    if n < 5 { return false }
+    for i in [n - 1, n - 3] { if f.stack[i].kind != K_CONST || f.stack[i].bits != 0 { return false } }
+    let .Some(stores) = product_called(mut f.products, m, inst, data, index) else { return false }
+    let _ = taken_entry(mut f)
+    let b = taken_entry(mut f)
+    let _ = taken_entry(mut f)
+    f.stack.push(b)
+    fast_wide(mut f, 22)
+    let high = taken_entry(mut f)
+    let low = taken_entry(mut f)
+    let at = loaded(mut f, taken_entry(mut f))
+    for (offset, upper) in stores {
+        f.stack.push(at)
+        f.stack.push(if upper { high } else { low })
+        fast_store(mut f, 0x37, Access { memory: inst.memories[0], offset })
+        // 書き込みは使ったレジスタを空ける。番地は 2 回使うので、取り直しておく。
+        if at.kind == K_REG { f.used |= 1u64 << at.reg }
+    }
+    free_entry(mut f, at)
     true
 }
 

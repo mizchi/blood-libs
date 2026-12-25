@@ -147,7 +147,8 @@ def first_runs():
         best = dict.fromkeys(commands, math.inf)
         for k in range(args.runs + 1):
             for c, command in commands.items():
-                for old in cache.glob("*.quick*"):
+                # at- は、入力を読まずに結果を引くためのリンク。
+                for old in [*cache.glob("*.quick*"), *cache.glob("at-*")]:
                     old.unlink()
                 got = run(name, fill(command, name, c), BLOOD_WASM_TIER="quick", BLOOD_WASM_CACHE=str(cache))
                 if "error" in got and k == 0:
