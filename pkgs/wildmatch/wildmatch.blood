@@ -3,36 +3,57 @@ namespace wildmatch
 
 /// `many` and `one` choose other wildcards, such as `%` and `_`. All other characters stand for themselves.
 pub fn matches(pattern: str, text: str, ignore_case: bool = false, many: u32 = '*', one: u32 = '?') -> bool requires many != one {
-    let i: u64 = 0
-    let j: u64 = 0
+    let p: [u8] = pattern
+    let t: [u8] = text
+    let (i, j) = (0u64, 0u64)
     // 最後の * の次の位置と、それに飲ませる範囲の終わり。外れたら 1 文字だけ延ばして戻る。
-    let star: Option<u64> = .None
+    let none = std.u64.MAX
+    let star = none
     let eaten: u64 = 0
-    while j < text.len() {
-        let c = std.text.decode_char(text, j)
-        if i < pattern.len() {
-            let p = std.text.decode_char(pattern, i)
-            if p.c == many {
-                i += p.len
-                star = .Some(i)
+    while j < t.len() {
+        if i < p.len() {
+            let x = char_at(pattern, i)
+            if x.c == many {
+                i += x.len
+                if i == p.len() { return true }
+                star = i
                 eaten = j
                 continue
             }
-            if p.c == one || p.c == c.c || (ignore_case && std.text.lower_char(p.c) == std.text.lower_char(c.c)) {
-                i += p.len
-                j += c.len
+            // * のすぐ後の文字は、最初のバイトが合う所まで飛ばせる。
+            if i == star && x.c != one && !ignore_case {
+                while t[j] != p[i] { j += 1; if j == t.len() { return false } }
+                eaten = j
+            }
+            let y = char_at(text, j)
+            if x.c == y.c || x.c == one || ignore_case && same_folded(x.c, y.c) {
+                i += x.len
+                j += y.len
                 continue
             }
         }
-        let .Some(back) = star else { return false }
-        i = back
-        eaten += std.text.decode_char(text, eaten).len
+        if star == none { return false }
+        i = star
+        eaten += std.text.scalar_len(t[eaten])
         j = eaten
     }
-    while i < pattern.len() {
-        let p = std.text.decode_char(pattern, i)
-        if p.c != many { return false }
-        i += p.len
+    while i < p.len() {
+        let x = char_at(pattern, i)
+        if x.c != many { return false }
+        i += x.len
     }
     true
 }
+
+@derive(Copy)
+priv struct Read { c: u32, len: u64 }
+
+@inline(always)
+priv fn char_at(s: str, at: u64) -> Read {
+    let b = s.byte(at)
+    if b < 128 { return Read { c: b.to_u32(), len: 1 } }
+    let c = std.text.decode_char(s, at)
+    Read { c: c.c, len: c.len }
+}
+
+priv fn same_folded(a: u32, b: u32) -> bool { std.text.lower_char(std.text.Char(a)) == std.text.lower_char(std.text.Char(b)) }
