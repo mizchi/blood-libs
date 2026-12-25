@@ -1,0 +1,1049 @@
+namespace playground.sqlite
+
+// 一括実行の出力側。最後の段を通った行を、集約・重複除去・並べ替えにかけて結果の列を作る。
+
+/// 式が、集約の外で表の列を直接読むか。分からない式は読むとみなす。
+priv fn reads_rows(q: Ast, e: u32) -> bool {
+    if e == NONE {
+        return false
+    }
+    match q.expr(e) {
+        .Lit(_) | .Param(_) | .Agg(_) => false
+        .Un { a, .. } | .Truth { a, .. } | .IsNull { a, .. } | .Cast { a, .. } | .Collate { a, .. } => reads_rows(q, a)
+        .Bin { a, b, .. } | .Cmp { a, b, .. } => reads_rows(q, a) || reads_rows(q, b)
+        .Func(f) => {
+            for a in q.calls[f.to_u64()].args {
+                if reads_rows(q, a) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => true
+    }
+}
+
+priv fn empty_haul(slots: u64, need: u64, width: u64) -> Haul {
+    let grid = Grid { cols: [], rows: 0 }
+    for i in 0..width {
+        grid.cols.push(Strip.new('n'))
+    }
+    Haul {
+        slots, need, hint: 0, grid: move grid, cols: no_stage(), uniq: no_stage(), keys: no_stage(), ranks: [], distinct: false, seen: Grouper.new(width), marks: [], picks: [], held: 0, best: [],
+        grouped: false, keyed: false, group: no_stage(), late: no_stage(), groups: Grouper.new(0), ngroups: 0, meters: [], shots: [], keep_shots: false, picker: NONE, extreme: false,
+    }
+}
+
+/// 文字列の列は BINARY の照合順序だけを扱う。
+priv fn plain_text(m: Machine, l: u32, coll: u8) fails { Bail } {
+    if lane_kind(m, l) == 't' && coll != COLL_BINARY {
+        fail bail("照合順序")
+    }
+}
+
+/// 重複を調べるのに要る列。整数や文字列の列をそのまま出しているとき、
+/// その列だけから決まる式は調べなくてよい。
+priv fn deciding_columns(q: Ast, m: Machine, c: Core, outs: [u32]) -> Vec<u32> {
+    let plain: Vec<(u32, u32)> = []
+    for i in 0..c.cols.len() {
+        if q.expr(c.cols[i].e) is .Col { cur, col, .. } && lane_kind(m, outs[i]) is 'i' | 't' {
+            plain.push((cur, col))
+        }
+    }
+    [k.e for k in c.cols if q.expr(k.e) is .Col { .. } || !decided_by(q, k.e, plain)]
+}
+
+priv fn decided_by(q: Ast, e: u32, plain: [(u32, u32)]) -> bool {
+    match q.expr(e) {
+        .Lit(_) | .Param(_) => plain.len() > 0
+        .Col { cur, col, .. } => {
+            for (a, b) in plain {
+                if a == cur && b == col {
+                    return true
+                }
+            }
+            false
+        }
+        .Un { a, .. } | .Truth { a, .. } | .IsNull { a, .. } | .Cast { a, .. } | .Collate { a, .. } => decided_by(q, a, plain)
+        .Bin { a, b, .. } | .Cmp { a, b, .. } => decided_by(q, a, plain) && decided_by(q, b, plain)
+        .Func(f) => {
+            for a in q.calls[f.to_u64()].args {
+                if !decided_by(q, a, plain) {
+                    return false
+                }
+            }
+            plain.len() > 0
+        }
+        _ => false
+    }
+}
+
+/// 結果列と並べ替えのキーを命令に直す。
+priv fn prepare_output(q: Ast, d: Db, mut x: Exec, mut m: Machine, sel: u32, c: Core, ordered: bool, mut h: Haul) fails { Bail } {
+    let s = q.selects[sel.to_u64()]
+    h.cols = stage_of(q, d, mut x, mut m, [k.e for k in c.cols])?
+    h.distinct = c.distinct && !c.plan.unique
+    if h.distinct {
+        for i in 0..h.cols.outs.len() {
+            plain_text(m, h.cols.outs[i], c.colls[i])?
+        }
+        let es = deciding_columns(q, m, c, h.cols.outs)
+        h.uniq = if es.len() == c.cols.len() { h.cols.clone() } else { stage_of(q, d, mut x, mut m, es)? }
+        h.seen = Grouper.new(es.len())
+    }
+    let presorted = c.plan.ordered && !c.aggregate
+    if ordered && s.order.len() > 0 && !presorted {
+        let es: Vec<u32> = []
+        for i in 0..s.order.len() {
+            es.push(if s.order_cols[i] == NONE { s.order[i].e } else { c.cols[s.order_cols[i].to_u64()].e })
+        }
+        h.keys = stage_of(q, d, mut x, mut m, es)?
+        for i in 0..es.len() {
+            let o = s.order[i]
+            plain_text(m, h.keys.outs[i], o.coll)?
+            h.ranks.push(Rank { col: i.to_u32(), desc: o.desc, nulls_last: if o.nulls == 0 { o.desc } else { o.nulls == 2 } })
+            h.marks.push(Strip.new('n'))
+        }
+        for i in 0..h.slots {
+            h.picks.push([])
+        }
+    }
+}
+
+priv fn bare_column(q: Ast, e: u32) -> bool { q.expr(e) is .Col { .. } }
+
+priv fn no_meter() -> Meter {
+    Meter { agg: .None, distinct: false, arg: NONE, sep: NONE, mask: NONE, kind: 'n', late: false, seat: NONE, col: NONE, tops: 0, counts: [], ints: [], reals: [], errs: [], texts: [], seen: Grouper { keys: [], slots: [], n: 0 } }
+}
+
+priv fn prepare_haul(q: Ast, d: Db, mut x: Exec, mut m: Machine, sel: u32, c: Core, ordered: bool, need: u64) -> Haul fails { Bail } {
+    let h = empty_haul(c.plan.levels.len(), need, c.cols.len())
+    if !c.aggregate {
+        prepare_output(q, d, mut x, mut m, sel, c, ordered, mut h)?
+        return h
+    }
+    h.grouped = true
+    h.keyed = c.group.len() > 0
+    h.groups = Grouper.new(c.group.len())
+    h.group = stage_of(q, d, mut x, mut m, c.group)?
+    for i in 0..c.group.len() {
+        plain_text(m, h.group.outs[i], q.collation(c.group[i]) ?? COLL_BINARY)?
+    }
+    for k in c.cols {
+        h.keep_shots = h.keep_shots || reads_rows(q, k.e)
+    }
+    h.keep_shots = h.keep_shots || reads_rows(q, c.having)
+    if ordered {
+        for o in q.selects[sel.to_u64()].order {
+            h.keep_shots = h.keep_shots || o.e == NONE || reads_rows(q, o.e)
+        }
+    }
+    let messy = false
+    // 引数はすべて一つの段落で計算し、同じ列の読み込みを共有する。
+    m.memo.clear()
+    let from = h.group.from
+    for id in c.aggs {
+        let a = q.calls[id.to_u64()]
+        if a.order.len() > 0 {
+            fail bail("集約の中の並べ替え")
+        }
+        let w = Meter { agg: a.agg, distinct: a.distinct, arg: NONE, sep: NONE, mask: NONE, kind: 'n', late: false, seat: NONE, col: NONE, tops: 0, counts: [], ints: [], reals: [], errs: [], texts: [], seen: Grouper.new(2) }
+        if a.filter != NONE {
+            w.mask = as_bool(mut m, compile(q, d, mut x, mut m, a.filter)?)
+        }
+        if a.args.len() > 0 {
+            if !bare_column(q, a.args[0]) {
+                w.arg = as_number(mut m, compile(q, d, mut x, mut m, a.args[0])?)
+            }
+        }
+        if a.agg is .GroupConcat && a.args.len() == 2 {
+            w.sep = as_number(mut m, compile(q, d, mut x, mut m, a.args[1])?)
+        }
+        h.meters.push(move w)
+    }
+    h.group.from = from
+    h.group.to = m.codes.len()
+    // 列そのものの引数は最後に読む。
+    h.late.from = m.codes.len()
+    for i in 0..c.aggs.len() {
+        let a = q.calls[c.aggs[i].to_u64()]
+        let w = std.mem.replace(mut h.meters[i], no_meter())
+        if a.args.len() > 0 {
+            if w.arg == NONE {
+                w.late = true
+                w.arg = as_number(mut m, compile(q, d, mut x, mut m, a.args[0])?)
+            }
+            w.kind = lane_kind(m, w.arg)
+            for k in h.late.from..m.codes.len() {
+                if w.late && m.codes[k].to == w.arg && m.codes[k].f == .Load && m.codes[k].b != ROWID_COL {
+                    w.seat = m.codes[k].a
+                    w.col = m.codes[k].b
+                }
+            }
+        }
+        match a.agg {
+            .CountStar | .Count => {}
+            .Sum | .Total | .Avg => if w.kind == 't' {
+                fail bail("文字列の合計")
+            }
+            .Min | .Max => {
+                if w.kind == 't' && a.coll != COLL_BINARY {
+                    fail bail("照合順序")
+                }
+                h.picker = i.to_u32()
+                messy = messy || a.filter != NONE || a.distinct
+            }
+            .GroupConcat => {}
+            _ => fail bail("未対応の集約")
+        }
+        if a.distinct && w.kind == 't' && a.coll != COLL_BINARY {
+            fail bail("照合順序")
+        }
+        h.meters[i] = move w
+    }
+    h.late.to = m.codes.len()
+    m.memo.clear()
+    if h.keep_shots {
+        if h.picker != NONE && messy {
+            fail bail("行を選ぶ min / max")
+        }
+        for i in 0..h.slots {
+            h.shots.push([])
+        }
+    } else {
+        h.picker = NONE
+    }
+    h.extreme = c.plan.extreme != 0 && c.group.is_empty()
+    h
+}
+
+// ---- 行をためる ----
+
+/// 途中結果の n 行を列の末尾へ写す。keep があればその行だけ
+priv fn absorb(mut to: Strip, l: Strip, heap: [u8], n: u64, keep: Option<Vec<u32>>) fails { Bail } {
+    let kind: u8 = if l.kind == 'b' { 'i' } else { l.kind }
+    if kind == 'n' {
+        let more = if keep is .Some(k) { k.len() } else { n }
+        for i in 0..more {
+            to.push_null()
+        }
+        return
+    }
+    to.settle_kind(kind)
+    if to.kind != kind {
+        fail bail("型の混じる結果")
+    }
+    if keep is .Some(k) {
+        for i in k {
+            let j = i.to_u64()
+            if l.kind == 'b' {
+                let _ = to.push_value(if l.is_hole(j) { .Null } else { .Int(l.bits[j].to_i64()) })
+            } else if !to.push_from(l, heap, j) {
+                fail bail("長すぎる文字列")
+            }
+        }
+        return
+    }
+    let base = to.n
+    if l.nulls.len() > 0 || to.nulls.len() > 0 {
+        if to.nulls.is_empty() {
+            to.nulls = std.Vec.filled(base, 0u8)
+        }
+        if l.nulls.len() > 0 {
+            to.nulls.push_bytes(l.nulls[0..n])
+        } else {
+            for i in 0..n { to.nulls.push(0) }
+        }
+    }
+    match l.kind {
+        'i' => append_front(mut to.ints, l.ints, n)
+        'r' => append_front(mut to.reals, l.reals, n)
+        'b' => for i in 0..n { to.ints.push(l.bits[i].to_i64()) }
+        _ => {
+            let start = to.heap.len()
+            if l.home == NONE {
+                // 自分の heap を持つ途中結果は、本文をまとめて写す。
+                to.heap.push_bytes(heap)
+                append_front(mut to.at, l.at, n)
+                if start > 0 {
+                    shift_words(mut to.at[base..], start << 32)
+                }
+            } else {
+                for i in 0..n {
+                    let at = to.heap.len()
+                    let t = text_of(l, heap, i)
+                    to.heap.push_bytes(t)
+                    to.at.push((at << 32) | t.len())
+                }
+            }
+            if to.heap.len() > 0xffffffff {
+                fail bail("長すぎる文字列")
+            }
+            append_front(mut to.pre, l.pre, n)
+        }
+    }
+    to.n = base + n
+}
+
+/// from の先頭 n 個をつなぐ。Vec.slice は 1 つずつ複製するので、端数のときにだけ使う。
+priv fn append_front<T: std.Copy>(mut to: Vec<T>, from: Vec<T>, n: u64) {
+    if from.len() == n {
+        to.append_copy(from)
+    } else {
+        to.append_copy(from.slice(0, n))
+    }
+}
+
+@overflow(wrap)
+priv fn shift_words(mut a: [u64], by: u64) {
+    for x in mut a { x = x + by }
+}
+
+/// 全部で rows 行になる見込みで、列の場所を先に取る。
+priv fn expect_rows(mut s: Strip, rows: u64) {
+    if s.n == 0 || rows <= s.n {
+        return
+    }
+    let more = rows - s.n
+    match s.kind {
+        'i' => s.ints.reserve(more)
+        'r' => s.reals.reserve(more)
+        't' => {
+            s.at.reserve(more)
+            s.pre.reserve(more)
+            s.heap.reserve((s.heap.len() / s.n + 2) * more)
+        }
+        _ => {}
+    }
+}
+
+/// 本文を自分の heap に持つ写しを作る。
+priv fn own_lane(d: Db, m: Machine, l: u32, n: u64) -> Strip fails { Bail } {
+    let s = m.lanes[l.to_u64()]
+    let out = Strip.new(if s.kind == 'b' { 'i' } else { s.kind })
+    absorb(mut out, s, heap_of(d, m, s), n, .None)?
+    out
+}
+
+/// 段 at の Frame の行を結果に加える。打ち切ってよければ真
+priv fn take_rows(d: Db, mut m: Machine, mut h: Haul, at: u64) -> bool fails { Bail } {
+    let n = m.frames[at].n
+    m.now = at
+    let keep: Option<Vec<u32>> = .None
+    let ready = false
+    if h.distinct {
+        m.run(d, h.uniq.from, h.uniq.to, n)?
+        let rows = fresh_rows(d, m, mut h.seen, h.uniq.outs, n)?
+        if rows.is_empty() {
+            return false
+        }
+        if rows.len() < n {
+            narrow_frame(mut m.frames[at], rows)
+            n = rows.len()
+        } else {
+            ready = h.uniq.from == h.cols.from
+        }
+    }
+    if h.ranks.is_empty() {
+        if !ready {
+            m.run(d, h.cols.from, h.cols.to, n)?
+        }
+        for i in 0..h.cols.outs.len() {
+            let l = m.lanes[h.cols.outs[i].to_u64()]
+            absorb(mut h.grid.cols[i], l, heap_of(d, m, l), n, keep)?
+        }
+        if h.grid.rows == 0 && h.hint > n {
+            for s in mut h.grid.cols {
+                expect_rows(mut s, h.hint)
+            }
+        }
+        h.grid.rows += n
+        return h.grid.rows >= h.need
+    }
+    // 並べ替えるときは、キーと行番号だけをためる。
+    m.run(d, h.keys.from, h.keys.to, n)?
+    if h.need <= 64 {
+        keep = .Some(leading_rows(m, mut h, n, keep))
+    }
+    for i in 0..h.keys.outs.len() {
+        let l = m.lanes[h.keys.outs[i].to_u64()]
+        absorb(mut h.marks[i], l, heap_of(d, m, l), n, keep)?
+    }
+    for i in 0..h.slots {
+        let s = m.frames[at].slots[i]
+        if keep is .Some(k) {
+            for j in k { h.picks[i].push(if s.seq { s.lo + j } else { s.rows[j.to_u64()] }) }
+        } else {
+            for j in 0..n { h.picks[i].push(if s.seq { s.lo + j.to_u32() } else { s.rows[j] }) }
+        }
+    }
+    h.held += if keep is .Some(k) { k.len() } else { n }
+    false
+}
+
+/// 初めて現れた組の行
+priv fn fresh_rows(d: Db, m: Machine, mut g: Grouper, outs: [u32], n: u64) -> Vec<u32> fails { Bail } {
+    let ids: Vec<u32> = std.Vec.filled(n, 0u32)
+    let seen = g.n
+    assign_groups(d, m, mut g, outs, n, mut ids)?
+    let out: Vec<u32> = []
+    for i in 0..n {
+        if ids[i].to_u64() >= seen {
+            out.push(i.to_u32())
+            seen = ids[i].to_u64() + 1
+        }
+    }
+    out
+}
+
+/// 1 番目のキーの順位から、先頭 need 件に入りうる行だけを選ぶ。
+priv fn leading_rows(m: Machine, mut h: Haul, n: u64, given: Option<Vec<u32>>) -> Vec<u32> {
+    let rows: Vec<u32> = if given is .Some(k) { k.clone() } else { [i.to_u32() for i in 0..n] }
+    if h.need == 0 {
+        return []
+    }
+    let l = m.lanes[h.keys.outs[0].to_u64()]
+    let r = h.ranks[0]
+    let marks: Vec<u64> = std.Vec.filled(n, 0u64)
+    match l.kind {
+        'i' => for i in 0..n { marks[i] = rank_int(l.ints[i]) }
+        'r' => for i in 0..n { marks[i] = rank_real(l.reals[i]) }
+        't' => for i in 0..n { marks[i] = l.pre[i] }
+        'b' => for i in 0..n { marks[i] = l.bits[i].to_u64() }
+        _ => {}
+    }
+    if r.desc {
+        for k in mut marks { k = ~k }
+    }
+    if l.kind == 'n' || l.nulls.len() > 0 {
+        for i in 0..n {
+            if l.is_hole(i) { marks[i] = if r.nulls_last { std.u64.MAX } else { 0 } }
+        }
+    }
+    // 良い順に届く並びでは、後ろから見るほうが早く絞れる。
+    let count = rows.len()
+    let back = count > 1 && marks[rows[count - 1].to_u64()] < marks[rows[0].to_u64()]
+    let worst = if h.best.len() < h.need { std.u64.MAX } else { h.best[h.need - 1] }
+    for i in 0..count {
+        let v = marks[rows[if back { count - 1 - i } else { i }].to_u64()]
+        if h.best.len() < h.need || v < worst {
+            let at = h.best.len()
+            if at < h.need { h.best.push(v) } else { at -= 1 }
+            while at > 0 && h.best[at - 1] > v {
+                h.best[at] = h.best[at - 1]
+                at -= 1
+            }
+            h.best[at] = v
+            if h.best.len() == h.need {
+                worst = h.best[h.need - 1]
+            }
+        }
+    }
+    let out: Vec<u32> = []
+    for i in rows {
+        if h.best.len() < h.need || marks[i.to_u64()] <= worst {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// ためた行を並べ替え、必要な行だけ結果列を計算する。
+priv fn emit_sorted(d: Db, mut m: Machine, mut h: Haul) fails { Bail } {
+    if h.ranks.is_empty() {
+        return
+    }
+    for k in mut h.marks {
+        if k.kind == 'n' {
+            k.n = h.held
+        }
+    }
+    let order: Vec<u32> = [i.to_u32() for i in 0..h.held]
+    arrange(h.marks, h.ranks, mut order)
+    order.truncate(h.need)
+    let at = m.frames.len() - 1
+    let lo: u64 = 0
+    while lo < order.len() {
+        let hi = std.num.min(lo + d.chunk, order.len())
+        let slots: Vec<Slot> = []
+        for p in h.picks {
+            let rows: Vec<u32> = [p[k.to_u64()] for k in order[lo..hi]]
+            slots.push(Slot { seq: false, lo: 0, rows: move rows, holes: true })
+        }
+        let n = hi - lo
+        m.frames[at] = Frame { n, slots: move slots }
+        m.now = at
+        m.run(d, h.cols.from, h.cols.to, n)?
+        for i in 0..h.cols.outs.len() {
+            let l = m.lanes[h.cols.outs[i].to_u64()]
+            absorb(mut h.grid.cols[i], l, heap_of(d, m, l), n, .None)?
+        }
+        h.grid.rows += n
+        lo = hi
+    }
+}
+
+// ---- 集約 ----
+
+priv fn widen_groups(mut h: Haul, n: u64) {
+    for w in mut h.meters {
+        while w.counts.len() < n {
+            w.counts.push(0)
+            match w.agg {
+                .Sum | .Total | .Avg => {
+                    w.ints.push(0)
+                    w.reals.push(0.0)
+                    w.errs.push(0.0)
+                }
+                .Min | .Max => match w.kind {
+                    'i' => w.ints.push(0)
+                    'r' => w.reals.push(0.0)
+                    't' => w.texts.push([])
+                    _ => {}
+                }
+                .GroupConcat => w.texts.push([])
+                _ => {}
+            }
+        }
+    }
+    h.ngroups = std.num.max(h.ngroups, n)
+}
+
+/// 段 at の Frame の行を集約に加える。打ち切ってよければ真
+priv fn take_groups(d: Db, mut m: Machine, mut h: Haul, at: u64) -> bool fails { Bail } {
+    let n = m.frames[at].n
+    if n == 0 {
+        return false
+    }
+    m.now = at
+    m.run(d, h.group.from, h.group.to, n)?
+    let ids: Vec<u32> = []
+    let before = h.ngroups
+    if h.keyed {
+        ids = std.Vec.filled(n, 0u32)
+        assign_groups(d, m, mut h.groups, h.group.outs, n, mut ids)?
+        widen_groups(mut h, h.groups.n)
+    } else {
+        widen_groups(mut h, 1)
+    }
+    if h.keep_shots {
+        // 新しいグループは最初の行を代表にする。
+        let known = before
+        if ids.is_empty() {
+            if known == 0 { save_shot(m, mut h, at, 0, 0) }
+        } else if h.ngroups > known {
+            for i in 0..n {
+                if ids[i].to_u64() >= known {
+                    save_shot(m, mut h, at, i, ids[i].to_u64())
+                    known += 1
+                }
+            }
+        }
+    }
+    let direct = !h.keyed && h.picker == NONE
+    for w in h.meters {
+        direct = direct && (!w.late || (w.seat != NONE && reads_direct(d, m, w, at)))
+    }
+    if !direct {
+        m.run(d, h.late.from, h.late.to, n)?
+    }
+    for k in 0..h.meters.len() {
+        let w = std.mem.replace(mut h.meters[k], no_meter())
+        if direct && w.seat != NONE {
+            let lo = m.frames[at].slots[w.seat.to_u64()].lo.to_u64()
+            let from = seat_column(d, m, w.seat, w.col)
+            step_direct(mut w, from, from.heap, lo, n)?
+            h.meters[k] = move w
+            continue
+        }
+        let hits: Vec<(u32, u32)> = []
+        step_meter(d, m, mut w, ids, n, k.to_u32() == h.picker, mut hits)?
+        for (row, g) in hits {
+            save_shot(m, mut h, at, row.to_u64(), g.to_u64())
+        }
+        h.meters[k] = move w
+    }
+    h.extreme && h.meters[0].counts[0] > 0
+}
+
+/// 列の続いた範囲をそのまま集約できるか
+priv fn reads_direct(d: Db, m: Machine, w: Meter, at: u64) -> bool {
+    let s = m.frames[at].slots[w.seat.to_u64()]
+    s.seq && w.mask == NONE && !w.distinct && w.agg is .Count | .Sum | .Total | .Avg | .Min | .Max && seat_column(d, m, w.seat, w.col).nulls.is_empty()
+}
+
+/// 列の [lo, lo + n) を、途中結果に写さずに集約する。
+priv fn step_direct(mut w: Meter, from: Strip, heap: [u8], lo: u64, n: u64) fails { Bail } {
+    if from.kind == 'n' {
+        return
+    }
+    let max = w.agg is .Max
+    match w.agg {
+        .Count => { w.counts[0] += n.to_i64() }
+        .Sum | .Total | .Avg => if from.kind == 'i' { sum_ints(mut w, from.ints[lo..lo + n], [], [])? } else { sum_reals(mut w, from.reals[lo..lo + n], [], []) }
+        _ => match from.kind {
+            'i' => for v in from.ints[lo..lo + n] {
+                if w.counts[0] == 0 || (if max { v > w.ints[0] } else { v < w.ints[0] }) { w.ints[0] = v }
+                w.counts[0] = 1
+            }
+            'r' => for v in from.reals[lo..lo + n] {
+                if w.counts[0] == 0 || (if max { v > w.reals[0] } else { v < w.reals[0] }) { w.reals[0] = v }
+                w.counts[0] = 1
+            }
+            _ => best_text(mut w, from.at[lo..lo + n], from.pre[lo..lo + n], heap, [], max)
+        }
+    }
+}
+
+priv fn save_shot(m: Machine, mut h: Haul, at: u64, row: u64, g: u64) {
+    for i in 0..h.slots {
+        let s = m.frames[at].slots[i]
+        let r = if s.seq { s.lo + row.to_u32() } else { s.rows[row] }
+        if g < h.shots[i].len() { h.shots[i][g] = r } else { h.shots[i].push(r) }
+    }
+}
+
+/// 行ごとのグループ番号を求める。
+priv fn assign_groups(d: Db, m: Machine, mut g: Grouper, outs: [u32], n: u64, mut ids: Vec<u32>) fails { Bail } {
+    if outs.len() == 1 {
+        let l = m.lanes[outs[0].to_u64()]
+        if l.kind == 'i' && l.nulls.is_empty() {
+            assign_ints(mut g, l.ints[0..n], mut ids[0..n])
+            return
+        }
+    }
+    let keys: Vec<Strip> = []
+    for l in outs {
+        keys.push(own_lane(d, m, l, n)?)
+    }
+    let hash: Vec<u64> = Vec.with_capacity(n)
+    group_rows(mut g, keys, n, mut hash, mut ids)?
+}
+
+/// 整数 1 列のキー。続けて同じ値なら表を引かない。
+@overflow(wrap)
+priv fn assign_ints(mut g: Grouper, a: [i64], mut ids: [u32]) requires a.len() == ids.len() {
+    g.keys[0].settle_kind('i')
+    let last: i64 = 0
+    let id: u32 = NONE
+    for i in 0..a.len() {
+        let v = a[i]
+        if v == last && id != NONE {
+            ids[i] = id
+            continue
+        }
+        if (g.n + 1) * 2 > g.slots.len() {
+            g.widen()
+        }
+        let mask = g.slots.len() - 1
+        // widen と同じハッシュ値にする。
+        let at = stir(0x9ae16a3b2f90404fu64 ^ v.to_u64()) & mask
+        loop {
+            let s = g.slots[at]
+            if s == 0 {
+                let _ = g.keys[0].push_value(.Int(v))
+                g.n += 1
+                g.slots[at] = g.n.to_u32()
+                id = g.n.to_u32() - 1
+                break
+            }
+            if g.keys[0].ints[s.to_u64() - 1] == v && !g.keys[0].is_hole(s.to_u64() - 1) {
+                id = s - 1
+                break
+            }
+            at = (at + 1) & mask
+            continue()
+        }
+        last = v
+        ids[i] = id
+    }
+}
+
+/// 集約 1 つに n 行を加える。ids が空ならグループは 1 つ
+priv fn step_meter(d: Db, m: Machine, mut w: Meter, ids: [u32], n: u64, picks: bool, mut hits: Vec<(u32, u32)>) fails { Bail } {
+    let skip: Vec<u8> = []
+    if w.mask != NONE {
+        let k = m.lanes[w.mask.to_u64()]
+        skip = [if !k.is_hole(i) && k.bits[i] != 0 { 0u8 } else { 1u8 } for i in 0..n]
+    }
+    if w.arg == NONE {
+        if skip.is_empty() && ids.is_empty() {
+            w.counts[0] += n.to_i64()
+            return
+        }
+        for i in 0..n {
+            if skip.is_empty() || skip[i] == 0 {
+                w.counts[if ids.is_empty() { 0 } else { ids[i].to_u64() }] += 1
+            }
+        }
+        return
+    }
+    let a = m.lanes[w.arg.to_u64()]
+    let heap = heap_of(d, m, a)
+    if a.nulls.len() > 0 {
+        if skip.is_empty() {
+            skip.push_bytes(a.nulls[0..n])
+        } else {
+            for i in 0..n { skip[i] = skip[i] | a.nulls[i] }
+        }
+    }
+    if a.kind == 'n' {
+        if picks {
+            for i in 0..n { hits.push((i.to_u32(), if ids.is_empty() { 0 } else { ids[i] })) }
+        }
+        return
+    }
+    if w.distinct {
+        if skip.is_empty() {
+            skip = std.Vec.filled(n, 0u8)
+        }
+        let group = Strip.new('i')
+        for i in 0..n {
+            let _ = group.push_value(.Int(if ids.is_empty() { 0 } else { ids[i].to_i64() }))
+        }
+        let keys: Vec<Strip> = [move group, own_lane(d, m, w.arg, n)?]
+        let fresh: Vec<u8> = std.Vec.filled(n, 1u8)
+        for i in fresh_unskipped(mut w.seen, keys, skip, n)? {
+            fresh[i.to_u64()] = 0
+        }
+        skip = move fresh
+    }
+    match w.agg {
+        .Count => for i in 0..n {
+            if skip.is_empty() || skip[i] == 0 {
+                w.counts[if ids.is_empty() { 0 } else { ids[i].to_u64() }] += 1
+            }
+        }
+        .Sum | .Total | .Avg => {
+            if a.kind == 'i' {
+                sum_ints(mut w, a.ints[0..n], ids, skip)?
+            } else {
+                sum_reals(mut w, a.reals[0..n], ids, skip)
+            }
+        }
+        .Min | .Max => {
+            let max = w.agg is .Max
+            if ids.is_empty() && !picks && a.kind == 't' {
+                best_text(mut w, a.at[0..n], a.pre[0..n], heap, skip, max)
+                return
+            }
+            for i in 0..n {
+                let g: u64 = if ids.is_empty() { 0 } else { ids[i].to_u64() }
+                if skip.len() > 0 && skip[i] != 0 {
+                    // NULL は、まだ値がない間だけ行を選ぶ。
+                    if picks && w.counts[g] == 0 { hits.push((i.to_u32(), g.to_u32())) }
+                    continue
+                }
+                let better = w.counts[g] == 0
+                if !better {
+                    let o: Ordering = match a.kind {
+                        'i' => a.ints[i].cmp(w.ints[g])
+                        'r' => compare_real(a.reals[i], w.reals[g])
+                        _ => std.bytes.cmp(text_of(a, heap, i), w.texts[g])
+                    }
+                    better = if max { o is .Greater } else { o is .Less }
+                }
+                w.counts[g] += 1
+                if better {
+                    match a.kind {
+                        'i' => { w.ints[g] = a.ints[i] }
+                        'r' => { w.reals[g] = a.reals[i] }
+                        _ => {
+                            w.texts[g].clear()
+                            w.texts[g].push_bytes(text_of(a, heap, i))
+                        }
+                    }
+                    if picks { hits.push((i.to_u32(), g.to_u32())) }
+                }
+            }
+        }
+        .GroupConcat => {
+            for i in 0..n {
+                if skip.len() > 0 && skip[i] != 0 {
+                    continue
+                }
+                let g: u64 = if ids.is_empty() { 0 } else { ids[i].to_u64() }
+                if w.counts[g] > 0 {
+                    if w.sep == NONE {
+                        w.texts[g].push(',')
+                    } else {
+                        let s = m.lanes[w.sep.to_u64()]
+                        if !s.is_hole(i) { push_number(mut w.texts[g], s, heap_of(d, m, s), i) }
+                    }
+                }
+                push_number(mut w.texts[g], a, heap, i)
+                w.counts[g] += 1
+            }
+        }
+        _ => {}
+    }
+}
+
+/// skip の付いていない行のうち、初めて現れた組の行
+@overflow(wrap)
+priv fn fresh_unskipped(mut g: Grouper, keys: [Strip], skip: [u8], n: u64) -> Vec<u32> fails { Bail } {
+    let hash: Vec<u64> = std.Vec.filled(n, 0x9ae16a3b2f90404fu64)
+    for k in keys {
+        hash_strip(k, k.heap, n, mut hash)
+    }
+    let out: Vec<u32> = []
+    for i in 0..n {
+        if skip[i] != 0 {
+            continue
+        }
+        let before = g.n
+        let _ = group_one(mut g, keys, hash[i], i)?
+        if g.n > before {
+            out.push(i.to_u32())
+        }
+    }
+    out
+}
+
+priv fn best_text(mut w: Meter, spots: [u64], pre: [u64], heap: [u8], skip: [u8], max: bool) {
+    let n = pre.len()
+    // まず先頭 8 バイトだけで候補を絞る。
+    let top: u64 = if max { 0 } else { std.u64.MAX }
+    if skip.is_empty() {
+        if max {
+            for p in pre { if p > top { top = p } }
+        } else {
+            for p in pre { if p < top { top = p } }
+        }
+    } else {
+        for i in 0..n {
+            if skip[i] == 0 { top = if max { std.num.max(top, pre[i]) } else { std.num.min(top, pre[i]) } }
+        }
+    }
+    if w.counts[0] > 0 && skip.is_empty() && (if max { top < w.tops } else { top > w.tops }) {
+        return
+    }
+    for i in 0..n {
+        if pre[i] != top || (skip.len() > 0 && skip[i] != 0) {
+            continue
+        }
+        let from = spots[i] >> 32
+        let t = heap[from..from + (spots[i] & 0xffffffff)]
+        if w.counts[0] > 0 {
+            let o = std.bytes.cmp(t, w.texts[0])
+            if !(if max { o is .Greater } else { o is .Less }) {
+                continue
+            }
+        }
+        w.counts[0] = 1
+        w.tops = top
+        w.texts[0].clear()
+        w.texts[0].push_bytes(t)
+    }
+}
+
+@overflow(wrap)
+priv fn sum_ints(mut w: Meter, a: [i64], ids: [u32], skip: [u8]) fails { Bail } {
+    if ids.is_empty() && skip.is_empty() {
+        // 32 ビットに収まる値なら、これまでの合計が大きくない限り、途中であふれない。
+        let wide: u64 = 0
+        let sum: i64 = 0
+        for v in a {
+            wide = wide | (v + 0x80000000).to_u64()
+            sum += v
+        }
+        if (wide >> 32) == 0 && w.ints[0] < 0x4000000000000000 && w.ints[0] > -0x4000000000000000 {
+            w.ints[0] += sum
+            w.counts[0] += a.len().to_i64()
+            return
+        }
+    }
+    for i in 0..a.len() {
+        if skip.len() > 0 && skip[i] != 0 {
+            continue
+        }
+        let g: u64 = if ids.is_empty() { 0 } else { ids[i].to_u64() }
+        w.ints[g] = w.ints[g].checked_add(a[i]) ?? { fail bail("合計のあふれ") }
+        w.counts[g] += 1
+    }
+}
+
+/// 誤差を補正しながら順に足す (Kahan-Babuska-Neumaier)。
+priv fn sum_reals(mut w: Meter, a: [f64], ids: [u32], skip: [u8]) {
+    if ids.is_empty() {
+        if skip.is_empty() && exact_sum(mut w, a) {
+            return
+        }
+        let s = w.reals[0]
+        let c = w.errs[0]
+        let k: i64 = 0
+        for i in 0..a.len() {
+            if skip.len() > 0 && skip[i] != 0 {
+                continue
+            }
+            let r = a[i]
+            let t = s + r
+            c += if s.abs() > r.abs() { (s - t) + r } else { (r - t) + s }
+            s = t
+            k += 1
+        }
+        w.reals[0] = s
+        w.errs[0] = c
+        w.counts[0] += k
+        return
+    }
+    for i in 0..a.len() {
+        if skip.len() > 0 && skip[i] != 0 {
+            continue
+        }
+        let g = ids[i].to_u64()
+        let r = a[i]
+        let s = w.reals[g]
+        let t = s + r
+        w.errs[g] += if s.abs() > r.abs() { (s - t) + r } else { (r - t) + s }
+        w.reals[g] = t
+        w.counts[g] += 1
+    }
+}
+
+/// すべて 1/1024 の倍数で途中の和が 2^42 未満なら、どの順に足しても誤差は出ない。
+/// そのときだけ 4 列に分けて足す。
+priv fn exact_sum(mut w: Meter, a: [f64]) -> bool {
+    let unit = std.simd.f64x4.splat(1024.0)
+    let magic = std.simd.f64x4.splat(6755399441055744.0)
+    let zero = std.simd.f64x4.splat(0.0)
+    let sum = zero
+    let size = zero
+    let odd = zero
+    let i: u64 = 0
+    while i + 4 <= a.len() {
+        let r = std.simd.f64x4.load_slice(a, i)
+        let t = r * unit
+        odd += std.simd.f64x4.abs(((t + magic) - magic) - t)
+        sum += r
+        size += std.simd.f64x4.abs(r)
+        i += 4
+    }
+    let s = std.simd.f64x4.reduce_add(sum)
+    let most = std.simd.f64x4.reduce_add(size)
+    let off = std.simd.f64x4.reduce_add(odd)
+    while i < a.len() {
+        let t = a[i] * 1024.0
+        off += (((t + 6755399441055744.0) - 6755399441055744.0) - t).abs()
+        s += a[i]
+        most += a[i].abs()
+        i += 1
+    }
+    let old = w.reals[0]
+    let scaled = old * 1024.0
+    if !(off == 0.0 && most + old.abs() < 4398046511104.0 && ((scaled + 6755399441055744.0) - 6755399441055744.0) == scaled) {
+        return false
+    }
+    w.reals[0] = old + s
+    w.counts[0] += a.len().to_i64()
+    true
+}
+
+// ---- 集約の仕上げ ----
+
+/// 集約の結果を列にする。
+priv fn meter_result(mut w: Meter, n: u64) -> Strip fails { Bail } {
+    let out = Strip.new('n')
+    match w.agg {
+        .CountStar | .Count => {
+            out.kind = 'i'
+            out.ints = std.mem.replace(mut w.counts, [])
+            out.n = n
+            return out
+        }
+        _ => {}
+    }
+    for g in 0..n {
+        let v: Value = match w.agg {
+            .Sum => if w.counts[g] == 0 { .Null } else if w.kind == 'i' { .Int(w.ints[g]) } else { real_value(real_total(w, g)) }
+            .Total => real_value(if w.kind == 'r' { real_total(w, g) } else { w.ints[g].to_f64() })
+            .Avg => if w.counts[g] == 0 { .Null } else { real_value((if w.kind == 'r' { real_total(w, g) } else { w.ints[g].to_f64() }) / w.counts[g].to_f64()) }
+            _ => {
+                if w.counts[g] == 0 {
+                    out.push_null()
+                    continue
+                }
+                if w.agg is .GroupConcat || w.kind == 't' {
+                    if out.kind == 'n' { out.settle_kind('t') }
+                    if !out.push_text(w.texts[g]) { fail bail("長すぎる文字列") }
+                    continue
+                }
+                if w.kind == 'i' { .Int(w.ints[g]) } else { .Real(w.reals[g]) }
+            }
+        }
+        if !out.push_value(v) {
+            fail bail("集約の結果の型")
+        }
+    }
+    out
+}
+
+priv fn real_total(w: Meter, g: u64) -> f64 {
+    if w.errs[g].is_finite() { w.reals[g] + w.errs[g] } else { w.reals[g] }
+}
+
+/// グループを順に並べ、HAVING・結果列・並べ替えを処理する。
+priv fn finish_haul(q: Ast, d: Db, mut x: Exec, mut m: Machine, sel: u32, c: Core, ordered: bool, mut h: Haul) fails { Bail } {
+    if !h.keyed && h.ngroups == 0 {
+        // 行がなくても 1 行の結果を返す。集約されない列は NULL
+        widen_groups(mut h, 1)
+        for s in mut h.shots {
+            s.push(NONE)
+        }
+    }
+    let n = h.ngroups
+    let order: Vec<u32> = [i.to_u32() for i in 0..n]
+    if h.keyed && !c.plan.ordered {
+        let ranks: Vec<Rank> = []
+        for i in 0..c.group.len() {
+            ranks.push(Rank { col: i.to_u32(), desc: false, nulls_last: false })
+        }
+        let s = q.selects[sel.to_u64()]
+        if s.order.len() == c.group.len() && s.cores.len() == 1 {
+            let same = true
+            for i in 0..ranks.len() {
+                let e = if s.order_cols[i] == NONE { s.order[i].e } else { c.cols[s.order_cols[i].to_u64()].e }
+                same = same && q.same(e, c.group[i])
+            }
+            if same {
+                for i in 0..ranks.len() {
+                    // 行ごとの実行と同じく、NULL の位置は指定によらない。
+                    ranks[i].desc = s.order[i].desc
+                    ranks[i].nulls_last = s.order[i].desc
+                }
+            }
+        }
+        arrange(h.groups.keys, ranks, mut order)
+    }
+    let results = Grid { cols: [], rows: n }
+    for i in 0..h.meters.len() {
+        let w = std.mem.replace(mut h.meters[i], no_meter())
+        results.cols.push(meter_result(mut w, n)?)
+    }
+    // 集約の結果を、表の段に続く段として読む。
+    m.tally = m.seats.len().to_u32()
+    m.seats.push(Seat { file: NONE, at: m.grids.len().to_u32() })
+    m.grids.push(move results)
+    let outer = std.mem.replace(mut x.batch_aggs, c.aggs.clone())
+    h.slots += 1
+    let filters: Vec<Stage> = if c.having == NONE { [] } else { filter_stages(q, d, mut x, mut m, [c.having])? }
+    prepare_output(q, d, mut x, mut m, sel, c, ordered, mut h)?
+    x.batch_aggs = move outer
+    let at = m.frames.len()
+    m.frames.push(Frame { n: 0, slots: [] })
+    let lo: u64 = 0
+    while lo < n {
+        let hi = std.num.min(lo + d.chunk, n)
+        let slots: Vec<Slot> = []
+        for i in 0..h.slots - 1 {
+            let rows: Vec<u32> = if h.keep_shots { [h.shots[i][g.to_u64()] for g in order[lo..hi]] } else { std.Vec.filled(hi - lo, NONE) }
+            slots.push(Slot { seq: false, lo: 0, rows: move rows, holes: true })
+        }
+        slots.push(Slot { seq: false, lo: 0, rows: order.slice(lo, hi), holes: false })
+        m.frames[at] = Frame { n: hi - lo, slots: move slots }
+        lo = hi
+        if keep_rows(d, mut m, at, filters)? && take_rows(d, mut m, mut h, at)? {
+            return
+        }
+    }
+}
