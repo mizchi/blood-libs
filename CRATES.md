@@ -32,6 +32,8 @@ These were left out:
 
 The ports do not copy the original APIs. They follow Blood conventions, with default arguments, `fails`, slices and closures. The module name is `playground.<file name>`.
 
+[`heck`](crates/heck) is a package of its own, which other projects can add without the rest of this repository. Its module name is `heck`. The rest cannot be added as a dependency at the moment: Blood 0.0.22 does not find a neighbouring package when the package that needs it is at the root of a Git repository.
+
 ## Ported crates
 
 | Rank | Crate | Module | What it does |
@@ -40,7 +42,7 @@ The ports do not copy the original APIs. They follow Blood conventions, with def
 | 33 | [`smallvec`](crates/notes/base.md) | `playground.smallvec` | An array that does not touch the heap while it is small (`SmallVec`), and an array with a fixed capacity (`ArrayVec`) |
 | 34 | [`shlex`](crates/notes/base.md) | `playground.shlex` | Splits text into words by the rules of the shell, and quotes words |
 | 35 | [`winnow`](crates/notes/base.md) | `playground.winnow` | Parsers for a syntax, built by combining small ones |
-| 39 | [`heck`](crates/notes/base.md) | `playground.heck` | Changes the case style of names |
+| 39 | [`heck`](crates/heck) | `heck` | Changes the case style of names |
 | 101 | [`icu_normalizer`](crates/notes/base.md) | `playground.normalization` | NFC, NFD, NFKC and NFKD |
 | 113 | [`strsim`](crates/notes/base.md) | `playground.strsim` | How similar two strings are |
 | 138 | [`tinyvec`](crates/notes/base.md) | `playground.smallvec` | An array that does not touch the heap while it is small (`SmallVec`), and an array with a fixed capacity (`ArrayVec`) |

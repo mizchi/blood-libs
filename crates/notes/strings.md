@@ -76,7 +76,7 @@ playground.deunicode.ascii("a\u{e000}", "?") // => "a?"
 
 ### Inflector
 
-`playground.inflector` · #1058 · English plurals, singulars and ordinals, and the names of tables, classes and foreign keys. Styles such as snake_case are in `playground.heck`.
+`playground.inflector` · #1058 · English plurals, singulars and ordinals, and the names of tables, classes and foreign keys. Styles such as snake_case are in `heck`.
 
 ```blood
 playground.inflector.plural("category") // => "categories"
