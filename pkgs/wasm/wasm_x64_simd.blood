@@ -153,6 +153,23 @@ priv fn lane_shift(mut f: Fast, bits: u64, digit: u64, d: u64, a: u64, n: u64) {
     imm8(mut f.code, n)
 }
 
+priv fn x64_rotate_lanes(mut f: Fast, bits: u64, n: u64) {
+    let a = loaded(mut f, taken_entry(mut f))
+    let d = target(mut f, true, a, NONE)
+    if f.target.evex {
+        evex(mut f.code, if bits == 64 { 0x660172 | WIDE } else { 0x660172 }, 1, d, reg_of(f, a))
+        imm8(mut f.code, n)
+    } else {
+        // バイトの並べ替えで済む。
+        let lane: u64 = 0
+        for i in 0..bits / 8 { lane |= (i + (bits - n) / 8) % (bits / 8) << i * 8 }
+        if bits == 32 { lane |= (lane + 0x04040404) << 32 }
+        let order = absolute(vector_at(mut f, lane, lane + 0x0808080808080808))
+        vmem(mut f.code, 0x660200, d, reg_of(f, a), order)
+    }
+    result(mut f, V128, d, a, NONE)
+}
+
 /// すべてのレーンが 0 でないか。
 priv fn all_true(mut f: Fast, eq: u64) {
     let a = loaded(mut f, taken_entry(mut f))
@@ -506,7 +523,7 @@ priv fn vector_memory(mut f: Fast, m: Module, inst: Instance, mut r: Reader, op:
     result(mut f, V128, d, base, NONE)
 }
 
-priv fn x64_simd(mut f: Fast, m: Module, inst: Instance, mut r: Reader) fails { Error } {
+priv fn x64_simd(mut f: Fast, facts: Facts, m: Module, inst: Instance, mut r: Reader) fails { Error } {
     let op = leb32(mut r)?.to_u64()
     match op {
         n if n <= 11 || n >= 84 && n <= 93 => {
@@ -542,7 +559,7 @@ priv fn x64_simd(mut f: Fast, m: Module, inst: Instance, mut r: Reader) fails { 
         let (how, _, _) = simd_type(op)
         let params: Vec<u8> = []
         for _ in 0..how { params.push(V128) }
-        call_helper(mut f, H_SIMD + op, [], params, [V128])
+        call_helper(mut f, facts, H_SIMD + op, [], params, [V128])
         return
     }
     match op {

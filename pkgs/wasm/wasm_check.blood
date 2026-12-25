@@ -11,8 +11,7 @@ priv struct Facts {
     locals: Vec<u8> = []
     // ローカルごとの使用回数。ループの中は深さに応じて重くする。
     weight: Vec<u64> = []
-    // どの読み出しより先に、必ず書き込まれるローカル。0 で始める必要がない。
-    defined: Vec<bool> = []
+    life: Life = Life {}
     // 呼び出しの回数。重みは同じ。
     calls: u64 = 0
     // オペランドスタックの最大の深さ。
@@ -93,6 +92,8 @@ priv struct CheckScope {
     counted: bool = false
     loop_index: u64 = 0
     mark: u64 = 0
+    // ループなら、関数の中での通し番号。1 から始まる。
+    number: u64 = 0
 }
 
 // 分岐が運ぶ値。ループは先頭へ戻るので引数、ほかは結果。
@@ -114,7 +115,14 @@ priv struct Check {
     levels: Vec<u64> = []
     // ローカルごとの合計を求める作業場所。使わない間はすべて 0。
     totals: Vec<u64> = []
+    // wasm_live.blood で調べるために並べたできごとと、いまの命令の位置、ここまでのループの数。
+    events: Vec<u64> = []
+    at: u64 = 0
+    loops: u64 = 0
 }
+
+@inline(always)
+priv fn note(mut c: Check, kind: u64, x: u64) { c.events.push(kind | x << 3 | c.at << 32) }
 
 // 数えるループの入れ子の深さ。読んだものは外側の 1 段ごとに調べ直すので、限らないと深い入れ子で時間が 2 乗になる。
 priv const LOOP_LEVELS: u64 = 16
@@ -164,6 +172,7 @@ priv fn close_loop(mut c: Check, s: CheckScope, weight: u64) {
 
 /// 呼び出しの数を足す。C の補助関数を呼ぶ命令も含める。
 priv fn add_call(mut c: Check) {
+    note(mut c, E_CALL, c.weight)
     c.facts.calls += c.weight
     c.watching = false
 }
@@ -187,6 +196,7 @@ priv fn want(mut c: Check, t: u8) -> u8 fails { Error } {
 }
 
 priv fn dead_end(mut c: Check) {
+    note(mut c, E_STOP, 0)
     let top = c.scopes.len() - 1
     c.types.truncate(c.scopes[top].height)
     c.scopes[top].unreachable = true
@@ -211,7 +221,10 @@ priv fn want_all(mut c: Check, types: Vec<u8>) fails { Error } {
 priv fn open_scope(mut c: Check, m: Module, op: u8, s: BlockShape) fails { Error } {
     let n = param_count(m, s)
     for i in 0..n { let _ = want(mut c, param_at(m, s, n - 1 - i))? }
-    c.scopes.push(CheckScope { op, shape: s, height: c.types.len(), weight: c.weight })
+    if op == 3 { c.loops += 1 }
+    let number = if op == 3 { c.loops } else { 0 }
+    note(mut c, E_OPEN, if op == 4 { OPEN_IF } else { number })
+    c.scopes.push(CheckScope { op, shape: s, height: c.types.len(), weight: c.weight, number })
     for i in 0..n { give(mut c, param_at(m, s, i)) }
     if op == 3 && c.weight < 100000 { c.weight *= 8 }
 }
@@ -386,6 +399,7 @@ priv fn check_simd(mut c: Check, mut n: Census, m: Module, inst: Instance, mut r
 
 /// 1 命令を検証する。関数の最後の end まで来たら false を返す。
 priv fn check_step(mut c: Check, mut n: Census, l: Layout, m: Module, inst: Instance, mut r: Reader) -> bool fails { Error } {
+    c.at = r.pos
     let op = u8_of(mut r)?
     if op >= 0x45 && op <= 0xc4 {
         let (args, from, to) = simple(op)
@@ -409,14 +423,14 @@ priv fn check_step(mut c: Check, mut n: Census, l: Layout, m: Module, inst: Inst
             if i >= c.facts.locals.len() { fail .Invalid("unknown local") }
             c.facts.weight[i] += c.weight
             if c.watching { c.reads.push(i << 32 | c.weight) }
+            note(mut c, E_READ, i)
             give(mut c, c.facts.locals[i])
         }
         0x21 | 0x22 => {
             let i = leb32(mut r)?.to_u64()
             if i >= c.facts.locals.len() { fail .Invalid("unknown local") }
-            // 関数の一番外側で最初に現れるのが書き込みなら、後ろのどこから読んでも書き込んだ後になる。
-            if c.facts.weight[i] == 0 && c.scopes.len() == 1 { c.facts.defined[i] = true }
             c.facts.weight[i] += c.weight
+            note(mut c, E_WRITE, i)
             let _ = want(mut c, c.facts.locals[i])?
             if op == 0x22 { give(mut c, c.facts.locals[i]) }
         }
@@ -455,6 +469,7 @@ priv fn check_step(mut c: Check, mut n: Census, l: Layout, m: Module, inst: Inst
             let top = c.scopes[c.scopes.len() - 1]
             if top.op != 4 { fail .Malformed("else without if") }
             close_scope(mut c, m)?
+            note(mut c, E_ELSE, 0)
             c.scopes[c.scopes.len() - 1].op = 5
             c.scopes[c.scopes.len() - 1].unreachable = false
             for i in 0..param_count(m, top.shape) { give(mut c, param_at(m, top.shape, i)) }
@@ -463,6 +478,7 @@ priv fn check_step(mut c: Check, mut n: Census, l: Layout, m: Module, inst: Inst
             close_scope(mut c, m)?
             let top = c.scopes.pop() ?? fail .Malformed("unexpected end")
             if c.scopes.is_empty() { return false }
+            note(mut c, E_CLOSE, top.number)
             let results = result_count(m, top.shape)
             if top.op == 4 {
                 let same = param_count(m, top.shape) == results
@@ -474,20 +490,28 @@ priv fn check_step(mut c: Check, mut n: Census, l: Layout, m: Module, inst: Inst
             for i in 0..results { give(mut c, result_at(m, top.shape, i)) }
         }
         0x0c => {
-            check_label(mut c, m, scope_at(c, leb32(mut r)?)?)?
+            let d = leb32(mut r)?
+            check_label(mut c, m, scope_at(c, d)?)?
+            note(mut c, E_JUMP, d.to_u64())
             dead_end(mut c)
         }
         0x0d => {
             c.facts.sites += count_sites(op)
-            let s = scope_at(c, leb32(mut r)?)?
+            let d = leb32(mut r)?
+            let s = scope_at(c, d)?
             let _ = want(mut c, I32)?
             check_label(mut c, m, s)?
+            note(mut c, E_JUMP, d.to_u64())
         }
         0x0e => {
             let k = count(mut r)?
             c.facts.pool += k * 8 + 8
             let targets: Vec<CheckScope> = []
-            for _ in 0..k + 1 { targets.push(scope_at(c, leb32(mut r)?)?) }
+            for _ in 0..k + 1 {
+                let d = leb32(mut r)?
+                targets.push(scope_at(c, d)?)
+                note(mut c, E_JUMP, d.to_u64())
+            }
             let _ = want(mut c, I32)?
             let arity = label_count(m, targets[k])
             let top = c.scopes[c.scopes.len() - 1]
@@ -625,7 +649,6 @@ priv fn check_function(mut n: Census, l: Layout, m: Module, inst: Instance, data
         for j in 0..k { c.facts.locals.push(ty) }
     }
     c.facts.weight = Vec.filled<u64>(c.facts.locals.len(), 0)
-    c.facts.defined = Vec.filled<bool>(c.facts.locals.len(), false)
     c.facts.code = r.pos
     c.scopes.push(CheckScope { op: 0, shape: BlockShape { index: .Some(type_index) }, height: 0, weight: 1 })
     while check_step(mut c, mut n, l, m, inst, mut r)? { }
@@ -633,5 +656,6 @@ priv fn check_function(mut n: Census, l: Layout, m: Module, inst: Instance, data
     for t in c.facts.locals { if t == V128 { c.facts.vectors = true } }
     let facts = Facts {}
     std.mem.swap(mut facts, mut c.facts)
+    facts.life = find_life(c.events, facts.locals.len(), c.loops, facts.calls)
     facts
 }

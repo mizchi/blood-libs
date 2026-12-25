@@ -35,7 +35,7 @@ priv fn x64_target() -> Target {
         kept: [3, 12, 13, 14, 15, RBP], kept_fp: [], lost: [RDI, 8, 9, 10],
         lost_fp: [36, 37, 38, 39, 40, 41, 42, 43, 44, 45],
         // RAX、RCX、RDX、RSI と XMM0 から XMM3。
-        always: 0xf00000047, temps: 0x3fff000007c7,
+        always: 0xf00000047, temps: 0x3fff000007c7, spare: 2, spare_fp: 3,
     }
 }
 
@@ -91,6 +91,20 @@ priv fn legacy(w: u64, op: u64, reg: u64, index: u64, base: u64) -> (u64, u64) {
         }
     }
     (bits | (op & 255) << n, n + 8)
+}
+
+/// AVX-512 の形で、レジスタどうしの 128 ビットの命令を書く。引数は vrr と同じ。
+priv fn evex(mut c: std.bytes.Bytes, op: u64, reg: u64, v: u64, rm: u64) {
+    let pp = match (op >> 16) & 255 {
+        0 => 0u64
+        0x66 => 1
+        0xf3 => 2
+        _ => 3
+    }
+    let first = ((reg & 8) ^ 8) << 4 | 0x40 | ((rm & 8) ^ 8) << 2 | 0x10 | (op >> 8) & 3
+    let second = (if op & WIDE != 0 { 128u64 } else { 0 }) | ((v & 15) ^ 15) << 3 | 4 | pp
+    c.push_u32_le((0x62 | first << 8 | second << 16 | 0x08 << 24).to_u32())
+    put_bytes(mut c, op & 255 | (0xc0 | (reg & 7) << 3 | rm & 7) << 8, 2)
 }
 
 @inline(always)
@@ -281,20 +295,23 @@ priv fn jump_out(mut f: Fast, to: u64) {
     imm32(mut f.code, to - f.code.len() - 4)
 }
 
-priv fn x64_jump_table(mut f: Fast, targets: Vec<u64>) {
+/// 番号は r にある。
+priv fn x64_jump_table(mut f: Fast, r: u64, targets: Vec<u64>) {
     let n = targets.len() - 1
     if n <= 4 {
         for i in 0..n {
-            alu_imm(mut f.code, 0, 7, Rm { reg: R11 }, i)
+            // 表の外の番号と同じ行き先なら、調べなくてよい。
+            if targets[i] == targets[n] { continue }
+            if i == 0 { rr(mut f.code, 0, 0x85, r, r) } else { alu_imm(mut f.code, 0, 7, Rm { reg: r }, i) }
             branch_raw(mut f, CC_E, targets[i])
         }
         x64_jump(mut f, targets[n])
         return
     }
-    alu_imm(mut f.code, 0, 7, Rm { reg: R11 }, n)
+    alu_imm(mut f.code, 0, 7, Rm { reg: r }, n)
     branch_raw(mut f, CC_AE, targets[n])
     while f.pool.len() & 7 != 0 { f.pool.push_byte(0) }
-    rmem(mut f.code, 0, 0xff, 4, Mem { index: R11, scale: 3, disp: f.pool_at + f.pool.len() })
+    rmem(mut f.code, 0, 0xff, 4, Mem { index: r, scale: 3, disp: f.pool_at + f.pool.len() })
     for i in 0..n {
         f.switches.push(Switch { at: f.pool.len(), to: targets[i] })
         f.tables.push(f.pool.len())

@@ -1,0 +1,174 @@
+namespace wasm
+
+// ローカルの値が後で読まれるかどうかを、機械語にする前に調べる。
+//
+// 検証のときに、ローカルの読み書きと制御の命令を起きた順に並べておき、それを後ろから前へたどる。後ろに読み出しがない値は、
+// 呼び出しの前後で退避しなくてよく、最後に読み出す命令は、その値のレジスタを上書きしてよい。
+//
+// ループの先頭で読まれる値は、後ろからたどるだけではわからない。1 度目は、外の値がどれも読まれない場合とどれも読まれる場合の
+// 2 通りを同時に求めてループごとに覚え、2 度目は、それを外側のループの答えと合わせて使う。
+
+// できごとの種類。下の 3 ビットに置き、上の 32 ビットを命令の位置、間の 29 ビットを引数とする。
+priv const E_READ: u64 = 0
+priv const E_WRITE: u64 = 1
+// 区間の始まり。引数は、ループならその通し番号（1 から）、if なら 1 << 28、ほかは 0。
+priv const E_OPEN: u64 = 2
+priv const E_ELSE: u64 = 3
+// 区間の終わり。引数は、ループならその通し番号、ほかは 0。
+priv const E_CLOSE: u64 = 4
+// 引数の深さへ飛ぶことがある。
+priv const E_JUMP: u64 = 5
+// ここから後ろへは進まない。
+priv const E_STOP: u64 = 6
+// 呼び出し。引数は重み。
+priv const E_CALL: u64 = 7
+
+priv const OPEN_IF: u64 = 1 << 28
+
+// 調べるローカルの数の上限は、この 64 倍。それより後ろのローカルは、いつも読まれるとみなす。
+priv const LIFE_WORDS: u64 = 16
+
+/// 調べた結果。集合はどれも、ローカルの番号をビットの位置とする words 個の数で表す。
+priv struct Life {
+    words: u64 = 0
+    // その後に読まれない読み出しの位置。後ろから順に並ぶ。
+    lasts: Vec<u32> = []
+    // 呼び出しの位置と、その後に読まれるローカルの集合。後ろから順に並ぶ。
+    calls: Vec<u32> = []
+    kept: Vec<u64> = []
+    // 関数の入口で読まれるローカルの集合。
+    entry: Vec<u64> = []
+    // ローカルごとの、値を持ち越す呼び出しの重みの合計。
+    crossed: Vec<u64> = []
+}
+
+/// ローカル i が集合 set[at..at+words] に入っているか。調べていない番号なら、入っているとみなす。
+@inline(always)
+priv fn in_life(set: Vec<u64>, at: u64, words: u64, i: u64) -> bool { i >> 6 >= words || set[at + (i >> 6)] >> (i & 63) & 1 != 0 }
+
+/// loops はループの数、calls は呼び出しの重みの合計。
+priv fn find_life(events: Vec<u64>, locals: u64, loops: u64, calls: u64) -> Life {
+    let words = std.num.min((locals + 63) / 64, LIFE_WORDS)
+    let out = Life { words, entry: Vec.filled<u64>(words, 0), crossed: Vec.filled<u64>(locals, 0) }
+    for i in words * 64..locals { out.crossed[i] = calls }
+    // ループごとに、外の値が読まれない場合と読まれる場合の、先頭で読まれる集合。
+    let heads: Vec<u64> = Vec.filled<u64>((loops + 1) * 2 * words, 0)
+    if loops > 0 { sweep_loops(events, words, mut heads) }
+    sweep(events, heads, mut out)
+    out
+}
+
+/// 1 度目。2 通りの集合を並べて持つ。
+priv fn sweep_loops(events: Vec<u64>, words: u64, mut heads: Vec<u64>) {
+    let both = 2 * words
+    let live = Vec.filled<u64>(both, 0)
+    // 区間ごとの、分岐の行き先で読まれる集合と、if の条件が成り立たないときに読まれる集合。
+    let scopes = Vec.filled<u64>(2 * both, 0)
+    let k = events.len()
+    while k > 0 {
+        k -= 1
+        let e = events[k]
+        let x = e >> 3 & 0x1fffffff
+        match e & 7 {
+            0 | 1 => {
+                let w = x >> 6
+                if w >= words { continue }
+                let bit = 1u64 << (x & 63)
+                if e & 7 == E_READ {
+                    live[w] |= bit
+                    live[w + words] |= bit
+                } else {
+                    live[w] = live[w] & ~bit
+                    live[w + words] = live[w + words] & ~bit
+                }
+            }
+            2 => {
+                let top = scopes.len() - 2 * both
+                if x == OPEN_IF { for i in 0..both { live[i] |= scopes[top + both + i] } } else if x != 0 { for i in 0..both { heads[x * both + i] = live[i] } }
+                scopes.truncate(top)
+            }
+            3 => swap_arm(mut live, mut scopes, both)
+            4 => {
+                for _ in 0..2 { for i in 0..both { scopes.push(if x == 0 { live[i] } else if i < words { 0 } else { ~0 }) } }
+            }
+            5 => {
+                let at = scopes.len() - 2 * both * (x + 1)
+                for i in 0..both { live[i] |= scopes[at + i] }
+            }
+            6 => { for i in 0..both { live[i] = 0 } }
+            _ => ()
+        }
+    }
+}
+
+/// else の手前まで戻ったとき。ここまでの集合を条件が成り立たないときのものとして覚え、終わりの集合からやり直す。
+priv fn swap_arm(mut live: Vec<u64>, mut scopes: Vec<u64>, n: u64) {
+    let top = scopes.len() - 2 * n
+    for i in 0..n {
+        scopes[top + n + i] = live[i]
+        live[i] = scopes[top + i]
+    }
+}
+
+/// 2 度目。答えを out に書く。
+priv fn sweep(events: Vec<u64>, heads: Vec<u64>, mut out: Life) {
+    let words = out.words
+    let live = Vec.filled<u64>(words, 0)
+    // いまいるループのどれかの先頭で読まれる集合。
+    let around = Vec.filled<u64>(words, 0)
+    // ループの区間では、後ろの半分に、入る前の around を置く。
+    let scopes = Vec.filled<u64>(2 * words, 0)
+    let k = events.len()
+    while k > 0 {
+        k -= 1
+        let e = events[k]
+        let x = e >> 3 & 0x1fffffff
+        match e & 7 {
+            0 => {
+                let w = x >> 6
+                if w >= words { continue }
+                let bit = 1u64 << (x & 63)
+                if live[w] & bit == 0 {
+                    live[w] |= bit
+                    out.lasts.push((e >> 32).to_u32())
+                }
+            }
+            1 => { if x >> 6 < words { live[x >> 6] = live[x >> 6] & ~(1u64 << (x & 63)) } }
+            2 => {
+                let top = scopes.len() - 2 * words
+                if x == OPEN_IF { for i in 0..words { live[i] |= scopes[top + words + i] } } else if x != 0 { for i in 0..words { around[i] = scopes[top + words + i] } }
+                scopes.truncate(top)
+            }
+            3 => swap_arm(mut live, mut scopes, words)
+            4 => {
+                if x == 0 {
+                    for _ in 0..2 { for i in 0..words { scopes.push(live[i]) } }
+                    continue
+                }
+                let at = x * 2 * words
+                for i in 0..words { scopes.push(heads[at + i] | heads[at + words + i] & around[i]) }
+                for i in 0..words {
+                    scopes.push(around[i])
+                    around[i] |= scopes[scopes.len() - 1 - words]
+                }
+            }
+            5 => {
+                let at = scopes.len() - 2 * words * (x + 1)
+                for i in 0..words { live[i] |= scopes[at + i] }
+            }
+            6 => { for i in 0..words { live[i] = 0 } }
+            _ => {
+                out.calls.push((e >> 32).to_u32())
+                for w in 0..words {
+                    let rest = live[w]
+                    out.kept.push(rest)
+                    while rest != 0 {
+                        out.crossed[w * 64 + rest.trailing_zeros()] += x
+                        rest = rest & (rest - 1)
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..words { out.entry[i] = live[i] }
+}

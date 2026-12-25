@@ -29,8 +29,12 @@ priv const K_REG: u8 = 2
 priv const K_SLOT: u8 = 3
 priv const K_FLAGS: u8 = 4
 
+// K_LOCAL の reg に入れる目印。フレームのローカルを、この後で読まない。
+priv const SPENT: u64 = 254
+
 /// オペランドスタックの 1 要素。bits は定数の値、ローカルの番号、スロットの番号のどれか。
 /// v128 の定数では、置いてある番地になる。shift は「左に 1 から 3 ビットずらした値」を表す。
+/// ローカルをこの先読まないなら、K_LOCAL の代わりに、そのローカルのレジスタを指す K_REG になる。
 @derive(Copy)
 priv struct Entry { kind: u8, t: u8, shift: u64 = 0, reg: u64 = 255, bits: u64 = 0 }
 
@@ -135,6 +139,10 @@ priv struct Fast {
     next_loop: u64 = 0
     // いまいるループの間だけレジスタに載せているローカル。
     lifted: Vec<u64> = []
+    // 変換している命令の位置と、life の lasts と calls のうち、まだ通り過ぎていないものの数。
+    at: u64 = 0
+    lasts: u64 = 0
+    waiting: u64 = 0
     labels: Vec<u64> = []
     fixes: Vec<Fix> = []
     switches: Vec<Switch> = []
@@ -144,13 +152,27 @@ priv struct Fast {
     relays: Vec<u64> = []
     // 命令 1 つでは飛び先に届かないほど大きい関数か。
     far: bool = false
+    // tested_at の直前の命令が、tested の値が 0 かどうかをフラグに残している。tested_wide は、64 ビットの値か。
+    tested: u64 = 255
+    tested_at: u64 = 0
+    tested_wide: u64 = 0
     // レジスタの集合は、番号のビットで表す。
     used: u64 = 0
     temps: u64 = 0
     // フレームの控えが最新のレジスタ。
     fresh: u64 = 0
-    // 呼び出しで壊れるレジスタに置いたローカル。
+    // フレームのローカルの値を預かっている作業用のレジスタ。owed は、まだフレームに書いていないもの。
+    held: u64 = 0
+    owed: u64 = 0
+    // いまの命令が読んでいて、空けてはいけないもの。
+    pinned: u64 = 0
+    // 預かっているローカルの番号と、最後に使った順番。
+    holders: Vec<u64> = Vec.filled<u64>(64, 0)
+    touched: Vec<u64> = Vec.filled<u64>(64, 0)
+    clock: u64 = 0
+    // 呼び出しで壊れるレジスタに置いたローカルと、そのうち、いまの呼び出しの後で読まれるもの。
     volatile: Vec<u64> = []
+    crossing: Vec<u64> = []
     saved: Vec<u64> = []
     leaf: bool = false
     frame: u64 = 0
@@ -173,6 +195,9 @@ priv fn label(mut f: Fast) -> u64 {
 }
 
 priv fn bind(mut f: Fast, l: u64) {
+    pay(mut f)
+    let_go(mut f, f.held)
+    f.tested = NOREG
     f.labels[l] = f.code.len()
     f.fresh = 0
 }
@@ -259,10 +284,12 @@ priv fn alloc(mut f: Fast, fp: bool) -> u64 {
     let class: u64 = if fp { 0xffffffff00000000 } else { 0xffffffff }
     let free = f.temps & ~f.used & class
     if free == 0 {
-        for i in 0..f.stack.len() {
-            if f.stack[i].kind == K_REG && 1u64 << f.stack[i].reg & f.temps & class != 0 {
-                settle_entry(mut f, i)
-                break
+        if !drop_oldest(mut f, class) {
+            for i in 0..f.stack.len() {
+                if f.stack[i].kind == K_REG && 1u64 << f.stack[i].reg & f.temps & class != 0 {
+                    settle_entry(mut f, i)
+                    break
+                }
             }
         }
         free = f.temps & ~f.used & class
@@ -277,25 +304,59 @@ priv fn alloc(mut f: Fast, fp: bool) -> u64 {
 priv fn free_entry(mut f: Fast, e: Entry) { if e.kind == K_REG { f.used = f.used & ~(1u64 << e.reg) } }
 
 @inline(always)
-priv fn taken_entry(mut f: Fast) -> Entry { f.stack.pop() ?? Entry { kind: K_CONST, t: I32 } }
+priv fn taken_entry(mut f: Fast) -> Entry {
+    let e = f.stack.pop() ?? Entry { kind: K_CONST, t: I32 }
+    if e.kind == K_LOCAL && f.held != 0 { touch(mut f, f.homes[e.bits].reg) }
+    e
+}
 
 /// 値をレジスタに載せる。すでに載っていればそのまま返す。
 priv fn loaded(mut f: Fast, e: Entry) -> Entry {
     if reg_of(f, e) != NOREG { return e }
     let r = alloc(mut f, is_fp(e.t))
     put_in(mut f, r, e)
+    if e.kind == K_LOCAL && e.reg != SPENT && hold(mut f, e.bits, r) {
+        // 後でまた読むので、読み込んだまま預かっておく。
+        f.owed = f.owed & ~(1u64 << r)
+        f.pinned |= 1u64 << r
+        return e
+    }
     Entry { kind: K_REG, t: e.t, reg: r }
 }
 
 /// ローカルを書き換える前に、それを指している要素へ今の値を写す。
 priv fn detach(mut f: Fast, local: u64) {
+    let home = f.homes[local].reg
     for i in 0..f.stack.len() {
-        if f.stack[i].kind != K_LOCAL || f.stack[i].bits != local { continue }
         let e = f.stack[i]
+        if !(e.kind == K_LOCAL && e.bits == local) && !(e.kind == K_REG && e.reg == home) { continue }
         let r = alloc(mut f, is_fp(e.t))
         put_in(mut f, r, e)
+        free_entry(mut f, e)
         f.stack[i] = Entry { kind: K_REG, t: e.t, reg: r }
     }
+}
+
+/// いま積んだローカル i の値が、この後で読まれないか。
+priv fn is_last(mut f: Fast, facts: Facts, at: u64) -> bool {
+    while f.lasts > 0 && facts.life.lasts[f.lasts - 1].to_u64() < at { f.lasts -= 1 }
+    f.lasts > 0 && facts.life.lasts[f.lasts - 1].to_u64() == at
+}
+
+/// 積んだばかりのローカル i を、もう読まない。レジスタを値に譲り、次の演算が上書きできるようにする。
+priv fn give_up(mut f: Fast, i: u64) {
+    let r = f.homes[i].reg
+    let top = f.stack.len() - 1
+    if r == NOREG {
+        f.stack[top].reg = SPENT
+        return
+    }
+    // 同じ値を指している要素がほかにあれば、上書きできない。
+    for k in 0..top { if f.stack[k].kind == K_LOCAL && f.stack[k].bits == i { return } }
+    if is_held(f, r) { unhold(mut f, r) }
+    f.used |= 1u64 << r
+    f.fresh = f.fresh & ~(1u64 << r)
+    f.stack[top] = Entry { kind: K_REG, t: f.stack[top].t, reg: r }
 }
 
 /// 次の命令を先読みする。即値を読み終えてから呼ぶ。
@@ -311,6 +372,7 @@ priv fn look(mut f: Fast, r: Reader) {
         if i < f.homes.len() && (r.data[r.pos + 1] < 128 || r.data[r.pos + 2] < 128) {
             f.hint = f.homes[i].reg
             f.hint_local = i
+            if f.held != 0 && is_held(f, f.hint) { f.hint = NOREG }
         }
     }
 }
@@ -338,6 +400,87 @@ priv fn result(mut f: Fast, t: u8, r: u64, a: Entry, b: Entry) {
 
 priv fn push_const(mut f: Fast, t: u8, bits: u64) { f.stack.push(Entry { kind: K_CONST, t, bits }) }
 
+// ---- フレームのローカルを預かるレジスタ ----
+//
+// フレームに置くローカルへ書いた値は、作業用のレジスタに残しておき、フレームへ書くのは、そのレジスタを空けるときか、
+// 分岐の前まで遅らせる。続けて読むときに読み直さずに済み、先に書き換えられた値はフレームに書かずに済む。
+
+@inline(always)
+priv fn is_held(f: Fast, r: u64) -> bool { r != NOREG && f.held & 1u64 << r != 0 }
+
+@inline(always)
+priv fn class_of(r: u64) -> u64 { if r >= FP { 0xffffffff00000000 } else { 0xffffffff } }
+
+/// 命令がこれから読むので、終わるまで空けない。
+priv fn touch(mut f: Fast, r: u64) {
+    if !is_held(f, r) { return }
+    f.pinned |= 1u64 << r
+    f.clock += 1
+    f.touched[r] = f.clock
+}
+
+/// 預かっている値のうち、まだ書いていないものをフレームに書く。
+priv fn pay(mut f: Fast) {
+    while f.owed != 0 {
+        let r = f.owed.trailing_zeros()
+        f.owed = f.owed & (f.owed - 1)
+        let h = f.homes[f.holders[r]]
+        write_to(mut f, home_at(f, h), h.t, r)
+    }
+}
+
+/// 預かるのをやめる。レジスタは使用中のまま残す。
+priv fn unhold(mut f: Fast, r: u64) {
+    f.homes[f.holders[r]].reg = NOREG
+    let rest = ~(1u64 << r)
+    f.held = f.held & rest
+    f.owed = f.owed & rest
+    f.pinned = f.pinned & rest
+}
+
+/// 預かるのをやめて、レジスタを空ける。値は捨てる。
+priv fn let_go(mut f: Fast, regs: u64) {
+    let rest = regs
+    while rest != 0 {
+        let r = rest.trailing_zeros()
+        rest = rest & (rest - 1)
+        unhold(mut f, r)
+    }
+    f.used = f.used & ~regs
+}
+
+/// 最後に使ってから最も長いものを空ける。空けられるものがなければ false を返す。
+priv fn drop_oldest(mut f: Fast, class: u64) -> bool {
+    let rest = f.held & ~f.pinned & class
+    if rest == 0 { return false }
+    let best = rest.trailing_zeros()
+    while rest != 0 {
+        let r = rest.trailing_zeros()
+        rest = rest & (rest - 1)
+        if f.touched[r] < f.touched[best] { best = r }
+    }
+    if f.owed & 1u64 << best != 0 {
+        let h = f.homes[f.holders[best]]
+        write_to(mut f, home_at(f, h), h.t, best)
+    }
+    let_go(mut f, 1u64 << best)
+    true
+}
+
+/// フレームのローカル i の新しい値を、いま入っているレジスタのまま預かる。預かれなければ false を返す。
+priv fn hold(mut f: Fast, i: u64, r: u64) -> bool {
+    let class = class_of(r)
+    let room = (f.temps & class).popcount() - if r >= FP { f.target.spare_fp } else { f.target.spare }
+    if (f.held & class).popcount() >= room && !drop_oldest(mut f, class) { return false }
+    f.homes[i].reg = r
+    f.holders[r] = i
+    f.held |= 1u64 << r
+    f.owed |= 1u64 << r
+    f.clock += 1
+    f.touched[r] = f.clock
+    true
+}
+
 // ---- ローカル ----
 
 priv fn set_home(mut f: Fast, i: u64, e: Entry) {
@@ -353,7 +496,13 @@ priv fn set_home(mut f: Fast, i: u64, e: Entry) {
 
 /// ループの間だけ載せているローカルなら、書き換えた値をフレームにも置く。どこからループを抜けても、フレームの値が正しい。
 @inline(always)
-priv fn write_through(mut f: Fast, h: Home) { if h.through { write_to(mut f, home_at(f, h), h.t, h.reg) } }
+priv fn write_through(mut f: Fast, h: Home) {
+    if !h.through { return }
+    let fresh = f.tested_at == f.code.len()
+    write_to(mut f, home_at(f, h), h.t, h.reg)
+    // 書き込みはフラグを変えない。
+    if fresh { f.tested_at = f.code.len() }
+}
 
 // 整数の計算のために残す、呼び出しで壊れるレジスタの数。
 priv const LIFT_SPARE: u64 = 5
@@ -392,13 +541,21 @@ priv fn lower_locals(mut f: Fast, n: u64) {
 priv fn local_set(mut f: Fast, i: u64) {
     let e = taken_entry(mut f)
     if e.kind == K_REG && e.reg == f.homes[i].reg {
+        free_entry(mut f, e)
         write_through(mut f, f.homes[i])
         return
     }
     if e.kind == K_LOCAL && e.bits == i { return }
     detach(mut f, i)
+    if adopt(mut f, i, e) { return }
     set_home(mut f, i, e)
     free_entry(mut f, e)
+}
+
+/// フレームのローカル i に書く値 e が作業用のレジスタにあれば、預かって true を返す。古い値を預かっていれば捨てる。
+priv fn adopt(mut f: Fast, i: u64, e: Entry) -> bool {
+    if is_held(f, f.homes[i].reg) { let_go(mut f, 1u64 << f.homes[i].reg) }
+    e.kind == K_REG && f.temps & 1u64 << e.reg != 0 && f.homes[i].reg == NOREG && hold(mut f, i, e.reg)
 }
 
 priv fn local_tee(mut f: Fast, i: u64) {
@@ -410,8 +567,16 @@ priv fn local_tee(mut f: Fast, i: u64) {
     }
     if !(e.kind == K_REG && e.reg == h.reg) {
         detach(mut f, i)
+        if adopt(mut f, i, e) {
+            f.stack.push(Entry { kind: K_LOCAL, t: h.t, bits: i })
+            return
+        }
+        h = f.homes[i]
         set_home(mut f, i, e)
-    } else { write_through(mut f, h) }
+    } else {
+        free_entry(mut f, e)
+        write_through(mut f, h)
+    }
     // フレームのローカルなら、手元の値を使い続けるほうが速い。
     if h.reg == NOREG { f.stack.push(e) } else {
         if e.reg != h.reg { free_entry(mut f, e) }
@@ -437,10 +602,14 @@ priv fn home_of_result(t: u8) -> u64 { if is_fp(t) { FP } else { 0 } }
 /// r を使っている要素があれば、ほかへ移す。
 priv fn evict(mut f: Fast, r: u64) {
     if f.used & 1u64 << r == 0 { return }
+    if is_held(f, r) {
+        evict_held(mut f, r)
+        return
+    }
     for i in 0..f.stack.len() {
         let e = f.stack[i]
         if e.kind != K_REG || e.reg != r { continue }
-        let class: u64 = if r >= FP { 0xffffffff00000000 } else { 0xffffffff }
+        let class = class_of(r)
         if f.temps & ~f.used & class == 0 { settle_entry(mut f, i) } else {
             let to = alloc(mut f, r >= FP)
             put_in(mut f, to, e)
@@ -449,6 +618,31 @@ priv fn evict(mut f: Fast, r: u64) {
         }
         return
     }
+}
+
+/// r に預かっている値を、空いているレジスタへ移す。なければフレームに書く。
+priv fn evict_held(mut f: Fast, r: u64) {
+    let i = f.holders[r]
+    let h = f.homes[i]
+    let owed = f.owed & 1u64 << r != 0
+    let pinned = f.pinned & 1u64 << r != 0
+    let free = f.temps & ~f.used & class_of(r)
+    if free == 0 {
+        if owed { write_to(mut f, home_at(f, h), h.t, r) }
+        let_go(mut f, 1u64 << r)
+        return
+    }
+    let to = free.trailing_zeros()
+    move_reg(mut f, to, r)
+    let at = f.touched[r]
+    let_go(mut f, 1u64 << r)
+    f.used |= 1u64 << to
+    f.held |= 1u64 << to
+    if owed { f.owed |= 1u64 << to }
+    if pinned { f.pinned |= 1u64 << to }
+    f.homes[i].reg = to
+    f.holders[to] = i
+    f.touched[to] = at
 }
 
 /// r を空けて使用中にする。取り出し済みの値が入っているときは、呼ぶ側で移すこと。
@@ -530,6 +724,8 @@ priv fn tally(mut f: Fast, site: u64) {
 /// 条件が成り立てば to へ飛び、その回数を数える。cc が ALWAYS なら必ず飛ぶ。also は、同じ回数を足す場所。
 /// 数える命令は関数の外れに置いて、そこを経由させる。止めている間は直接飛ばすので、元の速さになる。
 priv fn branch_counted(mut f: Fast, cc: u64, to: u64, site: u64, also: u64) {
+    // 関数の終わりへ飛ぶときは、ローカルはもう読まれない。
+    if to != f.blocks[0].end { pay(mut f) }
     let stub = if f.counter == 0 { to } else { label(mut f) }
     let from = f.fixes.len()
     if cc == ALWAYS { jump_to(mut f, stub) } else { branch(mut f, cc, stub) }
@@ -578,7 +774,10 @@ priv fn enter_block(mut f: Fast, m: Module, op: u8, s: BlockShape, first: u64) {
     let end = label(mut f)
     f.blocks.push(Block { op, shape: s, height, start, end, site, lifted: f.lifted.len() })
     if op == 3 {
+        pay(mut f)
+        let_go(mut f, f.held)
         lift_locals(mut f, first)
+        align_loop(mut f)
         bind(mut f, start)
     }
     if op == 4 { branch_counted(mut f, cc ^ 1, start, site, NOREG) }
@@ -590,6 +789,7 @@ priv fn else_block(mut f: Fast, m: Module) {
     let n = result_count(m, b.shape)
     if !f.dead {
         deliver(mut f, b, n)
+        pay(mut f)
         jump_to(mut f, b.end)
         f.blocks[top].used = true
     }
@@ -621,12 +821,14 @@ priv fn end_block(mut f: Fast, m: Module) -> bool {
     let n = result_count(m, b.shape)
     if b.used {
         if !f.dead { deliver(mut f, b, n) }
+        if top == 0 { let_go(mut f, f.held) }
         bind(mut f, b.end)
         if b.tabled { tally(mut f, if b.op == 2 { b.site } else { b.site + 1 }) }
         receive(mut f, m, b, n, false)
         f.dead = false
     } else if top == 0 && !f.dead { deliver(mut f, b, n) }
     f.blocks.truncate(top)
+    if top == 0 { let_go(mut f, f.held) }
     if top == 0 && !f.dead { epilogue(mut f) }
     if f.dead { drop_above(mut f, b.height) }
     top != 0
@@ -634,6 +836,7 @@ priv fn end_block(mut f: Fast, m: Module) -> bool {
 
 priv fn die(mut f: Fast) {
     f.dead = true
+    let_go(mut f, f.held)
     drop_above(mut f, f.blocks[f.blocks.len() - 1].height)
 }
 
@@ -643,6 +846,7 @@ priv fn br(mut f: Fast, m: Module, depth: u64) {
     deliver(mut f, b, block_labels(m, b))
     if i == 0 { epilogue(mut f) } else {
         let to = label_of(mut f, depth)
+        pay(mut f)
         if b.op == 3 { branch_counted(mut f, ALWAYS, to, b.site, NOREG) } else { jump_to(mut f, to) }
     }
     die(mut f)
@@ -663,13 +867,13 @@ priv fn br_if(mut f: Fast, m: Module, depth: u64) {
     }
     // 飛ばないときに値を壊さないよう、飛ぶ側だけで写す。
     let over = label(mut f)
-    let fresh = f.fresh
+    pay(mut f)
     branch(mut f, cc ^ 1, over)
     copy_values(mut f, b, n)
     let to = label_of(mut f, depth)
     branch_counted(mut f, ALWAYS, to, site, also)
-    bind(mut f, over)
-    f.fresh = fresh
+    // ここへ来る道は 1 つなので、レジスタの中身はそのまま使える。
+    f.labels[over] = f.code.len()
 }
 
 priv fn br_table_fast(mut f: Fast, m: Module, mut r: Reader) fails { Error } {
@@ -692,7 +896,12 @@ priv fn br_table_fast(mut f: Fast, m: Module, mut r: Reader) fails { Error } {
     }
     // 中継の中でレジスタの割り当てが動かないよう、値の場所を先に決めておく。
     if !simple { for i in f.stack.len() - arity..f.stack.len() { settle_entry(mut f, i) } }
-    put_in(mut f, f.target.scratch, index)
+    let at = reg_of(f, index)
+    // 値を移す命令が挟まるなら、壊されない場所に置く。
+    if at == NOREG || arity != 0 {
+        at = f.target.scratch
+        put_in(mut f, at, index)
+    }
     free_entry(mut f, index)
     if simple && arity == 1 { top_to_result(mut f) }
     let targets: Vec<u64> = []
@@ -718,7 +927,8 @@ priv fn br_table_fast(mut f: Fast, m: Module, mut r: Reader) fails { Error } {
             targets.push(known)
         }
     }
-    jump_table(mut f, targets)
+    pay(mut f)
+    jump_table(mut f, at, targets)
     let height = f.stack.len()
     for x in relays {
         bind(mut f, x.to)
@@ -794,17 +1004,22 @@ priv fn plan_move(mut f: Fast, to: u64, from: u64) {
     f.pending |= 1u64 << to
 }
 
-/// 呼び出しの前に、壊れるレジスタのローカルをフレームへ控える。
-priv fn save_volatile(mut f: Fast) {
+/// 呼び出しの前に、壊れるレジスタのローカルをフレームへ控える。もう読まれないものは控えない。
+priv fn save_volatile(mut f: Fast, facts: Facts) {
+    f.crossing.clear()
+    if f.volatile.is_empty() { return }
+    while f.waiting > 0 && facts.life.calls[f.waiting - 1].to_u64() < f.at { f.waiting -= 1 }
     for i in f.volatile {
         let h = f.homes[i]
+        if !in_life(facts.life.kept, (f.waiting - 1) * facts.life.words, facts.life.words, i) { continue }
+        f.crossing.push(i)
         if f.fresh & 1u64 << h.reg != 0 { continue }
         write_to(mut f, home_at(f, h), h.t, h.reg)
         f.fresh |= 1u64 << h.reg
     }
 }
 priv fn restore_volatile(mut f: Fast) {
-    for i in f.volatile {
+    for i in f.crossing {
         let h = f.homes[i]
         read_from(mut f, h.reg, home_at(f, h), h.t)
     }
@@ -812,11 +1027,12 @@ priv fn restore_volatile(mut f: Fast) {
 
 /// 上から params の数だけの値を引数の場所へ移し、取り除く。
 /// 引数より下の値はスロットへ移す。skip は先頭から数えて別に渡す引数の数。
-priv fn pass_values(mut f: Fast, params: [u8]) {
+priv fn pass_values(mut f: Fast, facts: Facts, params: [u8]) {
     let n = params.len()
     let from = f.stack.len() - n
     settle_below(mut f, from)
-    save_volatile(mut f)
+    save_volatile(mut f, facts)
+    pay(mut f)
     f.pending = 0
     let p = Passing {}
     for i in 0..n {
@@ -838,6 +1054,7 @@ priv fn pass_values(mut f: Fast, params: [u8]) {
         if r != NOREG && reg_of(f, e) == NOREG { put_in(mut f, r, e) }
     }
     drop_above(mut f, from)
+    let_go(mut f, f.held)
 }
 
 /// 呼び出しの後始末。結果を積む。
@@ -862,7 +1079,7 @@ priv fn take_results(mut f: Fast, results: [u8]) {
 }
 
 /// C の補助関数を呼ぶ。引数は積んである値で、その前に渡す定数を first に並べる。
-priv fn call_helper(mut f: Fast, helper: u64, first: [u64], params: [u8], results: [u8]) {
+priv fn call_helper(mut f: Fast, facts: Facts, helper: u64, first: [u64], params: [u8], results: [u8]) {
     let base = f.stack.len() - params.len()
     let all: Vec<u8> = []
     for x in first {
@@ -876,37 +1093,37 @@ priv fn call_helper(mut f: Fast, helper: u64, first: [u64], params: [u8], result
     }
     for i in base..f.stack.len() - params.len() { f.stack[i] = f.stack[i + params.len()] }
     f.stack.truncate(f.stack.len() - params.len())
-    pass_values(mut f, all)
+    pass_values(mut f, facts, all)
     call_cell(mut f, f.target.state + HELPERS_AT + helper * 8, false)
     take_results(mut f, results)
 }
 
 /// 関数参照を引数の後ろに隠れた値として扱い、引数をそろえる間だけ決まったレジスタに置く。
-priv fn pass_callee(mut f: Fast, table: u64, sig: u64, t: FuncType) {
+priv fn pass_callee(mut f: Fast, facts: Facts, table: u64, sig: u64, t: FuncType) {
     load_callee(mut f, table, sig)
     let r = f.target.callee
     claim(mut f, r)
     move_reg(mut f, r, f.target.scratch)
-    pass_values(mut f, t.params)
+    pass_values(mut f, facts, t.params)
     f.used = f.used & ~(1u64 << r)
 }
 
-priv fn call_indirect(mut f: Fast, table: u64, sig: u64, t: FuncType) {
-    pass_callee(mut f, table, sig, t)
+priv fn call_indirect(mut f: Fast, facts: Facts, table: u64, sig: u64, t: FuncType) {
+    pass_callee(mut f, facts, table, sig, t)
     call_reference(mut f, false)
     take_results(mut f, t.results)
 }
 
 /// 自分のフレームを片付けて、呼び出し先へ飛ぶ。
-priv fn tail_function(mut f: Fast, id: u64, t: FuncType) {
-    pass_values(mut f, t.params)
+priv fn tail_function(mut f: Fast, facts: Facts, id: u64, t: FuncType) {
+    pass_values(mut f, facts, t.params)
     leave_frame(mut f)
     call_direct(mut f, id, true)
     die(mut f)
 }
 
-priv fn tail_indirect(mut f: Fast, table: u64, sig: u64, t: FuncType) {
-    pass_callee(mut f, table, sig, t)
+priv fn tail_indirect(mut f: Fast, facts: Facts, table: u64, sig: u64, t: FuncType) {
+    pass_callee(mut f, facts, table, sig, t)
     leave_frame(mut f)
     call_reference(mut f, true)
     die(mut f)
@@ -938,15 +1155,16 @@ priv fn assign_homes(mut f: Fast, facts: Facts, params: u64) {
     for (weight, i) in order {
         let t = facts.locals[i]
         let fp = is_fp(t)
-        // 呼び出しのたびに退避と復帰が要る分を差し引く。
-        let gain = if weight > 2 * facts.calls { weight - 2 * facts.calls } else { 0 }
+        // 呼び出しの後で読まれるなら、そのたびに退避と復帰が要る。その分を差し引く。
+        let crossed = facts.life.crossed[i]
+        let gain = if weight > 2 * crossed { weight - 2 * crossed } else { 0 }
         let best: u64 = NOREG
         if gain > 0 {
             let first = if i < params { arrival[i] } else { NOREG }
             if first != NOREG && 1u64 << first & ~taken & ~f.target.always & f.target.temps != 0 && first >= FP == fp { best = first }
             for r in (if fp { f.target.lost_fp } else { f.target.lost }) { if best == NOREG && taken & 1u64 << r == 0 { best = r } }
         }
-        if (best == NOREG || facts.calls > 0) && weight > 2 {
+        if (best == NOREG || crossed > 0) && weight > 2 {
             if fp {
                 if t != V128 && kept_fp < f.target.kept_fp.len() {
                     best = f.target.kept_fp[kept_fp]
@@ -964,7 +1182,7 @@ priv fn assign_homes(mut f: Fast, facts: Facts, params: u64) {
         f.homes[i].reg = best
         if is_lost(f.target, best) {
             f.temps = f.temps & ~(1u64 << best)
-            if facts.calls > 0 { f.volatile.push(i) }
+            if crossed > 0 { f.volatile.push(i) }
         }
     }
 }
@@ -977,7 +1195,7 @@ priv fn lay_frame(mut f: Fast, facts: Facts) {
         for i in 0..f.homes.len() {
             let h = f.homes[i]
             if h.t == 0 || (h.t == V128) != wide { continue }
-            let kept = h.reg != NOREG && !(facts.calls > 0 && is_lost(f.target, h.reg))
+            let kept = h.reg != NOREG && !(facts.life.crossed[i] > 0 && is_lost(f.target, h.reg))
             if kept { continue }
             f.homes[i].at = at
             at += if wide { 16 } else { 8 }
@@ -1077,8 +1295,10 @@ priv fn skip_memarg(mut r: Reader) fails { Error } {
 }
 
 /// 1 命令を機械語にする。関数の最後の end まで来たら false を返す。
-priv fn fast_step(mut f: Fast, l: Layout, m: Module, inst: Instance, mut r: Reader) -> bool fails { Error } {
+priv fn fast_step(mut f: Fast, facts: Facts, l: Layout, m: Module, inst: Instance, mut r: Reader) -> bool fails { Error } {
     if f.dead { skip_dead(mut f, mut r)? }
+    f.pinned = 0
+    f.at = r.pos
     let op = u8_of(mut r)?
     if op >= 0x45 && op <= 0xc4 {
         look(mut f, r)
@@ -1095,9 +1315,14 @@ priv fn fast_step(mut f: Fast, l: Layout, m: Module, inst: Instance, mut r: Read
         0x20 => {
             let i = leb32(mut r)?.to_u64()
             f.stack.push(Entry { kind: K_LOCAL, t: f.homes[i].t, bits: i })
+            if is_last(mut f, facts, f.at) { give_up(mut f, i) } else if r.data[r.pos] == 0x41 && r.data[r.pos + 2] == 0xfd { rotation(mut f, facts, i, mut r) }
         }
         0x21 => local_set(mut f, leb32(mut r)?.to_u64())
-        0x22 => local_tee(mut f, leb32(mut r)?.to_u64())
+        0x22 => {
+            let i = leb32(mut r)?.to_u64()
+            local_tee(mut f, i)
+            if r.data[r.pos] == 0x41 && r.data[r.pos + 2] == 0xfd { rotation(mut f, facts, i, mut r) }
+        }
         0x41 => push_const(mut f, I32, leb_s(mut r, 32)?.to_u32().to_u64())
         0x42 => push_const(mut f, I64, leb_s(mut r, 64)?.to_u64())
         0x43 => push_const(mut f, F32, fixed(mut r, 4)?)
@@ -1120,8 +1345,8 @@ priv fn fast_step(mut f: Fast, l: Layout, m: Module, inst: Instance, mut r: Read
         0x10 | 0x12 => {
             let id = leb32(mut r)?.to_u64()
             let t = m.types[m.funcs[id].to_u64()]
-            if op == 0x12 { tail_function(mut f, inst.funcs[id], t) } else if product_inline(mut f, m, inst, r.data, id) { } else {
-                pass_values(mut f, t.params)
+            if op == 0x12 { tail_function(mut f, facts, inst.funcs[id], t) } else if product_inline(mut f, m, inst, r.data, id) { } else {
+                pass_values(mut f, facts, t.params)
                 call_direct(mut f, inst.funcs[id], false)
                 take_results(mut f, t.results)
             }
@@ -1129,8 +1354,8 @@ priv fn fast_step(mut f: Fast, l: Layout, m: Module, inst: Instance, mut r: Read
         0x11 | 0x13 => {
             let i = leb32(mut r)?.to_u64()
             let (table, _) = table_index(m, inst, mut r)?
-            if op == 0x11 { call_indirect(mut f, table, inst.types[i], m.types[i]) }
-            else { tail_indirect(mut f, table, inst.types[i], m.types[i]) }
+            if op == 0x11 { call_indirect(mut f, facts, table, inst.types[i], m.types[i]) }
+            else { tail_indirect(mut f, facts, table, inst.types[i], m.types[i]) }
         }
         0x1a => {
             let e = taken_entry(mut f)
@@ -1180,7 +1405,7 @@ priv fn fast_step(mut f: Fast, l: Layout, m: Module, inst: Instance, mut r: Read
         }
         0x40 => {
             let mem = memory_index(m, inst, mut r)?
-            call_helper(mut f, H_GROW, [mem], [I32], [I32])
+            call_helper(mut f, facts, H_GROW, [mem], [I32], [I32])
         }
         0xd0 => push_const(mut f, reference_type(mut r)?, 0)
         0xd1 => {
@@ -1188,11 +1413,33 @@ priv fn fast_step(mut f: Fast, l: Layout, m: Module, inst: Instance, mut r: Read
             fast_numeric(mut f, 0x50)
         }
         0xd2 => push_const(mut f, FUNCREF, f.plan.refs + inst.funcs[leb32(mut r)?.to_u64()] * 24)
-        0xfc => fast_misc(mut f, m, inst, mut r)?
-        0xfd => if f.target.arm { a64_simd(mut f, m, inst, mut r)? } else { x64_simd(mut f, m, inst, mut r)? }
+        0xfc => fast_misc(mut f, facts, m, inst, mut r)?
+        0xfd => if f.target.arm { a64_simd(mut f, m, inst, mut r)? } else { x64_simd(mut f, facts, m, inst, mut r)? }
         _ => fail .Malformed("illegal opcode")
     }
     true
+}
+
+/// ローカル i の値を積んだ直後に呼ぶ。それを左右へずらして合わせる並びが続くなら、レーンごとの回転としてまとめて変換する。
+priv fn rotation(mut f: Fast, facts: Facts, i: u64, mut r: Reader) {
+    // i32.const、シフト、local.get i、i32.const、逆向きのシフト、v128.or か v128.xor。
+    let at = r.pos
+    if i >= 128 || at + 14 > r.data.len { return }
+    let d = r.data[at..at + 14]
+    if d[4] != 1 || d[5] != 0x20 || d[6].to_u64() != i || d[7] != 0x41 || d[9] != 0xfd || d[11] != 1 || d[12] != 0xfd || d[13] & 0xfe != 0x50 { return }
+    let (bits, left, right) = match (d[3], d[10]) {
+        (0xab, 0xad) => (32u64, d[1], d[8])
+        (0xad, 0xab) => (32u64, d[8], d[1])
+        (0xcb, 0xcd) => (64u64, d[1], d[8])
+        (0xcd, 0xcb) => (64u64, d[8], d[1])
+        _ => return
+    }
+    if left == 0 || right == 0 || left.to_u64() + right.to_u64() != bits { return }
+    if !can_rotate(f.target, left.to_u64()) { return }
+    r.pos += 14
+    look(mut f, r)
+    if f.stack[f.stack.len() - 1].kind == K_LOCAL && is_last(mut f, facts, at + 5) { give_up(mut f, i) }
+    rotate_lanes(mut f, bits, left.to_u64())
 }
 
 /// 積まれた 2 つの 128 ビットの値 (a, ah) と (b, bh) を残したまま、a * bh + ah * b を積む。
@@ -1263,7 +1510,7 @@ priv fn read_global(mut f: Fast, t: u8, at: u64) {
 }
 
 /// 0xfc で始まる命令。
-priv fn fast_misc(mut f: Fast, m: Module, inst: Instance, mut r: Reader) fails { Error } {
+priv fn fast_misc(mut f: Fast, facts: Facts, m: Module, inst: Instance, mut r: Reader) fails { Error } {
     let op = leb32(mut r)?.to_u64()
     match op {
         k if k <= 7 => {
@@ -1273,7 +1520,7 @@ priv fn fast_misc(mut f: Fast, m: Module, inst: Instance, mut r: Reader) fails {
         8 => {
             let d = inst.datas[leb32(mut r)?.to_u64()]
             let mem = memory_index(m, inst, mut r)?
-            call_helper(mut f, H_MEM_INIT, [mem, d], [I32, I32, I32], [])
+            call_helper(mut f, facts, H_MEM_INIT, [mem, d], [I32, I32, I32], [])
         }
         9 => {
             let at = f.plan.datas[inst.datas[leb32(mut r)?.to_u64()]] + 8
@@ -1282,16 +1529,16 @@ priv fn fast_misc(mut f: Fast, m: Module, inst: Instance, mut r: Reader) fails {
         10 => {
             let to = memory_index(m, inst, mut r)?
             let from = memory_index(m, inst, mut r)?
-            call_helper(mut f, H_MEM_COPY, [to, from], [I32, I32, I32], [])
+            call_helper(mut f, facts, H_MEM_COPY, [to, from], [I32, I32, I32], [])
         }
         11 => {
             let mem = memory_index(m, inst, mut r)?
-            call_helper(mut f, H_MEM_FILL, [mem], [I32, I32, I32], [])
+            call_helper(mut f, facts, H_MEM_FILL, [mem], [I32, I32, I32], [])
         }
         12 => {
             let e = inst.elems[leb32(mut r)?.to_u64()]
             let (table, _) = table_index(m, inst, mut r)?
-            call_helper(mut f, H_TABLE_INIT, [table, e], [I32, I32, I32], [])
+            call_helper(mut f, facts, H_TABLE_INIT, [table, e], [I32, I32, I32], [])
         }
         13 => {
             let at = f.plan.elems[inst.elems[leb32(mut r)?.to_u64()]] + 8
@@ -1300,11 +1547,11 @@ priv fn fast_misc(mut f: Fast, m: Module, inst: Instance, mut r: Reader) fails {
         14 => {
             let (to, _) = table_index(m, inst, mut r)?
             let (from, _) = table_index(m, inst, mut r)?
-            call_helper(mut f, H_TABLE_COPY, [to, from], [I32, I32, I32], [])
+            call_helper(mut f, facts, H_TABLE_COPY, [to, from], [I32, I32, I32], [])
         }
         15 => {
             let (table, element) = table_index(m, inst, mut r)?
-            call_helper(mut f, H_TABLE_GROW, [table], [element, I32], [I32])
+            call_helper(mut f, facts, H_TABLE_GROW, [table], [element, I32], [I32])
         }
         16 => {
             let (table, _) = table_index(m, inst, mut r)?
@@ -1313,7 +1560,7 @@ priv fn fast_misc(mut f: Fast, m: Module, inst: Instance, mut r: Reader) fails {
         }
         17 => {
             let (table, element) = table_index(m, inst, mut r)?
-            call_helper(mut f, H_TABLE_FILL, [table], [I32, element, I32], [])
+            call_helper(mut f, facts, H_TABLE_FILL, [table], [I32, element, I32], [])
         }
         _ => fast_wide(mut f, op)
     }
@@ -1321,7 +1568,7 @@ priv fn fast_misc(mut f: Fast, m: Module, inst: Instance, mut r: Reader) fails {
 
 /// 関数 1 つを機械語にする。
 priv fn fast_function(mut f: Fast, l: Layout, m: Module, inst: Instance, data: [u8], index: u64, facts: Facts) fails { Error } {
-    align_code(mut f)
+    align_code(mut f, FUNCTION_ALIGN)
     let start = f.code.len()
     let calls = f.calls.len()
     let outs = f.outs.len()
@@ -1348,6 +1595,9 @@ priv fn function_body(mut f: Fast, l: Layout, m: Module, inst: Instance, data: [
     f.blocks.clear()
     f.used = 0
     f.fresh = 0
+    f.held = 0
+    f.owed = 0
+    f.pinned = 0
     f.dead = false
     assign_homes(mut f, facts, t.params.len())
     lay_frame(mut f, facts)
@@ -1361,10 +1611,12 @@ priv fn function_body(mut f: Fast, l: Layout, m: Module, inst: Instance, data: [
     }
     f.next_loop = 0
     f.lifted.clear()
+    f.lasts = facts.life.lasts.len()
+    f.waiting = facts.life.calls.len()
     tally(mut f, 0)
     let end = label(mut f)
     f.blocks.push(Block { op: 0, shape: BlockShape { index: .Some(type_index) }, height: 0, start: end, end })
-    while fast_step(mut f, l, m, inst, mut r)? { }
+    while fast_step(mut f, facts, l, m, inst, mut r)? { }
     put_edges(mut f)
     finish_code(mut f)
 }
