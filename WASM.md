@@ -105,6 +105,8 @@ just wasm-rt-test-arm    # x86-64 の Linux で、AArch64 の機械語を QEMU �
 
 `../webassembly` に [testsuite](https://github.com/WebAssembly/testsuite)、[component-model](https://github.com/WebAssembly/component-model)、[wasi-testsuite](https://github.com/WebAssembly/wasi-testsuite)（`prod/testsuite-base` ブランチ）を clone し、Clang、`wasm-tools`、Rust の `wasm32-wasip2` ターゲットを入れておく。`wasm-rt-test-arm` には `qemu-aarch64-static` と AArch64 用の libc（Ubuntu なら `qemu-user-static` と `libc6-dev-arm64-cross`）も要る。
 
+macOS では、Wasm ランタイムに関わるファイルを変えた PR ごとに、[GitHub Actions の Apple Silicon の Mac](.github/workflows/wasm-macos.yml) で `wasm-rt-test` と同じ内容を実行する。
+
 コアとコンポーネントの仕様テストは、x86-64 と AArch64、初回の変換と C を経る変換の 4 通りのどれでも 59,070 件が成功、失敗は 0 件。残る 5,905 件は、未対応の機能を使うなどの理由で実行しない。
 
 このほかに、`wasm-tools smith` で作ったランダムなモジュールを両方の変換で動かし、戻り値と停止の理由を比べた。x86-64 で約 12 万回、AArch64 で約 6 万回呼び出し、食い違いはなかった。この比較で、C を経る変換が文法に合わない C を出す不具合が 2 件見つかり、直した。
