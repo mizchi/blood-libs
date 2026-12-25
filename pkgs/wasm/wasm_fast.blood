@@ -35,8 +35,9 @@ priv const K_FLAGS: u8 = 4
 priv struct Entry { kind: u8, t: u8, shift: u64 = 0, reg: u64 = 255, bits: u64 = 0 }
 
 /// ローカルの居場所。reg がなければフレームの at にある。レジスタと両方あれば、at は呼び出しの間の退避先。
+/// through なら、ループの間だけレジスタに載せていて、書き込みは at にも行う。
 @derive(Copy)
-priv struct Home { t: u8, reg: u64 = 255, at: u64 = 0 }
+priv struct Home { t: u8, reg: u64 = 255, at: u64 = 0, through: bool = false }
 
 @derive(Copy)
 priv struct Block {
@@ -49,6 +50,8 @@ priv struct Block {
     // 回数を数える場所の番号。tabled なら、br_table が終わりへ飛んでくる。
     site: u64 = 0
     tabled: bool = false
+    // ループに入る前の lifted の長さ。
+    lifted: u64 = 0
 }
 
 @derive(Copy)
@@ -126,6 +129,12 @@ priv struct Fast {
     stack: Vec<Entry> = []
     blocks: Vec<Block> = []
     homes: Vec<Home> = []
+    // 検証のときに調べたループと、次に現れるループの番号。
+    loops: Vec<LoopFacts> = []
+    hot: Vec<u64> = []
+    next_loop: u64 = 0
+    // いまいるループの間だけレジスタに載せているローカル。
+    lifted: Vec<u64> = []
     labels: Vec<u64> = []
     fixes: Vec<Fix> = []
     switches: Vec<Switch> = []
@@ -339,11 +348,53 @@ priv fn set_home(mut f: Fast, i: u64, e: Entry) {
     }
     f.fresh = f.fresh & ~(1u64 << h.reg)
     put_in(mut f, h.reg, e)
+    write_through(mut f, h)
+}
+
+/// ループの間だけ載せているローカルなら、書き換えた値をフレームにも置く。どこからループを抜けても、フレームの値が正しい。
+@inline(always)
+priv fn write_through(mut f: Fast, h: Home) { if h.through { write_to(mut f, home_at(f, h), h.t, h.reg) } }
+
+// 整数の計算のために残す、呼び出しで壊れるレジスタの数。
+priv const LIFT_SPARE: u64 = 5
+
+/// 呼び出しのないループに入る前に、よく読むのにフレームにあるローカルを、空いているレジスタに載せる。at は最初の命令の位置。
+priv fn lift_locals(mut f: Fast, at: u64) {
+    while f.next_loop < f.loops.len() && f.loops[f.next_loop].at < at { f.next_loop += 1 }
+    if f.next_loop >= f.loops.len() || f.loops[f.next_loop].at != at { return }
+    let x = f.loops[f.next_loop]
+    for k in x.first..x.first + x.count {
+        let i = f.hot[k]
+        let h = f.homes[i]
+        if h.t == 0 || h.reg != NOREG { continue }
+        let best = NOREG
+        for r in (if is_fp(h.t) { f.target.lost_fp } else { f.target.lost }) { if best == NOREG && f.temps & ~f.used & 1u64 << r != 0 { best = r } }
+        // 計算の途中の値を置くレジスタを残しておく。
+        if best == NOREG || !is_fp(h.t) && (f.temps & 0xffffffff & ~(1u64 << best)).popcount() < LIFT_SPARE { continue }
+        f.temps = f.temps & ~(1u64 << best)
+        read_from(mut f, best, home_at(f, h), h.t)
+        f.homes[i].reg = best
+        f.homes[i].through = true
+        f.lifted.push(i)
+    }
+}
+
+/// ループの間だけ載せていたローカルを、フレームに戻す。値はフレームにもあるので、写さなくてよい。
+priv fn lower_locals(mut f: Fast, n: u64) {
+    while f.lifted.len() > n {
+        let i = f.lifted.pop() ?? 0
+        f.temps |= 1u64 << f.homes[i].reg
+        f.homes[i].reg = NOREG
+        f.homes[i].through = false
+    }
 }
 
 priv fn local_set(mut f: Fast, i: u64) {
     let e = taken_entry(mut f)
-    if e.kind == K_REG && e.reg == f.homes[i].reg { return }
+    if e.kind == K_REG && e.reg == f.homes[i].reg {
+        write_through(mut f, f.homes[i])
+        return
+    }
     if e.kind == K_LOCAL && e.bits == i { return }
     detach(mut f, i)
     set_home(mut f, i, e)
@@ -360,7 +411,7 @@ priv fn local_tee(mut f: Fast, i: u64) {
     if !(e.kind == K_REG && e.reg == h.reg) {
         detach(mut f, i)
         set_home(mut f, i, e)
-    }
+    } else { write_through(mut f, h) }
     // フレームのローカルなら、手元の値を使い続けるほうが速い。
     if h.reg == NOREG { f.stack.push(e) } else {
         if e.reg != h.reg { free_entry(mut f, e) }
@@ -507,7 +558,7 @@ priv fn put_edges(mut f: Fast) {
     }
 }
 
-priv fn enter_block(mut f: Fast, m: Module, op: u8, s: BlockShape) {
+priv fn enter_block(mut f: Fast, m: Module, op: u8, s: BlockShape, first: u64) {
     let site = f.site
     f.site += count_sites(op)
     let cc = if op == 4 { condition(mut f) } else { 0 }
@@ -525,8 +576,11 @@ priv fn enter_block(mut f: Fast, m: Module, op: u8, s: BlockShape) {
     }
     let start = label(mut f)
     let end = label(mut f)
-    f.blocks.push(Block { op, shape: s, height, start, end, site })
-    if op == 3 { bind(mut f, start) }
+    f.blocks.push(Block { op, shape: s, height, start, end, site, lifted: f.lifted.len() })
+    if op == 3 {
+        lift_locals(mut f, first)
+        bind(mut f, start)
+    }
     if op == 4 { branch_counted(mut f, cc ^ 1, start, site, NOREG) }
 }
 
@@ -563,6 +617,7 @@ priv fn end_block(mut f: Fast, m: Module) -> bool {
         else_block(mut f, m)
     }
     let b = f.blocks[top]
+    if b.op == 3 { lower_locals(mut f, b.lifted) }
     let n = result_count(m, b.shape)
     if b.used {
         if !f.dead { deliver(mut f, b, n) }
@@ -1052,7 +1107,10 @@ priv fn fast_step(mut f: Fast, l: Layout, m: Module, inst: Instance, mut r: Read
             die(mut f)
         }
         0x01 => ()
-        0x02 | 0x03 | 0x04 => enter_block(mut f, m, op, shape(m, mut r)?)
+        0x02 | 0x03 | 0x04 => {
+            let s = shape(m, mut r)?
+            enter_block(mut f, m, op, s, r.pos)
+        }
         0x05 => else_block(mut f, m)
         0x0b => return end_block(mut f, m)
         0x0c => br(mut f, m, leb32(mut r)?.to_u64())
@@ -1137,17 +1195,38 @@ priv fn fast_step(mut f: Fast, l: Layout, m: Module, inst: Instance, mut r: Read
     true
 }
 
-/// 上位の語が 0 どうしの 128 ビットの積なら、呼ばずに 1 つの乗算で求める。そうでなければ何もしない。
+/// 積まれた 2 つの 128 ビットの値 (a, ah) と (b, bh) を残したまま、a * bh + ah * b を積む。
+priv fn cross_products(mut f: Fast) {
+    f.next = 0
+    f.hint = NOREG
+    let at = f.stack.len() - 4
+    // 2 度読むので、レジスタの値はスロットへ移しておく。
+    for i in at..at + 4 { settle_entry(mut f, i) }
+    for (x, y) in [(at, at + 3), (at + 1, at + 2)] {
+        f.stack.push(f.stack[x])
+        f.stack.push(f.stack[y])
+        fast_numeric(mut f, 0x7e)
+    }
+    fast_numeric(mut f, 0x7c)
+    settle_entry(mut f, at + 4)
+}
+
+/// 128 ビットの積を求める関数なら、呼ばずに乗算で求める。そうでなければ何もしない。
 priv fn product_inline(mut f: Fast, m: Module, inst: Instance, data: [u8], index: u64) -> bool {
     let n = f.stack.len()
-    if n < 5 { return false }
-    for i in [n - 1, n - 3] { if f.stack[i].kind != K_CONST || f.stack[i].bits != 0 { return false } }
     let .Some(stores) = product_called(mut f.products, m, inst, data, index) else { return false }
+    let zero = f.stack[n - 1].kind == K_CONST && f.stack[n - 1].bits == 0 && f.stack[n - 3].kind == K_CONST && f.stack[n - 3].bits == 0
+    if !zero { cross_products(mut f) }
+    let extra = if zero { NONE } else { taken_entry(mut f) }
     let _ = taken_entry(mut f)
     let b = taken_entry(mut f)
     let _ = taken_entry(mut f)
     f.stack.push(b)
     fast_wide(mut f, 22)
+    if !zero {
+        f.stack.push(extra)
+        fast_numeric(mut f, 0x7c)
+    }
     let high = taken_entry(mut f)
     let low = taken_entry(mut f)
     let at = loaded(mut f, taken_entry(mut f))
@@ -1274,6 +1353,14 @@ priv fn function_body(mut f: Fast, l: Layout, m: Module, inst: Instance, data: [
     lay_frame(mut f, facts)
     prologue(mut f, facts, t.params.len())
     f.site = 1
+    f.loops.clear()
+    f.hot.clear()
+    if !facts.hot.is_empty() {
+        for x in facts.loops { f.loops.push(x) }
+        for i in facts.hot { f.hot.push(i) }
+    }
+    f.next_loop = 0
+    f.lifted.clear()
     tally(mut f, 0)
     let end = label(mut f)
     f.blocks.push(Block { op: 0, shape: BlockShape { index: .Some(type_index) }, height: 0, start: end, end })

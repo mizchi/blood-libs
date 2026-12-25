@@ -122,6 +122,10 @@ def product():
     # 書き込み先がメモリの外なら停止する。
     body.append('(func (export "outside") i32.const 65528 i64.const 2 i64.const 0 i64.const 3 i64.const 0 call $product)')
     checks.append('(assert_trap (invoke "outside") "out of bounds memory access")')
+    # 積の関数かどうかは、その本体を検証する前に調べる。番号が正しくなくても、検証の誤りとして報告する。
+    for wrong in ("(i64.store (local.get 0) (local.get 99))", "(local.set 99 (local.get 1))", "(local.set 0 (local.get 1))", "(i64.mul)"):
+        checks.append('(assert_invalid (module (memory 1) (func (call 1 (i32.const 0) (i64.const 1) (i64.const 2) (i64.const 3) (i64.const 4)))'
+                      f'(func (param i32 i64 i64 i64 i64) {wrong})) "")')
     return "\n".join(["(module (memory 1)", PRODUCT, *body, ")", *checks])
 
 
