@@ -1,4 +1,4 @@
-"""ビルの連結成分ラベリングだけの時間。形は bench/physics.blood の building() と同じ。"""
+"""ビルの連結成分ラベリングだけの時間。形は bench/physics.blood の build() と同じ。"""
 import json
 import statistics
 import time

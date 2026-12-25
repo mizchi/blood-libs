@@ -206,19 +206,22 @@ priv fn rubble(count: u64) -> playground.rigid.VoxelWorld {
     w
 }
 
-// 柱と床でできた 4 階建てのビル (約 11 万ボクセル) を鉄球 3 個で打ち抜く。
+// 柱と床でできた 4 階建てのビル (約 86,000 ボクセル) を鉄球 3 個で打ち抜く。
 priv fn building() -> playground.rigid.VoxelWorld {
     let w = playground.rigid.VoxelWorld.new(0.1, 0.0, -10.0, 0.0)
     let _ = w.add_body(playground.rigid.Body3.fixed(0.0, -1.0, 0.0, 100.0, 1.0, 100.0))
-    let m = playground.rigid.Model.new(60, 100, 60)
-    for x in [0u64, 27u64, 54u64] { for z in [0u64, 27u64, 54u64] { m.fill((x, 0, z), (x + 6, 100, z + 6), true) } }
-    for floor in 1..5u64 { m.fill((0, floor * 25 - 3, 0), (60, floor * 25, 60), true) }
-    for x in [1u64, 57u64] { m.fill((x, 0, 0), (x + 2, 100, 60), true) }
-    let _ = w.add(m, playground.rigid.Voxels { x: 0.0, y: 5.0, z: 0.0, rooted: true })
+    let _ = build(mut w)
     for x in [-2.7f32, 0.0f32, 2.7f32] {
         let _ = w.add_body(playground.rigid.Body3 { vz: 40.0, density: 8.0, ..playground.rigid.Body3.ball(x, 1.2, -6.0, 0.6) })
     }
     w
+}
+priv fn build(mut w: playground.rigid.VoxelWorld) -> u64 {
+    let m = playground.rigid.Model.new(60, 100, 60)
+    for x in [0u64, 27u64, 54u64] { for z in [0u64, 27u64, 54u64] { m.fill((x, 0, z), (x + 6, 100, z + 6), true) } }
+    for floor in 1..5u64 { m.fill((0, floor * 25 - 3, 0), (60, floor * 25, 60), true) }
+    for x in [1u64, 57u64] { m.fill((x, 0, 0), (x + 2, 100, 60), true) }
+    w.add(m, playground.rigid.Voxels { x: 0.0, y: 5.0, z: 0.0, rooted: true })
 }
 
 priv fn voxel(name: str, move w: playground.rigid.VoxelWorld, steps: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -241,18 +244,23 @@ priv fn voxel(name: str, move w: playground.rigid.VoxelWorld, steps: u64) needs 
 }
 
 // 上のビルの床を小さく爆破する。連結判定・切り出し・質量の計算をすべて含む 1 回の時間。
+// label.py と同じ形を相手にするため、毎回、壊す前のビルに建て直す。
 priv fn split(rounds: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let s = Samples { ns: [] }
-    let w = building()
+    let bodies: u64 = 0
+    let dust: u64 = 0
     for i in 0..rounds {
+        let w = playground.rigid.VoxelWorld.new(0.1, 0.0, -10.0, 0.0)
+        let _ = build(mut w)
         let x = (i % 10).to_f32() * 0.5 - 2.25
         let z = (i / 10 % 10).to_f32() * 0.5 - 2.25
         let t = std.perf.now_ns()
         w.explode(x, 2.4 + (i / 100).to_f32() * 2.5, z, 0.2, 0.0)
         s.ns.push(std.perf.now_ns() - t)
+        bodies += w.stats().bodies
+        dust += w.stats().dust
     }
-    let c = w.stats()
-    s.report("voxel.split", ",\"bodies\":${c.bodies},\"voxels\":${c.voxels},\"breaks\":${c.breaks},\"dust\":${c.dust}")?
+    s.report("voxel.split", ",\"bodies\":$bodies,\"dust\":$dust")?
 }
 
 pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
