@@ -243,6 +243,18 @@ wasm-rt-bench *args:
 wasm-rt-bench-async *args:
     python3 bench/wasm_async.py "$@"
 
+# Blood の公開関数を JavaScript から呼ぶための接着コード（pkgs/wasm_bind/README.md）。
+wasm-bind *args:
+    blood run --release blood_libs.wasm_bind.main -- "$@"
+
+wasm-bind-test:
+    python3 tests/wasm_bind/check.py
+    python3 tests/wasm_bind/declarations.py dist/wasm-bind
+    python3 tests/wasm_bind/packages.py
+
+wasm-bind-bench *args:
+    python3 bench/wasm_bind/run.py "$@"
+
 # 公開用のタグ。引数なしでは前の公開からの変化を示すだけで、--bump で版を上げ、--push でタグを付ける。
 tags *args:
     python3 tools/tags.py "$@"

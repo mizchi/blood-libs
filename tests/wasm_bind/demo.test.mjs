@@ -50,7 +50,13 @@ test('リスト', () => {
   same([...typed, ...plain], [2, 4, 3, 6])
   same(demo.squares(4), new Uint32Array([0, 1, 4, 9])); same(demo.squares(0), new Uint32Array())
   same(demo.bytes(new Uint8Array([0, 1])), new Uint8Array([255, 254]))
-  same(demo.longs([1n, -2n]), new BigInt64Array([-1n, 2n]))
+  same(demo.longs([1, -2, 9007199254740991, -4294967296]), new Float64Array([-1, 2, -9007199254740991, 4294967296]))
+  throws(() => demo.longs([1n]), TypeError); throws(() => demo.longs([0.5]), TypeError)
+  const wide = [1, 4294967295], held = new Float64Array([3]); demo.double(wide); demo.double(held); same([...wide, ...held], [2, 8589934590, 6])
+  // 呼んでいる間に memory が伸びて、前の見え方が使えなくなる長さ。
+  for (const n of [1, 1000000, 4000000]) is(demo.ramp(n).at(-1), n - 1)
+  same(demo.powers(33, [1, 3]), new Float64Array([2 ** 33, 3 * 2 ** 33])); is(demo.powers(1), undefined); throws(() => demo.powers(53, [1]), RangeError)
+  same(demo.exactLongs([1n, -(2n ** 62n)]), new BigInt64Array([-1n, 2n ** 62n]))
   is(demo.dot([1, 2, 3], new Float32Array([4, 5, 6])), 32)
   same(demo.turn([1, 2]), new Float32Array([-2, 1]))
   throws(() => demo.dot([1, 2], [1, 2, 3]), /expected 3 items, got 2/)
@@ -119,7 +125,7 @@ test('Blood の停止', () => {
 test('オブジェクト', () => {
   const c = new Counter(5), d = new Counter()
   is(c.add(3), 8); is(d.value(), 0)
-  same(c.log(), new BigUint64Array([3n]))
+  same(c.log(), new Float64Array([3]))
   throws(() => c.add(1001), failure('Problem', { tag: 'TooBig' }))
   is(c.value(), 8)
   ok(c.same(c)); ok(!c.same(d)); is(demo.totalOf(c, d), 8); is(demo.totalOf(c, c), 16)

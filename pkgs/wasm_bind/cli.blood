@@ -1,0 +1,112 @@
+/// The command that writes what lets JavaScript call Blood files, and builds it.
+namespace wasm_bind.cli
+
+priv const USAGE: str = "usage: wasm-bind FILE.blood... --out DIR [--build] [--package NAME] [--caps NAME] [--skip] [--opt 3|z|s]
+       wasm-bind --finish FILE.wasm
+       wasm-bind --list FILE.blood...
+
+Writes into DIR a package that lets JavaScript call the public functions of the files, the JavaScript and its types.
+  --build    also builds DIR/NAME.wasm with `blood build`: DIR must be a member of the workspace
+  --opt      what `--build` optimises for: the speed (3, the default), the size (z) or some of both (s)
+  --package  the package that holds the files, when their namespace doesn't begin with its name
+  --caps     something that the package may do, such as Scheduler; once for each
+  --skip     leaves out the functions that can't cross, and says why
+  --finish   completes a module that was built by hand, so that exceptions may pass through it
+  --list     only names what the files declare
+"
+
+/// The words of the command line, by what they say.
+priv struct Wanted {
+    files: Vec<str> = []
+    out: str = ""
+    options: wasm_bind.Options = wasm_bind.Options {}
+    level: str = "3"
+    build: bool = false
+    finish: bool = false
+    list: bool = false
+    wrong: bool = false
+}
+
+priv fn read_args(args: [str]) -> Wanted {
+    let w = Wanted {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let takes = arg == "--out" || arg == "--package" || arg == "--opt" || arg == "--caps"
+        let value = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        match arg {
+            "--build" => w.build = true,
+            "--finish" => w.finish = true,
+            "--list" => w.list = true,
+            "--skip" => w.options.skip = true,
+            "--out" => w.out = value,
+            "--package" => w.options.package = value,
+            "--opt" => w.level = value,
+            "--caps" => w.options.caps.push(value),
+            _ => if arg.starts_with("-") { w.wrong = true } else { w.files.push(arg.clone()) },
+        }
+        if takes && i + 1 >= args.len() { w.wrong = true }
+        i += if takes { 2 } else { 1 }
+    }
+    if w.files.is_empty() || (w.out.is_empty() && !w.finish && !w.list) { w.wrong = true }
+    w
+}
+
+priv fn finish(path: str) needs { std.sys.Fs } fails { std.sys.IoError, wasm_bind.BadModule } {
+    let done = wasm_bind.finish(std.sys.Fs.read(path)?)?
+    std.sys.Fs.write(path, done.into_vec())?
+}
+
+priv fn run(w: Wanted) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, wasm_bind.Error, wasm_bind.BadModule } {
+    if w.finish {
+        for f in w.files { finish(f)? }
+        return
+    }
+    let sources: Vec<wasm_bind.Source> = []
+    for f in w.files { sources.push(wasm_bind.Source { path: f.clone(), text: std.sys.Fs.read_text(f)? }) }
+    if w.list {
+        for s in sources { std.sys.Stdio.write_out("== ${s.path}\n${wasm_bind.declarations([s.clone()])?}")? }
+        return
+    }
+    let made = wasm_bind.bind(sources, w.options)?
+    let name = made.package[..made.package.len() - 5].clone()
+    std.sys.Fs.make_dir_all(w.out)?
+    for (file, text) in [("package.blood", made.manifest), ("${made.package}.blood", made.glue), ("$name.js", made.script), ("$name.d.ts", made.types)] {
+        std.sys.Fs.write("${w.out}/$file", std.bytes.of_str(text))?
+    }
+    for e in made.skipped { std.sys.Stdio.write_err_bytes("${e.path}:${e.line}:${e.column}: left out: ${e.reason}\n")? }
+    let wasm = "${w.out}/$name.wasm"
+    let words: Vec<str> = ["build", made.package.clone(), "--emit", "cdylib", "--target", "wasm32-unknown-unknown", "--release", "--opt", w.level.clone(), "-o", wasm.clone()]
+    if !w.build {
+        std.sys.Stdio.write_out("blood ${std.text.join(words, " ")}\nwasm-bind --finish $wasm\n")?
+        return
+    }
+    let c = std.sys.command("blood")
+    for a in words { std.sys.arg(mut c, a) }
+    let _ = std.sys.Process.run(c)?
+    finish(wasm)?
+    std.sys.Stdio.write_out("$wasm\n")?
+}
+
+/// Does what the words after the command say, and gives the exit code.
+pub fn start(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let w = read_args(args)
+    if w.wrong {
+        std.sys.Stdio.write_err_bytes(USAGE)?
+        return 2
+    }
+    let said = try {
+        run(w)?
+        ""
+    } catch {
+        wasm_bind.Error { path, line, column, reason } => "$path:$line:$column: $reason\n",
+        wasm_bind.BadModule { reason } => "the module can't be finished: $reason\n",
+        std.Malformed { .. } => "a file isn't UTF-8\n",
+        std.sys.Nonzero { output } => "${output.stdout}${output.stderr}",
+        std.sys.IoError { path, kind } => "$path: $kind\n",
+    }
+    if said.is_empty() { return 0 }
+    std.sys.Stdio.write_err_bytes(said)?
+    1
+}

@@ -2,7 +2,7 @@ namespace wasm_bind
 
 // JavaScript that the written module needs, in parts: only those that it names are written.
 // $ で始まる名前は生成する側だけが使う。利用者の宣言は $ を含めないので、ぶつからない。
-priv const RUNTIME: [(str, str); 54] = [
+priv const RUNTIME: [(str, str); 55] = [
     (r"$text", r#"function $text(p, n) {
   p >>>= 0;
   $mem();
@@ -30,20 +30,27 @@ priv const RUNTIME: [(str, str); 54] = [
   return p;
 }"#)
     (r"$list", r#"function $list(kind, p, n) {
-  const at = (p >>> 0) / kind.size;
-  return $all(kind).slice(at, at + (n >>> 0));
+  p >>>= 0;
+  n >>>= 0;
+  if (kind.whole) {
+    $mem();
+    return kind.from($b.slice(p, p + n * 8).buffer);
+  }
+  const at = p / kind.size;
+  return $all(kind).slice(at, at + n);
 }"#)
     (r"$put_list", r#"function $put_list(kind, xs, size) {
   $sized(xs, size);
   const n = xs.length, p = $space(n * kind.size);
-  $all(kind).set(xs, p / kind.size);
+  if (kind.whole) $b.set(kind.bytes(xs), p);
+  else $all(kind).set(xs, p / kind.size);
   $n = n;
   return p;
 }"#)
     (r"$back", r#"function $back(kind, xs, p) {
-  const all = $all(kind), at = p / kind.size, n = xs.length;
-  if (xs instanceof kind.T) xs.set(all.subarray(at, at + n));
-  else for (let i = 0; i < n; i++) xs[i] = all[at + i];
+  const now = $list(kind, p, xs.length);
+  if ($ArrayBuffer.isView(xs)) xs.set(now);
+  else for (let i = 0; i < now.length; i++) xs[i] = now[i];
 }"#)
     (r"$fn", r#"function $fn(f) {
   if (typeof f !== 'function') throw $wrong('a function', f);
@@ -193,7 +200,36 @@ function $moved(o, registry) {
 }"#)
     (r"$all", r#"function $all(kind) { return kind.all.buffer === $memory.buffer ? kind.all : (kind.all = new kind.T($memory.buffer)); }"#)
     (r"$kind", r#"// Lists of one type of number, and the whole memory as such a list.
-function $kind(T) { return { T, size: T.BYTES_PER_ELEMENT, all: new T(0) }; }"#)
+function $kind(T) {
+  return {
+    T, size: T.BYTES_PER_ELEMENT, all: new T(0),
+    from: buffer => new T(buffer),
+    bytes(xs) {
+      if (!(xs instanceof T)) xs = T.from(xs);
+      return new $Uint8Array(xs.buffer, xs.byteOffset, xs.byteLength);
+    },
+  };
+}"#)
+    (r"$whole", r#"// Lists of 64-bit integers that are plain numbers in JavaScript.
+function $whole(check, High) {
+  return {
+    whole: true, size: 8,
+    from(buffer) {
+      const low = new $Uint32Array(buffer), high = new High(buffer), out = new $Float64Array(low.length / 2);
+      for (let i = 0; i < out.length; i++) out[i] = $safe(high[i * 2 + 1] * 4294967296 + low[i * 2]);
+      return out;
+    },
+    bytes(xs) {
+      const out = new $Uint32Array(xs.length * 2);
+      for (let i = 0; i < xs.length; i++) {
+        const x = check(xs[i]);
+        out[i * 2] = x;
+        out[i * 2 + 1] = $Math.floor(x / 4294967296);
+      }
+      return new $Uint8Array(out.buffer);
+    },
+  };
+}"#)
     (r"$safe", r#"function $safe(x) {
   if (x > 9007199254740991 || x < -9007199254740991) throw new $RangeError(`${x} doesn't fit in a number: mark the function or type with @bigint`);
   return x;
@@ -206,14 +242,14 @@ function $kind(T) { return { T, size: T.BYTES_PER_ELEMENT, all: new T(0) }; }"#)
 }"#)
     (r"$nums", r#"function $nums(kind, size) {
   return {
-    r() { const n = $u32.r() * kind.size, p = $at; $at += n; return new kind.T($b.slice(p, p + n).buffer); },
+    r() { const n = $u32.r() * kind.size, p = $at; $at += n; return kind.from($b.slice(p, p + n).buffer); },
     w(xs) {
       $sized(xs, size);
-      if (!(xs instanceof kind.T)) xs = kind.T.from(xs);
+      const bytes = kind.bytes(xs);
       $u32.w(xs.length);
-      $room(xs.byteLength);
-      $o.set(new $Uint8Array(xs.buffer, xs.byteOffset, xs.byteLength), $end);
-      $end += xs.byteLength;
+      $room(bytes.length);
+      $o.set(bytes, $end);
+      $end += bytes.length;
     },
   };
 }"#)
@@ -257,7 +293,7 @@ function $kind(T) { return { T, size: T.BYTES_PER_ELEMENT, all: new T(0) }; }"#)
 ]
 
 /// The parts for values inside others: how to read one from memory, and to write one.
-priv const SCALARS: [(str, str); 26] = [
+priv const SCALARS: [(str, str); 28] = [
     (r"$u8s", r#"$kind($Uint8Array)"#)
     (r"$u16s", r#"$kind($Uint16Array)"#)
     (r"$u32s", r#"$kind($Uint32Array)"#)
@@ -265,6 +301,8 @@ priv const SCALARS: [(str, str); 26] = [
     (r"$i8s", r#"$kind($Int8Array)"#)
     (r"$i16s", r#"$kind($Int16Array)"#)
     (r"$i32s", r#"$kind($Int32Array)"#)
+    (r"$whole_u64s", r#"$whole($as_u64, $Uint32Array)"#)
+    (r"$whole_i64s", r#"$whole($as_i64, $Int32Array)"#)
     (r"$i64s", r#"$kind($BigInt64Array)"#)
     (r"$f32s", r#"$kind($Float32Array)"#)
     (r"$f64s", r#"$kind($Float64Array)"#)

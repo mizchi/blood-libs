@@ -17,6 +17,9 @@ const counts: Map<string, number> = demo.count(['a'])
 const big: bigint = demo.exact(1n, 2n)
 // @ts-expect-error bigint が要る
 demo.exact(1, 2)
+const exact: BigInt64Array = demo.exactLongs([1n])
+// @ts-expect-error bigint が要る
+demo.exactLongs([1])
 demo.scale([1, 2]); demo.scale(new Float64Array(2), 3)
 const xs = [1, 2] as const
 demo.sum(xs)
@@ -36,7 +39,7 @@ if (figure.tag === 'Circle') { const r: number = figure.r + figure.center.x }
 {
   using counter = new Counter()
   const n: number = counter.add(1)
-  const log: BigUint64Array = counter.log()
+  const log: Float64Array = counter.log()
   const parts: Counter[] = counter.split()
   // @ts-expect-error 別の型のもの
   counter.same(new Even(2))
@@ -61,4 +64,4 @@ try { demo.root(-1) } catch (e) {
   BloodError.is(e, 'Nothing')
 }
 demo.delete('a')
-export { greeting, found, surely, counts, big, axis, shade, figure, json, perhaps, other, word }
+export { greeting, found, surely, counts, big, axis, shade, figure, json, perhaps, other, word, exact }

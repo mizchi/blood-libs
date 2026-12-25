@@ -21,6 +21,12 @@ priv fn array_name(n: Number) -> str {
     }
 }
 
+/// The name of what reads and writes lists such as `t`.
+priv fn list_kind(t: Type) -> str {
+    let n = item_number(t)
+    "${if is_wide(n) && !t.args[0].big { "whole_" } else { "" }}${number_name(n)}"
+}
+
 /// A string as JavaScript writes it.
 priv fn quoted(s: str) -> str {
     let out = "'"
@@ -55,7 +61,7 @@ priv fn descriptor(mut s: Script, t: Type) -> str {
     let size = if t.shape == .Array { ", ${t.len}" } else { "" }
     let args: Vec<str> = []
     if !is_numbers(t) { for a in t.args { args.push(descriptor(mut s, a)) } }
-    let made = if is_numbers(t) { "$$nums($$${number_name(item_number(t))}s$size)" } else {
+    let made = if is_numbers(t) { "$$nums($$${list_kind(t)}s$size)" } else {
         "$$${match t.shape { .Maybe => "maybe", .Tuple => "tuple", .Map => "map", .Set => "set", _ => "many" }}(${commas(args)}$size)"
     }
     s.joined.push("const $name = $made;\n")
@@ -141,7 +147,7 @@ priv fn answer(mut s: Script, id: str, target: str, lead: bool, params: Vec<Para
         } else if t.shape == .Text || is_numbers(t) {
             given.push("a$i")
             given.push("n$i")
-            args.push(if t.shape == .Text { "$$text(a$i, n$i)" } else { "$$list($$${number_name(item_number(t))}s, a$i, n$i)" })
+            args.push(if t.shape == .Text { "$$text(a$i, n$i)" } else { "$$list($$${list_kind(t)}s, a$i, n$i)" })
         } else {
             wired = true
             args.push("${descriptor(mut s, t)}.r()")
@@ -181,7 +187,7 @@ priv fn call_text(mut s: Script, f: Function, names: Vec<str>, same: bool, mut b
             args.push("$$put_str($name)")
             args.push("$$n")
         } else if is_numbers(t) {
-            let array = "$$${number_name(item_number(t))}s"
+            let array = "$$${list_kind(t)}s"
             let put = "$$put_list($array, $name${if t.shape == .Array { ", ${t.len}" } else { "" }})"
             if f.params[i].mode == .Change {
                 before.push("let $$p$i; ")
@@ -368,6 +374,7 @@ priv fn write_script(g: Glue, name: str, from: str) -> str {
     }
     if g.known.contains("Js.text") { s.imports.push("    js_text: (p, n) => { $$got = $$text(p, n); },\n") }
     for (kind, number) in NUMBERS { if g.known.contains("Js.list_$kind") { s.imports.push("    js_list_$kind: (p, n) => { $$got = $$list($$${kind}s, p, n); },\n") } }
+    for kind in ["whole_u64", "whole_i64"] { if g.known.contains("Js.list_$kind") { s.imports.push("    js_list_$kind: (p, n) => { $$got = $$list($$${kind}s, p, n); },\n") } }
     if g.known.contains("Js.result") { s.imports.push("    js_result: (k, p) => { $$at = p >>> 0; $$mem(); $$got = $$results[k].r(); },\n") }
     if g.known.contains("Js.fetch") { s.imports.push("    js_fetch: p => { $$mem(); $$b.set($$reply, p >>> 0); },\n") }
     if g.known.contains("Js.refuse") {
