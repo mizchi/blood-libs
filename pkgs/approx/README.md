@@ -5,7 +5,7 @@ Whether two floating point numbers are about equal.
 A port of the Rust crates [`approx`](https://crates.io/crates/approx) 0.5.1 and [`float-cmp`](https://crates.io/crates/float-cmp) 0.10.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-libs@approx-v0.1.0 --path pkgs/approx
+blood pkg add github:mizchi/blood_libs@approx-v0.1.0 --path pkgs/approx
 ```
 
 ```blood

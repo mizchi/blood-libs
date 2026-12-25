@@ -5,7 +5,7 @@ Turns bytes into bytes without zeros. Used to delimit packets on a serial line.
 A port of the Rust crate [`cobs`](https://crates.io/crates/cobs) 0.5.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-libs@cobs-v0.1.0 --path pkgs/cobs
+blood pkg add github:mizchi/blood_libs@cobs-v0.1.0 --path pkgs/cobs
 ```
 
 ```blood

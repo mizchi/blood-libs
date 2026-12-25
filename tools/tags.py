@@ -30,7 +30,7 @@ def set_version(new):
     for package in ROOT.glob("pkgs/*/package.blood"):
         package.write_text(VERSION.sub(rf"\g<1>{new}\g<3>", package.read_text(), count=1))
     for readme in [ROOT / "README.md", *ROOT.glob("pkgs/*/README.md")]:
-        readme.write_text(re.sub(r"(blood-libs@\w+-v)\d+\.\d+\.\d+", rf"\g<1>{new}", readme.read_text()))
+        readme.write_text(re.sub(r"(blood_libs@\w+-v)\d+\.\d+\.\d+", rf"\g<1>{new}", readme.read_text()))
     print(f"{len(versions())} 個のパッケージを {new} にしました")
 
 

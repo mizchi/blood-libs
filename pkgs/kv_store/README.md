@@ -2,10 +2,10 @@
 
 A key-value store with a write-ahead log (WAL), for a single process. It is not called `kv` because Blood has an official package of that name, and a project cannot have both.
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood-libs).
+Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
 ```sh
-blood pkg add github:mizchi/blood-libs@kv_store-v0.1.0 --path pkgs/kv_store --caps Fs
+blood pkg add github:mizchi/blood_libs@kv_store-v0.1.0 --path pkgs/kv_store --caps Fs
 ```
 
 `--caps Fs` lets it read and write files.
@@ -22,7 +22,7 @@ provide { std.sys.MemFs } {
 
 ## A KV store with a WAL
 
-Keys and values are UTF-8 strings. Each command below runs in its own process. On every start, `blood-libs.wal` is replayed from the beginning to restore the latest value of each key and the sizes of the records.
+Keys and values are UTF-8 strings. Each command below runs in its own process. On every start, `blood_libs.wal` is replayed from the beginning to restore the latest value of each key and the sizes of the records.
 
 ```sh
 just kv put name mizchi

@@ -5,7 +5,7 @@ Converts between nested query strings such as `a[b][]=1` and `std.json.Value`.
 A port of the Rust crate [`serde_qs`](https://crates.io/crates/serde_qs) 1.1.3. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-libs@nested_query-v0.1.0 --path pkgs/nested_query
+blood pkg add github:mizchi/blood_libs@nested_query-v0.1.0 --path pkgs/nested_query
 ```
 
 ```blood

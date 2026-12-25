@@ -2,10 +2,10 @@
 
 Falling particles in the style of Noita: sand, water, oil, lava, fire and explosions, with SIMD and threads. It needs only the standard library of Blood.
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood-libs).
+Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
 ```sh
-blood pkg add github:mizchi/blood-libs@sand-v0.1.0 --path pkgs/sand --caps Scheduler
+blood pkg add github:mizchi/blood_libs@sand-v0.1.0 --path pkgs/sand --caps Scheduler
 ```
 
 `--caps Scheduler` lets it use threads.

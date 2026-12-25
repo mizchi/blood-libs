@@ -5,7 +5,7 @@ Normal, gamma, Poisson and other distributions, and weighted choice.
 A port of the Rust crate [`rand_distr`](https://crates.io/crates/rand_distr) 0.6.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-libs@distr-v0.1.0 --path pkgs/distr
+blood pkg add github:mizchi/blood_libs@distr-v0.1.0 --path pkgs/distr
 ```
 
 ```blood

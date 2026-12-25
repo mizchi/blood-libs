@@ -5,7 +5,7 @@ Allocates small rectangles inside a large area, in shelves. Used to gather glyph
 A port of the Rust crate [`etagere`](https://crates.io/crates/etagere) 0.3.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-libs@atlas-v0.1.0 --path pkgs/atlas
+blood pkg add github:mizchi/blood_libs@atlas-v0.1.0 --path pkgs/atlas
 ```
 
 ```blood

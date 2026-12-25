@@ -5,7 +5,7 @@ Reads `WWW-Authenticate` and makes the answers for Basic and Digest (MD5, SHA-25
 A port of the Rust crate [`http-auth`](https://crates.io/crates/http-auth) 0.1.10. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-libs@http_auth-v0.1.0 --path pkgs/http_auth
+blood pkg add github:mizchi/blood_libs@http_auth-v0.1.0 --path pkgs/http_auth
 ```
 
 ```blood

@@ -2,10 +2,10 @@
 
 Writes the contents of [`kv_store`](../kv_store) as a FlatBuffers file, and looks keys up without restoring the rest.
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood-libs).
+Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
 ```sh
-blood pkg add github:mizchi/blood-libs@snapshot-v0.1.0 --path pkgs/snapshot
+blood pkg add github:mizchi/blood_libs@snapshot-v0.1.0 --path pkgs/snapshot
 ```
 
 ```blood
@@ -32,7 +32,7 @@ just flat-bench                                # measure JSON and FlatBuffers in
 just flat encode examples/snapshot.json > demo.bkvs
 just flat get demo.bkvs 言語                    # 日本語 🩸
 just flat decode demo.bkvs                     # show all entries as JSON
-just flat export blood-libs.wal > export.bkvs  # take the latest values out of an existing WAL
+just flat export blood_libs.wal > export.bkvs  # take the latest values out of an existing WAL
 just flat get-sorted export.bkvs name 言語      # check the order once, then binary search in the order given
 ```
 

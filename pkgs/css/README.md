@@ -5,7 +5,7 @@ The tokens of CSS, its rules and declarations, and `2n+1`.
 A port of the Rust crate [`cssparser`](https://crates.io/crates/cssparser) 0.37.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-libs@css-v0.1.0 --path pkgs/css
+blood pkg add github:mizchi/blood_libs@css-v0.1.0 --path pkgs/css
 ```
 
 ```blood

@@ -5,7 +5,7 @@ Turns `\n`, `\x41`, `\u{1f600}`, `\101` and the like back into the characters th
 A port of the Rust crate [`unescaper`](https://crates.io/crates/unescaper) 0.2.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-libs@unescaper-v0.1.0 --path pkgs/unescaper
+blood pkg add github:mizchi/blood_libs@unescaper-v0.1.0 --path pkgs/unescaper
 ```
 
 ```blood

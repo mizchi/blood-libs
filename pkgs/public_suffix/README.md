@@ -5,7 +5,7 @@ Where the part of a domain that anyone can register under ends. Used for the sco
 A port of the Rust crate [`publicsuffix`](https://crates.io/crates/publicsuffix) 2.3.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-libs@public_suffix-v0.1.0 --path pkgs/public_suffix
+blood pkg add github:mizchi/blood_libs@public_suffix-v0.1.0 --path pkgs/public_suffix
 ```
 
 ```blood

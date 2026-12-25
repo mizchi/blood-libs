@@ -8,7 +8,7 @@
 Ports of the Rust crates [`unsigned-varint`](https://crates.io/crates/unsigned-varint) 0.8.0, [`multihash`](https://crates.io/crates/multihash) 0.19.5, [`multibase`](https://crates.io/crates/multibase) 0.9.3 and [`base62`](https://crates.io/crates/base62) 2.3.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-libs@multibase-v0.1.0 --path pkgs/multibase
+blood pkg add github:mizchi/blood_libs@multibase-v0.1.0 --path pkgs/multibase
 ```
 
 ## multibase

@@ -5,7 +5,7 @@ Reads and writes GraphQL queries and schemas.
 A port of the Rust crate [`graphql-parser`](https://crates.io/crates/graphql-parser) 0.4.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-libs@graphql-v0.1.0 --path pkgs/graphql
+blood pkg add github:mizchi/blood_libs@graphql-v0.1.0 --path pkgs/graphql
 ```
 
 ```blood

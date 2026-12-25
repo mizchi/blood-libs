@@ -5,7 +5,7 @@ Compares while ignoring case, as Unicode defines it. `std.text.eq_fold` only loo
 A port of the Rust crate [`caseless`](https://crates.io/crates/caseless) 0.2.2. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-libs@caseless-v0.1.0 --path pkgs/caseless
+blood pkg add github:mizchi/blood_libs@caseless-v0.1.0 --path pkgs/caseless
 ```
 
 ```blood

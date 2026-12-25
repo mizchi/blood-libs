@@ -5,7 +5,7 @@ Reads and writes the 39 character encodings of the WHATWG standard.
 A port of the Rust crate [`encoding_rs`](https://crates.io/crates/encoding_rs) 0.8.44. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-libs@encoding-v0.1.0 --path pkgs/encoding
+blood pkg add github:mizchi/blood_libs@encoding-v0.1.0 --path pkgs/encoding
 ```
 
 ```blood

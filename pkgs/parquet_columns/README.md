@@ -2,10 +2,10 @@
 
 Reads and writes the integer columns of Apache Parquet files. A port of the MoonBit library [mizchi/parquet](https://github.com/mizchi/parquet-mbt) 0.2.3. It is not called `parquet` because Blood has an official package of that name, and a project cannot have both.
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood-libs).
+Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
 ```sh
-blood pkg add github:mizchi/blood-libs@parquet_columns-v0.1.0 --path pkgs/parquet_columns
+blood pkg add github:mizchi/blood_libs@parquet_columns-v0.1.0 --path pkgs/parquet_columns
 ```
 
 ```blood

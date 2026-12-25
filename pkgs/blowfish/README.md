@@ -6,7 +6,7 @@
 Ports of the Rust crates [`blowfish`](https://crates.io/crates/blowfish) 0.10.0 and [`bcrypt`](https://crates.io/crates/bcrypt) 0.19.3. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-libs@blowfish-v0.1.0 --path pkgs/blowfish
+blood pkg add github:mizchi/blood_libs@blowfish-v0.1.0 --path pkgs/blowfish
 ```
 
 ## blowfish

@@ -27,7 +27,7 @@ Every library is a package of its own in [`pkgs/`](pkgs). There are 151. Each ha
 To add one to your project, name its tag and its folder. The packages it needs from this repository come along.
 
 ```sh
-blood pkg add github:mizchi/blood-libs@heck-v0.1.0 --path pkgs/heck
+blood pkg add github:mizchi/blood_libs@heck-v0.1.0 --path pkgs/heck
 ```
 
 **Use the same version for all packages from here.** Blood does not accept two packages that bring the same dependency from different commits, even if its contents are the same. So every release tags all packages at one commit.

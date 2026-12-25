@@ -5,7 +5,7 @@ The binary data that Rust programs write with serde. Reads and writes bincode 1,
 A port of the Rust crates [`bincode`](https://crates.io/crates/bincode) 2.0.1 and [`postcard`](https://crates.io/crates/postcard) 1.2.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-libs@bincode-v0.1.0 --path pkgs/bincode
+blood pkg add github:mizchi/blood_libs@bincode-v0.1.0 --path pkgs/bincode
 ```
 
 ```blood

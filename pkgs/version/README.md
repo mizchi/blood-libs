@@ -5,7 +5,7 @@ Compares version numbers that have no fixed form.
 A port of the Rust crate [`version-compare`](https://crates.io/crates/version-compare) 0.2.2. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-libs@version-v0.1.0 --path pkgs/version
+blood pkg add github:mizchi/blood_libs@version-v0.1.0 --path pkgs/version
 ```
 
 ```blood

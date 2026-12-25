@@ -2,10 +2,10 @@
 
 Reads and writes [FlatBuffers](https://flatbuffers.dev/). The code and the `.fbs` schema are generated from Blood structs with `@derive`.
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood-libs).
+Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
 ```sh
-blood pkg add github:mizchi/blood-libs@flatbuffers-v0.1.0 --path pkgs/flatbuffers
+blood pkg add github:mizchi/blood_libs@flatbuffers-v0.1.0 --path pkgs/flatbuffers
 ```
 
 ```blood

@@ -5,7 +5,7 @@ Twofish. Keys are 16, 24 or 32 bytes.
 A port of the Rust crate [`twofish`](https://crates.io/crates/twofish) 0.8.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-libs@twofish-v0.1.0 --path pkgs/twofish
+blood pkg add github:mizchi/blood_libs@twofish-v0.1.0 --path pkgs/twofish
 ```
 
 ```blood

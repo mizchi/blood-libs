@@ -5,7 +5,7 @@ Reads the URIs of RFC 3986 and the IRIs of RFC 3987, resolves relative reference
 A port of the Rust crate [`iri-string`](https://crates.io/crates/iri-string) 0.7.16. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-libs@iri-v0.1.0 --path pkgs/iri
+blood pkg add github:mizchi/blood_libs@iri-v0.1.0 --path pkgs/iri
 ```
 
 ```blood
