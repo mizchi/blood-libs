@@ -248,6 +248,7 @@ priv struct Batch {
     first: u64
     end: u64
     facts: Vec<Facts> = []
+    life: Life = Life {}
     census: Census = Census {}
     error: Option<Error> = .None
     // 定数を置く場所と、その広さ。
@@ -289,10 +290,11 @@ priv fn split_jobs(p: Program, mut jobs: Vec<Job>) -> Vec<Batch> {
 
 priv fn check_batch(mut b: Batch, p: Program, jobs: Vec<Job>) {
     b.census = Census { accesses: Vec.filled<u64>(p.layout.memories.len(), 0), lookups: Vec.filled<u64>(p.layout.tables.len(), 0) }
+    let c = Check {}
     for k in b.first..b.end {
         let inst = p.layout.instances[jobs[k].instance]
         let m = p.modules[inst.module]
-        match try check_function(mut b.census, p.layout, m, inst, p.files[m.file].view_of(), jobs[k].index) {
+        match try check_function(mut c, mut b.census, p.layout, m, inst, p.files[m.file].view_of(), jobs[k].index) {
             .Ok(x) => {
                 b.room += x.pool
                 b.facts.push(x)
@@ -303,11 +305,13 @@ priv fn check_batch(mut b: Batch, p: Program, jobs: Vec<Job>) {
             }
         }
     }
+    std.mem.swap(mut b.life, mut c.life)
 }
 
 /// まとまり 1 つを、先頭を 0 番地とする機械語にする。base は、全体で共有する部分。
 priv fn translate_batch(mut b: Batch, base: Fast, p: Program, jobs: Vec<Job>) {
     let f = Fast { target: base.target.clone(), plan: base.plan.clone(), traps: base.traps.clone(), stubs: base.stubs.clone(), pool_at: b.pool_at }
+    std.mem.swap(mut b.life, mut f.life)
     let most: u64 = if f.target.arm { 0x07000000 } else { 0x0f000000 }
     for k in b.first..b.end {
         let inst = p.layout.instances[jobs[k].instance]
@@ -318,6 +322,8 @@ priv fn translate_batch(mut b: Batch, base: Fast, p: Program, jobs: Vec<Job>) {
         if f.code.len() > most || f.pool_at - f.target.pool + f.pool.len() > 0x7f00000 { b.error = .Some(.Unsupported("program is too large")) }
         if b.error is .Some(_) { return }
     }
+    // 場所が足りなければ作り直すので、戻しておく。
+    std.mem.swap(mut b.life, mut f.life)
     b.made = .Some(f)
 }
 

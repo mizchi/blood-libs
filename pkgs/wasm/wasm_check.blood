@@ -11,7 +11,7 @@ priv struct Facts {
     locals: Vec<u8> = []
     // ローカルごとの使用回数。ループの中は深さに応じて重くする。
     weight: Vec<u64> = []
-    life: Life = Life {}
+    life: Span = Span {}
     // 呼び出しの回数。重みは同じ。
     calls: u64 = 0
     // オペランドスタックの最大の深さ。
@@ -100,6 +100,7 @@ priv struct CheckScope {
 priv fn label_count(m: Module, s: CheckScope) -> u64 { if s.op == 3 { param_count(m, s.shape) } else { result_count(m, s.shape) } }
 priv fn label_at(m: Module, s: CheckScope, k: u64) -> u8 { if s.op == 3 { param_at(m, s.shape, k) } else { result_at(m, s.shape, k) } }
 
+/// 検証の間に使う場所。関数ごとに作り直さず、まとまりの中で使い回す。
 priv struct Check {
     types: Vec<u8> = []
     scopes: Vec<CheckScope> = []
@@ -119,6 +120,8 @@ priv struct Check {
     events: Vec<u64> = []
     at: u64 = 0
     loops: u64 = 0
+    sweeper: Sweeper = Sweeper {}
+    life: Life = Life {}
 }
 
 @inline(always)
@@ -633,11 +636,20 @@ priv fn check_tail(mut c: Check, m: Module, t: FuncType) fails { Error } {
 }
 
 /// index 番目の関数を検証し、変換に使う事実を返す。
-priv fn check_function(mut n: Census, l: Layout, m: Module, inst: Instance, data: [u8], index: u64) -> Facts fails { Error } {
+priv fn check_function(mut c: Check, mut n: Census, l: Layout, m: Module, inst: Instance, data: [u8], index: u64) -> Facts fails { Error } {
     let type_index = m.funcs[index]
     let code = m.codes[index - m.imported_funcs]
     let r = reader(data, code.start, code.end)
-    let c = Check {}
+    c.types.clear()
+    c.scopes.clear()
+    c.weight = 1
+    c.watching = false
+    c.reads.clear()
+    c.entered.clear()
+    c.levels.clear()
+    c.totals.clear()
+    c.events.clear()
+    c.loops = 0
     for t in m.types[type_index.to_u64()].params { c.facts.locals.push(t) }
     let total: u64 = 0
     for i in 0..count(mut r)? {
@@ -656,6 +668,6 @@ priv fn check_function(mut n: Census, l: Layout, m: Module, inst: Instance, data
     for t in c.facts.locals { if t == V128 { c.facts.vectors = true } }
     let facts = Facts {}
     std.mem.swap(mut facts, mut c.facts)
-    facts.life = find_life(c.events, facts.locals.len(), c.loops, facts.calls)
+    facts.life = find_life(mut c.sweeper, c.events, facts.locals.len(), c.loops, facts.calls, mut c.life)
     facts
 }

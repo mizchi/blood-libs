@@ -138,6 +138,14 @@ priv fn fast_arithmetic(mut f: Fast, w: u64, op: u64, digit: u64, commutes: bool
         result(mut f, t, d, a, NONE)
         return
     }
+    if op == 0x1af && immediate {
+        // 定数との積は、元の値を写さずに求められる。
+        let rm = rm_of(mut f, a)
+        rrm(mut f.code, w, if v < 128 { 0x6b } else { 0x69 }, d, rm)
+        if v < 128 { imm8(mut f.code, v) } else { imm32(mut f.code, v) }
+        result(mut f, t, d, a, NONE)
+        return
+    }
     let ra = reg_of(f, a)
     if op == 0x03 && ra != NOREG && (ra != d || b.shift != 0) {
         // 3 つのレジスタを使う加算は lea で書く。
@@ -157,17 +165,7 @@ priv fn fast_arithmetic(mut f: Fast, w: u64, op: u64, digit: u64, commutes: bool
     if b.shift != 0 {
         let rb = reg_of(f, b)
         rmem(mut f.code, w, 0x8d, d, Mem { base: d, index: rb, scale: b.shift })
-    } else if immediate {
-        if op == 0x1af {
-            if v < 128 {
-                rr(mut f.code, w, 0x6b, d, d)
-                imm8(mut f.code, v)
-            } else {
-                rr(mut f.code, w, 0x69, d, d)
-                imm32(mut f.code, v)
-            }
-        } else { alu_imm(mut f.code, w, digit, Rm { reg: d }, v) }
-    } else if b.kind == K_CONST {
+    } else if immediate { alu_imm(mut f.code, w, digit, Rm { reg: d }, v) } else if b.kind == K_CONST {
         mov_imm(mut f.code, R11, v)
         rr(mut f.code, w, op, d, R11)
     } else {
@@ -295,6 +293,11 @@ priv fn shift(mut f: Fast, w: u64, digit: u64, op: u64) {
         let ra = reg_of(f, a)
         if digit == 1 && ra != NOREG && ra != d {
             vrr(mut f.code, 0xf203f0 | if w == 1 { WIDE } else { 0 }, d, 0, ra)
+        } else if digit == 4 && n <= 3 && ra != NOREG && ra != d {
+            // 小さい左シフトは、番地の計算の形で書くと写さずに済む。
+            rmem(mut f.code, w, 0x8d, d, if n == 1 { Mem { base: ra, index: ra } } else { Mem { index: ra, scale: n } })
+            result(mut f, t, d, a, NONE)
+            return
         } else {
             put_in(mut f, d, a)
             rr(mut f.code, w, 0xc1, digit, d)

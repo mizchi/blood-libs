@@ -11,7 +11,7 @@ namespace wasm
 // できごとの種類。下の 3 ビットに置き、上の 32 ビットを命令の位置、間の 29 ビットを引数とする。
 priv const E_READ: u64 = 0
 priv const E_WRITE: u64 = 1
-// 区間の始まり。引数は、ループならその通し番号（1 から）、if なら 1 << 28、ほかは 0。
+// 区間の始まり。引数は、ループならその通し番号（1 から）、if なら OPEN_IF、ほかは 0。
 priv const E_OPEN: u64 = 2
 priv const E_ELSE: u64 = 3
 // 区間の終わり。引数は、ループならその通し番号、ほかは 0。
@@ -28,12 +28,11 @@ priv const OPEN_IF: u64 = 1 << 28
 // 調べるローカルの数の上限は、この 64 倍。それより後ろのローカルは、いつも読まれるとみなす。
 priv const LIFE_WORDS: u64 = 16
 
-/// 調べた結果。集合はどれも、ローカルの番号をビットの位置とする words 個の数で表す。
+/// まとまりの中の全関数の答えを、続けて並べたもの。集合はどれも、ローカルの番号をビットの位置とする何語かで表す。
 priv struct Life {
-    words: u64 = 0
-    // その後に読まれない読み出しの位置。後ろから順に並ぶ。
+    // その後に読まれない読み出しの位置。関数の中では後ろから順に並ぶ。
     lasts: Vec<u32> = []
-    // 呼び出しの位置と、その後に読まれるローカルの集合。後ろから順に並ぶ。
+    // 呼び出しの位置と、その後に読まれるローカルの集合。関数の中では後ろから順に並ぶ。
     calls: Vec<u32> = []
     kept: Vec<u64> = []
     // 関数の入口で読まれるローカルの集合。
@@ -42,28 +41,55 @@ priv struct Life {
     crossed: Vec<u64> = []
 }
 
-/// ローカル i が集合 set[at..at+words] に入っているか。調べていない番号なら、入っているとみなす。
+/// 1 つの関数の答えが、Life のどこにあるか。words は集合 1 つの語数。
+/// lasts と calls は後ろから使うので、終わりの位置を持つ。kept は calls の始まりに対応する位置。
+@derive(Copy)
+priv struct Span { words: u64 = 0, first: u64 = 0, last: u64 = 0, call: u64 = 0, calls: u64 = 0, kept: u64 = 0, entry: u64 = 0, crossed: u64 = 0 }
+
+/// ローカル i が、set の at から始まる集合に入っているか。調べていない番号なら、入っているとみなす。
 @inline(always)
 priv fn in_life(set: Vec<u64>, at: u64, words: u64, i: u64) -> bool { i >> 6 >= words || set[at + (i >> 6)] >> (i & 63) & 1 != 0 }
 
+/// たどる間だけ使う場所。関数ごとに作り直さずに使い回す。
+priv struct Sweeper {
+    live: Vec<u64> = []
+    // いまいるループのどれかの先頭で読まれる集合。
+    around: Vec<u64> = []
+    // 区間ごとの、分岐の行き先で読まれる集合と、if の条件が成り立たないときに読まれる集合。
+    // ループでは、2 つ目に、入る前の around を置く。
+    scopes: Vec<u64> = []
+    // ループごとの、外の値が読まれない場合と読まれる場合の、先頭で読まれる集合。
+    heads: Vec<u64> = []
+}
+
+priv fn refill(mut v: Vec<u64>, n: u64) {
+    v.clear()
+    for _ in 0..n { v.push(0) }
+}
+
 /// loops はループの数、calls は呼び出しの重みの合計。
-priv fn find_life(events: Vec<u64>, locals: u64, loops: u64, calls: u64) -> Life {
+priv fn find_life(mut s: Sweeper, events: Vec<u64>, locals: u64, loops: u64, calls: u64, mut out: Life) -> Span {
     let words = std.num.min((locals + 63) / 64, LIFE_WORDS)
-    let out = Life { words, entry: Vec.filled<u64>(words, 0), crossed: Vec.filled<u64>(locals, 0) }
-    for i in words * 64..locals { out.crossed[i] = calls }
-    // ループごとに、外の値が読まれない場合と読まれる場合の、先頭で読まれる集合。
-    let heads: Vec<u64> = Vec.filled<u64>((loops + 1) * 2 * words, 0)
-    if loops > 0 { sweep_loops(events, words, mut heads) }
-    sweep(events, heads, mut out)
-    out
+    let span = Span { words, first: out.lasts.len(), call: out.calls.len(), kept: out.kept.len(), entry: out.entry.len(), crossed: out.crossed.len() }
+    for i in 0..locals { out.crossed.push(if i < words * 64 { 0 } else { calls }) }
+    refill(mut s.heads, (loops + 1) * 2 * words)
+    if words == 1 {
+        if loops > 0 { sweep_loops_short(mut s, events) }
+        sweep_short(mut s, events, span.crossed, mut out)
+    } else {
+        if loops > 0 { sweep_loops(mut s, events, words) }
+        sweep(mut s, events, words, span.crossed, mut out)
+    }
+    span.last = out.lasts.len()
+    span.calls = out.calls.len()
+    span
 }
 
 /// 1 度目。2 通りの集合を並べて持つ。
-priv fn sweep_loops(events: Vec<u64>, words: u64, mut heads: Vec<u64>) {
+priv fn sweep_loops(mut s: Sweeper, events: Vec<u64>, words: u64) {
     let both = 2 * words
-    let live = Vec.filled<u64>(both, 0)
-    // 区間ごとの、分岐の行き先で読まれる集合と、if の条件が成り立たないときに読まれる集合。
-    let scopes = Vec.filled<u64>(2 * both, 0)
+    refill(mut s.live, both)
+    refill(mut s.scopes, 2 * both)
     let k = events.len()
     while k > 0 {
         k -= 1
@@ -75,49 +101,44 @@ priv fn sweep_loops(events: Vec<u64>, words: u64, mut heads: Vec<u64>) {
                 if w >= words { continue }
                 let bit = 1u64 << (x & 63)
                 if e & 7 == E_READ {
-                    live[w] |= bit
-                    live[w + words] |= bit
+                    s.live[w] |= bit
+                    s.live[w + words] |= bit
                 } else {
-                    live[w] = live[w] & ~bit
-                    live[w + words] = live[w + words] & ~bit
+                    s.live[w] = s.live[w] & ~bit
+                    s.live[w + words] = s.live[w + words] & ~bit
                 }
             }
             2 => {
-                let top = scopes.len() - 2 * both
-                if x == OPEN_IF { for i in 0..both { live[i] |= scopes[top + both + i] } } else if x != 0 { for i in 0..both { heads[x * both + i] = live[i] } }
-                scopes.truncate(top)
+                let top = s.scopes.len() - 2 * both
+                if x == OPEN_IF { for i in 0..both { s.live[i] |= s.scopes[top + both + i] } } else if x != 0 { for i in 0..both { s.heads[x * both + i] = s.live[i] } }
+                s.scopes.truncate(top)
             }
-            3 => swap_arm(mut live, mut scopes, both)
-            4 => {
-                for _ in 0..2 { for i in 0..both { scopes.push(if x == 0 { live[i] } else if i < words { 0 } else { ~0 }) } }
-            }
+            3 => swap_arm(mut s, both)
+            4 => { for _ in 0..2 { for i in 0..both { s.scopes.push(if x == 0 { s.live[i] } else if i < words { 0 } else { ~0 }) } } }
             5 => {
-                let at = scopes.len() - 2 * both * (x + 1)
-                for i in 0..both { live[i] |= scopes[at + i] }
+                let at = s.scopes.len() - 2 * both * (x + 1)
+                for i in 0..both { s.live[i] |= s.scopes[at + i] }
             }
-            6 => { for i in 0..both { live[i] = 0 } }
+            6 => { for i in 0..both { s.live[i] = 0 } }
             _ => ()
         }
     }
 }
 
 /// else の手前まで戻ったとき。ここまでの集合を条件が成り立たないときのものとして覚え、終わりの集合からやり直す。
-priv fn swap_arm(mut live: Vec<u64>, mut scopes: Vec<u64>, n: u64) {
-    let top = scopes.len() - 2 * n
+priv fn swap_arm(mut s: Sweeper, n: u64) {
+    let top = s.scopes.len() - 2 * n
     for i in 0..n {
-        scopes[top + n + i] = live[i]
-        live[i] = scopes[top + i]
+        s.scopes[top + n + i] = s.live[i]
+        s.live[i] = s.scopes[top + i]
     }
 }
 
-/// 2 度目。答えを out に書く。
-priv fn sweep(events: Vec<u64>, heads: Vec<u64>, mut out: Life) {
-    let words = out.words
-    let live = Vec.filled<u64>(words, 0)
-    // いまいるループのどれかの先頭で読まれる集合。
-    let around = Vec.filled<u64>(words, 0)
-    // ループの区間では、後ろの半分に、入る前の around を置く。
-    let scopes = Vec.filled<u64>(2 * words, 0)
+/// 2 度目。答えを out に書く。crossed は、out.crossed の中でこの関数の分が始まる位置。
+priv fn sweep(mut s: Sweeper, events: Vec<u64>, words: u64, crossed: u64, mut out: Life) {
+    refill(mut s.live, words)
+    refill(mut s.around, words)
+    refill(mut s.scopes, 2 * words)
     let k = events.len()
     while k > 0 {
         k -= 1
@@ -128,47 +149,165 @@ priv fn sweep(events: Vec<u64>, heads: Vec<u64>, mut out: Life) {
                 let w = x >> 6
                 if w >= words { continue }
                 let bit = 1u64 << (x & 63)
-                if live[w] & bit == 0 {
-                    live[w] |= bit
+                if s.live[w] & bit == 0 {
+                    s.live[w] |= bit
                     out.lasts.push((e >> 32).to_u32())
                 }
             }
-            1 => { if x >> 6 < words { live[x >> 6] = live[x >> 6] & ~(1u64 << (x & 63)) } }
+            1 => { if x >> 6 < words { s.live[x >> 6] = s.live[x >> 6] & ~(1u64 << (x & 63)) } }
             2 => {
-                let top = scopes.len() - 2 * words
-                if x == OPEN_IF { for i in 0..words { live[i] |= scopes[top + words + i] } } else if x != 0 { for i in 0..words { around[i] = scopes[top + words + i] } }
-                scopes.truncate(top)
+                let top = s.scopes.len() - 2 * words
+                if x == OPEN_IF { for i in 0..words { s.live[i] |= s.scopes[top + words + i] } } else if x != 0 { for i in 0..words { s.around[i] = s.scopes[top + words + i] } }
+                s.scopes.truncate(top)
             }
-            3 => swap_arm(mut live, mut scopes, words)
+            3 => swap_arm(mut s, words)
             4 => {
                 if x == 0 {
-                    for _ in 0..2 { for i in 0..words { scopes.push(live[i]) } }
+                    for _ in 0..2 { for i in 0..words { s.scopes.push(s.live[i]) } }
                     continue
                 }
                 let at = x * 2 * words
-                for i in 0..words { scopes.push(heads[at + i] | heads[at + words + i] & around[i]) }
+                for i in 0..words { s.scopes.push(s.heads[at + i] | s.heads[at + words + i] & s.around[i]) }
                 for i in 0..words {
-                    scopes.push(around[i])
-                    around[i] |= scopes[scopes.len() - 1 - words]
+                    s.scopes.push(s.around[i])
+                    s.around[i] |= s.scopes[s.scopes.len() - 1 - words]
                 }
             }
             5 => {
-                let at = scopes.len() - 2 * words * (x + 1)
-                for i in 0..words { live[i] |= scopes[at + i] }
+                let at = s.scopes.len() - 2 * words * (x + 1)
+                for i in 0..words { s.live[i] |= s.scopes[at + i] }
             }
-            6 => { for i in 0..words { live[i] = 0 } }
+            6 => { for i in 0..words { s.live[i] = 0 } }
             _ => {
                 out.calls.push((e >> 32).to_u32())
                 for w in 0..words {
-                    let rest = live[w]
-                    out.kept.push(rest)
-                    while rest != 0 {
-                        out.crossed[w * 64 + rest.trailing_zeros()] += x
-                        rest = rest & (rest - 1)
-                    }
+                    out.kept.push(s.live[w])
+                    cross(mut out, crossed + w * 64, s.live[w], x)
                 }
             }
         }
     }
-    for i in 0..words { out.entry[i] = live[i] }
+    for i in 0..words { out.entry.push(s.live[i]) }
+}
+
+/// 呼び出しの後で読まれるローカルに、その重みを足す。
+@inline(always)
+priv fn cross(mut out: Life, at: u64, live: u64, weight: u64) {
+    let rest = live
+    while rest != 0 {
+        out.crossed[at + rest.trailing_zeros()] += weight
+        rest = rest & (rest - 1)
+    }
+}
+
+// ---- 集合が 1 語で足りるとき ----
+//
+// ほとんどの関数はローカルが 64 個以下なので、同じことを変数だけで書いておく。
+
+priv fn sweep_loops_short(mut s: Sweeper, events: Vec<u64>) {
+    let few: u64 = 0
+    let many: u64 = 0
+    refill(mut s.scopes, 4)
+    let k = events.len()
+    while k > 0 {
+        k -= 1
+        let e = events[k]
+        let x = e >> 3 & 0x1fffffff
+        match e & 7 {
+            0 => {
+                few |= 1u64 << (x & 63)
+                many |= 1u64 << (x & 63)
+            }
+            1 => {
+                few = few & ~(1u64 << (x & 63))
+                many = many & ~(1u64 << (x & 63))
+            }
+            2 => {
+                let many_other = s.scopes.pop() ?? 0
+                let few_other = s.scopes.pop() ?? 0
+                s.scopes.truncate(s.scopes.len() - 2)
+                if x == OPEN_IF {
+                    few |= few_other
+                    many |= many_other
+                } else if x != 0 {
+                    s.heads[x * 2] = few
+                    s.heads[x * 2 + 1] = many
+                }
+            }
+            3 => {
+                let top = s.scopes.len() - 4
+                s.scopes[top + 2] = few
+                s.scopes[top + 3] = many
+                few = s.scopes[top]
+                many = s.scopes[top + 1]
+            }
+            4 => {
+                let a: u64 = if x == 0 { few } else { 0 }
+                let b: u64 = if x == 0 { many } else { ~0 }
+                s.scopes.push(a)
+                s.scopes.push(b)
+                s.scopes.push(a)
+                s.scopes.push(b)
+            }
+            5 => {
+                let at = s.scopes.len() - 4 * (x + 1)
+                few |= s.scopes[at]
+                many |= s.scopes[at + 1]
+            }
+            6 => {
+                few = 0
+                many = 0
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn sweep_short(mut s: Sweeper, events: Vec<u64>, crossed: u64, mut out: Life) {
+    let live: u64 = 0
+    let around: u64 = 0
+    refill(mut s.scopes, 2)
+    let k = events.len()
+    while k > 0 {
+        k -= 1
+        let e = events[k]
+        let x = e >> 3 & 0x1fffffff
+        match e & 7 {
+            0 => {
+                let bit = 1u64 << (x & 63)
+                if live & bit == 0 { out.lasts.push((e >> 32).to_u32()) }
+                live |= bit
+            }
+            1 => live = live & ~(1u64 << (x & 63))
+            2 => {
+                let other = s.scopes.pop() ?? 0
+                s.scopes.truncate(s.scopes.len() - 1)
+                if x == OPEN_IF { live |= other } else if x != 0 { around = other }
+            }
+            3 => {
+                let top = s.scopes.len() - 2
+                s.scopes[top + 1] = live
+                live = s.scopes[top]
+            }
+            4 => {
+                if x == 0 {
+                    s.scopes.push(live)
+                    s.scopes.push(live)
+                } else {
+                    let head = s.heads[x * 2] | s.heads[x * 2 + 1] & around
+                    s.scopes.push(head)
+                    s.scopes.push(around)
+                    around |= head
+                }
+            }
+            5 => live |= s.scopes[s.scopes.len() - 2 * (x + 1)]
+            6 => live = 0
+            _ => {
+                out.calls.push((e >> 32).to_u32())
+                out.kept.push(live)
+                cross(mut out, crossed, live, x)
+            }
+        }
+    }
+    out.entry.push(live)
 }
