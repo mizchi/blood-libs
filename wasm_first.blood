@@ -1,47 +1,13 @@
 namespace playground.wasm
 
-// 初めて見る入力を、Clang を起動せずに実行ファイルにする。
+// 初めて見る入力を、できるだけ Clang に頼らずに実行ファイルにする。
 //
-// WASI などの実行環境は入力によらないので、空の塊を固定番地に置いた実行ファイル（台）として
-// 一度だけコンパイルしておく。入力ごとの仕事は、台の写しの末尾に塊を足し、ELF の
-// プログラムヘッダがそれを指すように書き換えるだけで済む。
+// WASI などの実行環境は入力によらない。空の区画を固定番地に置いた実行ファイル（台）として一度だけ
+// コンパイルしておき、入力ごとには、台の写しに機械語を足してヘッダを書き換えるだけにする。
+// core module なら Clang は要らない。component のアダプタだけは C なので、1 回だけ Clang を呼ぶ。
 
-/// 台の C。host 関数は番号で選び、メモリは状態の領域を通して知る。
-priv fn base_source() -> (std.bytes.Bytes, Vec<str>) {
-    let l = Layout {}
-    let names: Vec<str> = []
-    for i in 0..P1.len() {
-        let _ = preview1(mut l, P1[i].0, .Some(0))
-        names.push("p1_${P1[i].0}")
-    }
-    let _ = host_import(mut l, "wasi_snapshot_preview1", "proc_exit", .None)
-    let _ = host_import(mut l, "bench", "start", .None)
-    let _ = host_import(mut l, "bench", "end", .None)
-    for name in ["p1_proc_exit", "bench_start", "bench_end"] { names.push(name.clone()) }
-    let out = std.bytes.Bytes.new()
-    out.push_str(NEEDS)
-    out.push_str(RUNTIME)
-    out.push_str("#define PUBLIC static\n")
-    out.push_str(SIMD)
-    let u = Uses {}
-    emit_types(mut out, l, mut u)
-    out.push_str(WASI)
-    out.push_str(WASI_P1)
-    out.push_str(FAST)
-    out.push_str("#define M0 HEAD[9]\n#define N0 (*(u64*)HEAD[10])\n")
-    let table = "static const void*const hosts[]={"
-    for i in 0..l.funcs.len() {
-        if l.funcs[i].origin is .Host { body } {
-            out.push_str("static ${prototype(l, i)}{$body}\n")
-            emit_exit(mut out, l.sigs[l.funcs[i].sig], i, "w$i")
-            table.push("h$i,")
-        }
-    }
-    out.push_str(table)
-    out.push_str("};\n")
-    out.push_str(BASE_MAIN)
-    (out, names)
-}
+// 固定番地に置く区画。番地は STATE_BASE、POOL_BASE、CODE_BASE、GLUE_BASE、GLUE_DATA と同じ。
+priv const SECTIONS: str = "-Wl,--section-start=.wasm_state=0x10000000,--section-start=.wasm_pool=0x18000000,--section-start=.wasm_code=0x20000000,--section-start=.wasm_glue=0x30000000,--section-start=.wasm_data=0x38000000,--section-start=.wasm_high=0x100000000000"
 
 // 生成するコードが前提にする命令。
 priv const NEEDS: str = r#"
@@ -51,9 +17,15 @@ priv const NEEDS: str = r#"
 #define NULL_ENTRY 1
 "#
 
-priv const BASE_MAIN: str = r#"
+/// 台が使えない CPU だったときの、Clang のエラーに含まれる文。
+pub const NO_BASE: str = "first tier needs x86-64-v3"
+
+priv const EMPTY_SECTIONS: str = r#"
 __asm__(".section .wasm_state,\"aw\"\n.fill 16\n.section .wasm_pool,\"a\"\n.fill 16\n.section .wasm_code,\"ax\"\n.fill 16\n"
-        ".text\n");
+        ".section .wasm_glue,\"ax\"\n.fill 16\n.section .wasm_data,\"aw\"\n.fill 16\n.text\n");
+"#
+
+priv const CORE_MAIN: str = r#"
 int main(int argc, char **argv) {
   runtime_start();
   wasi_start(argc, argv);
@@ -66,31 +38,116 @@ int main(int argc, char **argv) {
 }
 "#
 
-// 固定番地に置く区画。番地は STATE_BASE、POOL_BASE、CODE_BASE と同じ。
-priv const SECTIONS: str = "-Wl,--section-start=.wasm_state=0x10000000,--section-start=.wasm_pool=0x18000000,--section-start=.wasm_code=0x20000000,--section-start=.wasm_high=0x100000000000"
+// 静的にリンクした libc では、この関数たちの実体が起動時に選ばれる。番地が決まっている包みを用意する。
+priv const COMPONENT_MAIN: str = r#"
+void *rt_memcpy(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
+void *rt_memmove(void *d, const void *s, size_t n) { return memmove(d, s, n); }
+void *rt_memset(void *d, int c, size_t n) { return memset(d, c, n); }
+int rt_memcmp(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
+void *rt_memchr(const void *a, int c, size_t n) { return memchr(a, c, n); }
+size_t rt_strlen(const char *s) { return strlen(s); }
+int main(int argc, char **argv) { return ((int (*)(int, char **))HEAD[0])(argc, argv); }
+"#
 
-/// 台の作り方。C と、Clang の引数。
-pub struct BaseRecipe { source: std.bytes.Bytes, args: Vec<str> }
-
-pub fn base_recipe() -> BaseRecipe {
-    let args: Vec<str> = ["-x", "c", "-std=gnu11", "-w", "-O2", "-ffp-contract=off", "-fwrapv", "-fno-math-errno", "-fno-stack-protector",
-        "-fno-asynchronous-unwind-tables", "-fno-ident", "-march=native", "-fno-pie", "-no-pie", "-static", "-s", SECTIONS.clone()]
-    BaseRecipe { source: base_source().0, args }
+/// 速い段の材料。
+pub struct Draft {
+    // 使う台の種類。component なら、実行環境のどのまとまりを使うか。
+    parts: Option<Parts>
+    // component のアダプタの C。core module なら空。
+    glue: std.bytes.Bytes
+    blob: Blob
 }
 
-/// 台が使えない CPU だったときの、Clang のエラーに含まれる文。
-pub const NO_BASE: str = "first tier needs x86-64-v3"
-
-/// 台を使えるか。いまは Linux の x86-64 だけ。
+/// 速い段を使えるか。いまは Linux の x86-64 だけ。
 pub fn has_first_tier() -> bool needs { std.sys.Env } { std.os.target() is .Linux && std.os.host_arch() == .Some(std.os.CpuArch.X86_64) }
 
-/// WASI preview1 の core module を、台の写しに機械語を足した実行ファイルにする。component なら None。
-pub fn assemble(base: Vec<u8>, move data: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
-    if data.len() >= 8 && data[4] == 0x0d && data[6] == 1 { return .None }
+/// どの C を作るにも使う Clang の引数。
+pub fn base_flags(cpu: str) -> Vec<str> {
+    ["-std=gnu11", "-w", "-ffp-contract=off", "-fwrapv", "-fno-math-errno", "-fno-stack-protector", "-fno-asynchronous-unwind-tables",
+        "-fno-ident", "-march=$cpu", "-fno-pie"]
+}
+
+/// 台をリンクするときの引数。
+pub fn base_link() -> Vec<str> { ["-O2", "-no-pie", "-static", SECTIONS.clone(), "-lm"] }
+
+/// preview1 の全関数。並び順の番号で呼び分ける。
+priv fn core_hosts() -> (Layout, Vec<str>) {
+    let l = Layout {}
+    let names: Vec<str> = []
+    for i in 0..P1.len() {
+        let _ = preview1(mut l, P1[i].0, .Some(0))
+        names.push("p1_${P1[i].0}")
+    }
+    let _ = host_import(mut l, "wasi_snapshot_preview1", "proc_exit", .None)
+    let _ = host_import(mut l, "bench", "start", .None)
+    let _ = host_import(mut l, "bench", "end", .None)
+    for name in ["p1_proc_exit", "bench_start", "bench_end"] { names.push(name.clone()) }
+    (l, names)
+}
+
+/// 台の種類の名前。同じ名前なら同じ台を使い回せる。
+pub fn base_name(d: Draft) -> str {
+    let .Some(p) = d.parts else { return "core" }
+    "component${if p.concurrent { "-async" } else { "" }}${if p.wasi { "-p2" } else { "" }}${if p.p3 { "-p3" } else { "" }}"
+}
+
+/// 台の C と、アダプタより先に読む共通部分の C。
+pub fn base_sources(d: Draft) -> (std.bytes.Bytes, std.bytes.Bytes) {
+    let base = std.bytes.Bytes.new()
+    let prefix = std.bytes.Bytes.new()
+    let .Some(p) = d.parts else { return (core_base(), prefix) }
+    let library = component_library(p, "#define HM HEAD[9]\n#define HN (*(u64*)HEAD[10])\n#define HOST_GROW(n) (u32)fast_grow(HEAD[11],n)\n")
+    base.push_str("#define LIBRARY 1\n")
+    prefix.push_str("#define GLUE 1\n")
+    for text in [NEEDS, RUNTIME, "#define PUBLIC static\n", SIMD, FAST] {
+        base.push_str(text)
+        prefix.push_str(text)
+    }
+    for text in library {
+        base.push_str(text)
+        prefix.push_str(text)
+    }
+    for text in [EMPTY_SECTIONS, COMPONENT_MAIN] { base.push_str(text) }
+    (base, prefix)
+}
+
+/// core module の台。WASI の関数は、読み書きするメモリを状態の領域から知る。
+priv fn core_base() -> std.bytes.Bytes {
+    let (l, _) = core_hosts()
+    let out = std.bytes.Bytes.new()
+    for text in [NEEDS, RUNTIME, "#define PUBLIC static\n", SIMD] { out.push_str(text) }
+    let u = Uses {}
+    emit_types(mut out, l, mut u)
+    for text in [WASI, WASI_P1, FAST, "#define M0 HEAD[9]\n#define N0 (*(u64*)HEAD[10])\n"] { out.push_str(text) }
+    let table = "static const void*const hosts[]={"
+    for i in 0..l.funcs.len() {
+        if l.funcs[i].origin is .Host { body } {
+            out.push_str("static ${prototype(l, i)}{$body}\n")
+            emit_exit(mut out, l.sigs[l.funcs[i].sig], i, "w$i")
+            table.push("h$i,")
+        }
+    }
+    for text in [table, "};\n", EMPTY_SECTIONS, CORE_MAIN] { out.push_str(text) }
+    out
+}
+
+/// 状態の領域に、host 関数が読み書きするメモリを書いておく。
+priv fn point_hosts(mut b: Blob, memory: Option<u64>) {
+    let at = HEAD_AT - STATE_BASE + 72
+    if memory is .Some(id) {
+        b.state.put_u64_le(at, b.plan.memories[id])
+        b.state.put_u64_le(at + 8, b.plan.memory_sizes[id])
+        b.state.put_u64_le(at + 16, id)
+    } else { b.state.put_u64_le(at + 8, HEAD_AT + 96) }
+}
+
+/// 入力を検証し、機械語と、必要なら C を作る。
+pub fn draft(move data: Vec<u8>) -> Draft fails { Error } {
+    if data.len() >= 8 && data[4] == 0x0d && data[6] == 1 { return draft_component(move data)? }
     let linked = link_core(move data, "")?
     let p = linked.program
     let b = machine(p, linked.entry)?
-    let names = base_source().1
+    let (_, names) = core_hosts()
     for id in 0..p.layout.funcs.len() {
         if p.layout.funcs[id].origin is .Host { body } {
             let number = names.len()
@@ -99,37 +156,35 @@ pub fn assemble(base: Vec<u8>, move data: Vec<u8>) -> Option<Vec<u8>> fails { Er
             b.state.put_u64_le(b.plan.hosts[id] - STATE_BASE, number)
         }
     }
-    let host_memory = HEAD_AT - STATE_BASE + 72
-    if linked.memory is .Some(id) {
-        b.state.put_u64_le(host_memory, b.plan.memories[id])
-        b.state.put_u64_le(host_memory + 8, b.plan.memory_sizes[id])
-    } else { b.state.put_u64_le(host_memory + 8, HEAD_AT + 88) }
-    .Some(attach(base, b)?)
+    point_hosts(mut b, linked.memory)
+    Draft { parts: .None, glue: std.bytes.Bytes.new(), blob: b }
 }
 
-/// 台の写しの末尾に塊を足し、3 つの区画のヘッダを書き換える。
-priv fn attach(base: Vec<u8>, b: Blob) -> Vec<u8> fails { Error } {
-    let out = std.bytes.Bytes.with_capacity(base.len() + b.state.len() + b.pool.len() + b.code.len() + 16384)
-    out.push_bytes(base)
-    let headers = std.bytes.load_u64_le(base, 32)
-    let count = base[56].to_u64()
-    let found: u64 = 0
-    for i in 0..count {
-        let at = headers + i * 56
-        if std.bytes.load_u32_le(base, at) != 1 { continue }
-        let part = match std.bytes.load_u64_le(base, at + 16) {
-            0x10000000 => b.state.view_of()
-            0x18000000 => b.pool.view_of()
-            0x20000000 => b.code.view_of()
-            _ => { continue }
-        }
-        out.resize((out.len() + 4095) & 0xfffffffffffff000, 0)
-        out.put_u64_le(at + 8, out.len())
-        out.put_u64_le(at + 32, part.len())
-        out.put_u64_le(at + 40, part.len())
-        out.push_bytes(part)
-        found += 1
-    }
-    if found != 3 { fail .Unsupported("unexpected layout of the base executable") }
-    out.into_vec()
+priv fn draft_component(move data: Vec<u8>) -> Draft fails { Error } {
+    let (k, main) = link_component(move data, "")?
+    let b = machine(k.p, .None)?
+    let side: Option<u64> = if k.host.side is .Some(s) { s.memory } else { .None }
+    point_hosts(mut b, side)
+    let glue = std.bytes.Bytes.new()
+    emit_names(mut glue, k.p, b)
+    glue.push_str(component_state(k)?)
+    emit_hosts(mut glue, k.p, b)
+    glue.push_str("#define main glue_main\n")
+    glue.push_str(main)
+    Draft { parts: .Some(parts_of(k)), glue, blob: b }
+}
+
+/// core module の実行ファイル。
+pub fn finish_core(base: [u8], d: Draft) -> Vec<u8> fails { Error } {
+    let b = d.blob
+    attach(base, [(STATE_BASE, b.state.view_of()), (POOL_BASE, b.pool.view_of()), (CODE_BASE, b.code.view_of())])?
+}
+
+/// component の実行ファイル。object は glue をコンパイルしたもの。
+pub fn finish_component(base: [u8], object: [u8], mut d: Draft) -> Vec<u8> fails { Error } {
+    let placed = place(object, symbols_of(base)?, "glue_main")?
+    d.blob.state.put_u64_le(HEAD_AT - STATE_BASE, placed.main)
+    let b = d.blob
+    attach(base, [(STATE_BASE, b.state.view_of()), (POOL_BASE, b.pool.view_of()), (CODE_BASE, b.code.view_of()),
+        (GLUE_BASE, placed.code.view_of()), (GLUE_DATA, placed.data.view_of())])?
 }

@@ -143,6 +143,20 @@ priv fn product_of(data: Vec<u8>) -> Option<[(u64, bool); 2]> fails { Error } {
     wide_product(m, data.view_of(), 0)
 }
 
+test "Wasm stack slots never take the name of a C type" {
+    // f32 の値を 40 個積んでから畳む。33 個目が型名の f32 と同じ名前になってはいけない。
+    let body = ""
+    for _ in 0..40 { body.push("4300000000") }
+    for _ in 0..39 { body.push("92") }
+    let n = body.len / 2 + 3
+    let code = "${hex_byte(n & 127 | 128)}${hex_byte(n >> 7)}00${body}1a0b"
+    let size = code.len / 2 + 1
+    let data = bytes(["0061736d01000000", "0104", "01600000", "0302", "0100", "070a", "01065f73746172740000",
+        "0a", hex_byte(size & 127 | 128), hex_byte(size >> 7), "01", code])
+    let text = translate(data, "a.wasm", Split {})?.text.to_str() ?? ""
+    assert !std.text.contains(text, "f32 f32;")
+}
+
 test "Wasm recognizes only a proven 128-bit product" {
     assert product_of(bytes([PRODUCT_C]))? == .Some([(8, true), (0, false)])
     assert product_of(bytes([PRODUCT_RUST]))? == .Some([(0, false), (8, true)])
@@ -164,4 +178,54 @@ test "Wasm recognizes only a proven 128-bit product" {
         }
         assert same == 7
     }
+}
+
+test "Wasm first tier turns a core module into machine code and nothing else" {
+    // _start だけのモジュール。
+    let data = bytes(["0061736d01000000", "0104", "01600000", "0302", "0100", "070a", "01065f73746172740000", "0a04", "0102000b"])
+    let d = draft(data.clone())?
+    assert base_name(d) == "core"
+    assert d.glue.is_empty()
+    assert d.blob.code.len() > 0
+    let entry = std.bytes.load_u64_le(d.blob.state.view_of(), HEAD_AT - STATE_BASE)
+    assert entry >= CODE_BASE && entry < CODE_BASE + d.blob.code.len()
+    // 本体の end を欠く。
+    data.truncate(data.len() - 1)
+    assert (try draft(data)) is .Err(_)
+}
+
+test "Wasm first tier leaves only the adapters of a component to Clang" {
+    let d = draft(bytes(TWO_COMPONENTS))?
+    assert base_name(d) == "component-p2"
+    let (base, prefix) = base_sources(d)
+    let glue = d.glue.to_str() ?? ""
+    assert std.text.contains(glue, "glue_main")
+    // 実行環境は台の側にあり、アダプタには含めない。
+    assert !std.text.contains(glue, "_exit(134)")
+    assert std.text.contains(base.to_str() ?? "", "#define LIBRARY 1")
+    assert std.text.contains(prefix.to_str() ?? "", "#define GLUE 1")
+    assert base_name(draft(bytes(ASYNC_RUN))?) == "component-async-p2"
+}
+
+test "Wasm first tier attaches parts to the segments reserved for them" {
+    // 先頭 64 バイトのヘッダと、番地 0x1000 と 0x2000 に置く区画 2 つ。前者がヘッダ自身を含む。
+    let b = std.bytes.Bytes.new()
+    b.resize(64 + 2 * 56, 0)
+    b.put_u64_le(32, 64)
+    b.put_u32_le(56, 2)
+    for i in 0..2 {
+        b.put_u32_le(64 + i * 56, 1)
+        b.put_u64_le(64 + i * 56 + 16, 0x1000 * (i + 1))
+    }
+    b.put_u64_le(64 + 32, 64 + 2 * 56)
+    let base = b.into_vec()
+    let part: Vec<u8> = [1, 2, 3]
+    let out = attach(base, [(0x2000, part.view_of())])?
+    assert out.len() == 4096 + 3
+    assert out[4096..] == [1, 2, 3]
+    assert std.bytes.load_u64_le(out, 64 + 56 + 8) == 4096
+    assert std.bytes.load_u64_le(out, 64 + 56 + 32) == 3
+    assert std.bytes.load_u64_le(out, 64 + 8) == 0
+    assert (try attach(base, [(0x3000, part.view_of())])) is .Err(_)
+    assert (try attach(base[0..100], [(0x2000, part.view_of())])) is .Err(_)
 }

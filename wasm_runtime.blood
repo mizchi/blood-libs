@@ -59,15 +59,30 @@ typedef f32 f32a ALIASED; typedef f64 f64a ALIASED; typedef v128 v128a ALIASED;
 #endif
 #define COLD __attribute__((cold, noinline, unused))
 #define HIDDEN __attribute__((visibility("hidden")))
+// SHARED は変数、LIB は関数。翻訳単位が 1 つなら static でよい。速い段のコンポーネントでは、実行環境だけを
+// 先にコンパイルしておき（LIBRARY）、アダプタの側（GLUE）は宣言としてだけ読む。
 #ifndef PART
+#if defined(LIBRARY)
+#define SHARED(T, name, ...) T name __VA_ARGS__;
+#define GLOBAL
+#define LIB
+#elif defined(GLUE)
+#define SHARED(T, name, ...) extern T name;
+#define GLOBAL
+#define LIB extern inline __attribute__((gnu_inline))
+#else
 #define SHARED(T, name, ...) static T name __VA_ARGS__;
 #define GLOBAL static
+#endif
 #elif PART == 0
 #define SHARED(T, name, ...) HIDDEN T name __VA_ARGS__;
 #define GLOBAL HIDDEN
 #else
 #define SHARED(T, name, ...) extern HIDDEN T name;
 #define GLOBAL HIDDEN
+#endif
+#ifndef LIB
+#define LIB static
 #endif
 #ifdef FIRST
 #define BODY(...) __VA_ARGS__
@@ -145,6 +160,7 @@ static sigjmp_buf harness_jump;
 static int harness_trap;
 #endif
 
+#ifndef GLUE
 void trap(int kind) {
 #ifdef HARNESS
   harness_trap = kind;
@@ -157,8 +173,9 @@ void trap(int kind) {
   _exit(134);
 #endif
 }
+#endif
 
-COLD _Noreturn static void fatal(const char *why) {
+COLD _Noreturn LIB void fatal(const char *why) {
   fprintf(stderr, "wasm: %s\n", why);
   _exit(70);
 }
@@ -176,10 +193,10 @@ COLD _Noreturn static void fatal(const char *why) {
 #define MEMORY_SPAN ((8ull << 30) + (2ull << 20))
 
 #ifdef FIRST
-static u64 memory_end = MEMORY_BASE;
-static uintptr_t stack_top, stack_size;
+SHARED(u64, memory_end, = MEMORY_BASE)
+SHARED(uintptr_t, stack_top,) SHARED(uintptr_t, stack_size,)
 
-static void on_fault(int sig, siginfo_t *info, void *context) {
+LIB void on_fault(int sig, siginfo_t *info, void *context) {
   uintptr_t at = (uintptr_t)info->si_addr;
   if (at >= MEMORY_BASE && at < memory_end) trap(T_MEMORY);
 #ifdef NULL_ENTRY
@@ -190,7 +207,7 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
   signal(sig, SIG_DFL);
 }
 
-COLD static void runtime_start(void) {
+COLD LIB void runtime_start(void) {
   static u8 alternate[65536] __attribute__((aligned(16)));
   stack_t ss = {.ss_sp = alternate, .ss_size = sizeof alternate};
   sigaltstack(&ss, 0);
@@ -204,7 +221,7 @@ COLD static void runtime_start(void) {
   stack_size = r.rlim_cur > (1ull << 30) ? 1ull << 30 : r.rlim_cur;
 }
 
-COLD static void memory_new(u64 base, u64 size) {
+COLD LIB void memory_new(u64 base, u64 size) {
   void *p = mmap((void *)base, MEMORY_SPAN, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
   if (p != (void *)base) fatal("cannot reserve linear memory");
 #ifdef MADV_HUGEPAGE
@@ -258,7 +275,7 @@ INLINE void mem_init(u64 m, u64 size, const u8 *data, u32 len, u32 d, u32 s, u32
 typedef struct { const void *fn; u64 type; const void *tail; } Fn;
 
 #ifdef FIRST
-COLD static ref *table_new(u64 max) {
+COLD LIB ref *table_new(u64 max) {
   void *p = mmap(0, max * sizeof(ref) + 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
   if (p == MAP_FAILED) fatal("cannot reserve table");
   return p;

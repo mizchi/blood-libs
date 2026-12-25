@@ -216,8 +216,8 @@ enum { FRAME = 20, FRAME_ENTRY = 11 };
 typedef struct Stack { struct Stack *next; } Stack;
 #define STACK_SIZE (8u << 20)
 #define STACK_GUARD 65536
-static Stack *stack_free;
-static Stack *stack_take(void) {
+SHARED(Stack *, stack_free,)
+LIB Stack *stack_take(void) {
   Stack *s = stack_free;
   if (likely(s != 0)) { stack_free = s->next; return s; }
   u8 *p = mmap(0, STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
@@ -227,7 +227,7 @@ static Stack *stack_take(void) {
 
 // 短い間だけ使うものは、使い終わったら取っておく。空いている間は、先頭を次を指すのに使う。
 typedef union Spare { union Spare *next; } __attribute__((may_alias)) Spare;
-COLD static void *spare_make(u64 size) { void *p = malloc(size); if (!p) fatal("out of memory"); return p; }
+COLD LIB void *spare_make(u64 size) { void *p = malloc(size); if (!p) fatal("out of memory"); return p; }
 INLINE void *spare_take(Spare **list, u64 size) {
   Spare *p = *list;
   if (unlikely(p == 0)) return spare_make(size);
@@ -267,13 +267,13 @@ typedef struct {
 enum { INITIAL, STARTED_TASK, PENDING_CANCEL, CANCEL_DELIVERED, RESOLVED };
 struct Task { Thread thread; const Code *code; Subtask *sub; u32 borrows; u8 state; u64 args[17]; };
 
-static Thread root;           // main。ここが待つ間に、ほかのすべてを動かす
-static Thread *self = &root;
-static void *resumer;         // 今のスレッドを動かした側のスタック
-static Thread *resumed_by;    // 今のスレッドを動かした側
-static Link runnable = {&runnable, &runnable};
-static Task *first_task;      // main から始めたタスク
-static Spare *spare_tasks, *spare_subtasks, *spare_sets;
+SHARED(Thread, root,)           // main。ここが待つ間に、ほかのすべてを動かす
+SHARED(Thread *, self, = &root)
+SHARED(void *, resumer,)         // 今のスレッドを動かした側のスタック
+SHARED(Thread *, resumed_by,)    // 今のスレッドを動かした側
+SHARED(Link, runnable, = {&runnable, &runnable})
+SHARED(Task *, first_task,)      // main から始めたタスク
+SHARED(Spare *, spare_tasks,) SHARED(Spare *, spare_subtasks,) SHARED(Spare *, spare_sets,)
 
 INLINE void sync_enter(Thread *t, Component *c) {
   t->inst = c; t->task = 0; t->outer = self; t->storage[0] = t->storage[1] = 0;
@@ -294,7 +294,7 @@ typedef struct { Link link; WaitSet *set; Thread *waiter; u32 index; u8 kind, pe
 
 // OS 側の出来事を待つ予約。fd が負なら時刻だけを待つ。
 typedef struct Op { Link link; u64 deadline; int fd; short events; void (*fire)(struct Op *); } Op;
-static Link operations = {&operations, &operations};
+SHARED(Link, operations, = {&operations, &operations})
 
 enum { STARTING, STARTED, RETURNED, CANCELLED_BEFORE_STARTED, CANCELLED_BEFORE_RETURNED };
 struct Subtask { Waitable w; Task *task; Lent *lent; u64 value; Op op; u8 state, cancelled, delivered; };
@@ -303,11 +303,11 @@ enum { EXIT, YIELD, WAIT };
 #define BLOCKED 0xffffffffu
 
 INLINE void leave_check(Component *c) { if (unlikely(c->locked)) trap(T_LEAVE); }
-static u32 object_put(Component *c, u32 kind, void *p) { u32 i = handle_put(c, OBJECT(kind), 0, 0); c->at[i].object = p; return i; }
+LIB u32 object_put(Component *c, u32 kind, void *p) { u32 i = handle_put(c, OBJECT(kind), 0, 0); c->at[i].object = p; return i; }
 INLINE void *object_get(Component *c, u32 kind, u32 i) { return handle_get(c, OBJECT(kind), i)->object; }
 
-static int entry_blocked(Task *k) { Component *c = k->thread.inst; return c->backpressure || (k->code->exclusive && c->exclusive); }
-static int thread_ready(Thread *t) {
+LIB int entry_blocked(Task *k) { Component *c = k->thread.inst; return c->backpressure || (k->code->exclusive && c->exclusive); }
+LIB int thread_ready(Thread *t) {
   switch (t->wait) {
   case W_YIELD: return 1;
   case W_ENTER: return !entry_blocked(t->task);
@@ -322,7 +322,7 @@ static int thread_ready(Thread *t) {
 // 待つ条件が満たされたかもしれないスレッドを、調べる列に加える。
 INLINE void wake(Thread *t) { if (t->wait && link_empty(&t->link)) link_push(&runnable, &t->link); }
 // インスタンスの占有が解けたので、それを待っていたスレッドを調べ直す。
-static void unpark(Component *c) {
+LIB void unpark(Component *c) {
   if (link_empty(&c->parked)) return;
   Link *first = c->parked.next, *last = c->parked.prev;
   first->prev = runnable.prev; runnable.prev->next = first;
@@ -330,7 +330,7 @@ static void unpark(Component *c) {
   link_init(&c->parked);
 }
 // 動かせるスレッドを古い順に探す。only があれば、そのインスタンスの中だけを探す。
-static Thread *thread_next(Thread *who, Component *only) {
+LIB Thread *thread_next(Thread *who, Component *only) {
   for (Link *l = runnable.next, *next; l != &runnable; l = next) {
     Thread *t = FROM_LINK(Thread, link, l);
     next = l->next;
@@ -343,9 +343,9 @@ static Thread *thread_next(Thread *who, Component *only) {
   return 0;
 }
 
-static void task_run(Task *);
-static void fiber_main(void);
-static void thread_resume(Thread *t) {
+LIB void task_run(Task *);
+LIB void fiber_main(void);
+LIB void thread_resume(Thread *t) {
   Thread *caller = self, *before = resumed_by;
   void *outer = resumer;
   uintptr_t top = stack_top, size = stack_size;
@@ -365,8 +365,8 @@ static void thread_resume(Thread *t) {
   resumer = outer; stack_top = top; stack_size = size; self = caller; resumed_by = before;
 }
 
-static int host_poll(int wait);
-static void thread_wait(u8 wait, void *on) {
+LIB int host_poll(int wait);
+LIB void thread_wait(u8 wait, void *on) {
   Thread *t = self;
   t->wait = wait;
   t->on = on;
@@ -399,7 +399,7 @@ static void thread_wait(u8 wait, void *on) {
 
 // ---- 出来事 ----
 
-static void notify(Waitable *w) {
+LIB void notify(Waitable *w) {
   if (w->pending) return;
   w->pending = 1;
   if (w->waiter) wake(w->waiter);
@@ -408,34 +408,34 @@ static void notify(Waitable *w) {
   link_push(&w->set->ready, &w->link);
   for (Link *l = w->set->waiters.next; l != &w->set->waiters; l = l->next) wake(FROM_LINK(Thread, peer, l));
 }
-static u32 end_event(Waitable *w);
-static u32 subtask_event(Subtask *s) {
+LIB u32 end_event(Waitable *w);
+LIB u32 subtask_event(Subtask *s) {
   if (s->state >= RETURNED && !s->delivered) { s->delivered = 1; lent_return(&s->lent); }
   return s->state;
 }
-static u32 event_take(Waitable *w) {
+LIB u32 event_take(Waitable *w) {
   w->pending = 0;
   if (w->set) { link_remove(&w->link); link_push(&w->set->idle, &w->link); }
   return w->kind == SUBTASK ? subtask_event((Subtask *)w) : end_event(w);
 }
-static void set_take(WaitSet *set, u32 *e) {
+LIB void set_take(WaitSet *set, u32 *e) {
   Waitable *w = FROM_LINK(Waitable, link, set->ready.next);
   e[0] = w->kind; e[1] = w->index; e[2] = event_take(w);
 }
 
-static u32 set_new(Component *c) {
+LIB u32 set_new(Component *c) {
   leave_check(c);
   WaitSet *s = spare_take(&spare_sets, sizeof *s);
   link_init(&s->ready); link_init(&s->idle); link_init(&s->waiters);
   return object_put(c, SET, s);
 }
-static u32 event_store(u64 base, u64 size, u32 at, const u32 *e) {
+LIB u32 event_store(u64 base, u64 size, u32 at, const u32 *e) {
   in_range(at, 8, 4, size);
   *(u32a *)(base + at) = e[1];
   *(u32a *)(base + at + 4) = e[2];
   return e[0];
 }
-static u32 set_wait(Component *c, u64 base, const u64 *size, u32 i, u32 at) {
+LIB u32 set_wait(Component *c, u64 base, const u64 *size, u32 i, u32 at) {
   leave_check(c);
   WaitSet *s = object_get(c, SET, i);
   link_push(&s->waiters, &self->peer);
@@ -445,7 +445,7 @@ static u32 set_wait(Component *c, u64 base, const u64 *size, u32 i, u32 at) {
   set_take(s, e);
   return event_store(base, *size, at, e);
 }
-static u32 set_poll(Component *c, u64 base, const u64 *size, u32 i, u32 at) {
+LIB u32 set_poll(Component *c, u64 base, const u64 *size, u32 i, u32 at) {
   leave_check(c);
   WaitSet *s = object_get(c, SET, i);
   u32 e[3] = {0};
@@ -453,14 +453,14 @@ static u32 set_poll(Component *c, u64 base, const u64 *size, u32 i, u32 at) {
   if (!link_empty(&s->ready)) set_take(s, e);
   return event_store(base, *size, at, e);
 }
-static void set_drop(Component *c, u32 i) {
+LIB void set_drop(Component *c, u32 i) {
   leave_check(c);
   WaitSet *s = handle_remove(c, OBJECT(SET), i).object;
   if (!link_empty(&s->ready) || !link_empty(&s->idle) || !link_empty(&s->waiters)) trap(T_SET);
   spare_give(&spare_sets, s);
 }
-static void waitable_unset(Waitable *w) { if (w->set) { link_remove(&w->link); w->set = 0; } }
-static void waitable_join(Component *c, u32 i, u32 to) {
+LIB void waitable_unset(Waitable *w) { if (w->set) { link_remove(&w->link); w->set = 0; } }
+LIB void waitable_join(Component *c, u32 i, u32 to) {
   leave_check(c);
   if (i >= c->length || !c->at[i].type) trap(T_INDEX);
   u32 kind = c->at[i].type - 1 - OBJECT(0);
@@ -477,16 +477,16 @@ static void waitable_join(Component *c, u32 i, u32 to) {
 
 // ---- タスク ----
 
-static void backpressure(Component *c, int by) {
+LIB void backpressure(Component *c, int by) {
   c->backpressure += (u32)by;
   if (c->backpressure >= 1u << 16) trap(T_BACKPRESSURE);
   if (!c->backpressure) unpark(c);
 }
-static void subtask_progress(Subtask *s) {
+LIB void subtask_progress(Subtask *s) {
   if (s->w.index) notify(&s->w);
   if (s->state >= RETURNED && s->w.waiter) wake(s->w.waiter);
 }
-static void task_resolve(Task *k, u8 state) {
+LIB void task_resolve(Task *k, u8 state) {
   Subtask *s = k->sub;
   k->state = RESOLVED;
   k->sub = 0;
@@ -495,7 +495,7 @@ static void task_resolve(Task *k, u8 state) {
   subtask_progress(s);
 }
 // memory は、使わないなら 0（指定なし）でもよい。
-static void task_return(Component *c, u32 result, u32 encoding, u32 memory, const u64 *v) {
+LIB void task_return(Component *c, u32 result, u32 encoding, u32 memory, const u64 *v) {
   leave_check(c);
   Task *k = self->task;
   if (!k || !k->code->resolve || k->state == RESOLVED || k->code->result != result || k->code->encoding != encoding ||
@@ -504,7 +504,7 @@ static void task_return(Component *c, u32 result, u32 encoding, u32 memory, cons
   k->code->resolve(k, v);
   task_resolve(k, RETURNED);
 }
-static void task_cancel(Component *c) {
+LIB void task_cancel(Component *c) {
   leave_check(c);
   Task *k = self->task;
   if (!k || !k->code->resolve) trap(T_TASK);
@@ -515,7 +515,7 @@ static void task_cancel(Component *c) {
 
 INLINE void release(Component *c) { c->exclusive = 0; unpark(c); }
 // 待っていたコールバック型のタスクに、起きたことを知らせる。
-static u32 task_event(Task *k) {
+LIB u32 task_event(Task *k) {
   Thread *t = &k->thread;
   u32 e[3] = {0};
   if (t->wait == W_TASK_SET) link_remove(&t->peer);
@@ -537,14 +537,14 @@ INLINE void task_exit(Task *k) {
   spare_give(&spare_tasks, k);
 }
 // 関数が next を返して戻ってきた。待つなら予約し、終わりなら片付ける。
-static void task_park(Task *k, u32 next);
+LIB void task_park(Task *k, u32 next);
 INLINE void task_settle(Task *k, u32 next) {
   if (unlikely(next & 15)) { task_park(k, next); return; }
   if (k->code->exclusive) release(k->thread.inst);
   if (k->sub) k->sub->task = 0;
   task_exit(k);
 }
-static void task_park(Task *k, u32 next) {
+LIB void task_park(Task *k, u32 next) {
   Thread *t = &k->thread;
   Component *c = t->inst;
   while (k->state == PENDING_CANCEL) {
@@ -566,7 +566,7 @@ static void task_park(Task *k, u32 next) {
   if (thread_ready(t)) wake(t);
 }
 // タスクを、次に待つか終わるまで走らせる。
-static void task_run(Task *k) {
+LIB void task_run(Task *k) {
   Thread *t = &k->thread;
   if (t->entered) { task_settle(k, task_event(k)); return; }
   if (t->wait) {
@@ -578,7 +578,7 @@ static void task_run(Task *k) {
   subtask_progress(k->sub);
   task_settle(k, k->code->start(k));
 }
-static void fiber_main(void) {
+LIB void fiber_main(void) {
   Stack *s = self->stack;
   void *sp;
   task_run(self->task);
@@ -622,7 +622,7 @@ INLINE u32 call_async(Component *c, const Code *code, const u64 *v, u32 n) {
   task_start(code, s, v, n);
   return subtask_answer(c, s);
 }
-static void subtask_wait(Subtask *s) {
+LIB void subtask_wait(Subtask *s) {
   s->w.waiter = self;
   thread_wait(W_RESOLVED, s);
   s->w.waiter = 0;
@@ -635,7 +635,7 @@ INLINE u64 call_sync(const Code *code, const u64 *v, u32 n) {
   return s.value;
 }
 
-static u32 subtask_cancel(Component *c, u32 i, int async) {
+LIB u32 subtask_cancel(Component *c, u32 i, int async) {
   leave_check(c);
   Subtask *s = object_get(c, SUBTASK, i);
   if (s->delivered || s->cancelled) trap(T_IDLE);
@@ -662,7 +662,7 @@ static u32 subtask_cancel(Component *c, u32 i, int async) {
   }
   return event_take(&s->w);
 }
-static void subtask_drop(Component *c, u32 i) {
+LIB void subtask_drop(Component *c, u32 i) {
   leave_check(c);
   Subtask *s = handle_remove(c, OBJECT(SUBTASK), i).object;
   if (!s->delivered) trap(T_SUBTASK);
@@ -691,10 +691,10 @@ struct End {
 enum { COMPLETED, DROPPED, CANCELLED };
 
 // 受け渡しの途中では u32 の番号で表す。
-static End **end_chunks;
-static u32 end_count = 1, end_free;
-static End *end_at(u32 id) { return &end_chunks[id >> 8][id & 255]; }
-static End *end_make(u8 kind, const Payload *p) {
+SHARED(End **, end_chunks,)
+SHARED(u32, end_count, = 1) SHARED(u32, end_free,)
+LIB End *end_at(u32 id) { return &end_chunks[id >> 8][id & 255]; }
+LIB End *end_make(u8 kind, const Payload *p) {
   u32 id = end_free;
   if (id) end_free = end_at(id)->id;
   else {
@@ -708,7 +708,7 @@ static End *end_make(u8 kind, const Payload *p) {
   *e = (End){.w.kind = kind, .payload = p, .id = id};
   return e;
 }
-static End *end_pair(const Payload *p, int future) {
+LIB End *end_pair(const Payload *p, int future) {
   End *r = end_make(future ? FUTURE_READ : STREAM_READ, p), *w = end_make(future ? FUTURE_WRITE : STREAM_WRITE, p);
   r->other = w;
   w->other = r;
@@ -717,9 +717,9 @@ static End *end_pair(const Payload *p, int future) {
 INLINE int is_future(const End *e) { return e->w.kind >= FUTURE_READ; }
 INLINE int is_reader(const End *e) { return !(e->w.kind & 1); }
 // すでに知らせてあっても、受け取るまでに進んだ分は合わせて伝える。
-static void end_notify(End *e, u32 moved) { e->moved = moved; notify(&e->w); }
+LIB void end_notify(End *e, u32 moved) { e->moved = moved; notify(&e->w); }
 // 起きたことを、受け取る時点の状態から決める。
-static u32 end_event(Waitable *w) {
+LIB u32 end_event(Waitable *w) {
   End *e = (End *)w;
   u32 result = COMPLETED;
   int done = is_future(e) && e->moved;
@@ -729,8 +729,8 @@ static u32 end_event(Waitable *w) {
   e->state = done ? DONE : IDLE;
   return is_future(e) ? result : result | e->moved << 4;
 }
-static void end_free_one(End *e) { waitable_unset(&e->w); u32 id = e->id; e->id = end_free; end_free = id; }
-static void end_drop(End *e) {
+LIB void end_free_one(End *e) { waitable_unset(&e->w); u32 id = e->id; e->id = end_free; end_free = id; }
+LIB void end_drop(End *e) {
   End *o = e->other;
   if (o) {
     o->other = 0;
@@ -739,7 +739,7 @@ static void end_drop(End *e) {
   }
   end_free_one(e);
 }
-static void payload_move(End *from, End *to, u32 n) {
+LIB void payload_move(End *from, End *to, u32 n) {
   const Payload *p = from->payload;
   Buffer *a = &from->buffer, *b = &to->buffer;
   if (p->move) p->move(a->side, b->side, a->at, b->at, n);
@@ -748,7 +748,7 @@ static void payload_move(End *from, End *to, u32 n) {
   b->at += n * p->size; b->progress += n;
 }
 INLINE u32 end_room(const End *e) { return e->buffer.length - e->buffer.progress; }
-static void end_start(End *e) {
+LIB void end_start(End *e) {
   End *o = e->other;
   e->state = COPYING;
   if (!o) return;  // 相手が手放したことは、すでに知らされている
@@ -767,7 +767,7 @@ static void end_start(End *e) {
   else { e->full = 0; end_notify(e, 0); }
 }
 
-static u64 end_new(Component *c, const Payload *p, int future) {
+LIB u64 end_new(Component *c, const Payload *p, int future) {
   leave_check(c);
   End *r = end_pair(p, future), *w = r->other;
   r->owner = w->owner = c;
@@ -775,13 +775,13 @@ static u64 end_new(Component *c, const Payload *p, int future) {
   w->w.index = object_put(c, w->w.kind, w);
   return r->w.index | (u64)w->w.index << 32;
 }
-static End *end_get(Component *c, u32 kind, const Payload *p, u32 i) {
+LIB End *end_get(Component *c, u32 kind, const Payload *p, u32 i) {
   End *e = object_get(c, kind, i);
   if (e->payload != p) trap(T_KIND);
   return e;
 }
-static void end_idle(End *e) { if (e->state != IDLE) trap(e->state == DONE ? T_DONE : T_BUSY); }
-static u32 end_wait(End *e, int async) {
+LIB void end_idle(End *e) { if (e->state != IDLE) trap(e->state == DONE ? T_DONE : T_BUSY); }
+LIB u32 end_wait(End *e, int async) {
   if (!e->w.pending) {
     if (async) return BLOCKED;
     e->w.waiter = self;
@@ -790,7 +790,7 @@ static u32 end_wait(End *e, int async) {
   }
   return event_take(&e->w);
 }
-static u32 end_copy(Component *c, u32 kind, const Payload *p, u32 i, Buffer b, u64 size, int async) {
+LIB u32 end_copy(Component *c, u32 kind, const Payload *p, u32 i, Buffer b, u64 size, int async) {
   leave_check(c);
   End *e = end_get(c, kind, p, i);
   end_idle(e);
@@ -801,7 +801,7 @@ static u32 end_copy(Component *c, u32 kind, const Payload *p, u32 i, Buffer b, u
   end_start(e);
   return end_wait(e, async);
 }
-static u32 end_cancel(Component *c, u32 kind, const Payload *p, u32 i, int async) {
+LIB u32 end_cancel(Component *c, u32 kind, const Payload *p, u32 i, int async) {
   leave_check(c);
   End *e = end_get(c, kind, p, i);
   if (e->state != COPYING) trap(T_IDLE);
@@ -815,7 +815,7 @@ static u32 end_cancel(Component *c, u32 kind, const Payload *p, u32 i, int async
   }
   return end_wait(e, async);
 }
-static void end_close(Component *c, u32 kind, const Payload *p, u32 i) {
+LIB void end_close(Component *c, u32 kind, const Payload *p, u32 i) {
   leave_check(c);
   End *e = end_get(c, kind, p, i);
   if (e->state == COPYING || e->state == CANCELLING) trap(T_BUSY);
@@ -824,7 +824,7 @@ static void end_close(Component *c, u32 kind, const Payload *p, u32 i) {
   end_drop(e);
 }
 // 端を表から外して、受け渡しの途中の状態にする。
-static u32 end_take(Component *c, u32 kind, const Payload *p, u32 i) {
+LIB u32 end_take(Component *c, u32 kind, const Payload *p, u32 i) {
   End *e = end_get(c, kind, p, i);
   end_idle(e);
   if (e->w.set) trap(T_JOINED);
@@ -833,7 +833,7 @@ static u32 end_take(Component *c, u32 kind, const Payload *p, u32 i) {
   e->w.index = 0;
   return e->id;
 }
-static u32 end_give(Component *c, u32 kind, const Payload *p, u32 id) {
+LIB u32 end_give(Component *c, u32 kind, const Payload *p, u32 id) {
   End *e = end_at(id);
   // ホストが作った端は、渡すときに初めて要素の型が決まる。
   e->payload = p;
@@ -841,7 +841,7 @@ static u32 end_give(Component *c, u32 kind, const Payload *p, u32 id) {
   e->owner = c;
   return e->w.index = object_put(c, kind, e);
 }
-static void end_forward(Component *c, int future, const Payload *p, u32 ri, u32 wi) {
+LIB void end_forward(Component *c, int future, const Payload *p, u32 ri, u32 wi) {
   leave_check(c);
   End *r = end_at(end_take(c, future ? FUTURE_READ : STREAM_READ, p, ri));
   End *w = end_at(end_take(c, future ? FUTURE_WRITE : STREAM_WRITE, p, wi));
@@ -864,26 +864,26 @@ static void end_forward(Component *c, int future, const Payload *p, u32 ri, u32 
 // ---- ホスト側 ----
 
 // ホストが片側を持つ組を作り、ゲストに渡す端の番号を返す。
-static u32 host_end(int future, int reads, void (*f)(End *), void *context) {
+LIB u32 host_end(int future, int reads, void (*f)(End *), void *context) {
   End *r = end_pair(0, future), *h = reads ? r : r->other;
   h->host = f;
   h->context = context;
   return h->other->id;
 }
 // ホストが n 要素を直接読み書きしたので、相手に知らせる。相手もホストの端のことがある。
-static void host_moved(End *guest, u32 n) {
+LIB void host_moved(End *guest, u32 n) {
   guest->buffer.progress += n;
   guest->buffer.at += n * guest->payload->size;
   guest->full = 0;
   if (guest->host) guest->host(guest); else end_notify(guest, guest->buffer.progress);
 }
 
-static void op_add(Op *o, int fd, short events, u64 deadline, void (*fire)(Op *)) {
+LIB void op_add(Op *o, int fd, short events, u64 deadline, void (*fire)(Op *)) {
   o->fd = fd; o->events = events; o->deadline = deadline; o->fire = fire;
   link_push(&operations, &o->link);
 }
 // 予約した出来事が 1 つ以上起きるまで待つ。wait が 0 なら待たない。何も起きなければ 0。
-static int host_poll(int wait) {
+LIB int host_poll(int wait) {
   if (link_empty(&operations)) return 0;
   struct pollfd small[8], *p = small;
   u32 n = 0;
@@ -921,23 +921,23 @@ static int host_poll(int wait) {
   return any;
 }
 
-static void timer_fire(Op *o) { Subtask *s = FROM_LINK(Subtask, op, o); s->state = RETURNED; subtask_progress(s); }
-static u32 timer_start(Component *c, u64 at) {
+LIB void timer_fire(Op *o) { Subtask *s = FROM_LINK(Subtask, op, o); s->state = RETURNED; subtask_progress(s); }
+LIB u32 timer_start(Component *c, u64 at) {
   if (at <= clock_now(CLOCK_MONOTONIC)) return RETURNED;
   Subtask *s = subtask_new();
   s->state = STARTED;
   op_add(&s->op, -1, 0, at, timer_fire);
   return subtask_answer(c, s);
 }
-static void timer_wait(u64 at) {
+LIB void timer_wait(u64 at) {
   if (at <= clock_now(CLOCK_MONOTONIC)) return;
   Subtask s = {.w.kind = SUBTASK, .state = STARTED};
   op_add(&s.op, -1, 0, at, timer_fire);
   subtask_wait(&s);
 }
 
-static Component C0;
-COLD static void async_start(void) {
+SHARED(Component, C0, = NEW_COMPONENT(C0))
+COLD LIB void async_start(void) {
   // 初期化の間は、待つことを許さない。
   root = (Thread){.inst = &C0, .sync = 1, .entered = 1};
   self = &root;
@@ -947,7 +947,7 @@ COLD static void async_start(void) {
   first_task = 0;
 }
 // 結果を返した後も、最初のタスクが終わるまでは動かし続ける。
-COLD static void async_finish(void) {
+COLD LIB void async_finish(void) {
   while (first_task) {
     Thread *next = thread_next(&root, 0);
     if (next) thread_resume(next);

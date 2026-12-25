@@ -17,17 +17,28 @@ priv fn host_side(mut k: Linker) -> Side {
 
 /// 実行環境のうち、コンポーネントに必要な部分。generate に渡す。
 priv fn component_runtime(k: Linker) -> Vec<str> fails { Error } {
-    let out: Vec<str> = [WASI]
-    if k.concurrent { out.push("#define CONCURRENT 1\n") }
-    out.push(COMPONENT.clone())
-    if k.concurrent { out.push(ASYNC.clone()) }
-    if k.host.side is .Some(s) {
-        let id = s.memory ?? 0
-        out.push("#define HM M$id\n#define HN N$id\n#define HOST_GROW grow$id\n$HOST")
-        if k.wasi { out.push(WASI_P2.clone()) }
-        if k.host.p3 { out.push(WASI_P3.clone()) }
-    }
+    let id = if k.host.side is .Some(s) { s.memory ?? 0 } else { 0 }
+    let out = component_library(parts_of(k), "#define HM M$id\n#define HN N$id\n#define HOST_GROW grow$id\n")
     out.push(component_state(k)?)
+    out
+}
+
+/// 実行環境のうち、どのまとまりを使うか。
+@derive(Copy)
+pub struct Parts { concurrent: bool, wasi: bool, p3: bool }
+
+priv fn parts_of(k: Linker) -> Parts { Parts { concurrent: k.concurrent, wasi: k.wasi, p3: k.host.p3 } }
+
+/// component_runtime のうち、コンポーネントの中身によらない部分。host_memory は、ホスト側のメモリを指すマクロの定義。
+priv fn component_library(which: Parts, host_memory: str) -> Vec<str> {
+    let out: Vec<str> = [WASI]
+    if which.concurrent { out.push("#define CONCURRENT 1\n") }
+    out.push(COMPONENT.clone())
+    if which.concurrent { out.push(ASYNC.clone()) }
+    out.push(host_memory.clone())
+    out.push(HOST.clone())
+    if which.wasi { out.push(WASI_P2.clone()) }
+    if which.p3 { out.push(WASI_P3.clone()) }
     out
 }
 
@@ -104,8 +115,8 @@ priv fn host_payloads(mut k: Linker, t: u64, side: Side) {
 
 priv const HOST: str = r#"
 // ホスト側の受け渡し領域。1 回の呼び出しの間だけ使い、次の呼び出しで先頭へ戻す。
-static u64 host_used = 16;
-COLD static void host_more(u64 end) {
+SHARED(u64, host_used, = 16)
+COLD LIB void host_more(u64 end) {
   if (end > 1ull << 32 || HOST_GROW((u32)((end - HN + 65535 + (1 << 20)) >> 16)) == ~0u) fatal("out of host memory");
 }
 INLINE u32 host_alloc(u64 n, u32 align) {
@@ -119,8 +130,8 @@ INLINE u32 host_realloc(u32 old, u32 size, u32 align, u32 n) {
   if (old) memcpy((void *)(HM + p), (void *)(HM + old), size < n ? size : n);
   return p;
 }
-static void h_bench_start(void) { bench_start(); }
-static void h_bench_end(void) { bench_end(); }
+LIB void h_bench_start(void) { bench_start(); }
+LIB void h_bench_end(void) { bench_end(); }
 "#
 
 /// コンポーネントを組み立て、wasi:cli/run を呼ぶ main を作る。

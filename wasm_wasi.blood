@@ -2,14 +2,14 @@ namespace playground.wasm
 
 // WASI の実装。前半はホスト OS への薄い層で、preview1 と 0.2 の両方が使う。
 priv const WASI: str = r#"
-static int guest_argc;
-static char **guest_argv;
-static char **guest_env;
-static u32 guest_envc;
+SHARED(int, guest_argc,)
+SHARED(char **, guest_argv,)
+SHARED(char **, guest_env,)
+SHARED(u32, guest_envc,)
 
 enum { E_BADF = 8, E_EXIST = 20, E_FAULT = 21, E_INVAL = 28, E_IO = 29, E_LOOP = 32, E_NAMETOOLONG = 37,
   E_NOSYS = 52, E_NOTDIR = 54, E_NOTSUP = 58, E_PERM = 63, E_NOTCAPABLE = 76 };
-COLD static u32 errno_of(int e) {
+COLD LIB u32 errno_of(int e) {
   switch (e) {
   case 0: return 0; case E2BIG: return 1; case EACCES: return 2; case EAGAIN: return 6; case EALREADY: return 7;
   case EBADF: return 8; case EBUSY: return 10; case ECONNRESET: return 15; case EDEADLK: return 16; case EDOM: return 18;
@@ -28,10 +28,10 @@ COLD static u32 errno_of(int e) {
 // 起動時の設定は環境変数で受け取る。WASM_ENV はゲストへ渡す環境変数の名前（カンマ区切り）、
 // WASM_DIRS はゲストへ見せるディレクトリ（改行区切りの host::guest）。
 typedef struct { int fd; char *name; } Preopen;
-static Preopen *preopens;
-static u32 preopen_count;
+SHARED(Preopen *, preopens,)
+SHARED(u32, preopen_count,)
 
-static u32 split(char *s, char separator, char ***out) {
+LIB u32 split(char *s, char separator, char ***out) {
   u32 n = 0;
   if (!s || !*s) return 0;
   char by[2] = {separator, 0};
@@ -43,7 +43,7 @@ static u32 split(char *s, char separator, char ***out) {
   return k;
 }
 
-static void wasi_start(int argc, char **argv) {
+LIB void wasi_start(int argc, char **argv) {
   guest_argc = argc;
   guest_argv = argv;
   char *env = getenv("WASM_ENV"), *dirs = getenv("WASM_DIRS"), *arg0 = getenv("WASM_ARG0");
@@ -71,18 +71,18 @@ static void wasi_start(int argc, char **argv) {
   }
 }
 
-static u64 clock_now(clockid_t id) {
+LIB u64 clock_now(clockid_t id) {
   struct timespec t;
   clock_gettime(id, &t);
   return (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec;
 }
-static u64 clock_resolution(clockid_t id) {
+LIB u64 clock_resolution(clockid_t id) {
   struct timespec t;
   clock_getres(id, &t);
   return (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec;
 }
 
-static int random_fill(void *p, size_t n) {
+LIB int random_fill(void *p, size_t n) {
   while (n) {
     size_t k = n > 256 ? 256 : n;
     if (getentropy(p, k)) return errno;
@@ -96,12 +96,12 @@ static int random_fill(void *p, size_t n) {
 // シンボリックリンクも自分で展開し、絶対パスと起点より上への .. は拒む。
 typedef struct { int fd; int depth; int stack[64]; int directory; char leaf[258]; } Place;
 
-static void place_done(Place *p) {
+LIB void place_done(Place *p) {
   for (int i = 1; i <= p->depth; i++) close(p->stack[i]);
   p->depth = 0;
 }
 
-static int place_find(Place *p, int dir, const char *path, size_t len, int follow) {
+LIB int place_find(Place *p, int dir, const char *path, size_t len, int follow) {
   char rest[PATH_MAX * 2], target[PATH_MAX];
   int links = 0;
   p->depth = 0;
@@ -167,7 +167,7 @@ static int place_find(Place *p, int dir, const char *path, size_t len, int follo
 }
 
 // 末尾の / を戻した名前。作成と削除では、/ の付いた名前が指す先の検査をカーネルに任せる。
-static char *place_name(Place *p) {
+LIB char *place_name(Place *p) {
   size_t n = strlen(p->leaf);
   if (p->directory && p->leaf[n - 1] != '/' && strcmp(p->leaf, ".")) strcpy(p->leaf + n, "/");
   return p->leaf;
@@ -179,12 +179,12 @@ static char *place_name(Place *p) {
 #define ST_TIME(s, k) ((u64)(s).st_##k##tim.tv_sec * 1000000000ull + (u64)(s).st_##k##tim.tv_nsec)
 #endif
 
-static struct timespec time_spec(u64 ns) { return (struct timespec){(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)}; }
+LIB struct timespec time_spec(u64 ns) { return (struct timespec){(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)}; }
 
 // Sightglass の計測区間。
-static u64 bench_at;
-COLD static void bench_start(void) { bench_at = clock_now(CLOCK_MONOTONIC); }
-COLD static void bench_end(void) {
+SHARED(u64, bench_at,)
+COLD LIB void bench_start(void) { bench_at = clock_now(CLOCK_MONOTONIC); }
+COLD LIB void bench_end(void) {
   u64 t = clock_now(CLOCK_MONOTONIC) - bench_at;
   fprintf(stderr, "bench: %llu ns\n", (unsigned long long)t);
 }

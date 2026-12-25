@@ -35,7 +35,7 @@ priv struct Fuse {
 
 priv fn fresh(mut f: Fuse, prefix: str) -> str {
     f.next += 1
-    "$prefix${f.next}"
+    "${prefix}_${f.next}"
 }
 
 // ---- シグネチャ ----
@@ -578,7 +578,11 @@ priv fn options_key(s: Side) -> str { "${s.encoding}u,${if s.memory is .Some(m) 
 /// インスタンスの状態と、呼び返しの有無、非同期の呼び出しごとの関数。
 priv fn component_state(k: Linker) -> str fails { Error } {
     let s = ""
-    for i in 0..k.owners { s.push("static Component C$i=NEW_COMPONENT(C$i);\n#define LENDS$i ${if k.concurrent || k.entered.contains(i) { "1" } else { "0" }}\n#define DIRECT$i ${if k.blocking.contains(i) { "0" } else { "1" }}\n") }
+    for i in 0..k.owners {
+        // 0 番はホスト。待ち合わせを使うときは、実行環境の側に置いてある。
+        if i > 0 || !k.concurrent { s.push("static Component C$i=NEW_COMPONENT(C$i);\n") }
+        s.push("#define LENDS$i ${if k.concurrent || k.entered.contains(i) { "1" } else { "0" }}\n#define DIRECT$i ${if k.blocking.contains(i) { "0" } else { "1" }}\n")
+    }
     for id in k.reallocs.keys_view() {
         let owner = k.reallocs.lookup(id) ?? 0
         if owner == 0 { s.push("#define R$id w$id\n") } else { s.push("INLINE u32 R$id(u32 a,u32 b,u32 c,u32 d){u32 r;CALL_IN(&C$owner,r=w$id(a,b,c,d));return r;}\n") }
@@ -613,7 +617,7 @@ typedef struct {
 #define CALL_IN(c, call) call
 #endif
 
-COLD static void handle_grow(Component *c) {
+COLD LIB void handle_grow(Component *c) {
   u32 n = c->capacity ? c->capacity * 2 : 64;
   if (!(c->at = realloc(c->at, n * sizeof(Handle)))) fatal("out of memory");
   c->capacity = n;
@@ -650,8 +654,8 @@ INLINE u32 handle_take(Component *c, u32 type, u32 i) {
 }
 // 貸した記録。呼び出しの間に、貸し主が元のハンドルを手放せないようにする。
 typedef struct Lent { struct Lent *next; Component *owner; u32 index; } Lent;
-static Lent *lent_free;
-COLD static void lent_push(Lent **list, Component *c, u32 i) {
+SHARED(Lent *, lent_free,)
+COLD LIB void lent_push(Lent **list, Component *c, u32 i) {
   Lent *l = lent_free;
   if (l) lent_free = l->next;
   else if (!(l = malloc(sizeof *l))) fatal("out of memory");
@@ -659,7 +663,7 @@ COLD static void lent_push(Lent **list, Component *c, u32 i) {
   *l = (Lent){*list, c, i};
   *list = l;
 }
-COLD static void lent_return(Lent **list) {
+COLD LIB void lent_return(Lent **list) {
   for (Lent *l = *list, *next; l; l = next) { next = l->next; l->owner->at[l->index].lends--; l->next = lent_free; lent_free = l; }
   *list = 0;
 }
@@ -722,7 +726,7 @@ INLINE u32 utf8_next(const u8 *s, u64 n, u64 *i) {
   *i = p + 4;
   return c;
 }
-COLD static int utf8_copy(u8 *d, const u8 *s, u64 n) {
+COLD LIB int utf8_copy(u8 *d, const u8 *s, u64 n) {
   for (u64 i = 0; i < n;) {
     i += copy_ascii(d + i, s + i, n - i);
     // 非 ASCII の区間は 1 文字ずつ確かめ、32 文字ごとに高速な写しへ戻れるか試す。
@@ -770,7 +774,7 @@ INLINE u32 resize(Realloc *r, u32 p, u64 old, u32 align, u64 n, u64 base, const 
   return q;
 }
 // 文字コードの違う側へ、仕様の手順どおりに書き直す。確保のしかたも仕様で決まっている。
-static u32 transcode(const u8 *s, u64 units, int e, int to, u64 base, const u64 *size, Realloc *r, u32 *length) {
+LIB u32 transcode(const u8 *s, u64 units, int e, int to, u64 base, const u64 *size, Realloc *r, u32 *length) {
   u64 i = 0, n = 0;
   if (to == UTF8) {
     u32 q = resize(r, 0, 0, 1, units, base, size);
@@ -811,7 +815,7 @@ static u32 transcode(const u8 *s, u64 units, int e, int to, u64 base, const u64 
   *length = (u32)n;
   return q;
 }
-static u32 copy_probably_utf16(const u16a *s, u64 units, u64 base, const u64 *size, Realloc *r, u32 *length) {
+LIB u32 copy_probably_utf16(const u16a *s, u64 units, u64 base, const u64 *size, Realloc *r, u32 *length) {
   u32 q = resize(r, 0, 0, 2, units * 2, base, size);
   u16a *d = (u16a *)(base + q);
   int wide = 0;

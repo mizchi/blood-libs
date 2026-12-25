@@ -15,6 +15,7 @@ SUITE = ROOT.parent / "webassembly" / "wasi-testsuite" / "tests"
 parser = argparse.ArgumentParser()
 parser.add_argument("--wasm", required=True, type=pathlib.Path, help="ビルド済みの playground.wasm.cli.main")
 parser.add_argument("--only", default="", help="名前にこの文字列を含むテストだけを実行する")
+parser.add_argument("--quick", action="store_true", help="C を経ずに機械語を作る段だけを試す")
 parser.add_argument("--jobs", type=int, default=os.cpu_count())
 args = parser.parse_args()
 tool = args.wasm.resolve()
@@ -26,15 +27,24 @@ def run(command, **options):
     return subprocess.run([str(c) for c in command], capture_output=True, timeout=300, **options)
 
 
+def compile(source, binary, **env):
+    """失敗したら、その理由を返す。"""
+    built = run([tool, "compile", source, binary], env={**os.environ, **env, "BLOOD_WASM_TIER": "quick" if args.quick else ""})
+    # 速い段が対象外と判断すると Clang だけで作り直すので、試したことにならない。
+    if built.returncode or args.quick and built.stderr:
+        return "compile: " + built.stderr.decode(errors="replace")[-300:]
+    return None
+
+
 def suite(path):
     name = f"{path.parents[2].name}/{path.stem}"
     spec = {}
     if path.with_suffix(".json").exists():
         spec = json.loads(path.with_suffix(".json").read_text())
     binary = work / name.replace("/", "-")
-    built = run([tool, "compile", path, binary], env={**os.environ, "BLOOD_WASM_OPT": "1"})
-    if built.returncode:
-        return name, "compile: " + built.stderr.decode(errors="replace")[-300:]
+    failure = compile(path, binary, BLOOD_WASM_OPT="1")
+    if failure:
+        return name, failure
     # 手順の列か、その 1 回分だけを書いた省略形。
     steps = spec.get("operations") or [
         {"type": "run", **{k: spec[k] for k in ("args", "env", "root") if k in spec}},
@@ -92,9 +102,9 @@ def preview2():
     source = pathlib.Path(__file__).with_name("wasip2.rs")
     for output, extra in (("native", []), ("p2.wasm", ["--target", "wasm32-wasip2"])):
         subprocess.run(["rustc", "--edition", "2021", "-O", *extra, source, "-o", work / output], check=True)
-    built = run([tool, "compile", work / "p2.wasm", work / "p2"])
-    if built.returncode:
-        return "compile: " + built.stderr.decode(errors="replace")[-300:]
+    failure = compile(work / "p2.wasm", work / "p2")
+    if failure:
+        return failure
     results = []
     for binary in ("native", "p2"):
         root = work / (binary + ".dir")
@@ -113,9 +123,9 @@ def preview3():
     crate = pathlib.Path(__file__).with_name("wasip3")
     subprocess.run(["cargo", "build", "--quiet", "--release", "--target", "wasm32-wasip2", "--target-dir", work / "cargo"], cwd=crate, check=True)
     binary = work / "p3"
-    built = run([tool, "compile", work / "cargo/wasm32-wasip2/release/wasip3.wasm", binary])
-    if built.returncode:
-        return "compile: " + built.stderr.decode(errors="replace")[-300:]
+    failure = compile(work / "cargo/wasm32-wasip2/release/wasip3.wasm", binary)
+    if failure:
+        return failure
     root = work / "p3.dir"
     root.mkdir()
     data = os.urandom(20_000_003)

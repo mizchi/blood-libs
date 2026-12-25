@@ -15,13 +15,17 @@ priv fn hex(bytes: [u8]) -> str {
     out.to_str() ?? ""
 }
 
-/// 入力を実行ファイルにする。途中のファイルは同じ場所に作り、最後に名前を付け替える。
-priv fn build(path: str, output: str, o: playground.wasm.Options) needs { std.sys.Fs, std.sys.Process, std.os.Libc }
-    fails { playground.wasm.Error, std.sys.IoError, std.sys.Nonzero } {
-    // 名前を付け替えるので、/dev/null のような出力先はデバイスごと置き換えてしまう。
+/// 名前を付け替えて書くので、/dev/null のような出力先はデバイスごと置き換えてしまう。先に断る。
+priv fn refuse_special(output: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if (try std.sys.Fs.stat(output)) is .Ok(old) {
         if old.kind != .File { fail std.sys.io(.Exists, output) }
     }
+}
+
+/// 入力を実行ファイルにする。途中のファイルは同じ場所に作り、最後に名前を付け替える。
+priv fn build(path: str, output: str, o: playground.wasm.Options) needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { playground.wasm.Error, std.sys.IoError, std.sys.Nonzero } {
+    refuse_special(output)?
     let data = std.sys.Fs.read(path)?
     let temp = "$output.${std.sys.Process.pid()}"
     // 変換と Clang の間に入力が書き換わっても混ざらないよう、データは写しから読ませる。
@@ -33,7 +37,7 @@ priv fn build(path: str, output: str, o: playground.wasm.Options) needs { std.sy
     let (parts, simd) = (made.parts, made.simd)
     std.sys.Fs.write(source, made.text.into_vec())?
     defer { let _ = try std.sys.Fs.remove(source) }
-    playground.wasm.native(source, parts, simd, false, temp, o)?
+    playground.wasm.native(source, parts, simd, temp, o)?
     std.sys.Fs.rename(temp, output)?
 }
 
@@ -75,60 +79,77 @@ priv fn write_program(path: str, bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Pro
     std.sys.Fs.rename(temp, path)?
 }
 
-/// 全入力に共通の台。初回だけ Clang で作り、以後は使い回す。CPU が対象外なら None。
-priv fn base(o: playground.wasm.Options) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Env }
-    fails { std.sys.IoError, std.sys.Nonzero } {
+/// 台の置き場所。処理系と Clang が同じ間は使い回す。
+priv fn base_path(name: str, o: playground.wasm.Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let me = std.sys.Fs.stat(std.sys.Process.self_path()?)?
     let h = std.crypto.Sha256.new()
-    h.update("${me.len} ${me.modified} ${o.clang}")
-    let path = "${cache_dir()}/base-${hex(h.finish())}"
-    if (try std.sys.Fs.read(path)) is .Ok(data) { return if data.is_empty() { .None } else { .Some(data) } }
-    std.sys.Fs.make_dir_all(cache_dir())?
-    let recipe = playground.wasm.base_recipe()
-    let temp = "$path.${std.sys.Process.pid()}"
-    std.sys.Fs.write("$temp.c", recipe.source.into_vec())?
-    defer { let _ = try std.sys.Fs.remove("$temp.c") }
-    let c = std.sys.command(o.clang)
-    for a in recipe.args { std.sys.arg(mut c, a) }
-    for a in ["$temp.c", "-o", temp.clone(), "-lm"] { std.sys.arg(mut c, a) }
-    try { let _ = std.sys.Process.run(c)? } catch {
-        std.sys.Nonzero { output } => {
-            if !std.text.contains(output.stderr, playground.wasm.NO_BASE) { fail std.sys.Nonzero { output } }
-            // 次からは試さない。
-            std.sys.Fs.write(path, [])?
-            return .None
-        }
-        _ => ?
-    }
-    std.sys.Fs.rename(temp, path)?
-    .Some(std.sys.Fs.read(path)?)
+    h.update("${me.len} ${me.modified} ${o.clang} ${o.cpu} $name")
+    "${cache_dir()}/base-$name-${hex(h.finish())}"
 }
 
-/// Clang を使わずに実行ファイルを作る。component だけは、アダプタを Clang に任せる。対象外の入力や環境なら false。
-priv fn assemble(path: str, output: str, how: playground.wasm.Options) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc }
+priv fn clang(o: playground.wasm.Options, groups: [[str]]) -> std.sys.Command {
+    let c = std.sys.command(o.clang)
+    for a in playground.wasm.base_flags(o.cpu) { std.sys.arg(mut c, a) }
+    for g in groups { for a in g { std.sys.arg(mut c, a) } }
+    c
+}
+
+/// 台を Clang で作る。component の台には、アダプタの前に読む C を解析した結果（.h.pch）も添える。
+/// CPU が対象外なら、空のファイルを置いて次から試さない。
+priv fn build_base(path: str, d: playground.wasm.Draft, o: playground.wasm.Options) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let (base, prefix) = playground.wasm.base_sources(d)
+    let temp = "$path.${std.sys.Process.pid()}"
+    std.sys.Fs.write("$temp.c", base.into_vec())?
+    defer { let _ = try std.sys.Fs.remove("$temp.c") }
+    let commands: Vec<std.sys.Command> = [clang(o, [["-x", "c", "$temp.c", "-o", temp.clone()], playground.wasm.base_link()])]
+    if prefix.len() > 0 {
+        std.sys.Fs.write("$path.h", prefix.into_vec())?
+        commands.push(clang(o, [["-O0", "-x", "c-header", "-Xclang", "-fno-pch-timestamp", "$path.h", "-o", "$temp.pch"]]))
+    }
+    defer { let _ = try std.sys.Fs.remove("$temp.pch") }
+    for r in std.sys.run_batch(commands, std.os.cpu_count())? {
+        if r.status is .Code { code: 0 } { continue }
+        if !std.text.contains(r.stderr, playground.wasm.NO_BASE) { fail std.sys.Nonzero { output: r.clone() } }
+        std.sys.Fs.write(path, [])?
+        return
+    }
+    if d.glue.len() > 0 { std.sys.Fs.rename("$temp.pch", "$path.h.pch")? }
+    std.sys.Fs.rename(temp, path)?
+}
+
+/// 関数本体を C を経ずに機械語にして、実行ファイルを作る。対象外の入力や環境なら、何もせずに理由を返す。
+priv fn assemble(path: str, output: str, o: playground.wasm.Options) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc }
     fails { playground.wasm.Error, std.sys.IoError, std.sys.Nonzero } {
-    if !playground.wasm.has_first_tier() { return false }
-    let o = how.clone()
-    let data = std.sys.Fs.read(path)?
-    let base = base(o)? ?? return false
+    if !playground.wasm.has_first_tier() { return .Some("not x86-64 Linux") }
+    refuse_special(output)?
     try {
-        if playground.wasm.assemble(base, data.clone())? is .Some(program) {
-            write_program(output, program)?
-            return true
+        let d = playground.wasm.draft(std.sys.Fs.read(path)?)?
+        let at = base_path(playground.wasm.base_name(d), o)?
+        let fresh = !(std.sys.Fs.exists(at)?)
+        if fresh {
+            std.sys.Fs.make_dir_all(cache_dir())?
+            build_base(at, d, o)?
+        }
+        if std.sys.Fs.stat(at)?.len == 0 { return .Some(playground.wasm.NO_BASE.clone()) }
+        if d.glue.len() == 0 {
+            write_program(output, playground.wasm.finish_core(std.sys.Fs.read(at)?, d)?)?
+            return .None
         }
         let temp = "$output.${std.sys.Process.pid()}"
-        let blob = "$temp.bin"
-        let (text, bytes) = playground.wasm.hybrid(move data, blob)? ?? return false
-        std.sys.Fs.write(blob, bytes)?
-        defer { let _ = try std.sys.Fs.remove(blob) }
-        let source = "$temp.c"
-        std.sys.Fs.write(source, text.into_vec())?
-        defer { let _ = try std.sys.Fs.remove(source) }
-        o.quick = true
-        playground.wasm.native(source, 1, false, true, temp, o)?
-        std.sys.Fs.rename(temp, output)?
-        true
-    } catch { playground.wasm.Error.Unsupported(_) => false, _ => ? }
+        std.sys.Fs.write("$temp.c", d.glue.clone().into_vec())?
+        defer { let _ = try std.sys.Fs.remove("$temp.c") }
+        defer { let _ = try std.sys.Fs.remove("$temp.o") }
+        let object: Vec<str> = ["-O0", "-include-pch", "$at.h.pch", "-c", "-x", "c", "$temp.c", "-o", "$temp.o"]
+        let first: Option<std.sys.Output> = try std.sys.Process.run(clang(o, [object]))
+        if first is .None {
+            // Clang が更新されると、前の版で解析した結果は読めない。台ごと作り直して、もう一度だけ試す。
+            if !fresh { build_base(at, d, o)? }
+            let _ = std.sys.Process.run(clang(o, [object]))?
+        }
+        write_program(output, playground.wasm.finish_component(std.sys.Fs.read(at)?, std.sys.Fs.read("$temp.o")?, mut d)?)?
+        .None
+    } catch { playground.wasm.Error.Unsupported(why) => .Some(why.clone()), _ => ? }
 }
 
 /// すぐ動かせる実行ファイルを返す。初めての入力では速い段で済ませ、最適化した版は裏で作って次から使う。
@@ -142,7 +163,7 @@ priv fn ready(path: str, o: playground.wasm.Options, background: bool) -> str ne
         return best
     }
     let quick = "$best.quick"
-    if !(std.sys.Fs.exists(quick)?) && !assemble(path, quick, o)? { build(path, quick, o)? }
+    if !(std.sys.Fs.exists(quick)?) && assemble(path, quick, o)? is .Some(_) { build(path, quick, o)? }
     if !background { return quick }
     let c = std.sys.command("/bin/sh")
     for a in ["-c", OPTIMIZE, "sh", "$best.lock", std.sys.Process.self_path()?, path.clone()] { std.sys.arg(mut c, a) }
@@ -171,7 +192,11 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Proces
     match args[0] {
         "compile" if args.len() == 3 => {
             o.quick = tier == "quick"
-            if !o.quick || !assemble(args[1], args[2], o)? { build(args[1], args[2], o)? }
+            let why = if o.quick { assemble(args[1], args[2], o)? } else { Option.Some("") }
+            if why is .Some(reason) {
+                if o.quick { std.sys.Stdio.eprintln("using Clang: $reason") }
+                build(args[1], args[2], o)?
+            }
         }
         "prepare" if args.len() == 2 => { let _ = ready(args[1], o, false)? }
         "emit" if args.len() == 2 => std.sys.Stdio.write_out(playground.wasm.translate(std.sys.Fs.read(args[1])?, args[1], playground.wasm.Split {})?.text.view_of())?

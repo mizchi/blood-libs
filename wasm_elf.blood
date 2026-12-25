@@ -1,0 +1,192 @@
+namespace playground.wasm
+
+// 速い段の実行ファイルを、台とオブジェクトファイルから組み立てる。リンカーは起動しない。
+//
+// 扱うのは自分で Clang に作らせたファイルだけなので、出てくるはずのない形はすべて Unsupported にし、
+// 呼ぶ側が普通のコンパイルに切り替える。
+
+priv fn u16_at(data: [u8], at: u64) -> u64 fails { Error } {
+    if at + 2 > data.len { fail .Unsupported("truncated ELF file") }
+    data[at].to_u64() | data[at + 1].to_u64() << 8
+}
+
+priv fn u32_at(data: [u8], at: u64) -> u64 fails { Error } {
+    if at + 4 > data.len { fail .Unsupported("truncated ELF file") }
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+priv fn u64_at(data: [u8], at: u64) -> u64 fails { Error } {
+    if at > data.len || at + 8 > data.len { fail .Unsupported("truncated ELF file") }
+    std.bytes.load_u64_le(data, at)
+}
+
+@derive(Copy)
+priv struct Section { name: u64, kind: u64, flags: u64, at: u64, size: u64, link: u64, info: u64, align: u64 }
+
+priv fn sections_of(data: [u8]) -> Vec<Section> fails { Error } {
+    let from = u64_at(data, 40)?
+    let out: Vec<Section> = []
+    for i in 0..u16_at(data, 60)? {
+        let h = from + i * 64
+        out.push(Section {
+            name: u32_at(data, h)?
+            kind: u32_at(data, h + 4)?
+            flags: u64_at(data, h + 8)?
+            at: u64_at(data, h + 24)?
+            size: u64_at(data, h + 32)?
+            link: u32_at(data, h + 40)?
+            info: u32_at(data, h + 44)?
+            align: u64_at(data, h + 48)?
+        })
+        let s = out[i]
+        if s.kind != 8 && (s.at > data.len || s.size > data.len - s.at) { fail .Unsupported("truncated ELF file") }
+    }
+    out
+}
+
+/// 0 で終わる名前。
+priv fn name_at(data: [u8], from: u64) -> str {
+    let end = from
+    while end < data.len && data[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(data[from..end])
+}
+
+priv const S_SYMBOLS: u64 = 2
+priv const S_RELOCATIONS: u64 = 4
+priv const S_EMPTY: u64 = 8
+
+/// 台が持つ関数と変数の番地。実行時に実装を選ぶ関数（memcpy など）は、rt_ を付けた包みで置き換える。
+priv fn symbols_of(data: [u8]) -> Map<str, u64> fails { Error } {
+    let out: Map<str, u64> = Map.new()
+    let sections = sections_of(data)?
+    let chosen: Vec<str> = []
+    for s in sections {
+        if s.kind != S_SYMBOLS { continue }
+        let names = sections[s.link].at
+        for i in 1..s.size / 24 {
+            let e = s.at + i * 24
+            let info = data[e + 4]
+            // 外から見える定義だけ。
+            if info >> 4 == 0 || u16_at(data, e + 6)? == 0 { continue }
+            let name = name_at(data, names + u32_at(data, e)?)
+            if info & 15 == 10 { chosen.push(name) } else { out.insert(name, u64_at(data, e + 8)?) }
+        }
+    }
+    for name in chosen { if out.lookup("rt_$name") is .Some(at) { out.insert(name.clone(), at) } }
+    out
+}
+
+/// 再配置を済ませた、読み取りと実行だけの区画と、書き込みもする区画。main は entry の番地。
+priv struct Placed { code: std.bytes.Bytes, data: std.bytes.Bytes, main: u64 }
+
+priv const GLUE_BASE: u64 = 0x30000000
+priv const GLUE_DATA: u64 = 0x38000000
+
+/// オブジェクトファイルを固定番地に置く。足りない名前は symbols から探す。
+priv fn place(object: [u8], symbols: Map<str, u64>, entry: str) -> Placed fails { Error } {
+    let sections = sections_of(object)?
+    let names = sections[u16_at(object, 62)?].at
+    let code = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    let homes: Vec<u64> = []
+    for s in sections {
+        let name = name_at(object, names + s.name)
+        if s.flags & 2 == 0 || name.starts_with(".wasm_") || name.starts_with(".eh_frame") || name.starts_with(".note") {
+            homes.push(0)
+            continue
+        }
+        let writable = s.flags & 1 != 0
+        let base = if writable { GLUE_DATA } else { GLUE_BASE }
+        let room = if writable { data.len() } else { code.len() }
+        let at = (room + s.align - 1) & ~(s.align - 1)
+        let bytes = if s.kind == S_EMPTY { object[0..0] } else { object[s.at..s.at + s.size] }
+        if writable {
+            data.resize(at, 0)
+            data.push_bytes(bytes)
+            data.resize(at + s.size, 0)
+        } else {
+            code.resize(at, 0xcc)
+            code.push_bytes(bytes)
+        }
+        homes.push(base + at)
+    }
+    if code.len() > GLUE_DATA - GLUE_BASE || data.len() > TABLE_BASE - GLUE_DATA { fail .Unsupported("adapters are too large") }
+    let places: Vec<u64> = []
+    let main: u64 = 0
+    for s in sections {
+        if s.kind != S_SYMBOLS { continue }
+        let table = sections[s.link].at
+        for i in 0..s.size / 24 {
+            let e = s.at + i * 24
+            let index = u16_at(object, e + 6)?
+            let value = u64_at(object, e + 8)?
+            if index == 0 && i > 0 {
+                let name = name_at(object, table + u32_at(object, e)?)
+                // 使われない宣言は残らないので、見つからなければ本当に足りない。
+                places.push(symbols.lookup(name) ?? fail .Unsupported("undefined symbol $name"))
+            } else if index < sections.len() {
+                places.push(homes[index] + value)
+                if name_at(object, table + u32_at(object, e)?) == entry { main = homes[index] + value }
+            } else if index == 0xfff1 { places.push(value) } else { fail .Unsupported("unexpected symbol") }
+        }
+    }
+    if main == 0 { fail .Unsupported("entry point is missing") }
+    for s in sections {
+        if s.kind != S_RELOCATIONS || homes[s.info] == 0 { continue }
+        let home = homes[s.info]
+        for i in 0..s.size / 24 {
+            let e = s.at + i * 24
+            let at = home + u64_at(object, e)?
+            // 加える値は負のこともあるので、桁あふれは折り返す。
+            let target = places[u32_at(object, e + 12)?].wrapping_add(u64_at(object, e + 16)?)
+            let how = u32_at(object, e + 8)?
+            let value = if how == 2 || how == 4 { target.wrapping_sub(at) } else { target }
+            let fits = match how {
+                1 => true
+                10 => value < 0x100000000
+                2 | 4 | 11 => value < 0x80000000 || value >= 0xffffffff80000000
+                _ => false
+            }
+            if !fits { fail .Unsupported("relocation $how is out of range") }
+            let writable = home >= GLUE_DATA
+            let k = at - if writable { GLUE_DATA } else { GLUE_BASE }
+            if how == 1 { if writable { data.put_u64_le(k, value) } else { code.put_u64_le(k, value) } } else {
+                let low = (value & 0xffffffff).to_u32()
+                if writable { data.put_u32_le(k, low) } else { code.put_u32_le(k, low) }
+            }
+        }
+    }
+    Placed { code, data, main }
+}
+
+/// 台の写しの末尾に塊を足し、同じ番地に空けておいた区画がそれを指すように、ヘッダを書き換える。
+priv fn attach(base: [u8], parts: [(u64, [u8])]) -> Vec<u8> fails { Error } {
+    let headers = u64_at(base, 32)?
+    let count = u16_at(base, 56)?
+    // 記号表は要らないので、読み込まれる範囲だけを写す。
+    let end: u64 = 0
+    let size: u64 = 65536
+    for i in 0..count { end = std.num.max(end, u64_at(base, headers + i * 56 + 8)? + u64_at(base, headers + i * 56 + 32)?) }
+    for (_, part) in parts { size += part.len }
+    if end > base.len || headers + count * 56 > end { fail .Unsupported("truncated ELF file") }
+    let out = std.bytes.Bytes.with_capacity(end + size)
+    out.push_bytes(base[0..end])
+    out.put_u64_le(40, 0)
+    out.put_u32_le(60, 0)
+    let found: u64 = 0
+    for i in 0..count {
+        let h = headers + i * 56
+        if u32_at(base, h)? != 1 { continue }
+        for (place, part) in parts {
+            if u64_at(base, h + 16)? != place { continue }
+            out.resize((out.len() + 4095) & 0xfffffffffffff000, 0)
+            out.put_u64_le(h + 8, out.len())
+            out.put_u64_le(h + 32, part.len)
+            out.put_u64_le(h + 40, part.len)
+            out.push_bytes(part)
+            found += 1
+        }
+    }
+    if found != parts.len { fail .Unsupported("unexpected layout of the base executable") }
+    out.into_vec()
+}

@@ -56,12 +56,12 @@ typedef struct { int fd; u32 refs; u8 dir, flags; } Open;
 enum { K_FREE, K_ERROR, K_POLL, K_TIMER, K_INPUT, K_OUTPUT, K_FILE, K_ENTRIES, K_OTHER };
 #define NO_POSITION (~0ull)
 typedef struct { u8 kind, append; int code; Open *open; u64 at; DIR *entries; u32 next; } Object;
-static Object *objects;
-static u32 object_count, object_capacity, object_free;
-static Open std_open[3] = {{0, 1, 0, 1}, {1, 1, 0, 2}, {2, 1, 0, 2}};
+SHARED(Object *, objects,)
+SHARED(u32, object_count,) SHARED(u32, object_capacity,) SHARED(u32, object_free,)
+SHARED(Open, std_open[3], = {{0, 1, 0, 1}, {1, 1, 0, 2}, {2, 1, 0, 2}})
 
-static void open_drop(Open *o) { if (o && !--o->refs) { close(o->fd); free(o); } }
-static u32 object_new(Object o) {
+LIB void open_drop(Open *o) { if (o && !--o->refs) { close(o->fd); free(o); } }
+LIB u32 object_new(Object o) {
   if (o.open) o.open->refs++;
   u32 i = object_free;
   if (i) object_free = objects[i].next;
@@ -76,7 +76,7 @@ static u32 object_new(Object o) {
   objects[i] = o;
   return i;
 }
-static void object_drop(u32 i) {
+LIB void object_drop(u32 i) {
   Object *o = &objects[i];
   if (o->entries) closedir(o->entries);
   open_drop(o->open);
@@ -85,17 +85,17 @@ static void object_drop(u32 i) {
 }
 
 // 結果の置き場所。result や option の判別子は 0 なら成功・なしなので、0 で埋めておく。
-static u32 answer(u64 n) {
+LIB u32 answer(u64 n) {
   u32 p = host_alloc(n, 8);
   memset(HOST_PTR(p), 0, n);
   return p;
 }
-static u32 text(const char *s, size_t n) {
+LIB u32 text(const char *s, size_t n) {
   u32 p = host_alloc(n, 1);
   memcpy(HOST_PTR(p), s, n);
   return p;
 }
-static void put_text(u32 at, const char *s) {
+LIB void put_text(u32 at, const char *s) {
   size_t n = strlen(s);
   H(u32, at) = text(s, n);
   H(u32, at + 4) = (u32)n;
@@ -103,7 +103,7 @@ static void put_text(u32 at, const char *s) {
 
 
 
-static u32 h_cli_environment_get_environment(void) {
+LIB u32 h_cli_environment_get_environment(void) {
   u32 o = answer(8), list = host_alloc(16ull * guest_envc, 4);
   for (u32 i = 0; i < guest_envc; i++) {
     char *s = guest_env[i], *eq = strchr(s, '=');
@@ -116,36 +116,36 @@ static u32 h_cli_environment_get_environment(void) {
   H(u32, o + 4) = guest_envc;
   return o;
 }
-static u32 h_cli_environment_get_arguments(void) {
+LIB u32 h_cli_environment_get_arguments(void) {
   u32 o = answer(8), list = host_alloc(8ull * guest_argc, 4);
   for (int i = 0; i < guest_argc; i++) put_text(list + 8 * i, guest_argv[i]);
   H(u32, o) = list;
   H(u32, o + 4) = guest_argc;
   return o;
 }
-static u32 h_cli_environment_initial_cwd(void) { return answer(12); }
-_Noreturn static void h_cli_exit_exit(u32 failed) { fflush(stderr); _exit(failed ? 1 : 0); }
-_Noreturn static void h_cli_exit_exit_with_code(u32 code) { fflush(stderr); _exit((int)code); }
-static u32 h_cli_stdin_get_stdin(void) { return object_new((Object){.kind = K_INPUT, .open = &std_open[0], .at = NO_POSITION}); }
-static u32 h_cli_stdout_get_stdout(void) { return object_new((Object){.kind = K_OUTPUT, .open = &std_open[1], .at = NO_POSITION}); }
-static u32 h_cli_stderr_get_stderr(void) { return object_new((Object){.kind = K_OUTPUT, .open = &std_open[2], .at = NO_POSITION}); }
-static u32 terminal(int fd) {
+LIB u32 h_cli_environment_initial_cwd(void) { return answer(12); }
+_Noreturn LIB void h_cli_exit_exit(u32 failed) { fflush(stderr); _exit(failed ? 1 : 0); }
+_Noreturn LIB void h_cli_exit_exit_with_code(u32 code) { fflush(stderr); _exit((int)code); }
+LIB u32 h_cli_stdin_get_stdin(void) { return object_new((Object){.kind = K_INPUT, .open = &std_open[0], .at = NO_POSITION}); }
+LIB u32 h_cli_stdout_get_stdout(void) { return object_new((Object){.kind = K_OUTPUT, .open = &std_open[1], .at = NO_POSITION}); }
+LIB u32 h_cli_stderr_get_stderr(void) { return object_new((Object){.kind = K_OUTPUT, .open = &std_open[2], .at = NO_POSITION}); }
+LIB u32 terminal(int fd) {
   u32 o = answer(8);
   if (isatty(fd)) { H(u8, o) = 1; H(u32, o + 4) = object_new((Object){.kind = K_OTHER}); }
   return o;
 }
-static u32 h_cli_terminal_stdin_get_terminal_stdin(void) { return terminal(0); }
-static u32 h_cli_terminal_stdout_get_terminal_stdout(void) { return terminal(1); }
-static u32 h_cli_terminal_stderr_get_terminal_stderr(void) { return terminal(2); }
+LIB u32 h_cli_terminal_stdin_get_terminal_stdin(void) { return terminal(0); }
+LIB u32 h_cli_terminal_stdout_get_terminal_stdout(void) { return terminal(1); }
+LIB u32 h_cli_terminal_stderr_get_terminal_stderr(void) { return terminal(2); }
 
 // ---- 待ち合わせ ----
 
-static u32 subscribe(Object *s, int events) {
+LIB u32 subscribe(Object *s, int events) {
   // 通常のファイルはいつでも読み書きできるので、位置のないものだけを実際に待つ。
   return object_new((Object){.kind = K_POLL, .open = s->at == NO_POSITION ? s->open : 0, .code = events});
 }
 // 1 つ以上の準備が整うまで待ち、整ったものに印を付ける。wait が 0 なら待たない。
-static u32 poll_objects(const u32a *list, u32 n, u8 *ready, int wait) {
+LIB u32 poll_objects(const u32a *list, u32 n, u8 *ready, int wait) {
   for (;;) {
     struct pollfd small[8], *p = n > 8 ? calloc(n, sizeof *p) : small;
     u64 now = 0, sleep = ~0ull;
@@ -174,9 +174,9 @@ static u32 poll_objects(const u32a *list, u32 n, u8 *ready, int wait) {
     if (done || !wait) return done;
   }
 }
-static u32 h_io_poll_pollable_ready(u32 self) { u32a one = self; u8 r; return poll_objects(&one, 1, &r, 0); }
-static void h_io_poll_pollable_block(u32 self) { u32a one = self; u8 r; poll_objects(&one, 1, &r, 1); }
-static u32 h_io_poll_poll(u32 list, u32 n) {
+LIB u32 h_io_poll_pollable_ready(u32 self) { u32a one = self; u8 r; return poll_objects(&one, 1, &r, 0); }
+LIB void h_io_poll_pollable_block(u32 self) { u32a one = self; u8 r; poll_objects(&one, 1, &r, 1); }
+LIB u32 h_io_poll_poll(u32 list, u32 n) {
   if (!n) fatal("poll: empty list");
   u32 marks = host_alloc(n, 1), o = answer(8), out = host_alloc(4ull * n, 4), k = 0;
   poll_objects(HOST_PTR(list), n, HOST_PTR(marks), 1);
@@ -188,15 +188,15 @@ static u32 h_io_poll_poll(u32 list, u32 n) {
 
 // ---- ストリーム ----
 
-static u32 h_io_error_error_to_debug_string(u32 self) { u32 o = answer(8); put_text(o, strerror(objects[self].code)); return o; }
+LIB u32 h_io_error_error_to_debug_string(u32 self) { u32 o = answer(8); put_text(o, strerror(objects[self].code)); return o; }
 // stream-error を at に書く。e が 0 なら閉じている。
-static u32 stream_error(u32 o, u32 at, int e) {
+LIB u32 stream_error(u32 o, u32 at, int e) {
   H(u8, o) = 1;
   if (e) H(u32, o + at + 4) = object_new((Object){.kind = K_ERROR, .code = e});
   else H(u8, o + at) = 1;
   return o;
 }
-static ssize_t stream_take(Object *s, void *p, size_t n, int wait) {
+LIB ssize_t stream_take(Object *s, void *p, size_t n, int wait) {
   ssize_t k;
   if (s->at == NO_POSITION && !wait) {
     struct pollfd f = {s->open->fd, POLLIN, 0};
@@ -206,7 +206,7 @@ static ssize_t stream_take(Object *s, void *p, size_t n, int wait) {
   if (k > 0 && s->at != NO_POSITION) s->at += (u64)k;
   return k;
 }
-static u32 stream_read(u32 self, u64 len, int wait) {
+LIB u32 stream_read(u32 self, u64 len, int wait) {
   u32 o = answer(12), n = len > 1 << 20 ? 1 << 20 : (u32)len;
   if (!n) return o;
   u32 p = host_alloc(n, 1);
@@ -217,7 +217,7 @@ static u32 stream_read(u32 self, u64 len, int wait) {
   H(u32, o + 8) = k < 0 ? 0 : (u32)k;
   return o;
 }
-static u32 stream_skip(u32 self, u64 len, int wait) {
+LIB u32 stream_skip(u32 self, u64 len, int wait) {
   u32 o = answer(16), n = len > 1 << 20 ? 1 << 20 : (u32)len;
   if (!n) return o;
   ssize_t k = stream_take(&objects[self], HOST_PTR(host_alloc(n, 1)), n, wait);
@@ -226,14 +226,14 @@ static u32 stream_skip(u32 self, u64 len, int wait) {
   H(u64, o + 8) = k < 0 ? 0 : (u64)k;
   return o;
 }
-static u32 h_io_streams_input_stream_read(u32 self, u64 len) { return stream_read(self, len, 0); }
-static u32 h_io_streams_input_stream_blocking_read(u32 self, u64 len) { return stream_read(self, len, 1); }
-static u32 h_io_streams_input_stream_skip(u32 self, u64 len) { return stream_skip(self, len, 0); }
-static u32 h_io_streams_input_stream_blocking_skip(u32 self, u64 len) { return stream_skip(self, len, 1); }
-static u32 h_io_streams_input_stream_subscribe(u32 self) { return subscribe(&objects[self], POLLIN); }
+LIB u32 h_io_streams_input_stream_read(u32 self, u64 len) { return stream_read(self, len, 0); }
+LIB u32 h_io_streams_input_stream_blocking_read(u32 self, u64 len) { return stream_read(self, len, 1); }
+LIB u32 h_io_streams_input_stream_skip(u32 self, u64 len) { return stream_skip(self, len, 0); }
+LIB u32 h_io_streams_input_stream_blocking_skip(u32 self, u64 len) { return stream_skip(self, len, 1); }
+LIB u32 h_io_streams_input_stream_subscribe(u32 self) { return subscribe(&objects[self], POLLIN); }
 
 // 書き込みはすぐ OS へ渡すので、flush で待つものは残らない。
-static int stream_put(Object *s, const u8 *p, size_t n) {
+LIB int stream_put(Object *s, const u8 *p, size_t n) {
   while (n) {
     ssize_t k;
     if (s->append) { off_t end = lseek(s->open->fd, 0, SEEK_END); if (end < 0) return errno; k = pwrite(s->open->fd, p, n, end); }
@@ -251,26 +251,26 @@ static int stream_put(Object *s, const u8 *p, size_t n) {
   }
   return 0;
 }
-static u32 stream_write(u32 self, u32 p, u32 n) {
+LIB u32 stream_write(u32 self, u32 p, u32 n) {
   int e = stream_put(&objects[self], HOST_PTR(p), n);
   u32 o = answer(12);
   return e ? stream_error(o, 4, e) : o;
 }
-static u32 h_io_streams_output_stream_check_write(u32 self) { u32 o = answer(16); H(u64, o + 8) = 1 << 20; return o; }
-static u32 h_io_streams_output_stream_write(u32 self, u32 p, u32 n) { return stream_write(self, p, n); }
-static u32 h_io_streams_output_stream_blocking_write_and_flush(u32 self, u32 p, u32 n) { return stream_write(self, p, n); }
-static u32 h_io_streams_output_stream_flush(u32 self) { return answer(12); }
-static u32 h_io_streams_output_stream_blocking_flush(u32 self) { return answer(12); }
-static u32 h_io_streams_output_stream_subscribe(u32 self) { return subscribe(&objects[self], POLLOUT); }
-static u32 h_io_streams_output_stream_write_zeroes(u32 self, u64 len) {
+LIB u32 h_io_streams_output_stream_check_write(u32 self) { u32 o = answer(16); H(u64, o + 8) = 1 << 20; return o; }
+LIB u32 h_io_streams_output_stream_write(u32 self, u32 p, u32 n) { return stream_write(self, p, n); }
+LIB u32 h_io_streams_output_stream_blocking_write_and_flush(u32 self, u32 p, u32 n) { return stream_write(self, p, n); }
+LIB u32 h_io_streams_output_stream_flush(u32 self) { return answer(12); }
+LIB u32 h_io_streams_output_stream_blocking_flush(u32 self) { return answer(12); }
+LIB u32 h_io_streams_output_stream_subscribe(u32 self) { return subscribe(&objects[self], POLLOUT); }
+LIB u32 h_io_streams_output_stream_write_zeroes(u32 self, u64 len) {
   static const u8 zeroes[4096];
   int e = 0;
   for (; len && !e; len -= len < 4096 ? len : 4096) e = stream_put(&objects[self], zeroes, len < 4096 ? len : 4096);
   u32 o = answer(12);
   return e ? stream_error(o, 4, e) : o;
 }
-static u32 h_io_streams_output_stream_blocking_write_zeroes_and_flush(u32 self, u64 len) { return h_io_streams_output_stream_write_zeroes(self, len); }
-static u32 stream_splice(u32 self, u32 from, u64 len, int wait) {
+LIB u32 h_io_streams_output_stream_blocking_write_zeroes_and_flush(u32 self, u64 len) { return h_io_streams_output_stream_write_zeroes(self, len); }
+LIB u32 stream_splice(u32 self, u32 from, u64 len, int wait) {
   u32 o = answer(16), n = len > 1 << 20 ? 1 << 20 : (u32)len;
   if (!n) return o;
   void *p = HOST_PTR(host_alloc(n, 1));
@@ -282,24 +282,24 @@ static u32 stream_splice(u32 self, u32 from, u64 len, int wait) {
   H(u64, o + 8) = k < 0 ? 0 : (u64)k;
   return o;
 }
-static u32 h_io_streams_output_stream_splice(u32 self, u32 from, u64 len) { return stream_splice(self, from, len, 0); }
-static u32 h_io_streams_output_stream_blocking_splice(u32 self, u32 from, u64 len) { return stream_splice(self, from, len, 1); }
+LIB u32 h_io_streams_output_stream_splice(u32 self, u32 from, u64 len) { return stream_splice(self, from, len, 0); }
+LIB u32 h_io_streams_output_stream_blocking_splice(u32 self, u32 from, u64 len) { return stream_splice(self, from, len, 1); }
 
 // ---- 時計と乱数 ----
 
-static u64 h_clocks_monotonic_clock_now(void) { return clock_now(CLOCK_MONOTONIC); }
-static u64 h_clocks_monotonic_clock_resolution(void) { return clock_resolution(CLOCK_MONOTONIC); }
-static u32 h_clocks_monotonic_clock_subscribe_instant(u64 at) { return object_new((Object){.kind = K_TIMER, .at = at}); }
-static u32 h_clocks_monotonic_clock_subscribe_duration(u64 ns) {
+LIB u64 h_clocks_monotonic_clock_now(void) { return clock_now(CLOCK_MONOTONIC); }
+LIB u64 h_clocks_monotonic_clock_resolution(void) { return clock_resolution(CLOCK_MONOTONIC); }
+LIB u32 h_clocks_monotonic_clock_subscribe_instant(u64 at) { return object_new((Object){.kind = K_TIMER, .at = at}); }
+LIB u32 h_clocks_monotonic_clock_subscribe_duration(u64 ns) {
   u64 now = clock_now(CLOCK_MONOTONIC);
   return object_new((Object){.kind = K_TIMER, .at = now + ns < now ? ~0ull : now + ns});
 }
-static void put_time(u32 at, u64 ns) { H(u64, at) = ns / 1000000000u; H(u32, at + 8) = (u32)(ns % 1000000000u); }
-static u32 h_clocks_wall_clock_now(void) { u32 o = answer(16); put_time(o, clock_now(CLOCK_REALTIME)); return o; }
-static u32 h_clocks_wall_clock_resolution(void) { u32 o = answer(16); put_time(o, clock_resolution(CLOCK_REALTIME)); return o; }
+LIB void put_time(u32 at, u64 ns) { H(u64, at) = ns / 1000000000u; H(u32, at + 8) = (u32)(ns % 1000000000u); }
+LIB u32 h_clocks_wall_clock_now(void) { u32 o = answer(16); put_time(o, clock_now(CLOCK_REALTIME)); return o; }
+LIB u32 h_clocks_wall_clock_resolution(void) { u32 o = answer(16); put_time(o, clock_resolution(CLOCK_REALTIME)); return o; }
 
-static void random_or_die(void *p, size_t n) { if (random_fill(p, n)) fatal("cannot read random bytes"); }
-static u32 h_random_random_get_random_bytes(u64 len) {
+LIB void random_or_die(void *p, size_t n) { if (random_fill(p, n)) fatal("cannot read random bytes"); }
+LIB u32 h_random_random_get_random_bytes(u64 len) {
   if (len > 1u << 28) fatal("too many random bytes requested");
   u32 o = answer(8), p = host_alloc(len, 1);
   random_or_die(HOST_PTR(p), len);
@@ -307,11 +307,11 @@ static u32 h_random_random_get_random_bytes(u64 len) {
   H(u32, o + 4) = (u32)len;
   return o;
 }
-static u64 h_random_random_get_random_u64(void) { u64 x; random_or_die(&x, 8); return x; }
-static u32 h_random_insecure_get_insecure_random_bytes(u64 len) { return h_random_random_get_random_bytes(len); }
-static u64 h_random_insecure_get_insecure_random_u64(void) { return h_random_random_get_random_u64(); }
+LIB u64 h_random_random_get_random_u64(void) { u64 x; random_or_die(&x, 8); return x; }
+LIB u32 h_random_insecure_get_insecure_random_bytes(u64 len) { return h_random_random_get_random_bytes(len); }
+LIB u64 h_random_insecure_get_insecure_random_u64(void) { return h_random_random_get_random_u64(); }
 // 1 度しか決めない。何度呼んでも同じ値を返す。
-static u32 h_random_insecure_seed_insecure_seed(void) {
+LIB u32 h_random_insecure_seed_insecure_seed(void) {
   static u8 seed[16], made;
   if (!made) { made = 1; random_or_die(seed, 16); }
   u32 o = answer(16);
@@ -321,7 +321,7 @@ static u32 h_random_insecure_seed_insecure_seed(void) {
 
 // ---- ファイル ----
 
-COLD static u8 error_code(int e) {
+COLD LIB u8 error_code(int e) {
   switch (e) {
   case EACCES: return 0; case EAGAIN: return 1; case EALREADY: return 2; case EBADF: return 3; case EBUSY: return 4;
   case EDEADLK: return 5; case EDQUOT: return 6; case EEXIST: return 7; case EFBIG: return 8; case EILSEQ: return 9;
@@ -333,12 +333,12 @@ COLD static u8 error_code(int e) {
   case ETXTBSY: return 35; case EXDEV: return 36; default: return 13;
   }
 }
-static u32 file_error(u32 o, u32 at, int e) { H(u8, o) = 1; H(u8, o + at) = error_code(e); return o; }
-static u32 file_done(int e) { u32 o = answer(2); return e ? file_error(o, 1, e) : o; }
+LIB u32 file_error(u32 o, u32 at, int e) { H(u8, o) = 1; H(u8, o + at) = error_code(e); return o; }
+LIB u32 file_done(int e) { u32 o = answer(2); return e ? file_error(o, 1, e) : o; }
 #define FD(self) (objects[self].open->fd)
 #define ERRNO(call) ((call) < 0 ? errno : 0)
 
-static u32 h_filesystem_preopens_get_directories(void) {
+LIB u32 h_filesystem_preopens_get_directories(void) {
   static Open *opened;
   if (!opened && preopen_count) {
     opened = calloc(preopen_count, sizeof *opened);
@@ -353,12 +353,12 @@ static u32 h_filesystem_preopens_get_directories(void) {
   H(u32, o + 4) = preopen_count;
   return o;
 }
-static u32 h_filesystem_types_filesystem_error_code(u32 e) {
+LIB u32 h_filesystem_types_filesystem_error_code(u32 e) {
   u32 o = answer(2);
   if (objects[e].kind == K_ERROR) { H(u8, o) = 1; H(u8, o + 1) = error_code(objects[e].code); }
   return o;
 }
-static u32 via_stream(u32 self, u8 kind, u64 at, u8 append) {
+LIB u32 via_stream(u32 self, u8 kind, u64 at, u8 append) {
   Object *f = &objects[self];
   u32 o = answer(8);
   if (f->open->dir) return file_error(o, 4, EISDIR);
@@ -366,38 +366,38 @@ static u32 via_stream(u32 self, u8 kind, u64 at, u8 append) {
   H(u32, o + 4) = object_new((Object){.kind = kind, .open = f->open, .at = at, .append = append});
   return o;
 }
-static u32 h_filesystem_types_descriptor_read_via_stream(u32 self, u64 at) { return via_stream(self, K_INPUT, at >> 63 ? ~0ull >> 1 : at, 0); }
-static u32 h_filesystem_types_descriptor_write_via_stream(u32 self, u64 at) { return via_stream(self, K_OUTPUT, at >> 63 ? ~0ull >> 1 : at, 0); }
-static u32 h_filesystem_types_descriptor_append_via_stream(u32 self) { return via_stream(self, K_OUTPUT, 0, 1); }
-static u32 h_filesystem_types_descriptor_advise(u32 self, u64 at, u64 len, u32 advice) { return answer(2); }
-static u32 h_filesystem_types_descriptor_sync_data(u32 self) { return file_done(ERRNO(fsync(FD(self)))); }
-static u32 h_filesystem_types_descriptor_sync(u32 self) { return file_done(ERRNO(fsync(FD(self)))); }
-static u32 h_filesystem_types_descriptor_get_flags(u32 self) { u32 o = answer(2); H(u8, o + 1) = objects[self].open->flags; return o; }
+LIB u32 h_filesystem_types_descriptor_read_via_stream(u32 self, u64 at) { return via_stream(self, K_INPUT, at >> 63 ? ~0ull >> 1 : at, 0); }
+LIB u32 h_filesystem_types_descriptor_write_via_stream(u32 self, u64 at) { return via_stream(self, K_OUTPUT, at >> 63 ? ~0ull >> 1 : at, 0); }
+LIB u32 h_filesystem_types_descriptor_append_via_stream(u32 self) { return via_stream(self, K_OUTPUT, 0, 1); }
+LIB u32 h_filesystem_types_descriptor_advise(u32 self, u64 at, u64 len, u32 advice) { return answer(2); }
+LIB u32 h_filesystem_types_descriptor_sync_data(u32 self) { return file_done(ERRNO(fsync(FD(self)))); }
+LIB u32 h_filesystem_types_descriptor_sync(u32 self) { return file_done(ERRNO(fsync(FD(self)))); }
+LIB u32 h_filesystem_types_descriptor_get_flags(u32 self) { u32 o = answer(2); H(u8, o + 1) = objects[self].open->flags; return o; }
 
-static u8 descriptor_type(mode_t m) {
+LIB u8 descriptor_type(mode_t m) {
   return S_ISBLK(m) ? 1 : S_ISCHR(m) ? 2 : S_ISDIR(m) ? 3 : S_ISFIFO(m) ? 4 : S_ISLNK(m) ? 5 : S_ISREG(m) ? 6 : S_ISSOCK(m) ? 7 : 0;
 }
-static u8 entry_type(const struct dirent *d) {
+LIB u8 entry_type(const struct dirent *d) {
   static const u8 kinds[16] = {[DT_BLK] = 1, [DT_CHR] = 2, [DT_DIR] = 3, [DT_FIFO] = 4, [DT_LNK] = 5, [DT_REG] = 6, [DT_SOCK] = 7};
   return kinds[d->d_type & 15];
 }
-static u32 h_filesystem_types_descriptor_get_type(u32 self) {
+LIB u32 h_filesystem_types_descriptor_get_type(u32 self) {
   struct stat s;
   if (fstat(FD(self), &s)) return file_done(errno);
   u32 o = answer(2);
   H(u8, o + 1) = descriptor_type(s.st_mode);
   return o;
 }
-static u32 h_filesystem_types_descriptor_set_size(u32 self, u64 size) { return file_done(ERRNO(ftruncate(FD(self), (off_t)size))); }
-static struct timespec new_time(u32 kind, u64 seconds, u32 ns) {
+LIB u32 h_filesystem_types_descriptor_set_size(u32 self, u64 size) { return file_done(ERRNO(ftruncate(FD(self), (off_t)size))); }
+LIB struct timespec new_time(u32 kind, u64 seconds, u32 ns) {
   return kind == 2 ? (struct timespec){(time_t)seconds, (long)ns} : (struct timespec){0, kind ? UTIME_NOW : UTIME_OMIT};
 }
-static int file_times(u32 self, u32 a, u64 as, u32 an, u32 b, u64 bs, u32 bn) {
+LIB int file_times(u32 self, u32 a, u64 as, u32 an, u32 b, u64 bs, u32 bn) {
   struct timespec t[2] = {new_time(a, as, an), new_time(b, bs, bn)};
   return ERRNO(futimens(FD(self), t));
 }
-static u32 h_filesystem_types_descriptor_set_times(u32 self, u32 a, u64 as, u32 an, u32 b, u64 bs, u32 bn) { return file_done(file_times(self, a, as, an, b, bs, bn)); }
-static u32 h_filesystem_types_descriptor_read(u32 self, u64 len, u64 at) {
+LIB u32 h_filesystem_types_descriptor_set_times(u32 self, u32 a, u64 as, u32 an, u32 b, u64 bs, u32 bn) { return file_done(file_times(self, a, as, an, b, bs, bn)); }
+LIB u32 h_filesystem_types_descriptor_read(u32 self, u64 len, u64 at) {
   u32 o = answer(16), n = len > 1 << 20 ? 1 << 20 : (u32)len, p = host_alloc(n, 1);
   ssize_t k;
   do k = pread(FD(self), HOST_PTR(p), n, (off_t)at); while (k < 0 && errno == EINTR);
@@ -407,7 +407,7 @@ static u32 h_filesystem_types_descriptor_read(u32 self, u64 len, u64 at) {
   H(u8, o + 12) = n && !k;
   return o;
 }
-static u32 h_filesystem_types_descriptor_write(u32 self, u32 p, u32 n, u64 at) {
+LIB u32 h_filesystem_types_descriptor_write(u32 self, u32 p, u32 n, u64 at) {
   u32 o = answer(16);
   ssize_t k;
   do k = pwrite(FD(self), HOST_PTR(p), n, (off_t)at); while (k < 0 && errno == EINTR);
@@ -415,23 +415,23 @@ static u32 h_filesystem_types_descriptor_write(u32 self, u32 p, u32 n, u64 at) {
   H(u64, o + 8) = (u64)k;
   return o;
 }
-static DIR *directory(u32 self) {
+LIB DIR *directory(u32 self) {
   int fd = openat(FD(self), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   return fd < 0 ? 0 : fdopendir(fd);
 }
-static struct dirent *directory_next(DIR *of) {
+LIB struct dirent *directory_next(DIR *of) {
   struct dirent *d;
   do { errno = 0; d = readdir(of); } while (d && (!strcmp(d->d_name, ".") || !strcmp(d->d_name, "..")));
   return d;
 }
-static u32 h_filesystem_types_descriptor_read_directory(u32 self) {
+LIB u32 h_filesystem_types_descriptor_read_directory(u32 self) {
   u32 o = answer(8);
   DIR *d = directory(self);
   if (!d) return file_error(o, 4, errno);
   H(u32, o + 4) = object_new((Object){.kind = K_ENTRIES, .entries = d});
   return o;
 }
-static u32 h_filesystem_types_directory_entry_stream_read_directory_entry(u32 self) {
+LIB u32 h_filesystem_types_directory_entry_stream_read_directory_entry(u32 self) {
   u32 o = answer(20);
   struct dirent *d = directory_next(objects[self].entries);
   if (!d) return errno ? file_error(o, 4, errno) : o;
@@ -445,11 +445,11 @@ static u32 h_filesystem_types_directory_entry_stream_read_directory_entry(u32 se
   Place at; \
   if (!objects[self].open->dir) return ENOTDIR; \
   { int e = place_find(&at, FD(self), HOST_PTR(path), len, follow); if (e) return e; }
-static int place_end(Place *at, int k) { int e = ERRNO(k); place_done(at); return e; }
-static int path_mkdir(u32 self, u32 p, u32 n) { WITH_PLACE(self, p, n, 0); return place_end(&at, mkdirat(at.fd, at.leaf, 0777)); }
-static int path_rmdir(u32 self, u32 p, u32 n) { WITH_PLACE(self, p, n, 0); return place_end(&at, unlinkat(at.fd, at.leaf, AT_REMOVEDIR)); }
-static int path_unlink(u32 self, u32 p, u32 n) { WITH_PLACE(self, p, n, 0); return place_end(&at, unlinkat(at.fd, place_name(&at), 0)); }
-static int path_symlink(u32 self, u32 from, u32 from_len, u32 p, u32 n) {
+LIB int place_end(Place *at, int k) { int e = ERRNO(k); place_done(at); return e; }
+LIB int path_mkdir(u32 self, u32 p, u32 n) { WITH_PLACE(self, p, n, 0); return place_end(&at, mkdirat(at.fd, at.leaf, 0777)); }
+LIB int path_rmdir(u32 self, u32 p, u32 n) { WITH_PLACE(self, p, n, 0); return place_end(&at, unlinkat(at.fd, at.leaf, AT_REMOVEDIR)); }
+LIB int path_unlink(u32 self, u32 p, u32 n) { WITH_PLACE(self, p, n, 0); return place_end(&at, unlinkat(at.fd, place_name(&at), 0)); }
+LIB int path_symlink(u32 self, u32 from, u32 from_len, u32 p, u32 n) {
   char target[PATH_MAX];
   if (from_len >= PATH_MAX) return ENAMETOOLONG;
   memcpy(target, HOST_PTR(from), from_len);
@@ -458,7 +458,7 @@ static int path_symlink(u32 self, u32 from, u32 from_len, u32 p, u32 n) {
   WITH_PLACE(self, p, n, 0);
   return place_end(&at, symlinkat(target, at.fd, place_name(&at)));
 }
-static int path_pair(u32 self, int follow, u32 p, u32 n, u32 other, u32 q, u32 m, int move) {
+LIB int path_pair(u32 self, int follow, u32 p, u32 n, u32 other, u32 q, u32 m, int move) {
   WITH_PLACE(self, p, n, follow);
   Place to;
   int e = objects[other].open->dir ? place_find(&to, FD(other), HOST_PTR(q), m, 0) : ENOTDIR;
@@ -469,13 +469,13 @@ static int path_pair(u32 self, int follow, u32 p, u32 n, u32 other, u32 q, u32 m
   place_done(&at);
   return e;
 }
-static int path_times(u32 self, u32 follow, u32 p, u32 n, u32 a, u64 as, u32 an, u32 b, u64 bs, u32 bn) {
+LIB int path_times(u32 self, u32 follow, u32 p, u32 n, u32 a, u64 as, u32 an, u32 b, u64 bs, u32 bn) {
   WITH_PLACE(self, p, n, follow & 1);
   struct timespec t[2] = {new_time(a, as, an), new_time(b, bs, bn)};
   return place_end(&at, utimensat(at.fd, at.leaf, t, AT_SYMLINK_NOFOLLOW));
 }
 // 開いたファイルを *out に置く。
-static int path_open(u32 self, u32 follow, u32 p, u32 n, u32 how, u32 rights, Open **out) {
+LIB int path_open(u32 self, u32 follow, u32 p, u32 n, u32 how, u32 rights, Open **out) {
   WITH_PLACE(self, p, n, follow & 1);
   // どちらの指定もなければ読み取りで開く。作るか切り詰めるなら、書き込みもできる。
   if (!(rights & 3)) rights |= 1;
@@ -493,23 +493,23 @@ static int path_open(u32 self, u32 follow, u32 p, u32 n, u32 how, u32 rights, Op
   return 0;
 }
 // リンクの中身を to に置く。
-static int path_readlink(u32 self, u32 p, u32 n, u32 to, u32 *len) {
+LIB int path_readlink(u32 self, u32 p, u32 n, u32 to, u32 *len) {
   WITH_PLACE(self, p, n, 0);
   ssize_t k = readlinkat(at.fd, at.leaf, HOST_PTR(to), PATH_MAX);
   *len = (u32)k;
   return place_end(&at, k < 0 ? -1 : 0);
 }
-static u32 h_filesystem_types_descriptor_create_directory_at(u32 self, u32 p, u32 n) { return file_done(path_mkdir(self, p, n)); }
-static u32 h_filesystem_types_descriptor_remove_directory_at(u32 self, u32 p, u32 n) { return file_done(path_rmdir(self, p, n)); }
-static u32 h_filesystem_types_descriptor_unlink_file_at(u32 self, u32 p, u32 n) { return file_done(path_unlink(self, p, n)); }
-static u32 h_filesystem_types_descriptor_symlink_at(u32 self, u32 from, u32 from_len, u32 p, u32 n) { return file_done(path_symlink(self, from, from_len, p, n)); }
-static u32 h_filesystem_types_descriptor_rename_at(u32 self, u32 p, u32 n, u32 other, u32 q, u32 m) { return file_done(path_pair(self, 0, p, n, other, q, m, 1)); }
-static u32 h_filesystem_types_descriptor_link_at(u32 self, u32 follow, u32 p, u32 n, u32 other, u32 q, u32 m) { return file_done(path_pair(self, follow & 1, p, n, other, q, m, 0)); }
-static u32 h_filesystem_types_descriptor_set_times_at(u32 self, u32 follow, u32 p, u32 n, u32 a, u64 as, u32 an, u32 b, u64 bs, u32 bn) { return file_done(path_times(self, follow, p, n, a, as, an, b, bs, bn)); }
+LIB u32 h_filesystem_types_descriptor_create_directory_at(u32 self, u32 p, u32 n) { return file_done(path_mkdir(self, p, n)); }
+LIB u32 h_filesystem_types_descriptor_remove_directory_at(u32 self, u32 p, u32 n) { return file_done(path_rmdir(self, p, n)); }
+LIB u32 h_filesystem_types_descriptor_unlink_file_at(u32 self, u32 p, u32 n) { return file_done(path_unlink(self, p, n)); }
+LIB u32 h_filesystem_types_descriptor_symlink_at(u32 self, u32 from, u32 from_len, u32 p, u32 n) { return file_done(path_symlink(self, from, from_len, p, n)); }
+LIB u32 h_filesystem_types_descriptor_rename_at(u32 self, u32 p, u32 n, u32 other, u32 q, u32 m) { return file_done(path_pair(self, 0, p, n, other, q, m, 1)); }
+LIB u32 h_filesystem_types_descriptor_link_at(u32 self, u32 follow, u32 p, u32 n, u32 other, u32 q, u32 m) { return file_done(path_pair(self, follow & 1, p, n, other, q, m, 0)); }
+LIB u32 h_filesystem_types_descriptor_set_times_at(u32 self, u32 follow, u32 p, u32 n, u32 a, u64 as, u32 an, u32 b, u64 bs, u32 bn) { return file_done(path_times(self, follow, p, n, a, as, an, b, bs, bn)); }
 
 // パスか、開いたファイルそのものの情報。
-static int stat_of(u32 self, struct stat *s) { return fstat(FD(self), s) ? errno : 0; }
-static int stat_at(u32 self, u32 follow, u32 p, u32 n, struct stat *s) {
+LIB int stat_of(u32 self, struct stat *s) { return fstat(FD(self), s) ? errno : 0; }
+LIB int stat_at(u32 self, u32 follow, u32 p, u32 n, struct stat *s) {
   Place at;
   if (!objects[self].open->dir) return ENOTDIR;
   int e = place_find(&at, FD(self), HOST_PTR(p), n, follow & 1);
@@ -519,41 +519,41 @@ static int stat_at(u32 self, u32 follow, u32 p, u32 n, struct stat *s) {
   return e;
 }
 // descriptor-stat のうち、link-count から後ろ。
-static void put_stat(u32 at, const struct stat *s) {
+LIB void put_stat(u32 at, const struct stat *s) {
   H(u64, at) = s->st_nlink;
   H(u64, at + 8) = (u64)s->st_size;
   u64 times[3] = {ST_TIME(*s, a), ST_TIME(*s, m), ST_TIME(*s, c)};
   for (int i = 0; i < 3; i++) { H(u8, at + 16 + 24 * i) = 1; put_time(at + 24 + 24 * i, times[i]); }
 }
-static u32 put_descriptor_stat(int e, const struct stat *s) {
+LIB u32 put_descriptor_stat(int e, const struct stat *s) {
   u32 o = answer(104);
   if (e) return file_error(o, 8, e);
   H(u8, o + 8) = descriptor_type(s->st_mode);
   put_stat(o + 16, s);
   return o;
 }
-static u32 h_filesystem_types_descriptor_stat(u32 self) { struct stat s; int e = stat_of(self, &s); return put_descriptor_stat(e, &s); }
-static u32 h_filesystem_types_descriptor_stat_at(u32 self, u32 follow, u32 p, u32 n) { struct stat s; int e = stat_at(self, follow, p, n, &s); return put_descriptor_stat(e, &s); }
-static u32 h_filesystem_types_descriptor_is_same_object(u32 self, u32 other) {
+LIB u32 h_filesystem_types_descriptor_stat(u32 self) { struct stat s; int e = stat_of(self, &s); return put_descriptor_stat(e, &s); }
+LIB u32 h_filesystem_types_descriptor_stat_at(u32 self, u32 follow, u32 p, u32 n) { struct stat s; int e = stat_at(self, follow, p, n, &s); return put_descriptor_stat(e, &s); }
+LIB u32 h_filesystem_types_descriptor_is_same_object(u32 self, u32 other) {
   struct stat a, b;
   return !stat_of(self, &a) && !stat_of(other, &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
-static u64 mix(u64 x) { x = (x ^ x >> 30) * 0xbf58476d1ce4e5b9ull; x = (x ^ x >> 27) * 0x94d049bb133111ebull; return x ^ x >> 31; }
-static void put_metadata(u32 at, const struct stat *s) {
+LIB u64 mix(u64 x) { x = (x ^ x >> 30) * 0xbf58476d1ce4e5b9ull; x = (x ^ x >> 27) * 0x94d049bb133111ebull; return x ^ x >> 31; }
+LIB void put_metadata(u32 at, const struct stat *s) {
   u64 id = mix((u64)s->st_dev + 0x9e3779b97f4a7c15ull) ^ s->st_ino;
   H(u64, at) = mix(id ^ (u64)s->st_size) ^ ST_TIME(*s, m);
   H(u64, at + 8) = mix(id + ST_TIME(*s, m));
 }
-static u32 put_hash(int e, const struct stat *s) {
+LIB u32 put_hash(int e, const struct stat *s) {
   u32 o = answer(24);
   if (e) return file_error(o, 8, e);
   put_metadata(o + 8, s);
   return o;
 }
-static u32 h_filesystem_types_descriptor_metadata_hash(u32 self) { struct stat s; int e = stat_of(self, &s); return put_hash(e, &s); }
-static u32 h_filesystem_types_descriptor_metadata_hash_at(u32 self, u32 follow, u32 p, u32 n) { struct stat s; int e = stat_at(self, follow, p, n, &s); return put_hash(e, &s); }
+LIB u32 h_filesystem_types_descriptor_metadata_hash(u32 self) { struct stat s; int e = stat_of(self, &s); return put_hash(e, &s); }
+LIB u32 h_filesystem_types_descriptor_metadata_hash_at(u32 self, u32 follow, u32 p, u32 n) { struct stat s; int e = stat_at(self, follow, p, n, &s); return put_hash(e, &s); }
 
-static u32 h_filesystem_types_descriptor_open_at(u32 self, u32 follow, u32 p, u32 n, u32 how, u32 rights) {
+LIB u32 h_filesystem_types_descriptor_open_at(u32 self, u32 follow, u32 p, u32 n, u32 how, u32 rights) {
   u32 o = answer(8);
   Open *f;
   int e = path_open(self, follow, p, n, how, rights, &f);
@@ -561,7 +561,7 @@ static u32 h_filesystem_types_descriptor_open_at(u32 self, u32 follow, u32 p, u3
   H(u32, o + 4) = object_new((Object){.kind = K_FILE, .open = f});
   return o;
 }
-static u32 h_filesystem_types_descriptor_readlink_at(u32 self, u32 p, u32 n) {
+LIB u32 h_filesystem_types_descriptor_readlink_at(u32 self, u32 p, u32 n) {
   u32 o = answer(12), to = host_alloc(PATH_MAX, 1), len;
   int e = path_readlink(self, p, n, to, &len);
   if (e) return file_error(o, 4, e);
@@ -571,9 +571,9 @@ static u32 h_filesystem_types_descriptor_readlink_at(u32 self, u32 p, u32 n) {
 }
 
 // ソケットは用意していないので、作る時点で not-supported を返す。
-static u32 no_socket(void) { u32 o = answer(8); H(u8, o) = 1; H(u8, o + 4) = 2; return o; }
-static u32 h_sockets_instance_network_instance_network(void) { return object_new((Object){.kind = K_OTHER}); }
-static u32 h_sockets_tcp_create_socket_create_tcp_socket(u32 family) { return no_socket(); }
-static u32 h_sockets_udp_create_socket_create_udp_socket(u32 family) { return no_socket(); }
-static u32 h_sockets_ip_name_lookup_resolve_addresses(u32 network, u32 p, u32 n) { return no_socket(); }
+LIB u32 no_socket(void) { u32 o = answer(8); H(u8, o) = 1; H(u8, o + 4) = 2; return o; }
+LIB u32 h_sockets_instance_network_instance_network(void) { return object_new((Object){.kind = K_OTHER}); }
+LIB u32 h_sockets_tcp_create_socket_create_tcp_socket(u32 family) { return no_socket(); }
+LIB u32 h_sockets_udp_create_socket_create_udp_socket(u32 family) { return no_socket(); }
+LIB u32 h_sockets_ip_name_lookup_resolve_addresses(u32 network, u32 p, u32 n) { return no_socket(); }
 "#

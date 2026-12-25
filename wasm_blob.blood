@@ -20,7 +20,7 @@ priv const H_CONVERT: u64 = 16
 // SIMD の命令番号に足す。
 priv const H_SIMD: u64 = 64
 
-priv struct Blob {
+pub struct Blob {
     state: std.bytes.Bytes
     pool: std.bytes.Bytes
     code: std.bytes.Bytes
@@ -217,7 +217,7 @@ priv fn machine(p: Program, entry: Option<u64>) -> Blob fails { Error } {
         let m = p.modules[inst.module]
         for i in m.imported_funcs..m.funcs.len() {
             fast_function(mut f, l, m, inst, p.files[m.file].view_of(), i, facts[k])?
-            if f.code.len() > 0x1f000000 || f.pool.len() > 0x7f00000 { fail .Unsupported("program is too large") }
+            if f.code.len() > 0x0f000000 || f.pool.len() > 0x7f00000 { fail .Unsupported("program is too large") }
             k += 1
         }
     }
@@ -312,14 +312,9 @@ priv fn emit_exit(mut out: std.bytes.Bytes, t: FuncType, id: u64, call: str) {
     out.push_str("}\n")
 }
 
-/// 機械語の塊を取り込む C の翻訳単位。関数本体だけを塊に任せ、残りは generate と同じ名前で用意する。
-/// blob は、塊を書き出してあるファイル。
-priv fn generate_around(p: Program, b: Blob, blob: str, runtime: Vec<str>, tail: str) -> std.bytes.Bytes {
+/// generate と同じ名前で、メモリ、表、グローバル、関数を塊の中の番地に結び付ける。
+priv fn emit_names(mut out: std.bytes.Bytes, p: Program, b: Blob) {
     let l = p.layout
-    let out = std.bytes.Bytes.new()
-    out.push_str(RUNTIME)
-    out.push_str("#define PUBLIC static\n")
-    out.push_str(SIMD)
     let u = Uses {}
     emit_types(mut out, l, mut u)
     for i in 0..l.memories.len() {
@@ -333,8 +328,11 @@ priv fn generate_around(p: Program, b: Blob, blob: str, runtime: Vec<str>, tail:
         if l.funcs[i].origin is .Host { .. } { out.push_str("static ${prototype(l, i)};\n") } else { emit_entry(mut out, l, i, b.entries[i]) }
         out.push_str("#define F$i F($i)\n")
     }
-    out.push_str(FAST)
-    for text in runtime { out.push_str(text) }
+}
+
+/// C で書いた関数と、Wasm から呼ぶための包み。program_start で番地を塊に教える。
+priv fn emit_hosts(mut out: std.bytes.Bytes, p: Program, b: Blob) {
+    let l = p.layout
     for i in 0..l.funcs.len() {
         if l.funcs[i].origin is .Host { body } {
             out.push_str("static ${prototype(l, i)}{$body}\n")
@@ -344,6 +342,15 @@ priv fn generate_around(p: Program, b: Blob, blob: str, runtime: Vec<str>, tail:
     out.push_str("COLD static void program_start(void){\n")
     for i in 0..l.funcs.len() { if b.plan.hosts[i] != 0 { out.push_str("*(const void**)${b.plan.hosts[i]}ull=h$i;\n") } }
     out.push_str("fast_start();\n}\n")
+}
+
+/// 機械語の塊を取り込む、1 つの C の翻訳単位。仕様テストで使う。blob は塊を書き出してあるファイル。
+priv fn generate_around(p: Program, b: Blob, blob: str, runtime: Vec<str>, tail: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for text in [RUNTIME, "#define PUBLIC static\n", SIMD, FAST] { out.push_str(text) }
+    emit_names(mut out, p, b)
+    for text in runtime { out.push_str(text) }
+    emit_hosts(mut out, p, b)
     let path = escape_c(escape_c(blob))
     let at: u64 = 0
     for (name, flags, size) in [("state", "aw", b.state.len()), ("pool", "a", b.pool.len()), ("code", "ax", b.code.len())] {
@@ -374,8 +381,8 @@ typedef struct { const void *at; u64 len; } Segment;
 #define DATAS ((Segment *)HEAD[5])
 #define ELEMS ((Segment *)HEAD[6])
 
-static u64 fast_trap(u64 kind) { trap((int)kind); }
-static u64 fast_grow(u64 k, u64 n) {
+LIB u64 fast_trap(u64 kind) { trap((int)kind); }
+LIB u64 fast_grow(u64 k, u64 n) {
   MemoryInfo *m = &MEMORIES[k];
   u64 old = m->size >> 16;
   if (n > m->max - old) return ~0u;
@@ -383,16 +390,16 @@ static u64 fast_grow(u64 k, u64 n) {
   m->size += n << 16;
   return old;
 }
-static u64 fast_mem_copy(u64 to, u64 from, u64 d, u64 s, u64 n) {
+LIB u64 fast_mem_copy(u64 to, u64 from, u64 d, u64 s, u64 n) {
   mem_copy(MEMORIES[to].base, MEMORIES[to].size, MEMORIES[from].base, MEMORIES[from].size, (u32)d, (u32)s, (u32)n);
   return 0;
 }
-static u64 fast_mem_fill(u64 k, u64 d, u64 v, u64 n) { mem_fill(MEMORIES[k].base, MEMORIES[k].size, (u32)d, (u32)v, (u32)n); return 0; }
-static u64 fast_mem_init(u64 k, u64 id, u64 d, u64 s, u64 n) {
+LIB u64 fast_mem_fill(u64 k, u64 d, u64 v, u64 n) { mem_fill(MEMORIES[k].base, MEMORIES[k].size, (u32)d, (u32)v, (u32)n); return 0; }
+LIB u64 fast_mem_init(u64 k, u64 id, u64 d, u64 s, u64 n) {
   mem_init(MEMORIES[k].base, MEMORIES[k].size, DATAS[id].at, (u32)DATAS[id].len, (u32)d, (u32)s, (u32)n);
   return 0;
 }
-static u64 fast_table_grow(u64 k, u64 v, u64 n) {
+LIB u64 fast_table_grow(u64 k, u64 v, u64 n) {
   TableInfo *t = &TABLES[k];
   u64 old = t->size;
   if (n > t->cap - old) return ~0u;
@@ -400,12 +407,12 @@ static u64 fast_table_grow(u64 k, u64 v, u64 n) {
   t->size += n;
   return old;
 }
-static u64 fast_table_fill(u64 k, u64 d, u64 v, u64 n) { table_fill(TABLES[k].base, (u32)TABLES[k].size, (u32)d, (ref)v, (u32)n); return 0; }
-static u64 fast_table_copy(u64 to, u64 from, u64 d, u64 s, u64 n) {
+LIB u64 fast_table_fill(u64 k, u64 d, u64 v, u64 n) { table_fill(TABLES[k].base, (u32)TABLES[k].size, (u32)d, (ref)v, (u32)n); return 0; }
+LIB u64 fast_table_copy(u64 to, u64 from, u64 d, u64 s, u64 n) {
   table_copy(TABLES[to].base, (u32)TABLES[to].size, TABLES[from].base, (u32)TABLES[from].size, (u32)d, (u32)s, (u32)n);
   return 0;
 }
-static u64 fast_table_init(u64 k, u64 id, u64 d, u64 s, u64 n) {
+LIB u64 fast_table_init(u64 k, u64 id, u64 d, u64 s, u64 n) {
   table_init(TABLES[k].base, (u32)TABLES[k].size, ELEMS[id].at, (u32)ELEMS[id].len, (u32)d, (u32)s, (u32)n);
   return 0;
 }
@@ -420,9 +427,9 @@ CONVERT(sat_s64f_, f32, (u64)sat_s64f(x)) CONVERT(sat_u64f_, f32, sat_u64f(x))
 CONVERT(sat_s64d_, f64, (u64)sat_s64d(x)) CONVERT(sat_u64d_, f64, sat_u64d(x))
 #define VECTOR1(name) static v128 fast_##name(v128 a) { return name(a); }
 VECTOR1(i8x16_popcnt) VECTOR1(i32x4_trunc_f32_u) VECTOR1(i32x4_trunc_f64_u)
-static v128 fast_relaxed_f32_u(v128 a) { return relaxed_trunc_f32_u(a); }
-static v128 fast_relaxed_f64_u(v128 a) { return relaxed_trunc_f64_u(a); }
-static v128 fast_dot8_add(v128 a, v128 b, v128 c) { return relaxed_dot8_add(a, b, c); }
+LIB v128 fast_relaxed_f32_u(v128 a) { return relaxed_trunc_f32_u(a); }
+LIB v128 fast_relaxed_f64_u(v128 a) { return relaxed_trunc_f64_u(a); }
+LIB v128 fast_dot8_add(v128 a, v128 b, v128 c) { return relaxed_dot8_add(a, b, c); }
 
 static const void *const fast_helpers[512] = {
   fast_trap, fast_grow, fast_mem_copy, fast_mem_fill, fast_mem_init, fast_table_grow, fast_table_fill, fast_table_copy, fast_table_init,
@@ -434,9 +441,11 @@ static const void *const fast_helpers[512] = {
 
 // ヒープは、いちばん上の区画の後ろに、最大 1 GiB ずらして置かれる。固定番地とぶつからないよう、
 // 使わない区画を遠くに 1 つ置いておく。
+#ifndef GLUE
 __asm__(".section .wasm_high,\"aw\"\n.fill 16\n.text\n");
+#endif
 
-COLD static void fast_start(void) {
+COLD LIB void fast_start(void) {
   memcpy((void *)0x10000000ull, fast_helpers, sizeof fast_helpers);
   for (u64 i = 0; i < HEAD[1]; i++) memory_new(MEMORIES[i].base, MEMORIES[i].size);
   for (u64 i = 0; i < HEAD[3]; i++) {

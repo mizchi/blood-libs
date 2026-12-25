@@ -29,7 +29,7 @@ just ports-test       # 3 ライブラリのテストと MoonBit 版との照合
 
 ## Wasm ランタイム
 
-WebAssembly のモジュールとコンポーネントを C に直し、Clang でネイティブにして実行する。Component Model の `async` と WASI 0.3（`cli`、`clocks`、`random`、`filesystem`）に対応する。
+WebAssembly のモジュールとコンポーネントをネイティブの実行ファイルにして動かす。初回は機械語へ直接変換してすぐに始め、次からは C を経て Clang で最適化した版を使う。Component Model の `async` と WASI 0.3（`cli`、`clocks`、`random`、`filesystem`）に対応する。
 
 ```sh
 just wasm-rt run --dir . app.wasm one two   # 実行

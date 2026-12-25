@@ -1,6 +1,6 @@
 # Wasm ランタイム
 
-WebAssembly のモジュールとコンポーネントを実行する AOT ランタイム。変換器は Blood で書いてあり、入力全体を 1 つの C プログラムに直して Clang でネイティブの実行ファイルにする。WASI は preview1 と 0.3、それに 0.3 のコンポーネントが実際に使う範囲の 0.2 に対応する。
+WebAssembly のモジュールとコンポーネントを実行する AOT ランタイム。変換器は Blood で書いてある。初回は C を経ずに機械語へ直してすぐ動かし、次からは C に直して Clang で最適化した実行ファイルを使う。WASI は preview1 と 0.3、それに 0.3 のコンポーネントが実際に使う範囲の 0.2 に対応する。
 
 ```sh
 just wasm-rt run app.wasm one two                 # 引数を渡して実行
@@ -15,7 +15,9 @@ just wasm-rt run shout.wasm                       # HELLO, COMPONENT MODEL!
 
 実行には Clang が要る（18 で確認）。モジュールかコンポーネントかは中身で見分ける。
 
-`run` は、初めての入力では最適化を省いた実行ファイルを作ってすぐに動かし、最適化した版を裏で作る。次からは最適化した版を使い、起動だけで済む。初回が長くかかるプログラムも最後まで省いた版（約 3 倍遅い）で走るので、最初から速く動かしたいときは `BLOOD_WASM_TIER=best` を指定する。どちらも `~/.cache/blood-wasm` に置き、入力・Clang・設定が同じ間は使い回す。
+`run` は、初めての入力では機械語へ直接変換してすぐに動かし、最適化した版を裏で作る。次からは最適化した版を使い、起動だけで済む。初回が長くかかるプログラムも最後まで初回用の版で走るので、最初から最速で動かしたいときは `BLOOD_WASM_TIER=best` を指定する。どちらも `~/.cache/blood-wasm` に置き、入力・Clang・設定が同じ間は使い回す。
+
+機械語への直接変換は、AVX2 と BMI2 を持つ x86-64（`x86-64-v3`）の Linux でだけ使う。macOS と AArch64 では、初回も Clang（`-O0`）で作る。計測に使った x86-64 の機械では、この方法だと 0.2〜1.1 秒かかった。
 
 [計測結果](bench/WASM.md) に、Wasmtime、Wasmer、WasmEdge、WAMR、WAVM との比較をまとめた。
 
@@ -38,15 +40,19 @@ Rust で WASI 0.3 のコンポーネントを作ると、標準ライブラリ�
 ## しくみ
 
 ```text
-.wasm ─ 解析と検証 ─┬─ コアモジュール ───────────────┬─ C ─┬─ clang -O0 ─ 初回の実行ファイル
-                    └─ コンポーネントを組み立て ─ 接着関数 ┘     └─ clang -O3 ─ 次からの実行ファイル
+.wasm ─ 解析と検証 ─ コンポーネントなら組み立て ─┬─ 機械語 ─ 台に足す ─────── 初回の実行ファイル
+                                                  └─ C ─ clang -O3 ───────── 次からの実行ファイル
 ```
 
 **メモリ。** 線形メモリ 1 つに 8 GiB のアドレス空間を割り当て、有効な範囲だけを読み書きできるようにする。32 ビットの番地と 32 ビットのオフセットの和はここに収まるため、範囲外への参照は MMU が検出し、境界を調べる命令は要らない。先頭番地は定数にしてあるので、メモリの基準をレジスタに持たずに済む。
 
-**コンパイル。** 1 つの C を、大きさがそろうように分けて全コアで同時にコンパイルする。短い関数は最適化するときだけ全員に見せ、分割をまたいで展開できるようにする。SIMD を使うモジュールは `-O0` では桁違いに遅いので、初回でも SIMD を使う関数だけは `-O1` にする。
+**初回の変換。** [関数本体を先頭から 1 回読みながら](wasm_fast.blood)、そのまま x86-64 の機械語を書く。スタックの値はレジスタ、定数、ローカル変数のどれかとして覚えておき、使うときに初めて命令にする。よく使うローカル変数は、先に関数を 1 度検証したときに数えておき、レジスタに置き続ける。比較の直後の分岐や、番地への定数の加算は 1 つの命令にまとめる。
 
-**128 ビットの掛け算。** Wasm には積の上位 64 ビットを得る命令がなく、C や Rust のコンパイラは `__multi3` という関数を呼ぶ。[この関数を見つけて](wasm_wide.blood)、CPU の乗算命令 1 つを使う形に置き換える。名前や命令の並びには頼らず、書き込む値が 2^128 を法として積に等しいことを多項式の計算で確かめる。確かめられなければ、そのまま変換する。
+**台。** WASI などの実行環境は入力によらないので、[空の区画を固定番地に置いた実行ファイル](wasm_first.blood) として一度だけ Clang で作る。2 本目からは、台の写しに機械語を足して ELF のヘッダを書き換えるだけで済み、Clang もリンカーも動かさない。コンポーネントの受け渡しをする関数だけは C なので、解析済みのヘッダを使って `clang -O0` を 1 回動かし、[できたオブジェクトファイルを自分で配置する](wasm_elf.blood)。
+
+**最適化するコンパイル。** 1 つの C を、大きさがそろうように分けて全コアで同時にコンパイルする。短い関数は全員に見せ、分割をまたいで展開できるようにする。
+
+**128 ビットの掛け算。** Wasm には積の上位 64 ビットを得る命令がなく、C や Rust のコンパイラは `__multi3` という関数を呼ぶ。[この関数を見つけて](wasm_wide.blood)、CPU の乗算命令 1 つを使う形に置き換える。名前や命令の並びには頼らず、書き込む値が 2^128 を法として積に等しいことを多項式の計算で確かめる。確かめられなければ、そのまま変換する。初回の変換では行わない。
 
 **コンポーネント。** 組み立てには条件分岐がないため、どのインスタンスがどの関数を呼ぶかは変換時に決まる。[リンカー](wasm_component.blood) が定義列を順に評価して配置を済ませ、境界をまたぐ呼び出しごとに [専用の C の関数](wasm_adapter.blood) を作る。送る側のメモリから受ける側のメモリへ直接写し、間にホストの表現を挟まない。数値だけの呼び出しは Clang が展開し、呼び出し自体が消えることもある。
 
@@ -59,6 +65,8 @@ Rust で WASI 0.3 のコンポーネントを作ると、標準ライブラリ�
 | [`wasm_reader`](wasm_reader.blood)、[`wasm_module`](wasm_module.blood)、[`wasm_layout`](wasm_layout.blood) | バイナリの解析と、プログラム全体での番号付け |
 | [`wasm_code`](wasm_code.blood)、[`wasm_simd`](wasm_simd.blood)、[`wasm_wide`](wasm_wide.blood) | 関数本体の検証と C への変換、128 ビットの積の検出 |
 | [`wasm_program`](wasm_program.blood)、[`wasm_runtime`](wasm_runtime.blood) | C 全体の組み立てと実行時の部品 |
+| [`wasm_check`](wasm_check.blood)、[`wasm_fast`](wasm_fast.blood)、[`wasm_x64_ops`](wasm_x64_ops.blood)、[`wasm_x64_simd`](wasm_x64_simd.blood) | 初回の変換。関数本体の検証と集計、x86-64 への変換 |
+| [`wasm_x64`](wasm_x64.blood)、[`wasm_blob`](wasm_blob.blood)、[`wasm_first`](wasm_first.blood)、[`wasm_elf`](wasm_elf.blood) | 命令の符号化、番地の割り当て、台、実行ファイルの組み立て |
 | [`wasm_component`](wasm_component.blood)、[`wasm_adapter`](wasm_adapter.blood)、[`wasm_async`](wasm_async.blood) | コンポーネントのリンク、受け渡し、非同期 |
 | [`wasm_wasi`](wasm_wasi.blood)、[`wasm_host`](wasm_host.blood)、[`wasm_wasi2`](wasm_wasi2.blood)、[`wasm_wasi3`](wasm_wasi3.blood) | WASI のホスト |
 | [`wasm_engine`](wasm_engine.blood)、[`wasm_cli`](wasm_cli.blood) | Clang の起動とコマンド |
@@ -69,14 +77,14 @@ Rust で WASI 0.3 のコンポーネントを作ると、標準ライブラリ�
 | --- | --- | --- |
 | `BLOOD_CC` | `clang` | 使う Clang |
 | `BLOOD_WASM_CPU` | `native` | `-march` の値。別の機械で動かす実行ファイルには `x86-64-v3` などを指定する |
-| `BLOOD_WASM_TIER` | なし | `best` なら、初回も最適化が終わるまで待ってから動かす |
+| `BLOOD_WASM_TIER` | なし | `best` なら、初回も最適化が終わるまで待ってから動かす。`quick` なら最適化した版を作らず、`compile` も初回用の版を出力する |
 | `BLOOD_WASM_OPT` | `3` | 最適化レベル。`1` ならコンパイルが速い |
 | `BLOOD_WASM_STRICT` | なし | 値があれば、結果を使わない読み込みも必ず行う |
 | `BLOOD_WASM_CHUNK` | `80000` | 並列にコンパイルする単位（生成した C のバイト数）。`0` なら分けない |
-| `BLOOD_WASM_CFLAGS` | なし | Clang へ追加で渡す指定 |
+| `BLOOD_WASM_CFLAGS` | なし | 最適化する Clang へ追加で渡す指定。初回用の台には使わない |
 | `BLOOD_WASM_CACHE` | `~/.cache/blood-wasm` | `run` の結果の置き場所 |
 
-既定の設定では、結果を使わない読み込みを Clang が消すことがある。消えた読み込みが範囲外だった場合、仕様なら停止するところを通り過ぎる。停止の有無まで仕様に合わせるには `BLOOD_WASM_STRICT=1` を使う。範囲外のメモリに触れないことは、どちらの設定でも変わらない。
+初回用の版は、結果を使わない読み込みも省かない。最適化した版では、結果を使わない読み込みを Clang が消すことがある。消えた読み込みが範囲外だった場合、仕様なら停止するところを通り過ぎる。停止の有無まで仕様に合わせるには `BLOOD_WASM_STRICT=1` を使う。範囲外のメモリに触れないことは、どちらの設定でも変わらない。
 
 `compile` の出力は、起動時に `WASM_DIRS`（改行区切りの `ホスト側::ゲスト側`）と `WASM_ENV`（ゲストに見せる環境変数の名前をカンマで区切ったもの）を読む。
 
@@ -88,5 +96,7 @@ just wasm-rt-test
 
 `../webassembly` に [testsuite](https://github.com/WebAssembly/testsuite)、[component-model](https://github.com/WebAssembly/component-model)、[wasi-testsuite](https://github.com/WebAssembly/wasi-testsuite)（`prod/testsuite-base` ブランチ）を clone し、Clang、`wasm-tools`、Rust の `wasm32-wasip2` ターゲットを入れておく。
 
-コアとコンポーネントの仕様テストは 59,070 件が成功、失敗は 0 件。残る 5,905 件は、未対応の機能を使うなどの理由で実行しない。
+コアとコンポーネントの仕様テストは、初回の変換と C を経る変換のどちらでも 59,070 件が成功、失敗は 0 件。残る 5,905 件は、未対応の機能を使うなどの理由で実行しない。
+
+このほかに、`wasm-tools smith` で作ったランダムなモジュールを両方の変換で動かし、戻り値と停止の理由を比べた。約 12 万回の呼び出しで食い違いはなかった。この比較で、C を経る変換が文法に合わない C を出す不具合が 2 件見つかり、直した。
 

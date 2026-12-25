@@ -154,6 +154,10 @@ wasm-rt-test:
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --strict
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --ordered
     python3 tests/wasm/wasi.py --wasm "$tools/wasm"
+    if [[ $(uname -sm) == "Linux x86_64" ]]; then
+        python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --fast --opt 0
+        python3 tests/wasm/wasi.py --wasm "$tools/wasm" --quick
+    fi
 
 wasm-rt-bench *args:
     python3 bench/wasm.py "$@"
