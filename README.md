@@ -2,7 +2,7 @@
 
 Experiments with command line tools and libraries written in [Blood](https://blood-lang.org/) 0.0.22. There is also a model checker for the WAL that runs in the browser.
 
-[How to make Blood code fast](PERFORMANCE.md) covers what to measure, which work to move out of loops, and when to try `@inline(always)`.
+[What it is like to use Blood](docs/using-blood.md) sums up what helped, what got in the way, how to design for the language and what makes it fast. [How to make Blood code fast](PERFORMANCE.md) covers what to measure, which work to move out of loops, and when to try `@inline(always)`.
 
 ## Libraries ported from MoonBit
 

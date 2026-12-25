@@ -1,0 +1,193 @@
+# What it is like to use Blood
+
+Notes from writing about 108,000 lines of Blood 0.0.22 in this repository: a KV store, a rewrite of SQLite, physics engines, a Wasm runtime, and ports of 156 crates and 4 MoonBit libraries. They cover what helped, what got in the way, how to design for the language, and how to make code fast.
+
+**In short.** Blood is at its best for libraries and tools that read untrusted bytes, have to be right, and have to be fast. Failures and side effects are part of a function's signature, so crash recovery and parallelism can be tested, not just hoped for. The price is paid at the borders of strings and views, in a few errors that point at the wrong thing, and in features you may expect from Rust that are not there. Good speed is the default. Great speed comes from the same work as in C: laying out data, SIMD, and looking at the machine code.
+
+- [What helps](#what-helps)
+- [What gets in the way](#what-gets-in-the-way)
+- [Designing for Blood](#designing-for-blood)
+- [Making it fast](#making-it-fast)
+
+Most of this code was written by an AI agent (Claude Code), and the error counts below come from its logs. A person may trip over other things. Everything about how the compiler behaves was tried again with small programs on 0.0.22.
+
+## What helps
+
+**Side effects can be swapped.** A function that touches files says `needs { std.sys.Fs }`, and a test provides a file system in memory. Nothing in the function changes.
+
+```blood
+pub fn save_note(dir: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/note.txt", text)?
+}
+
+test "a note can be read back" {
+    provide { std.sys.MemFs } {
+        save_note("/notes", "milk")?
+        assert std.sys.Fs.read_text("/notes/note.txt")? == "milk"
+    }
+}
+```
+
+This was the most valuable feature here. With `SimDisk` in place of the disk, [the SQLite tests](../sqlite/disk_tests.blood) cut the power at every point of a commit and check that either all changes remain or none do. [The KV store](../kv_tests.blood) is tested in the same way. In most languages, that needs a layer of your own under all file access.
+
+**Failures are in the signature.** `fails { Error }` names what can go wrong, `?` passes it on, and forgetting to handle one is a compile error. For parsers this is a natural fit: a small enum with the position in each variant is enough.
+
+**Mistakes stop the program where they happen.** Arithmetic that overflows and indexes out of range trap, in release builds too, with the file and line. One bug in the port of `mail_word` was a search that started past the end of the input `=?x?q`. It showed up as a trap at that line, not as a wrong result later.
+
+**Everything is one command.** Checking, tests, seeds, fuzzing, sanitizers, benchmarks, a profiler, lint and the manual (`blood guide`) all come with `blood`. After the first check of this repository (13.5 s), checking again after adding a function took 1.1 s.
+
+**The standard library is wide.** JSON, deflate, Zstandard, cryptography, Unicode, SIMD and thread pools are included. [The package](../package.blood) depends only on three official packages. The 156 crates ported here are what was left over.
+
+**It can be as fast as good C.** Aggregating 100,000 rows is 18 times as fast as in SQLite, and one step of the rigid bodies takes between a third and a fifth of the time of Box2D and Box3D, on one thread each. Much of that comes from a different design, not from the language. The parts that kept the ordinary design are slower than the original: window functions in SQLite run at 0.26 times its speed. See [SQLITE.md](../SQLITE.md#speed) and [bench/PHYSICS.md](../bench/PHYSICS.md).
+
+## What gets in the way
+
+While the crates were being ported, 366 runs of the tools ended in a refusal by the compiler. These were the most common kinds. One run can count for several.
+
+| Refusal | Runs | What was usually wrong |
+|---|---:|---|
+| `view_escapes` | 91 | Returning or storing a borrowed part of something |
+| `dot_call` | 77 | Calling a method that does not exist, often one known from Rust |
+| `type_mismatch` | 73 | Integer widths, and `view T` where `T` is wanted |
+| `syntax_error` | 59 | Habits from other languages |
+| `unbound_name` | 55 | A wrong name in the standard library |
+
+Most messages come with a fix that works. These are the cases where they did not help, or where nothing warned us.
+
+**Passing part of a `str` makes the result count as borrowed.** `replace` returns a new string, but the compiler treats the result as a view of `t` if the argument was a slice of it.
+
+```blood
+pub fn spaced(t: str) -> str { t.replace("+", " ") }             // accepted
+pub fn spaced_part(t: str) -> str { t[0..2].replace("+", " ") }  // view_escapes
+```
+
+Cloning the result does not always help, but cloning the slice first does. It costs one copy.
+
+```blood
+pub fn spaced_part(t: str) -> str {
+    let part = t[0..2].clone()
+    part.replace("+", " ")
+}
+```
+
+**One wrong name hides every other error.** Names are resolved for the whole package first. While one is unbound, `--all-errors` shows no type or borrow errors at all. After a large edit, expect several rounds.
+
+**Deep recursion kills the process.** Running out of stack is a `SIGSEGV`, not a failure you can catch. In a development build, a small recursive parser survived 10,000 levels of nesting and crashed at 100,000. Every parser that takes input from outside needs a limit on depth.
+
+**Conversions wrap silently, although arithmetic traps.** `300u64.to_u8()` is 44. Check or clamp first when the value may not fit.
+
+**Code that relies on wrapping has to say so.** Hashes, ciphers and random number generators trap until they are marked with `@overflow(wrap)`. It appears 125 times here.
+
+**Some things are not there.**
+
+| Missing | What was done here |
+|---|---|
+| Const generics | A trait with one `impl` per array length, as in [smallvec](../crates/smallvec.blood) |
+| `u128` | `mul_hi`, `std.u64.Wide` or `std.bigint` |
+| Operators on your own types, such as `a + b` for vectors | Named methods |
+| Slice and range patterns in `match` | `if` with `len()`, and guards |
+| `any`, `map` and the like on `s.chars()`, and `for` over a `str` | A loop, or `let b: [u8] = s` and a loop over that |
+
+**Small surprises.**
+
+- `"$defs"` inserts the variable `defs`. Write `"$$defs"` for the text. This bites in JSON Schema, shells and templates.
+- `equal([3, 3])` with a generic parameter is refused, because nothing gives the numbers a type. Write `[3u64, 3]`.
+- A test shares its namespace with functions, so `test "parse"` clashes with `fn parse`. Use a sentence as the name.
+- `sin`, `exp` and the like can differ from the C library in the last bit. Allow for it when comparing with another implementation.
+
+**Tests that use services run every time.** Results of pure and seeded tests are cached, but tests with a `provide` run again even if nothing changed. In this repository 190 of the 540 tests ran on every `blood test`, which takes 33 s, against 53 s for the first run (4 cores).
+
+**The build store grows.** `.blood` was 137 MB after the first check of a fresh clone and 380 MB after the first tests. In a checkout used for a day of work the main store had reached 1.3 GB. `blood cache prune --max-gb N` limits the shared cache.
+
+**It is easy to believe something wrong.** The notes kept while porting said that conversions trap, that a closure cannot pass on a failure, and that there is no `let … else`. All three were wrong for 0.0.22. A test of five lines settles such a question faster than reading.
+
+## Designing for Blood
+
+**Keep effects at the edge.** Of about 108,000 lines, only 164 mention `needs`. Parsing, planning and computing are plain functions from input to output. A thin layer reads files and starts threads.
+
+**Return owned data or positions, not views.** A view is right for looking something up and using it at once. As soon as a result is stored, or lives next to something that changes, borrowing gets hard. [The HTML tree](../crates/html.blood) is a `Vec` of nodes that refer to each other by index, and functions return indexes. This also avoids an allocation per node.
+
+**Put a limit in every parser.** Count the depth and fail before the stack runs out. Limit the output of decompressors, and the number of steps where the input can ask for a lot of work.
+
+```blood
+const MAX_DEPTH: u64 = 128
+
+priv fn depth_of(b: [u8], mut at: u64, depth: u64) -> u64 fails { Error } {
+    if depth == MAX_DEPTH { fail .TooDeep { at } }
+    if at == b.len() || b[at] != '[' { return depth }
+    at += 1
+    depth_of(b, mut at, depth + 1)?
+}
+```
+
+**Let a type remember what was checked.** [`SnapshotView.sorted()`](../flat_snapshot.blood) checks the order and the text of all keys once and returns a `SortedSnapshotView`. Only that type offers binary search, so later lookups can skip the checks safely.
+
+**Write the plain version first, and keep it.** Next to the SIMD and parallel versions of the image code there is a simple one with the same result, and they are compared. The bulk execution of [SQLite](../SQLITE.md#bulk-execution) goes further: when it meets a case it does not handle, it throws its work away and the row-by-row version starts again. The fast path may then stay small, and only one version decides what the errors are.
+
+**Divide parallel work by the data, not by the number of threads.** If the bands or chunks are the same for any number of threads, so is the result, bit for bit. A test can then compare 1 thread with 4, and a bug can be reproduced.
+
+**Compare with something that is known to be right.** The type checker catches misuse of memory, not a wrong rule. The ports were compared with the original crates on about 1.37 million inputs, SQLite with the recorded results of about 5.9 million cases of sqllogictest, and the two translators of the Wasm runtime with each other on random modules. This found bugs that neither the compiler nor the hand-written tests had shown.
+
+**Use linear types for the few things that must be closed.** [`Store`](../kv.blood) in the KV store is the only `linear struct` here. Forgetting to close it, or closing it twice, does not compile. For ordinary data, plain ownership is enough.
+
+## Making it fast
+
+Work in this order.
+
+1. **Measure.** `blood bench` for functions, `blood profile ENTRY --lines` for a program. Give each call a different input and use the result, or the work is optimised away.
+2. **Do less.** Skip what has not changed, check once, sort once. The largest gains here came from this. Comparing two images in which every pixel changed, with anti-aliasing detection, went from 165 ms to 7.1 ms on one thread, mostly because a cheap test shows that the expensive search is not needed.
+3. **Remove copies and allocations.** See the table below.
+4. **Let the compiler use SIMD, or write it.** Look at the machine code to see whether it did.
+5. **Use threads last**, when a single step takes long enough to pay for them.
+
+[PERFORMANCE.md](../PERFORMANCE.md) goes through steps 1 to 3 with one example.
+
+### What each habit is worth
+
+Medians of 9 runs of [`bench/habits.blood`](../bench/habits.blood), on an Intel Xeon at 2.10 GHz (virtual machine with 4 cores), at `-O3`. This machine is noisy, so read the ratios as rough sizes. Run `just habits-bench` to try it on yours.
+
+| Work | Instead of | Write | ns | Gain |
+|---|---|---|---:|---:|
+| Copy 4,096 bytes to the output | `push_byte` in a loop | `push_bytes` once | 2,827 → 65 | 44× |
+| Add up 4,096 `u64` | Checked `+` | `@overflow(wrap)` | 1,738 → 265 | 6.6× |
+| Dot product of 4,096 `f32` | A loop | `f32x8` | 2,562 → 389 | 6.6× |
+| Look up 1,000 texts of 64 bytes | `m.get(k)` | `m.get_view(k)` | 13,195 → 2,180 | 6.1× |
+| Fill a `Vec` passed as `mut` | `v.push(x)` | Take it, fill it, put it back | 2,564 → 1,631 | 1.6× |
+| Fill a new `Vec` with 4,096 `u64` | Start empty | `Vec.with_capacity` | 1,973 → 1,590 | 1.2×, within the noise |
+| Count a letter in a `str` | `s.byte(i)` | `let b: [u8] = s` | 2,178 → 2,132 | None |
+
+**Overflow checks stop vectorisation.** The checked sum adds one element at a time, with a conditional jump after each `add`. With `@overflow(wrap)` it becomes `vpaddq` on whole vectors. Use it on small inner functions in which wrapping is right, or in which the size of the input rules out an overflow. Everywhere else, the check is worth its price. Bounds checks mattered much less: in the simple loops tried here, removing them by hand gained nothing.
+
+**Floating point is not vectorised for you.** Adding in a different order changes the rounding, so the compiler keeps the order you wrote. `std.simd` is the way to say that the order does not matter.
+
+**`Map.get` and `Vec.get` copy.** Texts of up to 23 bytes are stored in place, so with short ones the cost stays hidden. Use `get_view` or `v[i]`.
+
+**Take a buffer out before filling it.** Pushing through a `mut` parameter writes the length back to memory every time. A local variable keeps it in a register.
+
+```blood
+priv fn fill(mut v: Vec<u64>, n: u64) {
+    let own = std.mem.take(mut v)
+    own.clear()
+    for i in 0..n { own.push(i) }
+    v = move own
+}
+```
+
+### Look at the machine code
+
+`blood profile ENTRY --fn NAME --asm` shows what a function became. It settled questions that guessing got wrong in both directions. Building an `f32x8` with `from_array` from the lanes of two others was compiled into a single `vunpcklps` in a small test. In [the physics engines](../physics/lanes.blood), which rearrange more vectors at once, the same style was broken up lane by lane and took about 3 times as many instructions, until it was written as `u8x32.swizzle`.
+
+`@inline(always)` helps when a small function is called for every element. In [PERFORMANCE.md](../PERFORMANCE.md#5-try-inlining-where-calls-remain) it saved 25–30%. Measure each use, because it also makes the code larger.
+
+### Threads
+
+- **Small work does not pay.** In a one-off test on the same machine, splitting a loop into 4 chunks with `par_for_chunks_mut` started to pay at about 15 µs of work. At 600 µs it was about 3 times as fast.
+- **Start threads once per step.** Forking for every small phase cost the physics engines 20–60 µs each time. One fork with neighbours waiting for each other was better.
+- **Give each thread the same data every time.** When threads took whatever was next, data moved between cores and the total work grew by 20%.
+
+### Keep it fast
+
+- `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` on a helper in a test makes the test fail if someone adds an allocation. Put it on the helper, not on the hot function, because it stops inlining.
+- `blood bench --save NAME` and `--compare NAME` compare two versions.
+- Write down what did not work as well. [The physics notes](../bench/PHYSICS.md#tried-but-not-adopted) have such a list, and it stops the same idea from being tried again.
