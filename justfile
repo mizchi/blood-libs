@@ -105,6 +105,10 @@ flat-test:
 flat-bench:
     python3 bench/compare.py
 
+# docs/using-blood.md の表
+habits-bench *args:
+    blood bench bench/habits.blood "$@"
+
 kv-diff *args:
     blood run playground.kv.diff.main -- "$@"
 

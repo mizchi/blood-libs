@@ -1,0 +1,215 @@
+/// Pairs of ways to write the same thing, for docs/using-blood.md. Run with `blood bench bench/habits.blood`.
+namespace playground.habits
+
+// 測る関数は展開させず、呼び出しごとに違う salt を渡す。どちらかを欠くと、結果が使い回されて計算が消える。
+const N: u64 = 4096
+
+priv fn numbers() -> Vec<u64> { [i * 2654435761 % 1000003 for i in 0..N] }
+priv fn floats() -> Vec<f32> { [(i % 97).to_f32() * 0.5 for i in 0..N] }
+priv fn letters(n: u64) -> str {
+    let s: str = ""
+    for i in 0..n { s.push_char(std.text.Char((97 + i % 26).to_u32())) }
+    s
+}
+
+@inline(never)
+priv fn sum_checked(xs: [u64], salt: u64) -> u64 {
+    let t = salt
+    for x in xs { t += x }
+    t
+}
+
+@overflow(wrap) @inline(never)
+priv fn sum_wrapped(xs: [u64], salt: u64) -> u64 {
+    let t = salt
+    for x in xs { t += x }
+    t
+}
+
+pub fn bench_sum_checked(mut b: std.perf.Bencher) -> u64 {
+    let (xs, r) = (numbers(), 0u64)
+    while b.step() { r = sum_checked(xs, r.black_box() & 1) }
+    r
+}
+
+pub fn bench_sum_wrapped(mut b: std.perf.Bencher) -> u64 {
+    let (xs, r) = (numbers(), 0u64)
+    while b.step() { r = sum_wrapped(xs, r.black_box() & 1) }
+    r
+}
+
+@inline(never)
+priv fn dot_loop(a: [f32], b: [f32], salt: f32) -> f32 {
+    let t = salt
+    for i in 0..a.len() { t += a[i] * b[i] }
+    t
+}
+
+@inline(never)
+priv fn dot_simd(a: [f32], b: [f32], salt: f32) -> f32 {
+    let (lanes, t, i) = (std.simd.f32x8.splat(0.0), salt, 0u64)
+    while i + 8 <= a.len() {
+        lanes = lanes + std.simd.f32x8.load_slice(a, i) * std.simd.f32x8.load_slice(b, i)
+        i += 8
+    }
+    for k in 0..8 { t += lanes.lane(k) }
+    while i < a.len() {
+        t += a[i] * b[i]
+        i += 1
+    }
+    t
+}
+
+pub fn bench_dot_loop(mut b: std.perf.Bencher) -> u64 {
+    let (xs, ys, r) = (floats(), floats(), 0.0f32)
+    while b.step() { r = dot_loop(xs, ys, r.black_box() * 0.0) }
+    r.to_u64()
+}
+
+pub fn bench_dot_simd(mut b: std.perf.Bencher) -> u64 {
+    let (xs, ys, r) = (floats(), floats(), 0.0f32)
+    while b.step() { r = dot_simd(xs, ys, r.black_box() * 0.0) }
+    r.to_u64()
+}
+
+// 23 バイトを超える値にして、複製のたびに割り当てが起きるようにする。
+priv fn table() -> Map<u64, str> {
+    let m: Map<u64, str> = Map.new()
+    for i in 0..1000u64 { m.insert(i, letters(64)) }
+    m
+}
+
+@inline(never)
+priv fn map_get(m: Map<u64, str>, salt: u64) -> u64 {
+    let n = salt
+    for i in 0..1000u64 { n += (m.get(i) ?? "").len() }
+    n
+}
+
+@inline(never)
+priv fn map_get_view(m: Map<u64, str>, salt: u64) -> u64 {
+    let n = salt
+    for i in 0..1000u64 { if m.get_view(i) is .Some(s) { n += s.len() } }
+    n
+}
+
+pub fn bench_map_get(mut b: std.perf.Bencher) -> u64 {
+    let (m, r) = (table(), 0u64)
+    while b.step() { r = map_get(m, r.black_box() & 1) }
+    r
+}
+
+pub fn bench_map_get_view(mut b: std.perf.Bencher) -> u64 {
+    let (m, r) = (table(), 0u64)
+    while b.step() { r = map_get_view(m, r.black_box() & 1) }
+    r
+}
+
+@inline(never)
+priv fn copy_each(d: [u8], salt: u64) -> u64 {
+    let out = std.bytes.Bytes.new()
+    for c in d { out.push_byte(c) }
+    out.len() + salt
+}
+
+@inline(never)
+priv fn copy_run(d: [u8], salt: u64) -> u64 {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(d)
+    out.len() + salt
+}
+
+pub fn bench_copy_each(mut b: std.perf.Bencher) -> u64 {
+    let (s, r) = (letters(N), 0u64)
+    while b.step() { r = copy_each(s, r.black_box() & 1) }
+    r
+}
+
+pub fn bench_copy_run(mut b: std.perf.Bencher) -> u64 {
+    let (s, r) = (letters(N), 0u64)
+    while b.step() { r = copy_run(s, r.black_box() & 1) }
+    r
+}
+
+@inline(never)
+priv fn fill_through(mut v: Vec<u64>, salt: u64) -> u64 {
+    v.clear()
+    for i in 0..N { v.push(i) }
+    v[N - 1] + salt
+}
+
+// 手元の変数へ移すと、長さをレジスタに置いたまま回せる。
+@inline(never)
+priv fn fill_taken(mut v: Vec<u64>, salt: u64) -> u64 {
+    let own = std.mem.take(mut v)
+    own.clear()
+    for i in 0..N { own.push(i) }
+    let last = own[N - 1]
+    v = move own
+    last + salt
+}
+
+pub fn bench_fill_through(mut b: std.perf.Bencher) -> u64 {
+    let (v, r) = (Vec.with_capacity<u64>(N), 0u64)
+    while b.step() { r = fill_through(mut v, r.black_box() & 1) }
+    r
+}
+
+pub fn bench_fill_taken(mut b: std.perf.Bencher) -> u64 {
+    let (v, r) = (Vec.with_capacity<u64>(N), 0u64)
+    while b.step() { r = fill_taken(mut v, r.black_box() & 1) }
+    r
+}
+
+@inline(never)
+priv fn vec_grown(n: u64, salt: u64) -> u64 {
+    let v: Vec<u64> = []
+    for i in 0..n { v.push(i) }
+    v[n - 1] + salt
+}
+
+@inline(never)
+priv fn vec_reserved(n: u64, salt: u64) -> u64 {
+    let v = Vec.with_capacity<u64>(n)
+    for i in 0..n { v.push(i) }
+    v[n - 1] + salt
+}
+
+pub fn bench_vec_grown(mut b: std.perf.Bencher) -> u64 {
+    let r: u64 = 0
+    while b.step() { r = vec_grown(N, r.black_box() & 1) }
+    r
+}
+
+pub fn bench_vec_reserved(mut b: std.perf.Bencher) -> u64 {
+    let r: u64 = 0
+    while b.step() { r = vec_reserved(N, r.black_box() & 1) }
+    r
+}
+
+@inline(never)
+priv fn count_by_byte(s: str, salt: u64) -> u64 {
+    let n = salt
+    for i in 0..s.len() { if s.byte(i) == 'a' { n += 1 } }
+    n
+}
+
+@inline(never)
+priv fn count_by_slice(s: str, salt: u64) -> u64 {
+    let b: [u8] = s
+    let n = salt
+    for i in 0..b.len() { if b[i] == 'a' { n += 1 } }
+    n
+}
+
+pub fn bench_count_by_byte(mut b: std.perf.Bencher) -> u64 {
+    let (s, r) = (letters(N), 0u64)
+    while b.step() { r = count_by_byte(s, r.black_box() & 1) }
+    r
+}
+
+pub fn bench_count_by_slice(mut b: std.perf.Bencher) -> u64 {
+    let (s, r) = (letters(N), 0u64)
+    while b.step() { r = count_by_slice(s, r.black_box() & 1) }
+    r
+}
