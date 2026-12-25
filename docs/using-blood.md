@@ -111,6 +111,8 @@ pub fn spaced_part(t: str) -> str {
 **Put a limit in every parser.** Count the depth and fail before the stack runs out. Limit the output of decompressors, and the number of steps where the input can ask for a lot of work.
 
 ```blood
+pub enum Error { TooDeep { at: u64 } }
+
 const MAX_DEPTH: u64 = 128
 
 priv fn depth_of(b: [u8], mut at: u64, depth: u64) -> u64 fails { Error } {
