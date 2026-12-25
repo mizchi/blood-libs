@@ -5,7 +5,7 @@ Decides the orientation of points, and whether a point is inside a circle or sph
 A port of the Rust crate [`robust`](https://crates.io/crates/robust) 1.2.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@robust-v0.1.0 --path pkgs/robust
+blood pkg add github:mizchi/blood-libs@robust-v0.1.0 --path pkgs/robust
 ```
 
 ```blood

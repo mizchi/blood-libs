@@ -6,7 +6,7 @@
 Ports of the Rust crates [`ixdtf`](https://crates.io/crates/ixdtf) 0.6.7 and [`iso8601`](https://crates.io/crates/iso8601) 0.6.6. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@iso8601-v0.1.0 --path pkgs/iso8601
+blood pkg add github:mizchi/blood-libs@iso8601-v0.1.0 --path pkgs/iso8601
 ```
 
 ## iso8601

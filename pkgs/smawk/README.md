@@ -5,7 +5,7 @@ Finds where the minimum of each column of a totally monotone matrix is, in linea
 A port of the Rust crate [`smawk`](https://crates.io/crates/smawk) 0.3.3. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@smawk-v0.1.0 --path pkgs/smawk
+blood pkg add github:mizchi/blood-libs@smawk-v0.1.0 --path pkgs/smawk
 ```
 
 ```blood

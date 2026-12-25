@@ -5,7 +5,7 @@ Reads `data:` URLs by the same rules as browsers (WHATWG). `parse_mime` reads ju
 A port of the Rust crate [`data-url`](https://crates.io/crates/data-url) 0.3.2. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@data_url-v0.1.0 --path pkgs/data_url
+blood pkg add github:mizchi/blood-libs@data_url-v0.1.0 --path pkgs/data_url
 ```
 
 ```blood

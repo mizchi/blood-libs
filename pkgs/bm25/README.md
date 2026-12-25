@@ -5,7 +5,7 @@ Ranks documents by how well they match the words of a query (Okapi BM25).
 A port of the Rust crate [`bm25`](https://crates.io/crates/bm25) 2.3.2. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@bm25-v0.1.0 --path pkgs/bm25
+blood pkg add github:mizchi/blood-libs@bm25-v0.1.0 --path pkgs/bm25
 ```
 
 ```blood

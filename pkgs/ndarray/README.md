@@ -5,7 +5,7 @@ Multi-dimensional arrays. Slicing and transposing do not copy.
 A port of the Rust crate [`ndarray`](https://crates.io/crates/ndarray) 0.17.2. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@ndarray-v0.1.0 --path pkgs/ndarray
+blood pkg add github:mizchi/blood-libs@ndarray-v0.1.0 --path pkgs/ndarray
 ```
 
 ```blood

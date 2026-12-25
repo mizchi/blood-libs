@@ -5,7 +5,7 @@ A histogram that counts values over a wide range with a fixed number of signific
 A port of the Rust crate [`hdrhistogram`](https://crates.io/crates/hdrhistogram) 7.6.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@hdr-v0.1.0 --path pkgs/hdr
+blood pkg add github:mizchi/blood-libs@hdr-v0.1.0 --path pkgs/hdr
 ```
 
 ```blood

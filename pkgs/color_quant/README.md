@@ -5,7 +5,7 @@ Reduces the colours of an image to 256 or fewer (NeuQuant).
 A port of the Rust crate [`color_quant`](https://crates.io/crates/color_quant) 1.1.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@color_quant-v0.1.0 --path pkgs/color_quant
+blood pkg add github:mizchi/blood-libs@color_quant-v0.1.0 --path pkgs/color_quant
 ```
 
 ```blood

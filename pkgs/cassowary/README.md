@@ -5,7 +5,7 @@ Solves linear constraints of different strengths. Suited to laying out the parts
 A port of the Rust crate [`cassowary`](https://crates.io/crates/cassowary) 0.3.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@cassowary-v0.1.0 --path pkgs/cassowary
+blood pkg add github:mizchi/blood-libs@cassowary-v0.1.0 --path pkgs/cassowary
 ```
 
 ```blood

@@ -5,7 +5,7 @@ The density, cumulative probability, quantiles, mean and variance of 22 distribu
 A port of the Rust crate [`statrs`](https://crates.io/crates/statrs) 0.19.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@stats-v0.1.0 --path pkgs/stats
+blood pkg add github:mizchi/blood-libs@stats-v0.1.0 --path pkgs/stats
 ```
 
 ```blood

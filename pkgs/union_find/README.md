@@ -5,7 +5,7 @@ A disjoint-set structure with a value for each set. You can merge as an experime
 A port of the Rust crate [`ena`](https://crates.io/crates/ena) 0.14.4. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@union_find-v0.1.0 --path pkgs/union_find
+blood pkg add github:mizchi/blood-libs@union_find-v0.1.0 --path pkgs/union_find
 ```
 
 ```blood

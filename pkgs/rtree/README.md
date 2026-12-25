@@ -5,7 +5,7 @@ An R*-tree. Out of many boxes or points, it quickly finds those that overlap, li
 A port of the Rust crate [`rstar`](https://crates.io/crates/rstar) 0.14.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@rtree-v0.1.0 --path pkgs/rtree
+blood pkg add github:mizchi/blood-libs@rtree-v0.1.0 --path pkgs/rtree
 ```
 
 ```blood

@@ -2,10 +2,10 @@
 
 SQLite written only in Blood 0.0.22, from parsing SQL down to the B-tree and the journal. It is based on [SQLite 3.55.0](https://www.sqlite.org/), and is checked to return the same values, types, column names and errors for the same SQL, and to be able to read and write the same file in turns with it. SQLite itself is not needed at run time. It is only used in tests, to get the right answers.
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood-playground).
+Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood-libs).
 
 ```sh
-blood pkg add github:mizchi/blood-playground@sqlite-v0.1.0 --path pkgs/sqlite --caps Fs
+blood pkg add github:mizchi/blood-libs@sqlite-v0.1.0 --path pkgs/sqlite --caps Fs
 ```
 
 `--caps Fs` lets it read and write files.

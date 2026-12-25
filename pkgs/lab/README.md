@@ -5,7 +5,7 @@ How different two colours look (CIEDE2000, CIE94, CMC and CIE76), and conversion
 A port of the Rust crate [`deltae`](https://crates.io/crates/deltae) 0.3.2. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@lab-v0.1.0 --path pkgs/lab
+blood pkg add github:mizchi/blood-libs@lab-v0.1.0 --path pkgs/lab
 ```
 
 ```blood

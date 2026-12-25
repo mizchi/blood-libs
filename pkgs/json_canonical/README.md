@@ -5,7 +5,7 @@ The canonical form of RFC 8785. Equal values give equal bytes, so it can be sign
 A port of the Rust crate [`serde_json_canonicalizer`](https://crates.io/crates/serde_json_canonicalizer) 0.4.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@json_canonical-v0.1.0 --path pkgs/json_canonical
+blood pkg add github:mizchi/blood-libs@json_canonical-v0.1.0 --path pkgs/json_canonical
 ```
 
 ```blood

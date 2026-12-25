@@ -6,7 +6,7 @@
 Ports of the Rust crates [`json-patch`](https://crates.io/crates/json-patch) 4.2.0 and [`jsonptr`](https://crates.io/crates/jsonptr) 0.7.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@json_patch-v0.1.0 --path pkgs/json_patch
+blood pkg add github:mizchi/blood-libs@json_patch-v0.1.0 --path pkgs/json_patch
 ```
 
 ## json-patch

@@ -2,10 +2,10 @@
 
 An ahead-of-time (AOT) runtime that runs WebAssembly modules and components. The translator is written in Blood. The first run goes straight to machine code without going through C, so the program starts at once. Later runs use an executable that was turned into C and optimised by Clang. For WASI, it supports preview1, 0.3, and the part of 0.2 that 0.3 components actually use.
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood-playground).
+Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood-libs).
 
 ```sh
-blood pkg add github:mizchi/blood-playground@wasm-v0.1.0 --path pkgs/wasm --caps Env,Fs,Process,Scheduler,Stdio --allow-ffi
+blood pkg add github:mizchi/blood-libs@wasm-v0.1.0 --path pkgs/wasm --caps Env,Fs,Process,Scheduler,Stdio --allow-ffi
 ```
 
 It starts Clang and the translated program, hence the long list. A project can have the command line below as its own program. It needs `ffi: Ffi {}` in its `package.blood` too.

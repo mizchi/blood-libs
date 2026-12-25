@@ -5,7 +5,7 @@ Digit grouping for 542 locales.
 A port of the Rust crate [`num-format`](https://crates.io/crates/num-format) 0.4.4. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@num_format-v0.1.0 --path pkgs/num_format
+blood pkg add github:mizchi/blood-libs@num_format-v0.1.0 --path pkgs/num_format
 ```
 
 ```blood

@@ -5,7 +5,7 @@ Reads `/etc/resolv.conf`: which name servers to ask, and how.
 A port of the Rust crate [`resolv-conf`](https://crates.io/crates/resolv-conf) 0.7.6. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@resolv_conf-v0.1.0 --path pkgs/resolv_conf
+blood pkg add github:mizchi/blood-libs@resolv_conf-v0.1.0 --path pkgs/resolv_conf
 ```
 
 ```blood

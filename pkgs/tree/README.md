@@ -5,7 +5,7 @@ Trees drawn with box characters. A node can have several lines.
 A port of the Rust crate [`termtree`](https://crates.io/crates/termtree) 1.0.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@tree-v0.1.0 --path pkgs/tree
+blood pkg add github:mizchi/blood-libs@tree-v0.1.0 --path pkgs/tree
 ```
 
 ```blood

@@ -5,7 +5,7 @@ The RLP of Ethereum. Writes nested byte strings and lists in the only form there
 A port of the Rust crate [`rlp`](https://crates.io/crates/rlp) 0.6.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@rlp-v0.1.0 --path pkgs/rlp
+blood pkg add github:mizchi/blood-libs@rlp-v0.1.0 --path pkgs/rlp
 ```
 
 ```blood

@@ -5,7 +5,7 @@ The syntax that newer HTTP headers share (RFC 9651). Reads and writes items, lis
 A port of the Rust crate [`sfv`](https://crates.io/crates/sfv) 0.17.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@structured_fields-v0.1.0 --path pkgs/structured_fields
+blood pkg add github:mizchi/blood-libs@structured_fields-v0.1.0 --path pkgs/structured_fields
 ```
 
 ```blood

@@ -5,7 +5,7 @@ The Ogg container. Takes out and writes the packets of Opus, Vorbis and others.
 A port of the Rust crate [`ogg`](https://crates.io/crates/ogg) 0.9.2. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@ogg-v0.1.0 --path pkgs/ogg
+blood pkg add github:mizchi/blood-libs@ogg-v0.1.0 --path pkgs/ogg
 ```
 
 ```blood
