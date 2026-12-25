@@ -609,7 +609,16 @@ pub fn print(document: [Definition], indent: u64 = 2) -> str {
 
 priv fn action_name(a: Action) -> str { match a { .Query => "query", .Mutation => "mutation", .Subscription => "subscription" } }
 
-priv fn Printer.indent(mut w: Printer) { for _ in 0..w.level * w.step { w.out.push(" ") } }
+priv const BLANK: str = "                                "
+
+priv fn Printer.indent(mut w: Printer) {
+    let left = w.level * w.step
+    while left > 0 {
+        let n = std.num.min(left, BLANK.len())
+        w.out.push(BLANK[..n])
+        left -= n
+    }
+}
 
 // n 行の { … }。1 行もなければ、行を終えるだけ。
 priv fn Printer.block(mut w: Printer, n: u64, row: |mut Printer, u64| -> ()) {
@@ -628,12 +637,14 @@ priv fn Printer.operation(mut w: Printer, o: Operation) {
         return
     }
     w.out.push(action_name(o.action))
-    if o.name is .Some(name) { w.out.push(" $name") }
+    if o.name is .Some(name) { w.out.push(" "); w.out.push(name) }
     if !o.variables.is_empty() {
         w.out.push("(")
         for i in 0..o.variables.len() {
-            let v = o.variables[i]
-            w.out.push("${if i > 0 { ", " } else { "" }}$$${v.name}: ")
+            let v: view Variable = o.variables[i]
+            w.out.push(if i > 0 { ", $$" } else { "$$" })
+            w.out.push(v.name)
+            w.out.push(": ")
             w.kind(v.kind)
             w.default(v.default)
             w.directives(v.directives)
@@ -646,20 +657,22 @@ priv fn Printer.operation(mut w: Printer, o: Operation) {
 
 priv fn Printer.selections(mut w: Printer, items: [Selection]) {
     // 名前のない問い合わせは { から始まる。
-    if w.out.is_empty() || w.out.ends_with("\n") { w.out.push("{\n") } else { w.out.push(" {\n") }
+    let start = w.out.is_empty() || w.out.byte(w.out.len() - 1) == '\n'
+    w.out.push(if start { "{\n" } else { " {\n" })
     w.level += 1
     for item in items {
         w.indent()
         match item {
             .Field(f) => {
-                if f.alias is .Some(alias) { w.out.push("$alias: ") }
+                if f.alias is .Some(alias) { w.out.push(alias); w.out.push(": ") }
                 w.out.push(f.name)
                 w.arguments(f.arguments)
                 w.directives(f.directives)
                 if f.items.is_empty() { w.out.push("\n") } else { w.selections(f.items) }
             }
             .Spread { name, directives } => {
-                w.out.push("...$name")
+                w.out.push("...")
+                w.out.push(name)
                 w.directives(directives)
                 w.out.push("\n")
             }
@@ -685,14 +698,17 @@ priv fn Printer.arguments(mut w: Printer, arguments: [Argument]) {
 
 priv fn Printer.pairs(mut w: Printer, arguments: [Argument]) {
     for i in 0..arguments.len() {
-        w.out.push("${if i > 0 { ", " } else { "" }}${arguments[i].name}: ")
+        if i > 0 { w.out.push(", ") }
+        w.out.push(arguments[i].name)
+        w.out.push(": ")
         w.value(arguments[i].value)
     }
 }
 
 priv fn Printer.directives(mut w: Printer, directives: [Directive]) {
     for d in directives {
-        w.out.push(" @${d.name}")
+        w.out.push(" @")
+        w.out.push(d.name)
         w.arguments(d.arguments)
     }
 }
@@ -714,7 +730,7 @@ priv fn Printer.kind(mut w: Printer, kind: Type) {
 
 priv fn Printer.value(mut w: Printer, value: Value) {
     match value {
-        .Variable(name) => w.out.push("$$$name")
+        .Variable(name) => { w.out.push("$$"); w.out.push(name) }
         .Int(s) | .Float(s) | .Enum(s) => w.out.push(s)
         .Text(s) => w.quoted(s)
         .Bool(b) => w.out.push(if b { "true" } else { "false" })
@@ -746,6 +762,7 @@ priv fn Printer.quoted(mut w: Printer, s: str) {
         if unindent(block) == s && !has_control(s) { w.out.push(block); return }
     }
     w.out.push("\"")
+    if is_simple(s) { w.out.push(s); w.out.push("\""); return }
     for c in s.chars() {
         match c {
             '"' => w.out.push("\\\"")
@@ -757,6 +774,12 @@ priv fn Printer.quoted(mut w: Printer, s: str) {
         }
     }
     w.out.push("\"")
+}
+
+// 逆斜線を付けるものが 1 つもないか。
+priv fn is_simple(s: [u8]) -> bool {
+    for c in s { if c < 32 || c == '"' || c == '\\' { return false } }
+    true
 }
 
 priv fn has_control(s: str) -> bool {
@@ -776,7 +799,8 @@ priv fn Printer.description(mut w: Printer, text: Option<str>) {
 // 括弧や列挙の中では、説明を同じ行に置く。
 priv fn Printer.input(mut w: Printer, input: Input) {
     if input.description is .Some(s) { w.quoted(s); w.out.push(" ") }
-    w.out.push("${input.name}: ")
+    w.out.push(input.name)
+    w.out.push(": ")
     w.kind(input.kind)
     w.default(input.default)
     w.directives(input.directives)
