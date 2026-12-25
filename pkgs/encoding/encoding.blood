@@ -47,75 +47,147 @@ pub fn decode(data: [u8], encoding: Encoding) -> Decoded {
 
 /// Decodes a whole input in just this encoding; a byte order mark is text like any other.
 pub fn decode_all(data: [u8], encoding: Encoding) -> Decoded {
-    let out = Decoded { text: str.with_capacity(data.len() + data.len() / 2), lossy: false }
-    match encoding {
-        .Utf8 => {
-            out.text = std.text.from_utf8_lossy(data)
-            out.lossy = (try std.bytes.validate_utf8(data)) is .Err(_)
+    if encoding is .Utf8 {
+        return Decoded { text: std.text.from_utf8_lossy(data), lossy: (try std.bytes.validate_utf8(data)) is .Err(_) }
+    }
+    let out = match encoding {
+        .Utf16Le => decode_utf16(data, 1)
+        .Utf16Be => decode_utf16(data, 0)
+        .Iso2022Jp => decode_iso2022(data)
+        .Gbk | .Gb18030 => decode_gb18030(data)
+        .Single { table } => decode_single(data, SINGLE[table * 128..table * 128 + 128])
+        // 文字ごとに種類を見分けないよう、種類ごとに別のループにする。
+        .ShiftJis => decode_pairs(data, .ShiftJis)
+        .EucJp => decode_pairs(data, .EucJp)
+        .EucKr => decode_pairs(data, .EucKr)
+        .Big5 => decode_pairs(data, .Big5)
+        .Utf8 | .Replacement => { let out = Text.new(0); if data.len > 0 { out.bad() }; out }
+    }
+    let Text { bytes, at, lossy } = move out
+    bytes.truncate(at)
+    Decoded { text: bytes.into_str() ?? "", lossy }
+}
+
+// 読んだ文字を UTF-8 で書いていく。bytes は先に長く取り、at までが書いた分。
+priv struct Text { bytes: Vec<u8>, at: u64 = 0, lossy: bool = false }
+
+priv fn Text.new(size: u64) -> Text { Text { bytes: Vec.zeroed_u8(size + size / 2 + 64) } }
+
+@inline(always)
+@overflow(wrap)
+priv fn Text.put(mut t: Text, c: u32) {
+    let size = t.bytes.len()
+    if size < 4 || t.at > size - 4 { t.bytes = longer(std.mem.take(mut t.bytes)) }
+    // 上のバイトが後ろに来る並びで 4 バイトを書き、文字の長さだけ進む。
+    let last = c & 63 | 0x80
+    let (bytes, size) = if c < 0x80 { (c, 1u64) }
+        else if c < 0x800 { (c >> 6 | 0xc0 | last << 8, 2u64) }
+        else if c < 0x10000 { (c >> 12 | 0xe0 | (c >> 6 & 63 | 0x80) << 8 | last << 16, 3u64) }
+        else { (c >> 18 | 0xf0 | (c >> 12 & 63 | 0x80) << 8 | (c >> 6 & 63 | 0x80) << 16 | last << 24, 4u64) }
+    std.bytes.store_u32_le_slice(mut t.bytes, t.at, bytes)
+    t.at += size
+}
+
+// 値で受け渡すと、Text はレジスタに置いたままにできる。
+@cold
+priv fn longer(move bytes: Vec<u8>) -> Vec<u8> { bytes.resize_u8(2 * bytes.len(), 0); move bytes }
+
+@inline(always)
+priv fn Text.bad(mut t: Text) { t.lossy = true; t.put(0xfffd) }
+
+// 続く ASCII をまとめて写し、その次の位置を返す。
+@inline(always)
+@overflow(wrap)
+priv fn Text.ascii(mut t: Text, data: [u8], from: u64) -> u64 {
+    let i = from
+    while data.len - i >= 64 {
+        let size = t.bytes.len()
+        if size < 64 || t.at > size - 64 { t.bytes = longer(std.mem.take(mut t.bytes)) }
+        let (x, y) = (std.simd.u8x32.load_slice(data, i), std.simd.u8x32.load_slice(data, i + 32))
+        std.simd.u8x32.store_slice(x, mut t.bytes, t.at)
+        std.simd.u8x32.store_slice(y, mut t.bytes, t.at + 32)
+        let high = std.simd.u8x32.splat(0x80)
+        let run = ((x >= high).bitmask().to_u64() | (y >= high).bitmask().to_u64() << 32).trailing_zeros()
+        i += run
+        t.at += run
+        if run < 64 { return i }
+    }
+    while i < data.len && data[i] < 0x80 { t.put(data[i].to_u32()); i += 1 }
+    i
+}
+
+@overflow(wrap)
+priv fn decode_single(data: [u8], table: [u16]) -> Text {
+    let out = Text.new(data.len)
+    let i: u64 = 0
+    while i < data.len {
+        i = out.ascii(data, i)
+        while i < data.len && data[i] >= 0x80 {
+            let c = table[(data[i] & 127).to_u64()]
+            if c == 0 { out.bad() } else { out.put(c.to_u32()) }
+            i += 1
         }
-        .Utf16Le => decode_utf16(data, 1, mut out)
-        .Utf16Be => decode_utf16(data, 0, mut out)
-        .Iso2022Jp => decode_iso2022(data, mut out)
-        .Gbk | .Gb18030 => decode_gb18030(data, mut out)
-        .Replacement => if data.len() > 0 { out.bad() }
-        .Single { table } => {
-            for b in data {
-                let c = if b < 0x80 { b.to_u16() } else { SINGLE[table * 128 + (b - 0x80).to_u64()] }
-                if c == 0 && b != 0 { out.bad() } else { out.put(c.to_u32()) }
-            }
-        }
-        .ShiftJis | .EucJp | .EucKr | .Big5 => decode_pairs(data, encoding, mut out)
     }
     out
 }
-
-priv fn Decoded.put(mut out: Decoded, c: u32) { std.text.push_scalar(mut out.text, c) }
-priv fn Decoded.bad(mut out: Decoded) { out.lossy = true; out.put(0xfffd) }
 
 priv fn within(b: u8, low: u8, high: u8) -> bool { b >= low && b <= high }
 
 // 読めない組の 2 バイト目が ASCII なら、それ自体を次の文字として読み直す。
 // 壊れた 1 バイトが、後ろの引用符やタグの括弧を飲み込まないための決まり。
-priv fn decode_pairs(data: [u8], encoding: Encoding, mut out: Decoded) {
+@inline(always)
+@overflow(wrap)
+priv fn decode_pairs(data: [u8], encoding: Encoding) -> Text {
+    let out = Text.new(data.len)
     let i: u64 = 0
     while i < data.len() {
         let lead = data[i]
         i += 1
-        if lead < 0x80 { out.put(lead.to_u32()); continue }
-        if encoding is .ShiftJis {
-            if lead == 0x80 { out.put(0x80); continue }
-            if within(lead, 0xa1, 0xdf) { out.put(lead.to_u32() + 0xfec0); continue }
+        if lead < 0x80 { i = out.ascii(data, i - 1); continue }
+        if !is_lead(lead, encoding) || i == data.len() {
+            if encoding is .ShiftJis && lead == 0x80 { out.put(0x80) }
+            else if encoding is .ShiftJis && within(lead, 0xa1, 0xdf) { out.put(lead.to_u32() + 0xfec0) }
+            else { out.bad() }
+            continue
         }
-        if !is_lead(lead, encoding) || i == data.len() { out.bad(); continue }
         let trail = data[i]
         let c = if encoding is .EucJp && lead == 0x8f && within(trail, 0xa1, 0xfe) {
             i += 1
             if i == data.len() { out.bad(); continue }
             jis0212(trail, data[i])
         } else { pair(lead, trail, encoding) }
-        if data[i] >= 0x80 || c != 0 { i += 1 }
-        if c == 0 { out.bad(); continue }
+        if c == 0 {
+            if data[i] >= 0x80 { i += 1 }
+            out.bad()
+            continue
+        }
+        i += 1
         out.put(c & 0xffffff)
         if c >> 24 != 0 { out.put(0x300 + (c >> 24)) }
     }
+    out
 }
 
+@inline
 priv fn is_lead(b: u8, encoding: Encoding) -> bool {
     match encoding {
-        .ShiftJis => within(b, 0x81, 0x9f) || within(b, 0xe0, 0xfc)
+        .ShiftJis => within(b ^ 0x20, 0xa1, 0xdc)
         .EucJp => b == 0x8e || b == 0x8f || within(b, 0xa1, 0xfe)
         _ => within(b, 0x81, 0xfe)
     }
 }
 
 // 2 バイト文字。0 は未定義。上位 8 ビットは、続けて出す結合文字(U+0300 からの差)。
+@inline(always)
+@overflow(wrap)
 priv fn pair(lead: u8, trail: u8, encoding: Encoding) -> u32 {
     let a = lead.to_u64()
     let b = trail.to_u64()
     match encoding {
         .ShiftJis => {
             if trail < 0x40 || trail == 0x7f || trail > 0xfc { return 0 }
-            let at = (a - (if lead < 0xa0 { 0x81 } else { 0xc1 })) * 188 + b - (if trail < 0x7f { 0x40 } else { 0x41 })
+            // 0x81 から 0x9f と 0xe0 から 0xfc は、0x20 のビットを返すと 1 続きになる。
+            let at = ((a ^ 0x20) - 0xa1) * 188 + b - (if trail < 0x7f { 0x40 } else { 0x41 })
             if at >= 8836 && at <= 10715 { return (0xe000 - 8836 + at).to_u32() }  // 外字
             JIS0208[at].to_u32()
         }
@@ -144,12 +216,13 @@ priv fn jis0212(lead: u8, trail: u8) -> u32 {
     JIS0212[(lead.to_u64()-0xa1) * 94 + trail.to_u64() - 0xa1].to_u32()
 }
 
-priv fn decode_gb18030(data: [u8], mut out: Decoded) {
+priv fn decode_gb18030(data: [u8]) -> Text {
+    let out = Text.new(data.len)
     let i: u64 = 0
     while i < data.len() {
         let lead = data[i]
         i += 1
-        if lead < 0x80 { out.put(lead.to_u32()); continue }
+        if lead < 0x80 { i = out.ascii(data, i - 1); continue }
         if lead == 0x80 { out.put(0x20ac); continue }
         if lead == 0xff || i == data.len() { out.bad(); continue }
         let trail = data[i]
@@ -157,7 +230,7 @@ priv fn decode_gb18030(data: [u8], mut out: Decoded) {
             // 4 バイト文字。途中で崩れたら先頭の 1 バイトだけを捨て、残りを読み直す。
             if i + 1 < data.len() && !within(data[i+1], 0x81, 0xfe) { out.bad(); continue }
             if i + 2 < data.len() && !within(data[i+2], 0x30, 0x39) { out.bad(); continue }
-            if i + 2 >= data.len() { out.bad(); return }
+            if i + 2 >= data.len() { out.bad(); return out }
             let at = ((lead.to_u64() - 0x81) * 10 + (trail.to_u64() - 0x30)) * 1260
                 + (data[i+1].to_u64() - 0x81) * 10 + data[i+2].to_u64() - 0x30
             i += 3
@@ -170,6 +243,7 @@ priv fn decode_gb18030(data: [u8], mut out: Decoded) {
         if trail >= 0x80 || c != 0 { i += 1 }
         if c == 0 { out.bad() } else { out.put(c.to_u32()) }
     }
+    out
 }
 
 priv fn four_bytes(at: u64) -> u32 {
@@ -185,20 +259,22 @@ priv fn four_bytes(at: u64) -> u32 {
 }
 
 // high は 2 バイトのうち上位が来る位置。
-priv fn decode_utf16(data: [u8], high: u64, mut out: Decoded) {
+priv fn decode_utf16(data: [u8], high: u64) -> Text {
+    let out = Text.new(data.len)
     let i: u64 = 0
     while i + 1 < data.len() {
         let unit = data[i+1-high].to_u32() | data[i+high].to_u32() << 8
         i += 2
         if unit & 0xf800 != 0xd800 { out.put(unit); continue }
         if unit >= 0xdc00 { out.bad(); continue }
-        if i + 1 >= data.len() { out.bad(); return }
+        if i + 1 >= data.len() { out.bad(); return out }
         let next = data[i+1-high].to_u32() | data[i+high].to_u32() << 8
         if next & 0xfc00 != 0xdc00 { out.bad(); continue }
         out.put(0x10000 + ((unit & 0x3ff) << 10 | next & 0x3ff))
         i += 2
     }
     if i < data.len() { out.bad() }
+    out
 }
 
 @derive(Copy, Eq)
@@ -212,7 +288,8 @@ priv fn escaped(a: u8, b: u8) -> Option<Jis> {
     .None
 }
 
-priv fn decode_iso2022(data: [u8], mut out: Decoded) {
+priv fn decode_iso2022(data: [u8]) -> Text {
+    let out = Text.new(data.len)
     let set: Jis = .Ascii
     // 直前が切り替えだったか。文字を挟まない切り替えの連続は、検査のすり抜けに使えるので誤りとする。
     let switched = false
@@ -249,6 +326,7 @@ priv fn decode_iso2022(data: [u8], mut out: Decoded) {
             }
         }
     }
+    out
 }
 
 /// `lossy` is set when some characters have no form in the encoding.
@@ -272,10 +350,7 @@ pub fn encode(s: str, encoding: Encoding) -> Encoded {
     out
 }
 
-priv fn Encoded.raw(mut out: Encoded, s: str) {
-    let bytes: [u8] = s
-    for b in bytes { out.bytes.push(b) }
-}
+priv fn Encoded.raw(mut out: Encoded, s: str) { out.bytes.push_bytes(s) }
 
 priv fn Encoded.missing(mut out: Encoded, c: u32) {
     out.lossy = true
