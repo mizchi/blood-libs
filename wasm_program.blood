@@ -362,6 +362,13 @@ priv fn generate(p: Program, runtime: Vec<str>, tail: str, how: Split) -> Transl
     collect_refs(l, mut g.uses)
     let split = parts > 1
     let public = public_functions(p, g.uses, chunks)
+    // 末尾呼び出しの入口が必要な関数。間接の場合は、参照される関数すべてが候補になる。
+    let entries: Map<u64, bool> = Map.new()
+    for f in g.uses.tail_bodies.keys_view() { entries.insert(f, true) }
+    for f in g.uses.tail_targets.keys_view() { entries.insert(f, true) }
+    if !g.uses.indirect_tail.is_empty() { for f in g.uses.refs.keys_view() { entries.insert(f, true) } }
+    // 共通シグネチャは、入口を作るどの関数の引数も受け取れる幅にする。
+    for f in entries.keys_view() { g.uses.tail_width = std.num.max(g.uses.tail_width, width(l.sigs[l.funcs[f].sig].params)) }
     out.push_str(RUNTIME)
     out.push_str(if split { "#define PUBLIC HIDDEN\n" } else { "#define PUBLIC static\n" })
     if g.promotes { out.push_str("#define QUIET_DEMOTE 1\n") }
@@ -380,11 +387,6 @@ priv fn generate(p: Program, runtime: Vec<str>, tail: str, how: Split) -> Transl
     if split { out.push_str("#if PART==0\n") }
     for text in runtime { out.push_str(text) }
     if split { out.push_str("#endif\n") }
-    // 末尾呼び出しの入口が必要な関数。間接の場合は、参照される関数すべてが候補になる。
-    let entries: Map<u64, bool> = Map.new()
-    for f in g.uses.tail_bodies.keys_view() { entries.insert(f, true) }
-    for f in g.uses.tail_targets.keys_view() { entries.insert(f, true) }
-    if !g.uses.indirect_tail.is_empty() { for f in g.uses.refs.keys_view() { entries.insert(f, true) } }
     for f in entries.keys_view() { out.push_str("PUBLIC u64 t$f(TP);\n") }
     for f in g.uses.refs.keys_view() {
         out.push_str("static const Fn F$f={w$f,${l.funcs[f].sig},${if entries.contains(f) { "t$f" } else { "0" }}};\n")

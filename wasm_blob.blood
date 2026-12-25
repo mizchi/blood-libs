@@ -193,7 +193,8 @@ priv fn emit_start(mut f: Fast, p: Program, instance: u64) -> u64 {
 }
 
 /// リンク済みのプログラムの全関数を、検証しながら機械語にする。
-priv fn machine(p: Program) -> Blob fails { Error } {
+/// entry があれば、初期化に続けてそれを呼ぶ入口も作り、番地を状態の領域の先頭に入れる。
+priv fn machine(p: Program, entry: Option<u64>) -> Blob fails { Error } {
     let l = p.layout
     let n = Census { accesses: Vec.filled<u64>(l.memories.len(), 0), lookups: Vec.filled<u64>(l.tables.len(), 0) }
     let facts: Vec<Facts> = []
@@ -222,6 +223,16 @@ priv fn machine(p: Program) -> Blob fails { Error } {
     }
     let inits: Vec<u64> = []
     for i in 0..l.instances.len() { inits.push(emit_start(mut f, p, i)) }
+    // 入口。スタックの位置は関数の約束事に合わせる。
+    f.plan.state.put_u64_le(HEAD_AT - STATE_BASE, CODE_BASE + f.code.len())
+    push_reg(mut f.code, RAX)
+    for at in inits {
+        mov_imm(mut f.code, RAX, at)
+        rr(mut f.code, 0, 0xff, 2, RAX)
+    }
+    if entry is .Some(id) { call_function(mut f, id) }
+    pop_reg(mut f.code, RAX)
+    f.code.push_byte(0xc3)
     for x in f.calls { f.code.put_u32_le(x.at, relative(x.at, f.entries[x.to])) }
     let refs = f.plan.refs - POOL_BASE
     for id in 0..l.funcs.len() {
@@ -420,6 +431,10 @@ static const void *const fast_helpers[512] = {
   [64 + 98] = fast_i8x16_popcnt, [64 + 249] = fast_i32x4_trunc_f32_u, [64 + 253] = fast_i32x4_trunc_f64_u,
   [64 + 258] = fast_relaxed_f32_u, [64 + 260] = fast_relaxed_f64_u, [64 + 275] = fast_dot8_add,
 };
+
+// ヒープは、いちばん上の区画の後ろに、最大 1 GiB ずらして置かれる。固定番地とぶつからないよう、
+// 使わない区画を遠くに 1 つ置いておく。
+__asm__(".section .wasm_high,\"aw\"\n.fill 16\n.text\n");
 
 COLD static void fast_start(void) {
   memcpy((void *)0x10000000ull, fast_helpers, sizeof fast_helpers);

@@ -38,7 +38,10 @@ priv fn host_import(mut l: Layout, from: str, field: str, memory: Option<u64>) -
     }
 }
 
-priv fn link_core(move data: Vec<u8>, path: str) -> (Program, str) fails { Error } {
+/// リンクした core module。entry は最初に呼ぶ関数、memory は WASI の関数が読み書きするメモリ。
+priv struct LinkedCore { program: Program, instance: u64, entry: Option<u64>, memory: Option<u64> }
+
+priv fn link_core(move data: Vec<u8>, path: str) -> LinkedCore fails { Error } {
     let p = Program { ordered: true }
     let m = parse_module(data.view_of(), 0, data.len(), 0)?
     let memory = memory_ahead(p.layout, m, [])
@@ -48,17 +51,17 @@ priv fn link_core(move data: Vec<u8>, path: str) -> (Program, str) fails { Error
         imports.push(item)
     }
     let inst = instantiate(mut p.layout, m, 0, imports)?
-    let entry = ""
+    let entry: Option<u64> = .None
     for e in m.exports {
-        if e.kind == 0 && (e.name == "_start" || e.name == "_initialize" && entry.is_empty()) {
-            entry = "w${exported(p.layout, m, inst, e).id}();"
+        if e.kind == 0 && (e.name == "_start" || e.name == "_initialize" && entry is .None) {
+            entry = .Some(exported(p.layout, m, inst, e).id)
         }
     }
     // 起動関数が表を使う前に、自分のセグメントは必ず書き込み済みになる。
     p.modules.push(m)
     p.files.push(data)
     p.paths.push(path.clone())
-    (p, "int main(int argc,char**argv){runtime_start();wasi_start(argc,argv);p1_start();program_start();init$inst();${entry}return 0;}\n")
+    LinkedCore { program: p, instance: inst, entry, memory }
 }
 
 /// バイナリを C へ変換する。path は、データセグメントを読み出すときに Clang が開くファイル。
@@ -68,8 +71,20 @@ pub fn translate(move data: Vec<u8>, path: str, how: Split) -> Translation fails
         let (k, main) = link_component(move data, path)?
         return generate(k.p, component_runtime(k)?, main, how)?
     }
-    let (p, main) = link_core(move data, path)?
-    generate(p, [WASI, WASI_P1], main, how)?
+    let c = link_core(move data, path)?
+    let entry = if c.entry is .Some(id) { "w$id();" } else { "" }
+    let main = "int main(int argc,char**argv){runtime_start();wasi_start(argc,argv);p1_start();program_start();init${c.instance}();${entry}return 0;}\n"
+    generate(c.program, [WASI, WASI_P1], main, how)?
+}
+
+/// component を速い段で動かすための C と、機械語の塊。関数本体は塊に入れ、C にはアダプタと実行環境だけを残す。
+/// C は塊を blob というファイルから読む。core module なら None。
+pub fn hybrid(move data: Vec<u8>, blob: str) -> Option<(std.bytes.Bytes, Vec<u8>)> fails { Error } {
+    if data.len() < 8 || data[4] != 0x0d || data[6] != 1 { return .None }
+    let (k, main) = link_component(move data, "")?
+    let b = machine(k.p, .None)?
+    let text = generate_around(k.p, b, blob, component_runtime(k)?, main)
+    .Some((text, blob_bytes(b)))
 }
 
 /// 翻訳単位の分け方。速い段はコアの数だけに分け、最適化する段は偏りをならすためにさらに細かく分ける。
@@ -84,7 +99,8 @@ priv fn wide_masks() -> bool needs { std.sys.Fs } {
 }
 
 /// C の翻訳単位を実行ファイルにする。分割した翻訳単位は、コアの数だけ同時にコンパイルする。
-pub fn native(source: str, parts: u64, simd: bool, output: str, o: Options) needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero } {
+/// placed なら、機械語の塊を固定番地に置く。
+pub fn native(source: str, parts: u64, simd: bool, placed: bool, output: str, o: Options) needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero } {
     // 固定番地と静的リンクで、番地の計算と起動時の再配置をなくす。
     let linux = std.os.target() is .Linux
     // SIMD の組み込みは最適化しないと桁違いに遅い。使う関数だけを最適化し、残りは CALM で省く。
@@ -98,6 +114,10 @@ pub fn native(source: str, parts: u64, simd: bool, output: str, o: Options) need
     if o.quick { compile.push("-DQUICK") }
     if o.strict { compile.push("-DSTRICT") }
     for f in o.flags { compile.push(f.clone()) }
+    if placed {
+        compile.push("-DNULL_ENTRY")
+        compile.push(SECTIONS.clone())
+    }
     if linux { compile.push("-fno-pie") }
     let link: Vec<str> = if linux { ["-no-pie", "-static", "-lm"] } else { ["-lm"] }
     if parts == 1 {

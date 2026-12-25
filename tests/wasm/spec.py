@@ -43,7 +43,7 @@ FLAGS = ["-x", "c", "-std=gnu11", "-w", "-ffp-contract=off", "-fwrapv", "-fno-ma
 if args.fast:
     # 固定番地に置く塊。番地は wasm_fast.blood の STATE_BASE などと同じ。
     FLAGS += ["-DNULL_ENTRY", "-Wl,--section-start=.wasm_state=0x10000000,--section-start=.wasm_pool=0x18000000,"
-              "--section-start=.wasm_code=0x20000000"]
+              "--section-start=.wasm_code=0x20000000,--section-start=.wasm_high=0x100000000000"]
 
 
 def run(command, **options):

@@ -1,0 +1,135 @@
+namespace playground.wasm
+
+// 初めて見る入力を、Clang を起動せずに実行ファイルにする。
+//
+// WASI などの実行環境は入力によらないので、空の塊を固定番地に置いた実行ファイル（台）として
+// 一度だけコンパイルしておく。入力ごとの仕事は、台の写しの末尾に塊を足し、ELF の
+// プログラムヘッダがそれを指すように書き換えるだけで済む。
+
+/// 台の C。host 関数は番号で選び、メモリは状態の領域を通して知る。
+priv fn base_source() -> (std.bytes.Bytes, Vec<str>) {
+    let l = Layout {}
+    let names: Vec<str> = []
+    for i in 0..P1.len() {
+        let _ = preview1(mut l, P1[i].0, .Some(0))
+        names.push("p1_${P1[i].0}")
+    }
+    let _ = host_import(mut l, "wasi_snapshot_preview1", "proc_exit", .None)
+    let _ = host_import(mut l, "bench", "start", .None)
+    let _ = host_import(mut l, "bench", "end", .None)
+    for name in ["p1_proc_exit", "bench_start", "bench_end"] { names.push(name.clone()) }
+    let out = std.bytes.Bytes.new()
+    out.push_str(NEEDS)
+    out.push_str(RUNTIME)
+    out.push_str("#define PUBLIC static\n")
+    out.push_str(SIMD)
+    let u = Uses {}
+    emit_types(mut out, l, mut u)
+    out.push_str(WASI)
+    out.push_str(WASI_P1)
+    out.push_str(FAST)
+    out.push_str("#define M0 HEAD[9]\n#define N0 (*(u64*)HEAD[10])\n")
+    let table = "static const void*const hosts[]={"
+    for i in 0..l.funcs.len() {
+        if l.funcs[i].origin is .Host { body } {
+            out.push_str("static ${prototype(l, i)}{$body}\n")
+            emit_exit(mut out, l.sigs[l.funcs[i].sig], i, "w$i")
+            table.push("h$i,")
+        }
+    }
+    out.push_str(table)
+    out.push_str("};\n")
+    out.push_str(BASE_MAIN)
+    (out, names)
+}
+
+// 生成するコードが前提にする命令。
+priv const NEEDS: str = r#"
+#if !defined(__AVX2__) || !defined(__BMI2__) || !defined(__LZCNT__) || !defined(__POPCNT__) || !defined(__FMA__)
+#error first tier needs x86-64-v3
+#endif
+#define NULL_ENTRY 1
+"#
+
+priv const BASE_MAIN: str = r#"
+__asm__(".section .wasm_state,\"aw\"\n.fill 16\n.section .wasm_pool,\"a\"\n.fill 16\n.section .wasm_code,\"ax\"\n.fill 16\n"
+        ".text\n");
+int main(int argc, char **argv) {
+  runtime_start();
+  wasi_start(argc, argv);
+  p1_start();
+  const void **cells = (const void **)HEAD[8];
+  for (u64 i = 0; i < HEAD[7]; i++) cells[i] = hosts[(u64)cells[i]];
+  fast_start();
+  ((void (*)(void))HEAD[0])();
+  return 0;
+}
+"#
+
+// 固定番地に置く区画。番地は STATE_BASE、POOL_BASE、CODE_BASE と同じ。
+priv const SECTIONS: str = "-Wl,--section-start=.wasm_state=0x10000000,--section-start=.wasm_pool=0x18000000,--section-start=.wasm_code=0x20000000,--section-start=.wasm_high=0x100000000000"
+
+/// 台の作り方。C と、Clang の引数。
+pub struct BaseRecipe { source: std.bytes.Bytes, args: Vec<str> }
+
+pub fn base_recipe() -> BaseRecipe {
+    let args: Vec<str> = ["-x", "c", "-std=gnu11", "-w", "-O2", "-ffp-contract=off", "-fwrapv", "-fno-math-errno", "-fno-stack-protector",
+        "-fno-asynchronous-unwind-tables", "-fno-ident", "-march=native", "-fno-pie", "-no-pie", "-static", "-s", SECTIONS.clone()]
+    BaseRecipe { source: base_source().0, args }
+}
+
+/// 台が使えない CPU だったときの、Clang のエラーに含まれる文。
+pub const NO_BASE: str = "first tier needs x86-64-v3"
+
+/// 台を使えるか。いまは Linux の x86-64 だけ。
+pub fn has_first_tier() -> bool needs { std.sys.Env } { std.os.target() is .Linux && std.os.host_arch() == .Some(std.os.CpuArch.X86_64) }
+
+/// WASI preview1 の core module を、台の写しに機械語を足した実行ファイルにする。component なら None。
+pub fn assemble(base: Vec<u8>, move data: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
+    if data.len() >= 8 && data[4] == 0x0d && data[6] == 1 { return .None }
+    let linked = link_core(move data, "")?
+    let p = linked.program
+    let b = machine(p, linked.entry)?
+    let names = base_source().1
+    for id in 0..p.layout.funcs.len() {
+        if p.layout.funcs[id].origin is .Host { body } {
+            let number = names.len()
+            for i in 0..names.len() { if std.text.contains(body, "${names[i]}(") { number = i } }
+            if number == names.len() { fail .Unsupported("host function") }
+            b.state.put_u64_le(b.plan.hosts[id] - STATE_BASE, number)
+        }
+    }
+    let host_memory = HEAD_AT - STATE_BASE + 72
+    if linked.memory is .Some(id) {
+        b.state.put_u64_le(host_memory, b.plan.memories[id])
+        b.state.put_u64_le(host_memory + 8, b.plan.memory_sizes[id])
+    } else { b.state.put_u64_le(host_memory + 8, HEAD_AT + 88) }
+    .Some(attach(base, b)?)
+}
+
+/// 台の写しの末尾に塊を足し、3 つの区画のヘッダを書き換える。
+priv fn attach(base: Vec<u8>, b: Blob) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(base.len() + b.state.len() + b.pool.len() + b.code.len() + 16384)
+    out.push_bytes(base)
+    let headers = std.bytes.load_u64_le(base, 32)
+    let count = base[56].to_u64()
+    let found: u64 = 0
+    for i in 0..count {
+        let at = headers + i * 56
+        if std.bytes.load_u32_le(base, at) != 1 { continue }
+        let part = match std.bytes.load_u64_le(base, at + 16) {
+            0x10000000 => b.state.view_of()
+            0x18000000 => b.pool.view_of()
+            0x20000000 => b.code.view_of()
+            _ => { continue }
+        }
+        out.resize((out.len() + 4095) & 0xfffffffffffff000, 0)
+        out.put_u64_le(at + 8, out.len())
+        out.put_u64_le(at + 32, part.len())
+        out.put_u64_le(at + 40, part.len())
+        out.push_bytes(part)
+        found += 1
+    }
+    if found != 3 { fail .Unsupported("unexpected layout of the base executable") }
+    out.into_vec()
+}
