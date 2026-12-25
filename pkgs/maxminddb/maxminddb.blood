@@ -78,12 +78,16 @@ pub fn read(move data: Vec<u8>) -> Database fails { Error } {
 
 priv fn whole(v: Value, key: str) -> Option<u64> { match v.get(key) { .Some(.Uint(n)) => .Some(n), _ => .None } }
 
-priv fn Database.child(db: Database, node: u64, side: u64) -> u64 {
-    let at = node * db.record_bits / 4
-    match db.record_bits {
-        24 => std.bytes.load_u24_be(db.data, at + 3 * side).to_u64()
-        28 => std.bytes.load_u24_be(db.data, at + 4 * side).to_u64() | (db.data[at + 3].to_u64() >> 4 * (1 - side) & 15) << 24
-        _ => std.bytes.load_u32_be(db.data, at + 4 * side).to_u64()
+priv fn Database.child(db: Database, node: u64, side: u64) -> u64 { child(db.data, db.record_bits, node, side) }
+
+@inline(always)
+priv fn child(data: [u8], record_bits: u64, node: u64, side: u64) -> u64 {
+    let at = node * record_bits / 4
+    // 節の後には値までに 16 バイトあるので、4 バイト読んでもはみ出さない。
+    match record_bits {
+        24 => (std.bytes.load_u32_be(data, at + 3 * side) >> 8).to_u64()
+        28 => (std.bytes.load_u32_be(data, at + 4 * side) >> 8).to_u64() | (data[at + 3].to_u64() >> 4 * (1 - side) & 15) << 24
+        _ => std.bytes.load_u32_be(data, at + 4 * side).to_u64()
     }
 }
 
@@ -91,18 +95,22 @@ priv fn Database.child(db: Database, node: u64, side: u64) -> u64 {
 @derive(Copy)
 priv struct Place { node: u64, high: u64, low: u64, depth: u64 }
 
-priv fn Place.bit(p: Place, depth: u64) -> u64 { if depth < 64 { p.high >> 63 - depth & 1 } else { p.low >> 127 - depth & 1 } }
-
 // address の先頭 depth ビットに当たる節か、そこへ着く前に見つかった答え。
 priv fn Database.descend(db: Database, address: std.sys.IpAddr, depth: u64) -> Place fails { Error } {
     let p = match address {
         .V4(a) => Place { node: 0, high: 0, low: a.bits().to_u64(), depth: db.root_depth }
         .V6(a) => { if db.root_depth > 0 { fail .OnlyIpv4 }; Place { node: 0, high: a.hi, low: a.lo, depth: 0 } }
     }
-    while p.depth < std.num.min(depth, 128) && p.node < db.nodes {
-        p.node = db.child(p.node, p.bit(p.depth))
-        p.depth += 1
+    let (data, node, at): ([u8], u64, u64) = (db.data, 0, p.depth)
+    let last = std.num.min(depth, 128)
+    // 残りのビットを上に詰めておく。IPv4 は 96 段目から始まるか、96 個の 0 から始まる。
+    while at < last && node < db.nodes {
+        let bit = if at < 64 { p.high << at } else { p.low << at - 64 }
+        node = child(data, db.record_bits, node, bit >> 63)
+        at += 1
     }
+    p.node = node
+    p.depth = at
     if p.depth < 64 { p.high &= ~(0xffffffffffffffffu64 >> p.depth); p.low = 0 }
         else if p.depth < 128 { p.low &= ~(0xffffffffffffffffu64 >> p.depth - 64) }
     p
@@ -159,6 +167,7 @@ pub fn Networks.next(mut w: Networks, db: Database) -> Option<Network> fails { E
 // 指し示しを重ねると、小さな入力から巨大な値が作れるので、残りの数を持ち歩く。
 priv struct Decoder { base: u64, end: u64, at: u64, values: u64, bytes: u64 }
 
+@inline
 priv fn Decoder.need(mut d: Decoder, size: u64) -> u64 fails { Error } {
     if size > d.end - d.at { fail .Malformed { at: d.at } }
     d.at += size
@@ -197,6 +206,11 @@ priv fn decode(data: [u8], mut d: Decoder, depth: u64) -> Value fails { Error } 
         let from = d.need(size - 28)?
         size = whole_number(data, from, d.at) + [29u64, 285, 65821][size - 29]
     }
+    if kind == 2 && size <= d.bytes {
+        let from = d.need(size)?
+        d.bytes -= size
+        return .Text(std.bytes.to_str(data[from..d.at]) ?? fail .Malformed { at: start })
+    }
     if kind == 7 || kind == 11 {
         let count = if kind == 7 { 2 * size } else { size }
         if count > d.values { fail .TooLarge }
@@ -204,13 +218,11 @@ priv fn decode(data: [u8], mut d: Decoder, depth: u64) -> Value fails { Error } 
     }
     match kind {
         7 => {
-            let entries: Vec<(str, Value)> = []
+            let entries: Vec<(str, Value)> = Vec.with_capacity(std.num.min(size, 16))
             for _ in 0..size {
                 let at = d.at
-                match decode(data, mut d, depth + 1)? {
-                    .Text(key) => entries.push((key.clone(), decode(data, mut d, depth + 1)?))
-                    _ => fail .Malformed { at }
-                }
+                let .Text(key) = decode(data, mut d, depth + 1)? else { fail .Malformed { at } }
+                entries.push((key, decode(data, mut d, depth + 1)?))
             }
             return .Map(entries)
         }
@@ -227,7 +239,6 @@ priv fn decode(data: [u8], mut d: Decoder, depth: u64) -> Value fails { Error } 
     let from = d.need(size)?
     let n = if size <= 8 { whole_number(data, from, d.at) } else { 0 }
     match kind {
-        2 => { d.bytes -= size; .Text(std.bytes.to_str(data[from..d.at]) ?? fail .Malformed { at: start }) }
         4 => { d.bytes -= size; .Bytes(data[from..d.at].to_vec()) }
         3 => .Double(std.f64.from_bits(n))
         15 => .Float(std.f32.from_bits(n.to_u32()))
