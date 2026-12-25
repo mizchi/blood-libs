@@ -115,9 +115,14 @@ priv struct Check {
     reads: Vec<u64> = []
     // いまいるループに入ったときの facts.calls を、外側から順に並べたもの。
     entered: Vec<u64> = []
+    // entered と並ぶ。そのループの内側に、数えたループが何段あるか。
+    levels: Vec<u64> = []
     // ローカルごとの合計を求める作業場所。使わない間はすべて 0。
     totals: Vec<u64> = []
 }
+
+// 数えるループの入れ子の深さ。読んだものは外側の 1 段ごとに調べ直すので、限らないと深い入れ子で時間が 2 乗になる。
+priv const LOOP_LEVELS: u64 = 16
 
 /// at は最初の命令の位置。
 priv fn open_loop(mut c: Check, at: u64) {
@@ -127,6 +132,7 @@ priv fn open_loop(mut c: Check, at: u64) {
     c.scopes[top].loop_index = c.facts.loops.len()
     c.scopes[top].mark = c.reads.len()
     c.entered.push(c.facts.calls)
+    c.levels.push(0)
     c.watching = true
     c.facts.loops.push(LoopFacts { at })
 }
@@ -134,7 +140,13 @@ priv fn open_loop(mut c: Check, at: u64) {
 /// 呼び出しのないまま終わったループについて、よく読むローカルを facts に記録する。weight は、ループの中の重み。
 priv fn close_loop(mut c: Check, s: CheckScope, weight: u64) {
     if !s.counted { return }
+    let level = (c.levels.pop() ?? 0) + 1
     if (c.entered.pop() ?? 0) == c.facts.calls {
+        if !c.entered.is_empty() {
+            let outer = c.entered.len() - 1
+            // 深くなったら、すぐ外側のループは数えない。読んだものもそこで捨てる。
+            if level == LOOP_LEVELS { c.entered[outer] = ~0 } else { c.levels[outer] = std.num.max(c.levels[outer], level) }
+        }
         if c.totals.is_empty() { c.totals = Vec.filled<u64>(c.facts.locals.len(), 0) }
         for x in c.reads[s.mark..] { c.totals[x >> 32] += x & 0xffffffff }
         let order: Vec<(u64, u64)> = []

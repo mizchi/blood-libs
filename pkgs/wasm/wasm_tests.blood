@@ -143,10 +143,14 @@ test "Wasm optimizes the functions that a recorded run used and gathers the hott
     for i in 0..10 { chunks.push(Chunk { id: i, from: i * 100, end: i * 100 + 100, part: 0, calls: [], weight: weights[i] }) }
     let ranks = rank_chunks(chunks, Split { size: 100 })
     assert ranks == [3, 3, 0, 3, 3, 2, 1, 0, 3, 3]
-    assert assign_parts(mut chunks, Split { size: 200, parts: 4 }, ranks) == (5, 2)
+    assert assign_parts(mut chunks, Split { size: 200, parts: 4 }, ranks) == (4, 2)
     let parts: Vec<u64> = []
     for c in chunks { parts.push(c.part) }
-    assert parts == [2, 2, 0, 3, 3, 1, 1, 0, 4, 4]
+    assert parts == [2, 2, 0, 2, 3, 1, 1, 0, 3, 3]
+    // 分割の数は、上限を超えない。
+    for most in 2..12 { assert assign_parts(mut chunks, Split { size: 80, parts: most }, ranks).0 == most }
+    assert assign_parts(mut chunks, Split { size: 200, parts: 2 }, ranks) == (2, 1)
+    assert assign_parts(mut chunks, Split { size: 200, parts: 3 }, ranks) == (3, 2)
 }
 
 // 引数を 0 まで減らしながら、偶奇で分岐し、4 で割った余りで br_table から飛ぶ。
@@ -182,6 +186,23 @@ priv const PRODUCT_RUST: str = "0061736d0100000001090160057f7e7e7e7e000302010005
 priv fn product_of(data: Vec<u8>) -> Option<[(u64, bool); 2]> fails { Error } {
     let m = parse_module(data.view_of(), 0, data.len(), 0)?
     wide_product(m, data.view_of(), 0)
+}
+
+test "Wasm passes the reads of a deep loop nest outwards only a bounded number of times" {
+    let c = Check {}
+    for _ in 0..LOOP_LOCALS_MIN { c.facts.locals.push(0x7f) }
+    let depth = LOOP_LEVELS * 2 + 5
+    for at in 0..depth {
+        c.scopes.push(CheckScope { op: 3, shape: BlockShape {}, height: 0, weight: 1 })
+        open_loop(mut c, at)
+    }
+    for _ in 0..2 { c.reads.push(1 << 32 | 8) }
+    for k in 0..depth {
+        let s = c.scopes.pop() ?? CheckScope { op: 0, shape: BlockShape {}, height: 0, weight: 1 }
+        close_loop(mut c, s, 8)
+        assert c.facts.loops[depth - 1 - k].count == (if k < LOOP_LEVELS { 1 } else { 0 })
+        assert c.reads.is_empty() == (k + 1 >= LOOP_LEVELS)
+    }
 }
 
 test "Wasm stack slots never take the name of a C type" {

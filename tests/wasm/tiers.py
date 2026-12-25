@@ -5,6 +5,7 @@
 初回の変換に対応した環境では、Clang での作り直しに逃げていないことも確かめる。
 x86-64 では、初回の実行回数の記録が、最適化した版を作るのに使われることも確かめる。
 同じ入力を読み直さずに済ませる仕組みが、書き換えた入力を取り違えないことも確かめる。
+裏の作業が途中で止まっても、次の回に、記録に合わせた版ができることも確かめる。
 clang と wasm-tools を PATH に入れておく。
 """
 import argparse, os, pathlib, platform, shlex, subprocess, sys, tempfile, time
@@ -139,4 +140,38 @@ exec clang "$@"
     else:
         failed += 1
         print(f"入力の置き場所の控えがない: {places}")
+
+    # 止まった作業が残した印は、次の回が片づける。その回は記録を取っていないので、最適化した版は、さらに次の回に作る。
+    (work / "stopped.wat").write_text(CORE.replace("i64.const 12", "i64.const 10"))
+    wasm, want = work / "stopped.wasm", "  3628800\n"
+    subprocess.run(["wasm-tools", "parse", work / "stopped.wat", "-o", wasm], check=True)
+    before = set(cache.glob("*.quick"))
+    check("止まった作業の準備", [tool, "run", wasm], want, tier="quick")
+    best = (set(cache.glob("*.quick")) - before).pop().with_suffix("")
+    lock = best.with_suffix(".lock")
+    lock.mkdir()
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    (lock / "pid").write_text(f"{gone.pid}\n")
+
+    def wait(done):
+        limit = time.monotonic() + 120
+        while not done() and time.monotonic() < limit:
+            time.sleep(0.1)
+        return done()
+
+    def expect(label, good):
+        global failed
+        failed += not good
+        print(f"{label}: " + ("passed" if good else "失敗"), flush=True)
+
+    check("止まった作業が残っている回", [tool, "run", wasm], want)
+    expect("止まった作業の片づけ", wait(lambda: not lock.exists()) and not best.exists())
+    check("書き換わった入力の記録", [tool, "prepare", wasm, cache / ("0" * 64 + ".counts")], "")
+    expect("書き換わった入力の記録では作らない", not best.exists())
+    mark.unlink(missing_ok=True)
+    check("片づけた次の回", [tool, "run", wasm], want)
+    expect("片づけた次の回の最適化", wait(best.exists))
+    used_profile("片づけた次の回の記録")
+    wait(lambda: not lock.exists())
 sys.exit(bool(failed))

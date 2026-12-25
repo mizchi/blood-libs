@@ -121,9 +121,19 @@ class Maker:
 
     def loop(self, nest, calls, loops):
         """block と loop の組。中から見て、0 はもう一度回り、1 は抜ける。"""
-        turns, n = self.r.randrange(1, 7), self.counters
+        return self.repeated(self.r.randrange(1, 7), self.block(nest + 2, calls, loops, self.r.randrange(2, 7)))
+
+    def tower(self, nest, levels):
+        """levels 段の入れ子。どの段にも、内側のループの前と後に文がある。回数が掛け合わさるので、2 度回るのは 4 段に 1 段。"""
+        if levels == 0: return self.block(nest, False, 0, 3)
+        (a, before), (b, inside), (c, after) = self.block(nest + 2, False, 0, 1), self.tower(nest + 2, levels - 1), self.block(nest + 2, False, 0, 1)
+
+        def run(s): before(s); inside(s); after(s)
+        return self.repeated(2 if levels % 4 == 0 else 1, (f"{a}\n{b}\n{c}", run))
+
+    def repeated(self, turns, body):
+        (text, run), n = body, self.counters
         self.counters += 1
-        text, run = self.block(nest + 2, calls, loops, self.r.randrange(2, 7))
 
         def repeat(s):
             k = 0
@@ -155,7 +165,8 @@ class State:
 def module(seed):
     m = Maker(seed)
     calls = m.r.random() < 0.7
-    text, run = m.block(1, calls, 3, 6)
+    # 12 個に 1 つは、呼び出しのない深い入れ子にする。
+    text, run = m.block(1, calls, 3, 6) if seed % 12 else m.tower(1, 24)
     # 呼び出しの重みを大きくし、壊れるレジスタをローカルに割り当てさせない。空いたレジスタが、ループごとの載せ替えに使われる。
     heavy = "block loop loop loop " + "i64.const 1 call $clobber drop " * 12 + "br 3 end end end end\n" if calls else ""
     names = [f"$i{k}" for k in range(INTS)]

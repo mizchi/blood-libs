@@ -96,6 +96,8 @@ priv fn cached(path: str, o: wasm.Options) -> Found needs { std.sys.Fs, std.sys.
     let link = "$dir/at-${hex(std.crypto.sha256("$id $setting"))}"
     if id != "" && (try std.sys.Fs.stat(link)) is .Ok(old) {
         if old.kind == .Symlink && old.modified.ns - changed >= SETTLED_NS {
+            // 中身は読まないが、読めない入力なら、読むときと同じように失敗させる。
+            std.sys.Fs.close(std.sys.Fs.open(path, .Read)?)?
             if (try std.sys.Fs.read_link(link)) is .Ok(name) { return Found { best: "$dir/$name", data: .None } }
         }
     }
@@ -115,18 +117,20 @@ priv fn cached(path: str, o: wasm.Options) -> Found needs { std.sys.Fs, std.sys.
 
 // 最適化した実行ファイルを裏で作る。同じ入力の作業が動いていれば何もしない。
 // いま動き始めたプログラム（$5）が実行回数を $4 に記録しているので、終わるか 1 秒たつのを待って使う。
+// $4 が空なら、ほかの作業がある（$1 がある）ので記録を取っていない。その作業が途中で止まっていたら、
+// 片づけだけをして、次に動かすときの記録で作らせる。
 priv const OPTIMIZE: str = r#"
-if ! mkdir "$1" 2>/dev/null; then
-  kill -0 "$(cat "$1/pid" 2>/dev/null)" 2>/dev/null && exit
-  mkdir -p "$1" || exit
+if [ -z "$4" ]; then
+  [ -s "$1/pid" ] || sleep 1
+  kill -0 "$(cat "$1/pid" 2>/dev/null)" 2>/dev/null || rm -rf "$1"
+  exit
 fi
+mkdir "$1" 2>/dev/null || exit
 echo $$ > "$1/pid"
-if [ -n "$4" ]; then
-  n=0
-  while [ $n -lt 10 ] && kill -0 "$5" 2>/dev/null; do sleep 0.1; n=$((n + 1)); done
-fi
+n=0
+while [ $n -lt 10 ] && kill -0 "$5" 2>/dev/null; do sleep 0.1; n=$((n + 1)); done
 nice -n 10 "$2" prepare "$3" "$4"
-[ -z "$4" ] || rm -f "$4"
+rm -f "$4"
 rm -rf "$1"
 "#
 
@@ -282,7 +286,8 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Proces
         }
         "prepare" if args.len() == 3 => {
             let best = cached(args[1], o)?.best
-            if !(std.sys.Fs.exists(best)?) { build(args[1], best, o, args[2])? }
+            // 待つ間に入力が書き換わっていたら、この記録は使えない。次に動かすときの記録で作らせる。
+            if args[2] == "$best.counts" && !(std.sys.Fs.exists(best)?) { build(args[1], best, o, args[2])? }
         }
         "emit" if args.len() == 2 => std.sys.Stdio.write_out(wasm.translate(std.sys.Fs.read(args[1])?, args[1], wasm.Split {})?.text.view_of())?
         "run" => {
