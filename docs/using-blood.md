@@ -189,6 +189,31 @@ priv fn fill(mut v: Vec<u64>, n: u64) {
 }
 ```
 
+### What brought the ports up to the crates
+
+[The comparison with the crates](../bench/CRATES.md) showed which ports were slow. These are the changes that helped, each with one case where it was measured. The times are from single runs while working on it, so read them as rough sizes.
+
+| Instead of | Write | Case | Before → after |
+|---|---|---|---:|
+| `s[at..].starts_with(x)`, `s[at..].find(x)` | `s.matches_at(at, x)`, `s.find_from(x, at)`: the slice is a copy of the rest | `winnow` | 845 → 135 µs |
+| `std.bytes.of_str(text)` | `let b: [u8] = text`, which borrows | `ron` | 6,522 → 429 µs |
+| A table built when it is needed | `const TABLE: [u8; 256] = make_table()`, which is computed when compiling | `cvss` | 1,287 → 109 µs |
+| `match v { .List(items) => … items[i] … }` on a value to keep, `opt ?? []` | Borrow: a `match` on a parameter, or `if let` with a view. These forms clone | JSON values | 308 → 151 µs |
+| `for c in s.chars()` over text that is mostly ASCII | Go through the bytes, and decode only from 128 up | `caseless` | 0.7 → 1.3 times the speed of the crate |
+| A list from a comprehension over a slice | `Vec.with_capacity(n)` and `push`: the comprehension does not reserve | `strsim` | 132 → 85 µs |
+| `if c { n += 1 }` in a hot loop | `n += if c { 1 } else { 0 }`: the overflow check keeps the first one a jump | Counting | 264 → 212 µs |
+| Error texts with `"${…}"` inside a hot function | A `@cold` function that makes the text | A parser | 109 → 91 µs |
+| `std.f64.is_finite`, `std.text.is_ascii_alnum` for every element | The comparison itself, or a table. These are calls | Numbers | 34 → 14 µs |
+| A new `Vec` for each part, then appended | Write into the output, and fill in the length afterwards | `rlp` | 0.8 → 2.5 times the speed of the crate |
+
+**A recursive function keeps the closures it is given as calls.** `smawk` handed a function that computes a cell down through its recursion, and each cell cost two calls. As a loop with its own stack of levels, the compiler could put everything in one place, and it went from 0.63 to 0.84 times the speed of the crate. `@inline(always)` is no way out, because it is refused for a function that calls a closure in several places.
+
+**A `mut` argument stays in memory.** As long as a function that isn't inlined takes `mut x`, every change to `x` is written back. Return the new value, or make the helper `@inline(always)`. For AES in modes where each block depends on the one before, that alone was 6 times as fast.
+
+**A `match` on a number inside a loop is decided again in every round.** `ripemd` picked its function and its tables by the round, 80 times per block. Five calls of an `@inline(always)` function with a constant for the round are twice as fast.
+
+**`@inline(always)` can also make things slower.** On the helper that grows a buffer it did, because the rare case then sits in the middle of the loop.
+
 ### Look at the machine code
 
 `blood profile ENTRY --fn NAME --asm` shows what a function became. It settled questions that guessing got wrong in both directions. Building an `f32x8` with `from_array` from the lanes of two others was compiled into a single `vunpcklps` in a small test. In [the physics engines](../pkgs/rigid/lanes.blood), which rearrange more vectors at once, the same style was broken up lane by lane and took about 3 times as many instructions, until it was written as `u8x32.swizzle`.
