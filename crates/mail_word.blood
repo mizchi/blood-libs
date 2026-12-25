@@ -1,0 +1,127 @@
+/// Encoded words (RFC 2047): how mail headers carry text outside ASCII, as in `=?utf-8?b?44GT?=`.
+namespace playground.mail_word
+
+/// Encodes a header value whose first line already holds `used` characters, folding at 75.
+/// A value that needs no encoding is returned as it is.
+pub fn encode(text: str, used: u64 = 0) -> str {
+    let b: [u8] = text
+    let plain = !text.contains("=?")
+    for c in b { if c < 32 || c > 126 { plain = false } }
+    if plain { return text.clone() }
+    let out: str = ""
+    let column = used
+    let at: u64 = 0
+    while at < b.len() {
+        // "=?utf-8?b?" と "?=" で 12 文字、残りは 4 文字で 3 バイト。
+        let room = if column + 16 > 75 { 0 } else { (75 - column - 12) / 4 * 3 }
+        let end = std.num.min(at + room, b.len())
+        // 文字の途中では切れない。
+        while end > at && end < b.len() && b[end] & 0xc0 == 0x80 { end -= 1 }
+        if end == at {
+            out.push("\r\n ")
+            column = 1
+            continue
+        }
+        if at > 0 && column != 1 { out.push(" ") }
+        let word = std.enc.base64_str(b[at..end], .Standard)
+        out.push("=?utf-8?b?${word}?=")
+        column += word.len() + 12
+        at = end
+        if at < b.len() { out.push("\r\n "); column = 1 }
+    }
+    out
+}
+
+/// Decodes the encoded words in a header value and leaves everything else. Words that cannot be read stay as they are.
+pub fn decode(value: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    // 続く語どうしの間の空白は表示しない。1 文字が 2 語にまたがることもあるので、同じ文字コードの間はバイトのままつなぐ。
+    // ISO-2022-JP だけは、語ごとに ASCII へ戻る決まりなので分けて読む。つなぐと、続いた切り替えが誤りになる。
+    let held: Vec<u8> = []
+    let label: str = ""
+    let blank: u64 = 0
+    while at < value.len() {
+        if word_at(value, at) is .Some(w) {
+            if !std.text.eq_ignore_ascii_case(w.label, label) || playground.encoding.for_label(label) == .Some(.Iso2022Jp) { flush(mut out, mut held, label); label = w.label.clone() }
+            for x in w.data { held.push(x) }
+            at = w.end
+            blank = at
+            let b: [u8] = value
+            while blank < b.len() && (b[blank] == ' ' || b[blank] == '\t' || b[blank] == '\r' || b[blank] == '\n') { blank += 1 }
+            if blank > at && word_at(value, blank) is .Some(_) { at = blank }
+            continue
+        }
+        flush(mut out, mut held, label)
+        label = ""
+        let next = at + 1
+        // 折り返しは、改行だけを取り除いて空白は残す。
+        if value[at..value.len()].starts_with("\r\n ") || value[at..value.len()].starts_with("\r\n\t") { at += 2; continue }
+        while !value.is_char_boundary(next) { next += 1 }
+        out.push(value[at..next])
+        at = next
+    }
+    flush(mut out, mut held, label)
+    out
+}
+
+priv struct Word { label: str, data: Vec<u8>, end: u64 }
+
+priv fn flush(mut out: str, mut held: Vec<u8>, label: str) {
+    if held.is_empty() { return }
+    if playground.encoding.for_label(label) is .Some(e) { out.push(playground.encoding.decode_all(held, e).text) }
+    held.clear()
+}
+
+// 位置 at に符号化された語があれば読む。=?文字コード?方式?中身?=
+priv fn word_at(value: str, at: u64) -> Option<Word> {
+    let b: [u8] = value
+    if at + 2 > b.len() || b[at] != '=' || b[at + 1] != '?' { return .None }
+    let first = std.bytes.find_byte(b, at + 2, b.len(), '?')
+    if first == b.len() { return .None }
+    let second = std.bytes.find_byte(b, first + 1, b.len(), '?')
+    if second != first + 2 || second == b.len() { return .None }
+    let end = std.bytes.find_byte(b, second + 1, b.len(), '?')
+    if end + 1 >= b.len() || b[end + 1] != '=' { return .None }
+    let label = value[at + 2..first]
+    // RFC 2231 は文字コードの後に *言語 を付けることを許す。
+    let star = std.bytes.find_byte(label, 0, label.len(), '*')
+    if playground.encoding.for_label(label[0..star]) == .None { return .None }
+    let body = b[second + 1..end]
+    for c in body { if c <= 32 || c > 126 { return .None } }
+    let data: Vec<u8> = []
+    match b[first + 1] | 32 {
+        'b' => {
+            let trimmed = body.len()
+            while trimmed > 0 && body[trimmed - 1] == '=' { trimmed -= 1 }
+            match try std.enc.base64_decode_vec(body[0..trimmed], .StandardNoPad) {
+                .Ok(read) => data = read
+                .Err(_) => return .None
+            }
+        }
+        'q' => {
+            let i: u64 = 0
+            while i < body.len() {
+                if body[i] == '=' {
+                    if i + 2 >= body.len() { return .None }
+                    let high = hex(body[i + 1])
+                    let low = hex(body[i + 2])
+                    if high > 15 || low > 15 { return .None }
+                    data.push(high << 4 | low)
+                    i += 3
+                } else {
+                    data.push(if body[i] == '_' { 32 } else { body[i] })
+                    i += 1
+                }
+            }
+        }
+        _ => return .None
+    }
+    .Some(Word { label: label[0..star].clone(), data, end: end + 2 })
+}
+
+priv fn hex(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    let l = c | 32
+    if l >= 'a' && l <= 'f' { l - 'a' + 10 } else { 16 }
+}

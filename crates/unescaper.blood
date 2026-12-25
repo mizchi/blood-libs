@@ -1,0 +1,106 @@
+/// Backslash escapes as in C, JSON, JavaScript and Rust source, back to the text they stand for.
+namespace playground.unescaper
+
+/// `at` is the offset of the backslash.
+@derive(Copy, Eq)
+pub enum Error {
+    /// The text ends inside an escape.
+    Incomplete { at: u64 }
+    /// No escape starts with this letter, or its digits are wrong or name no character.
+    Invalid { at: u64 }
+}
+
+@derive(Copy)
+priv struct Escape { c: std.text.Char, end: u64 }
+
+priv fn number(s: str, from: u64, to: u64, radix: u32) -> Option<u32> {
+    if from == to { return .None }
+    let bytes: [u8] = s
+    let n: u32 = 0
+    for b in bytes[from..to] {
+        if !std.text.is_ascii_hexdigit(b) { return .None }
+        let d = if b <= '9' { b - '0' } else { (b | 32) - 'a' + 10 }
+        if n > 0xffffff { return .None }
+        n = n * radix + d.to_u32()
+    }
+    .Some(n)
+}
+
+priv fn scalar(n: Option<u32>, end: u64, at: u64) -> Escape fails { Error } {
+    let .Some(v) = n else { fail .Invalid { at } }
+    let .Some(c) = std.text.Char.check(v) else { fail .Invalid { at } }
+    Escape { c, end }
+}
+
+priv fn fixed(s: str, from: u64, digits: u64, at: u64) -> Escape fails { Error } {
+    // 桁数は文字で数える。途中で終わるのか、別の文字が混じるのかを見分けるため。
+    let end = from
+    for _ in 0..digits {
+        if end == s.len() { fail .Incomplete { at } }
+        end += std.text.decode_char(s, end).len
+    }
+    scalar(number(s, from, end, 16), end, at)?
+}
+
+priv fn read(s: str, at: u64) -> Escape fails { Error } {
+    if at + 1 == s.len() { fail .Incomplete { at } }
+    let bytes: [u8] = s
+    let b = bytes[at + 1]
+    let after = at + 2
+    let c: std.text.Char = match b {
+        'b' => 8
+        'f' => 12
+        'n' => 10
+        'r' => 13
+        't' => 9
+        'v' => 11
+        '\'' | '"' | '\\' | '/' => std.text.Char(b.to_u32())
+        'x' => return fixed(s, after, 2, at)?
+        'u' => {
+            if after == s.len() || bytes[after] != '{' { return fixed(s, after, 4, at)? }
+            let close = std.bytes.find_byte(bytes, after, s.len(), '}')
+            if close == s.len() { fail .Incomplete { at } }
+            return scalar(number(s, after + 1, close, 16), close + 1, at)?
+        }
+        _ => {
+            if b < '0' || b > '7' { fail .Invalid { at } }
+            // 8 進は \377 まで。4 以上で始まれば 2 桁で切る。
+            let most = std.num.min(at + (if b < '4' { 4 } else { 3 }), s.len())
+            let end = after
+            while end < most && bytes[end] >= '0' && bytes[end] <= '7' { end += 1 }
+            return scalar(number(s, at + 1, end, 8), end, at)?
+        }
+    }
+    Escape { c, end: after }
+}
+
+/// Knows `\n`-like letters, `\'` `\"` `\\` `\/`, `\x41`, `\u3042`, `\u{1f600}` and octal `\101`. Bytes above 7f are Latin-1.
+pub fn unescape(s: str) -> str fails { Error } {
+    let out = str.with_capacity(s.len())
+    let bytes: [u8] = s
+    let from: u64 = 0
+    loop {
+        let at = std.bytes.find_byte(bytes, from, s.len(), '\\')
+        out.push(s[from..at])
+        if at == s.len() { return out }
+        let e = read(s, at)?
+        out.push_char(e.c)
+        from = e.end
+    }
+}
+
+/// `unescape` that keeps what it cannot read as it is.
+pub fn unescape_lossy(s: str) -> str {
+    let out = str.with_capacity(s.len())
+    let bytes: [u8] = s
+    let from: u64 = 0
+    loop {
+        let at = std.bytes.find_byte(bytes, from, s.len(), '\\')
+        out.push(s[from..at])
+        if at == s.len() { return out }
+        match try read(s, at) {
+            .Ok(e) => { out.push_char(e.c); from = e.end }
+            .Err(_) => { out.push("\\"); from = at + 1 }
+        }
+    }
+}

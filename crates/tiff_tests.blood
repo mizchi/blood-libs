@@ -1,0 +1,33 @@
+namespace playground.tiff
+
+// 3 列 2 行、8 ビット。画素は 98 バイトの表の後ろに置く。
+priv fn sample(compression: u16, photometric: u16, pixels: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str("II*")
+    out.push_bytes([0, 8, 0, 0, 0, 7, 0])
+    let tags: [(u16, u16); 7] = [(256, 3), (257, 2), (258, 8), (259, compression), (262, photometric), (273, 98), (279, pixels.len.to_u16())]
+    for (tag, value) in tags {
+        for n in [tag, 3, 1, 0, value, 0] { out.push_u16_le(n) }
+    }
+    out.push_u32_le(0)
+    out.push_bytes(pixels)
+    out
+}
+
+test "plain and packed strips give the same pixels" {
+    for file in [sample(1, 1, [7, 7, 7, 7, 1, 2]), sample(32773, 1, [253, 7, 1, 1, 2]), sample(1, 0, [248, 248, 248, 248, 254, 253])] {
+        let f = read(file.clone())?
+        let m = f.image(0, 100)?
+        assert f.pages() == 1
+        assert (m.width, m.height, m.bits) == (3, 2, 8)
+        assert m.samples == [7, 7, 7, 7, 1, 2]
+    }
+}
+
+test "broken files and too large images are refused" {
+    let f = read(sample(1, 1, [7, 7, 7]))?
+    assert (try f.image(0, 100)) is .Err(.Data(0))
+    assert (try f.image(0, 5)) is .Err(.TooLarge)
+    assert (try f.image(1, 100)) is .Err(.NoPage)
+    assert (try read([1, 2, 3])) is .Err(.Directory(.Header))
+}

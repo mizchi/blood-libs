@@ -1,0 +1,32 @@
+namespace playground.resolv_conf
+
+test "resolv.conf names servers, suffixes and options" {
+    let config = parse("# office\nnameserver 10.0.0.1 ; first\nnameserver fe80::1%eth0\nsearch corp.example example.com\noptions ndots:2 rotate\n")?
+    assert [s.address.text() for s in config.servers] == ["10.0.0.1", "fe80::1"]
+    assert config.servers[1].scope == .Some("eth0")
+    assert config.suffixes() == ["corp.example", "example.com"]
+    assert config.ndots == 2 && config.timeout == 5 && config.has(.Rotate) && !config.has(.Debug)
+}
+
+test "resolv.conf goes by the last of domain and search" {
+    let config = parse("search a b\ndomain c")?
+    assert config.suffixes() == ["c"]
+    assert config.to_text() == "search a b\ndomain c\n"
+}
+
+test "resolv.conf reads on past a mistake" {
+    let (config, problems) = read("nameserver 1.2.3\noptions ndots:many edns0\nnameserver 1.1.1.1")
+    assert problems == [Problem { line: 1, reason: .Address }, Problem { line: 2, reason: .OptionValue }]
+    assert config.servers.len() == 1 && config.has(.Edns0)
+    assert (try parse("nonsense")) is .Err(problem) && problem.reason == .UnknownDirective
+}
+
+test "resolv.conf falls back to this machine" {
+    let (config, _) = read("")
+    assert [s.address.text() for s in config.servers_or_local()] == ["127.0.0.1", "::1"]
+}
+
+test "resolv.conf guesses the size of a network" {
+    assert parse("sortlist 10.1.0.0 10.0.0.0/255.255.0.0 ::1")?.to_text()
+        == "sortlist 10.1.0.0/255.255.0.0 10.0.0.0/255.255.0.0 ::1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff\n"
+}

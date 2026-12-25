@@ -1,0 +1,154 @@
+/// LZW as GIF, TIFF and PDF use it: codes that grow from `size + 1` to 12 bits, with a code to clear
+/// the table and one to end the data.
+namespace playground.lzw
+
+@derive(Copy, Eq)
+pub enum Order {
+    /// The first code sits in the high bits of the first byte, as in TIFF and PDF.
+    Msb
+    /// It sits in the low bits, as in GIF.
+    Lsb
+}
+
+@derive(Copy, Eq)
+pub struct Format {
+    order: Order
+    /// Bits of one input symbol, 2 to 8.
+    size: u64 = 8
+    /// Codes get longer one entry sooner than needed, as in TIFF and (by default) in PDF.
+    early: bool = false
+}
+
+pub const TIFF: Format = Format { order: .Msb, early: true }
+pub const GIF: Format = Format { order: .Lsb }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The data ends without the end code.
+    Truncated
+    /// A code that no table entry stands for, or a symbol too large for the format.
+    Corrupt
+    /// More than `max_out` bytes.
+    TooLarge
+}
+
+priv const ENTRIES: u64 = 4096
+priv const LONGEST: u64 = 12
+
+priv struct Writer { out: Vec<u8>, order: Order, held: u64, count: u64 }
+
+priv fn Writer.put(mut w: Writer, code: u64, width: u64) {
+    if w.order == .Msb { w.held = (w.held << width) | code } else { w.held |= code << w.count }
+    w.count += width
+    while w.count >= 8 { w.flush() }
+}
+
+priv fn Writer.flush(mut w: Writer) {
+    w.count -= 8
+    if w.order == .Msb {
+        w.out.push(((w.held >> w.count) & 255).to_u8())
+    } else {
+        w.out.push((w.held & 255).to_u8())
+        w.held = w.held >> 8
+    }
+}
+
+priv fn Writer.finish(mut w: Writer) {
+    if w.count == 0 { return }
+    if w.order == .Msb { w.held = w.held << (8 - w.count) }
+    w.count = 8
+    w.flush()
+}
+
+pub fn encode(data: [u8], format: Format) -> Vec<u8> fails { Error } requires format.size >= 2 && format.size <= 8 {
+    let clear: u64 = 1 << format.size
+    let early: u64 = if format.early { 1 } else { 0 }
+    let w = Writer { out: [], order: format.order, held: 0, count: 0 }
+    let width = format.size + 1
+    w.put(clear, width)
+    // 各項目の子を、最初の子と次の兄弟で辿る。0 番は子にならないので、無しの印にする。
+    let child: [u16; 4097] = [0; 4097]
+    let sibling: [u16; 4097] = [0; 4097]
+    let ending: [u8; 4097] = [0; 4097]
+    let next = clear + 2
+    let current: Option<u64> = .None
+    for b in data {
+        let symbol = b.to_u64()
+        if symbol >= clear { fail Error.Corrupt }
+        let prefix = current ?? { current = .Some(symbol); continue }
+        let at = child[prefix].to_u64()
+        while at != 0 && ending[at] != b { at = sibling[at].to_u64() }
+        if at != 0 { current = .Some(at); continue }
+        w.put(prefix, width)
+        ending[next] = b
+        sibling[next] = child[prefix]
+        child[prefix] = next.to_u16()
+        next += 1
+        if next + early > (1 << width) && width < LONGEST { width += 1 }
+        if next > ENTRIES {
+            w.put(clear, width)
+            child = [0; 4097]
+            next = clear + 2
+            width = format.size + 1
+        }
+        current = .Some(symbol)
+    }
+    if current is .Some(code) {
+        w.put(code, width)
+        if next + early >= (1 << width) && width < LONGEST { width += 1 }
+    }
+    w.put(clear + 1, width)
+    w.finish()
+    w.out
+}
+
+/// Expands `data` up to its end code, to at most `max_out` bytes.
+pub fn decode(data: [u8], format: Format, max_out: u64) -> Vec<u8> fails { Error } requires format.size >= 2 && format.size <= 8 {
+    let clear: u64 = 1 << format.size
+    let early: u64 = if format.early { 1 } else { 0 }
+    let out: Vec<u8> = []
+    // 項目は「前の符号の列と次の 1 文字」なので、出力の中のその場所を覚えれば足りる。
+    let starts: [u64; 4096] = [0; 4096]
+    let sizes: [u64; 4096] = [0; 4096]
+    let next = clear + 2
+    let width = format.size + 1
+    // 直前の符号が書いた場所と長さ。長さ 0 は、表を消した直後。
+    let last: u64 = 0
+    let last_size: u64 = 0
+    let at: u64 = 0
+    let held: u64 = 0
+    let count: u64 = 0
+    loop {
+        while count < width {
+            if at >= data.len() { fail Error.Truncated }
+            let b = data[at].to_u64()
+            if format.order == .Msb { held = (held << 8) | b } else { held |= b << count }
+            at += 1
+            count += 8
+        }
+        count -= width
+        let mask: u64 = (1 << width) - 1
+        let code = if format.order == .Msb { (held >> count) & mask } else { held & mask }
+        if format.order == .Lsb { held = held >> width }
+
+        if code == clear + 1 { return out }
+        if code == clear {
+            next = clear + 2
+            width = format.size + 1
+            last_size = 0
+            continue
+        }
+        if code > next || (last_size == 0 && code > clear) || (code == next && next == ENTRIES) { fail Error.Corrupt }
+        if last_size > 0 && next < ENTRIES {
+            starts[next] = last
+            sizes[next] = last_size + 1
+            next += 1
+            if next + early > mask && width < LONGEST { width += 1 }
+        }
+        last = out.len()
+        last_size = if code < clear { 1 } else { sizes[code] }
+        if last_size > max_out - out.len() { fail Error.TooLarge }
+        if code < clear { out.push(code.to_u8()) }
+        else { for k in 0..last_size { out.push(out[starts[code] + k]) } }
+    }
+}

@@ -1,0 +1,555 @@
+namespace playground.sqlite
+
+// 構文木。式・問い合わせ・リストは Ast の配列に置き、u32 の番号で参照する。
+// 名前解決は同じ番号の節点を解決済みの形へ書き換える。
+
+/// 「なし」を表す番号。
+priv const NONE: u32 = 0xffffffff
+
+/// rowid を表す列番号。
+priv const ROWID_COL: u32 = 0xfffffffe
+
+@derive(Copy, Eq)
+pub enum Op {
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+    Concat
+    BitAnd
+    BitOr
+    Shl
+    Shr
+    And
+    Or
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    Is
+    IsNot
+    Not
+    Neg
+    Plus
+    BitNot
+    Arrow
+    Arrow2
+}
+
+@derive(Copy)
+pub enum Expr {
+    Lit(u32)
+    Param(u32)
+    /// 未解決の名前 (Ast.names の番号)
+    Name(u32)
+    /// 解決済みの列。cur は文全体で一意なカーソル番号。
+    Col { cur: u32, col: u32, aff: u8, coll: u8 }
+    /// 生成列など、親和性を付けて計算する式。cur の行が NULL で埋めた行なら NULL になる。
+    Store { a: u32, aff: u8, coll: u8, cur: u32 }
+    /// STRICT の表の仮想生成列。型が合わなければ読むときにもエラーになる。
+    Strict { a: u32, table: u32, col: u32 }
+    Un { op: Op, a: u32 }
+    Bin { op: Op, a: u32, b: u32 }
+    /// 比較。親和性と照合順序は名前解決で決まる。
+    Cmp { op: Op, a: u32, b: u32, aff: u8, coll: u8 }
+    /// 行値の比較。rules は列ごとの (親和性 | 照合順序 << 8) のリスト。
+    CmpRow { op: Op, a: u32, b: u32, rules: u32 }
+    /// IS TRUE / IS FALSE とその否定
+    Truth { a: u32, want: bool, neg: bool }
+    IsNull { a: u32, neg: bool }
+    Between { a: u32, list: u32, neg: bool }
+    InList { a: u32, list: u32, neg: bool, aff: u8 = 0, coll: u8 = 0, fixed: bool = false }
+    InSel { a: u32, sel: u32, neg: bool, rules: u32 = 0xffffffff }
+    /// list は WHEN と THEN の対。base があれば rules が WHEN ごとの比較規則。
+    Case { base: u32, list: u32, last: u32, rules: u32 = 0xffffffff }
+    Cast { a: u32, aff: u8 }
+    Collate { a: u32, coll: u8 }
+    Func(u32)
+    /// 集約・ウィンドウの結果の置き場
+    Agg(u32)
+    Win(u32)
+    Sub(u32)
+    Exists(u32)
+    /// USING で結合した FULL JOIN の列: coalesce(左, 右)
+    Merge { a: u32, b: u32 }
+    Row(u32)
+    Raise { kind: u8, msg: u32 }
+    /// 問い合わせ行の何番目かの列 (UPDATE ... SET (a,b)=(SELECT ...))
+    Pick { sel: u32, at: u32 }
+}
+
+pub struct NameRef {
+    db: str
+    tab: str
+    col: str
+    /// "x" は列がなければ文字列リテラルになる。
+    quoted: bool
+    start: u32
+    end: u32
+    tab_start: u32
+    tab_end: u32
+}
+
+@derive(Copy)
+pub struct Span { start: u32, end: u32 }
+
+@derive(Copy)
+pub struct Order {
+    e: u32
+    desc: bool
+    /// 0: 既定, 1: FIRST, 2: LAST
+    nulls: u8 = 0
+    coll: u8 = 0
+}
+
+@derive(Copy)
+pub enum Bound { Unbounded, Current, Offset(u32) }
+
+@derive(Copy, Eq)
+pub enum Unit { Rows, Range, Groups }
+
+@derive(Copy, Eq)
+pub enum Exclude { NoOthers, CurrentRow, Group, Ties }
+
+pub struct Window {
+    base: str
+    partition: Vec<u32>
+    order: Vec<Order>
+    unit: Unit
+    start: Bound
+    start_following: bool
+    end: Bound
+    end_following: bool
+    exclude: Exclude
+    framed: bool
+}
+
+pub struct Call {
+    name: str
+    args: Vec<u32>
+    star: bool
+    distinct: bool
+    filter: u32
+    order: Vec<Order>
+    /// OVER 句。over_name は OVER name、window は Ast.windows の番号。
+    over_name: str
+    window: u32
+    /// 解決後の関数
+    f: Fn
+    /// 時計を読んではいけない場所 (エラー文での呼び名)。どこでもよければ空。
+    pure: str = ""
+    coll: u8
+    /// 集約・ウィンドウ関数の種別
+    agg: Agg
+    /// 結果の置き場
+    slot: u32
+}
+
+pub struct ResCol {
+    e: u32
+    /// "*" は star、"t.*" は star と table
+    star: bool
+    table: str
+    alias: str
+    has_alias: bool
+    /// 元の SQL の断片 (別名のない列の名前になる)
+    text: str
+}
+
+@derive(Copy, Eq)
+pub enum Join { Comma, Inner, Cross, Left, Right, Full }
+
+pub struct Source {
+    db: str
+    name: str
+    alias: str
+    sel: u32
+    args: Vec<u32>
+    is_call: bool
+    join: Join
+    natural: bool
+    on: u32
+    using: Vec<str>
+    index: str
+    not_indexed: bool
+    /// 以下は名前解決で決まる。
+    cur: u32
+    /// Ast.tables の番号。副問い合わせや仮想表では NONE。
+    table: u32
+    virtual: Virtual
+    cols: Vec<ColInfo>
+    /// 相関がなく、文の間で一度だけ実体化すればよい。
+    fixed: bool
+    /// 再帰 CTE の参照 (キューの行を読む)
+    recursive: bool
+    /// 名前変更のための、元の SQL での位置
+    name_at: Span = Span { start: 0, end: 0 }
+    using_at: Vec<Span> = []
+}
+
+@derive(Copy, Eq)
+pub enum Virtual { None, JsonEach, JsonTree, JsonbEach, JsonbTree, Pragma }
+
+pub struct ColInfo {
+    name: str
+    aff: u8
+    coll: u8
+    decl: str
+    hidden: bool
+    /// 括弧付き FROM の中の元の表名
+    tab: str = ""
+}
+
+pub struct Core {
+    distinct: bool
+    cols: Vec<ResCol>
+    from: Vec<Source>
+    where_: u32
+    group: Vec<u32>
+    having: u32
+    windows: Vec<(str, u32)>
+    values: Vec<Vec<u32>>
+    /// 以下は名前解決で決まる。
+    names: Vec<str>
+    affs: Vec<u8>
+    colls: Vec<u8>
+    decls: Vec<str>
+    aggs: Vec<u32>
+    wins: Vec<u32>
+    aggregate: bool
+    plan: Plan
+    /// UPDATE / DELETE の対象の行を探す走査。索引だけの全件走査は使わない。
+    onepass: bool = false
+    /// RIGHT JOIN の相手がない行を読む走査。自動索引は使わない。
+    unmatched: bool = false
+}
+
+pub struct Cte {
+    name: str
+    cols: Vec<str>
+    sel: u32
+    recursive: bool
+    /// 0: 未解決, 1: 解決中, 2: 解決済み
+    state: u8
+    /// 実体化した行の置き場
+    slot: u32
+    /// NOT MATERIALIZED か
+    apart: bool
+}
+
+pub struct Select {
+    ctes: Vec<u32>
+    cores: Vec<u32>
+    /// cores[i] と cores[i+1] の間の演算 ('u' UNION, 'a' UNION ALL, 'i', 'e')
+    ops: Vec<u8>
+    order: Vec<Order>
+    limit: u32
+    offset: u32
+    /// 括弧付き FROM から作られた SELECT *
+    nested: bool
+    resolved: bool
+    /// 外側の問い合わせの列を参照する。
+    correlated: bool
+    /// ORDER BY の各項が指す結果列の番号。なければ NONE。
+    order_cols: Vec<u32>
+    /// 再帰 CTE なら、再帰部分の始まり。0 は再帰なし。
+    recursive_from: u32
+    /// 全体を並べ替え直す複合問い合わせで、親和性が REAL の列
+    reals: Vec<bool> = []
+    /// CTE として使われる回数。2 以上なら、一度だけ計算して使い回す。
+    uses: u32 = 0
+}
+
+pub struct Ast {
+    exprs: Vec<Expr>
+    lits: Vec<Value>
+    names: Vec<NameRef>
+    lists: Vec<Vec<u32>>
+    calls: Vec<Call>
+    windows: Vec<Window>
+    selects: Vec<Select>
+    cores: Vec<Core>
+    ctes: Vec<Cte>
+    /// 文が使う表の定義の写し
+    tables: Vec<Table>
+    params: Vec<str>
+    /// 名前解決を終えた式
+    done: Vec<bool>
+    /// 列参照だった式の、宣言どおりの列名
+    labels: Map<u32, str>
+    /// もとは BETWEEN だった AND の式
+    ranges: Map<u32, bool>
+    /// 文全体で割り当てたカーソル・集約・結果キャッシュの数
+    cursors: u32
+    slots: u32
+    /// tables のほかに、ビューや表を返す関数が使うデータベース。NONE ならすべて。
+    others: Vec<u32> = []
+}
+
+pub fn Ast.new() -> Ast {
+    Ast {
+        exprs: [], lits: [], names: [], lists: [], calls: [], windows: [], selects: [], cores: [], ctes: [], tables: [],
+        params: [], done: [], labels: Map.new(), ranges: Map.new(), cursors: 0, slots: 0,
+    }
+}
+
+pub fn Ast.expr(q: Ast, e: u32) -> Expr {
+    q.exprs[e.to_u64()]
+}
+
+pub fn Ast.add(mut q: Ast, e: Expr) -> u32 {
+    q.exprs.push(e)
+    q.done.push(false)
+    (q.exprs.len() - 1).to_u32()
+}
+
+pub fn Ast.lit(mut q: Ast, move v: Value) -> u32 {
+    q.lits.push(move v)
+    let at = (q.lits.len() - 1).to_u32()
+    q.add(.Lit(at))
+}
+
+pub fn Ast.list(mut q: Ast, move items: Vec<u32>) -> u32 {
+    q.lists.push(move items)
+    (q.lists.len() - 1).to_u32()
+}
+
+pub fn Ast.slot(mut q: Ast) -> u32 {
+    q.slots += 1
+    q.slots - 1
+}
+
+pub fn Ast.cursor(mut q: Ast) -> u32 {
+    q.cursors += 1
+    q.cursors - 1
+}
+
+/// 制約違反時の動作 (ON CONFLICT / OR ...)
+@derive(Copy, Eq)
+pub enum Conflict { Default, Rollback, Abort, Fail, Ignore, Replace }
+
+pub struct IndexCol {
+    e: u32
+    /// 単純な列名ならその名前
+    name: str
+    coll: str
+    desc: bool
+    /// 式の元の文字列
+    text: str
+    at: Span = Span { start: 0, end: 0 }
+}
+
+pub struct Assign {
+    cols: Vec<str>
+    e: u32
+    cols_at: Vec<Span> = []
+}
+
+pub struct Upsert {
+    target: Vec<IndexCol>
+    has_target: bool
+    target_where: u32
+    update: bool
+    sets: Vec<Assign>
+    where_: u32
+}
+
+pub struct Insert {
+    ctes: Vec<u32>
+    conflict: Conflict
+    db: str
+    table: str
+    alias: str
+    cols: Vec<str>
+    has_cols: bool
+    /// DEFAULT VALUES なら NONE
+    sel: u32
+    upserts: Vec<Upsert>
+    returning: Vec<ResCol>
+    table_at: Span = Span { start: 0, end: 0 }
+    cols_at: Vec<Span> = []
+}
+
+pub struct Update {
+    ctes: Vec<u32>
+    conflict: Conflict
+    db: str
+    table: str
+    alias: str
+    index: str
+    sets: Vec<Assign>
+    from: Vec<Source>
+    where_: u32
+    returning: Vec<ResCol>
+    table_at: Span = Span { start: 0, end: 0 }
+}
+
+pub struct Delete {
+    ctes: Vec<u32>
+    db: str
+    table: str
+    alias: str
+    index: str
+    where_: u32
+    returning: Vec<ResCol>
+    table_at: Span = Span { start: 0, end: 0 }
+}
+
+@derive(Copy, Eq)
+pub enum FkAction { None, SetNull, SetDefault, Cascade, Restrict }
+
+pub struct ForeignDef {
+    cols: Vec<str>
+    table: str
+    refs: Vec<str>
+    on_delete: FkAction
+    on_update: FkAction
+    deferred: bool
+    match_: str
+    /// 名前変更のための、元の SQL での位置
+    cols_at: Vec<Span>
+    table_at: Span
+    refs_at: Vec<Span>
+}
+
+pub struct ColumnDef {
+    name: str
+    decl: str
+    name_start: u32
+    name_end: u32
+    not_null: bool
+    not_null_on: Conflict
+    default: str
+    has_default: bool
+    coll: str
+    generated: str
+    is_generated: bool
+    stored: bool
+    /// 生成列の式
+    gen_e: u32 = NONE
+}
+
+pub struct CheckDef { name: str, text: str, e: u32 }
+
+/// 表に付く一意制約。宣言順が自動索引の番号になる。
+pub struct UniqueDef {
+    cols: Vec<IndexCol>
+    primary: bool
+    conflict: Conflict
+    autoincrement: bool
+    /// 列制約の PRIMARY KEY DESC は rowid の別名にならない。
+    column_desc: bool
+}
+
+pub struct CreateTable {
+    temp: bool
+    if_not_exists: bool
+    db: str
+    name: str
+    cols: Vec<ColumnDef>
+    uniques: Vec<UniqueDef>
+    checks: Vec<CheckDef>
+    foreigns: Vec<ForeignDef>
+    sel: u32
+    without_rowid: bool
+    strict: bool
+    /// 表名から文末までの範囲
+    start: u32
+    end: u32
+    name_at: Span = Span { start: 0, end: 0 }
+    /// 列の定義の終わり (制約の前のカンマか、閉じ括弧)
+    cols_end: u32 = 0
+}
+
+/// ALTER TABLE ADD COLUMN。制約は CREATE TABLE の列と同じ構造で持つ。
+pub struct AddColumn { db: str, table: str, def: CreateTable, text: str }
+
+pub struct CreateIndex {
+    unique: bool
+    if_not_exists: bool
+    db: str
+    name: str
+    table: str
+    cols: Vec<IndexCol>
+    where_: u32
+    start: u32
+    end: u32
+    where_text: str
+    table_at: Span = Span { start: 0, end: 0 }
+}
+
+pub struct CreateView {
+    temp: bool
+    if_not_exists: bool
+    db: str
+    name: str
+    cols: Vec<str>
+    sel: u32
+    /// 名前の字句の範囲と、文の終わり
+    start: u32
+    name_end: u32
+    end: u32
+}
+
+@derive(Copy, Eq)
+pub enum Timing { Before, After, Instead }
+
+@derive(Copy, Eq)
+pub enum Event { Insert, Update, Delete }
+
+pub struct CreateTrigger {
+    temp: bool
+    if_not_exists: bool
+    db: str
+    name: str
+    timing: Timing
+    event: Event
+    of: Vec<str>
+    table_db: str
+    table: str
+    when: u32
+    body: Vec<Stmt>
+    start: u32
+    end: u32
+    table_at: Span = Span { start: 0, end: 0 }
+    of_at: Vec<Span> = []
+}
+
+pub enum Stmt {
+    Empty
+    Select(u32)
+    Insert(Insert)
+    Update(Update)
+    Delete(Delete)
+    CreateTable(CreateTable)
+    CreateIndex(CreateIndex)
+    CreateView(CreateView)
+    CreateTrigger(CreateTrigger)
+    CreateVirtual { module: str, if_not_exists: bool, db: str, name: str }
+    /// kind は "table", "index", "view", "trigger"
+    Drop { kind: str, if_exists: bool, db: str, name: str }
+    RenameTable { db: str, table: str, to: str }
+    RenameColumn { db: str, table: str, from: str, shown: str, to: str, quoted: bool }
+    AddColumn(AddColumn)
+    DropColumn { db: str, table: str, name: str, shown: str }
+    /// ADD CONSTRAINT。text は句の全体。
+    AddCheck { db: str, table: str, name: str, named: bool, e: u32, text: str }
+    /// DROP CONSTRAINT、または列の DROP NOT NULL
+    DropCheck { db: str, table: str, name: str, column: bool }
+    SetNotNull { db: str, table: str, name: str, text: str }
+    Begin(u8)
+    Commit
+    Rollback
+    Savepoint(str)
+    Release(str)
+    RollbackTo(str)
+    Pragma { db: str, name: str, arg: str, has_arg: bool }
+    Attach { file: u32, name: u32 }
+    Detach(u32)
+    Vacuum { db: str, into: u32 }
+    Reindex { db: str, name: str }
+    Analyze { db: str, name: str }
+}

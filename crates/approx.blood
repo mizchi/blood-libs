@@ -1,0 +1,53 @@
+/// Comparing floats that went through different roundings.
+namespace playground.approx
+
+/// Two numbers are near when any one of these limits allows their difference. A zero limit allows only equal numbers.
+@derive(Copy, Eq)
+pub struct Tolerance {
+    /// The largest difference. The only limit that helps around zero.
+    absolute: f64,
+    /// The largest difference as a part of the larger number.
+    relative: f64,
+    /// The largest number of steps from one float to the next.
+    ulps: u64,
+}
+
+pub const EXACT: Tolerance = Tolerance { absolute: 0.0, relative: 0.0, ulps: 0 }
+/// Up to a few rounding errors of `f64`.
+pub const F64: Tolerance = Tolerance { absolute: 0.0000000000000002220446049250313, relative: 0.0, ulps: 4 }
+/// Up to a few rounding errors of `f32`.
+pub const F32: Tolerance = Tolerance { absolute: 0.00000011920928955078125, relative: 0.0, ulps: 4 }
+
+/// NaN is near nothing, and an infinity only itself.
+pub fn near(a: f64, b: f64, t: Tolerance) -> bool {
+    if a == b { return true }
+    // 無限大と有限の最大値は 1 ulp しか違わないが、近いとは言えない。
+    if !a.is_finite() || !b.is_finite() { return false }
+    let gap = (a - b).abs()
+    gap <= t.absolute || gap <= t.relative * a.abs().max(b.abs()) || steps(a, b) <= t.ulps
+}
+
+pub fn near32(a: f32, b: f32, t: Tolerance) -> bool {
+    if a == b { return true }
+    if !a.is_finite() || !b.is_finite() { return false }
+    let gap = (a.to_f64() - b.to_f64()).abs()
+    gap <= t.absolute || gap <= t.relative * a.to_f64().abs().max(b.to_f64().abs()) || steps32(a, b) <= t.ulps
+}
+
+/// Same length, and near at each place.
+pub fn all_near(a: [f64], b: [f64], t: Tolerance) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !near(a[i], b[i], t) { return false } }
+    true
+}
+
+/// How many floats lie between the two, counting one end. Zero and minus zero are the same float.
+pub fn steps(a: f64, b: f64) -> u64 { spread(a.to_bits() & 0x7fffffffffffffff, a.to_bits() >> 63 == 1, b.to_bits() & 0x7fffffffffffffff, b.to_bits() >> 63 == 1) }
+
+pub fn steps32(a: f32, b: f32) -> u64 {
+    spread((a.to_bits() & 0x7fffffff).to_u64(), a.to_bits() >> 31 == 1, (b.to_bits() & 0x7fffffff).to_u64(), b.to_bits() >> 31 == 1)
+}
+
+priv fn spread(a: u64, minus_a: bool, b: u64, minus_b: bool) -> u64 {
+    if minus_a != minus_b { a + b } else if a > b { a - b } else { b - a }
+}

@@ -1,0 +1,68 @@
+/// 16-bit floats: IEEE half precision (`F16`) and the truncated f32 of machine learning (`Bf16`).
+namespace playground.half
+
+@derive(Copy, Eq)
+pub struct F16 { bits: u16 }
+@derive(Copy, Eq)
+pub struct Bf16 { bits: u16 }
+
+// 仮数 man の下位 drop ビットを、最近接・偶数丸めで落とす。
+priv fn rounded(man: u64, drop: u64) -> u64 {
+    if drop > 62 { return 0 }
+    if drop == 0 { return man }
+    let half = 1u64 << (drop - 1)
+    let kept = man >> drop
+    let rest = man & ((1u64 << drop) - 1)
+    if rest > half || (rest == half && kept & 1 == 1) { kept + 1 } else { kept }
+}
+
+// 指数 ebits・仮数 mbits の数を、指数 to_e・仮数 to_m の数へ縮める。
+priv fn narrowed(x: u64, ebits: u64, mbits: u64, to_e: u64, to_m: u64) -> u64 {
+    let sign = x >> (ebits + mbits) << (to_e + to_m)
+    let exp = x >> mbits & ((1u64 << ebits) - 1)
+    let man = x & ((1u64 << mbits) - 1)
+    let infinity = ((1u64 << to_e) - 1) << to_m
+    if exp == (1u64 << ebits) - 1 {
+        // NaN は上位の印を残し、静かな NaN にする。
+        return sign | infinity | (if man == 0 { 0 } else { man >> (mbits - to_m) | 1u64 << (to_m - 1) })
+    }
+    let bias = (1u64 << (ebits - 1)) - (1u64 << (to_e - 1))
+    if exp > bias {
+        // 仮数の繰り上がりは、そのまま指数へ、最大では無限大へつながる。
+        let e = exp - bias
+        if e >= (1u64 << to_e) - 1 { return sign | infinity }
+        return sign | rounded(e << mbits | man, mbits - to_m)
+    }
+    // 結果が非正規化数になる。入力が非正規化数なら隠れた 1 は無い。
+    let whole = if exp == 0 { man } else { man | 1u64 << mbits }
+    sign | rounded(whole, mbits - to_m + bias + 1 - std.num.max(exp, 1))
+}
+
+pub fn F16.from_f32(x: f32) -> F16 { F16 { bits: narrowed(x.to_bits().to_u64(), 8, 23, 5, 10).to_u16() } }
+pub fn F16.from_f64(x: f64) -> F16 { F16 { bits: narrowed(x.to_bits(), 11, 52, 5, 10).to_u16() } }
+
+pub fn F16.to_f32(x: F16) -> f32 {
+    let bits = x.bits.to_u32()
+    let sign = (bits & 0x8000) << 16
+    let exp = bits >> 10 & 31
+    let man = bits & 1023
+    if exp == 31 { return std.f32.from_bits(sign | 0x7f800000 | (if man == 0 { 0 } else { 0x400000 | man << 13 })) }
+    if exp == 0 {
+        // man * 2^-24 は f32 で正確に表せる。
+        return std.f32.from_bits((man.to_f32() * std.f32.from_bits(0x33800000)).to_bits() | sign)
+    }
+    std.f32.from_bits(sign | (exp + 112) << 23 | man << 13)
+}
+pub fn F16.to_f64(x: F16) -> f64 { x.to_f32().to_f64() }
+
+pub fn Bf16.from_f32(x: f32) -> Bf16 {
+    let bits = x.to_bits()
+    if bits & 0x7fffffff > 0x7f800000 { return Bf16 { bits: (bits >> 16 | 0x40).to_u16() } }
+    Bf16 { bits: rounded(bits.to_u64(), 16).to_u16() }
+}
+pub fn Bf16.from_f64(x: f64) -> Bf16 { Bf16 { bits: narrowed(x.to_bits(), 11, 52, 8, 7).to_u16() } }
+pub fn Bf16.to_f32(x: Bf16) -> f32 {
+    let bits = x.bits.to_u32() << 16
+    std.f32.from_bits(if bits & 0x7fffffff > 0x7f800000 { bits | 0x400000 } else { bits })
+}
+pub fn Bf16.to_f64(x: Bf16) -> f64 { x.to_f32().to_f64() }

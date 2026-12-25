@@ -1,0 +1,43 @@
+namespace playground.ttf
+
+// 1 つ目が三角、2 つ目がそれを半分にして右に 100 ずらしたもの、3 つ目が自分を 2 度使うもの。
+priv const TABLES: [(str, str); 7] = [
+    ("cmap", "00000001000300010000000c0006000e00000041000200010002"),
+    ("glyf", "0001000000000000000000020000313335c86400ffff0000000000000000000a000064002000ffff0000000000000000002200020000000200020000"),
+    ("head", "000000000000000000000000000000000000040000000000000000000000000000000000000000000000000000000000000000000000"),
+    ("hhea", "000000000300000000000000000000000000000000000000000000000000000000000001"),
+    ("hmtx", "0200000000050007"),
+    ("loca", "0000000a0013001e"),
+    ("maxp", "000050000003"),
+]
+
+priv fn sample() -> Vec<u8> fails { std.Malformed } {
+    let out = std.text.from_hex("000100000007000000000000")?
+    let data: Vec<u8> = []
+    for (name, hex) in TABLES {
+        let table = std.text.from_hex(hex)?
+        out.push_str(name)
+        for n in [0u32, 124 + data.len().to_u32(), table.len().to_u32()] { out.push_u32_be(n) }
+        data.push_bytes(table)
+    }
+    out.push_bytes(data)
+    out
+}
+
+test "metrics, characters and outlines" {
+    let f = read(sample()?, 0)?
+    assert f.units_per_em == 1024 && f.ascender == 768 && f.glyphs == 3
+    assert f.glyph('A') == .Some(1) && f.glyph('B') == .Some(2) && f.glyph('C') == .None
+    assert f.advance(2)? == 512 && f.bearing(2)? == 7
+    assert f.outline(0)? == [.Move { x: 0.0, y: 0.0 }, .Line { x: 200.0, y: 0.0 }, .Line { x: 200.0, y: 100.0 }, .Line { x: 0.0, y: 0.0 }, .Close]
+    assert playground.outline.bounds(f.outline(1)?) == .Some(playground.outline.Bounds { left: 100.0, bottom: 0.0, right: 200.0, top: 50.0 })
+}
+
+test "what is not a font, and a glyph made of itself" {
+    let f = read(sample()?, 0)?
+    assert (try f.outline(2)) is .Err(.Malformed)
+    assert (try f.outline(3)) is .Err(.Missing)
+    assert (try read(sample()?, 1)) is .Err(.Missing)
+    assert (try read(b"GIF89a and more".to_vec(), 0)) is .Err(.Header)
+    assert (try read(sample()?[0..200].to_vec(), 0)) is .Err(.Malformed)
+}

@@ -1,0 +1,235 @@
+/// Text in a balanced tree of short pieces, so that edits and position lookups stay fast in very long documents.
+namespace playground.rope
+
+/// What a position counts. A line ends after LF, CR, CR LF, VT, FF, NEL, LS or PS.
+@derive(Copy, Eq)
+pub enum Unit { Byte, Char, Utf16, Line }
+
+@derive(Copy)
+pub struct OutOfRange {}
+
+/// Positions and ranges are in characters; `convert` turns other units into them.
+pub struct Rope { priv tree: Tree }
+
+@derive(Copy)
+priv struct Size { bytes: u64 = 0, chars: u64 = 0, units: u64 = 0, breaks: u64 = 0 }
+
+priv enum Tree { Leaf { size: Size, text: str }, Fork { size: Size, height: u64, left: Tree, right: Tree } }
+
+priv const MOST: u64 = 1024
+
+priv fn Size.plus(a: Size, b: Size) -> Size { Size { bytes: a.bytes + b.bytes, chars: a.chars + b.chars, units: a.units + b.units, breaks: a.breaks + b.breaks } }
+priv fn Size.of(s: Size, unit: Unit) -> u64 { match unit { .Byte => s.bytes, .Char => s.chars, .Utf16 => s.units, .Line => s.breaks } }
+
+priv fn Tree.size(t: Tree) -> Size { match t { .Leaf { size, .. } => size, .Fork { size, .. } => size } }
+priv fn Tree.height(t: Tree) -> u64 { match t { .Leaf { .. } => 0, .Fork { height, .. } => height } }
+
+// text の at にある改行の、最後のバイトなら真。CR LF は LF の方で数える。
+priv fn ends_line(text: str, at: u64) -> bool {
+    match text.byte(at) {
+        0x0a | 0x0b | 0x0c => true
+        0x0d => at + 1 == text.len() || text.byte(at + 1) != 0x0a
+        0x85 => at > 0 && text.byte(at - 1) == 0xc2
+        0xa8 | 0xa9 => at > 1 && text.byte(at - 1) == 0x80 && text.byte(at - 2) == 0xe2
+        _ => false
+    }
+}
+
+// 先頭から、at を超えない文字の切れ目まで。行のときは、at 行目の始まりまで。
+priv fn prefix(text: str, at: u64, unit: Unit) -> Size {
+    let s = Size {}
+    while s.bytes < text.len() && !(unit == .Line && s.breaks == at) {
+        let wide = std.text.scalar_len(text.byte(s.bytes))
+        let last = s.bytes + wide - 1
+        let next = s.plus(Size { bytes: wide, chars: 1, units: if wide == 4 { 2 } else { 1 }, breaks: if ends_line(text, last) { 1 } else { 0 } })
+        if unit != .Line && next.of(unit) > at { break }
+        s = next
+    }
+    s
+}
+
+priv fn leaf(move text: str) -> Tree { .Leaf { size: prefix(text, text.len(), .Byte), text: move text } }
+
+priv fn fork(move a: Tree, move b: Tree) -> Tree {
+    let (size, height) = (a.size().plus(b.size()), std.num.max(a.height(), b.height()) + 1)
+    .Fork { size, height, left: move a, right: move b }
+}
+
+// text[from..to] を葉に切り、つり合った木にする。
+priv fn grown(text: str, from: u64, to: u64) -> Tree {
+    if to - from <= MOST { return leaf(text[from..to].clone()) }
+    let middle = std.text.floor_char_boundary(text, (from + to) / 2)
+    // 葉の境目で CR LF が分かれると、改行の数を足し算で求められない。
+    if text.byte(middle) == 0x0a && text.byte(middle - 1) == 0x0d { middle -= 1 }
+    fork(grown(text, from, middle), grown(text, middle, to))
+}
+
+// 高さの差が 2 までの木を、回転してつなぐ。
+priv fn balanced(move a: Tree, move b: Tree) -> Tree {
+    let (x, y) = (a.height(), b.height())
+    if x > y + 1 {
+        let .Fork { left, right, .. } = move a else { return b }
+        if left.height() >= right.height() { return fork(move left, fork(move right, move b)) }
+        let .Fork { left: near, right: far, .. } = move right else { return b }
+        return fork(fork(move left, move near), fork(move far, move b))
+    }
+    if y > x + 1 {
+        let .Fork { left, right, .. } = move b else { return a }
+        if right.height() >= left.height() { return fork(fork(move a, move left), move right) }
+        let .Fork { left: near, right: far, .. } = move left else { return a }
+        return fork(fork(move a, move near), fork(move far, move right))
+    }
+    fork(move a, move b)
+}
+
+// 葉の中身には触れずにつなぐ。
+priv fn join(move a: Tree, move b: Tree) -> Tree {
+    if a.size().bytes == 0 { return b }
+    if b.size().bytes == 0 { return a }
+    let (x, y) = (a.height(), b.height())
+    if x > y + 1 {
+        let .Fork { left, right, .. } = move a else { return b }
+        return balanced(move left, join(move right, move b))
+    }
+    if y > x + 1 {
+        let .Fork { left, right, .. } = move b else { return a }
+        return balanced(join(move a, move left), move right)
+    }
+    fork(move a, move b)
+}
+
+// 端の葉の長さと、その一番外側のバイト。
+priv fn edge(t: Tree, last: bool) -> (u64, u8) {
+    match t {
+        .Leaf { text, .. } => (text.len(), if text.len() == 0 { 0 } else if last { text.byte(text.len() - 1) } else { text.byte(0) })
+        .Fork { left, right, .. } => if last { edge(right, last) } else { edge(left, last) }
+    }
+}
+
+// つなぎ目の葉が小さいか、CR LF をまたぐなら、葉を作り直す。
+priv fn concat(move a: Tree, move b: Tree) -> Tree {
+    let (x, y) = (edge(a, true), edge(b, false))
+    if x.0 + y.0 > MOST && !(x.1 == 0x0d && y.1 == 0x0a) { return join(move a, move b) }
+    let seam = ""
+    let (from, to) = (a.size().bytes - x.0, y.0)
+    a.gather(from, from + x.0, mut seam)
+    b.gather(0, to, mut seam)
+    let (head, _) = split(move a, from)
+    let (_, tail) = split(move b, to)
+    join(join(move head, grown(seam, 0, seam.len())), move tail)
+}
+
+priv fn split(move t: Tree, at: u64) -> (Tree, Tree) {
+    match move t {
+        .Leaf { text, .. } => (leaf(text[0..at].clone()), leaf(text[at..].clone()))
+        .Fork { left, right, .. } => {
+            let k = left.size().bytes
+            if at <= k {
+                let (a, b) = split(move left, at)
+                (move a, join(move b, move right))
+            } else {
+                let (a, b) = split(move right, at - k)
+                (join(move left, move a), move b)
+            }
+        }
+    }
+}
+
+// from..to を text に置き換える。1 つの葉に収まる編集では、その葉だけを作り直す。
+priv fn spliced(move t: Tree, from: u64, to: u64, text: str) -> Tree {
+    match move t {
+        .Leaf { text: old, .. } => {
+            if from > 0 && to < old.len() && old.len() + text.len() <= MOST + to - from { return leaf("${old[0..from]}$text${old[to..]}") }
+            concat(concat(leaf(old[0..from].clone()), grown(text, 0, text.len())), leaf(old[to..].clone()))
+        }
+        .Fork { left, right, .. } => {
+            let k = left.size().bytes
+            if to < k { return concat(spliced(move left, from, to, text), move right) }
+            if from > k { return concat(move left, spliced(move right, from - k, to - k, text)) }
+            let (head, _) = split(move left, from)
+            let (_, tail) = split(move right, to - k)
+            concat(concat(move head, grown(text, 0, text.len())), move tail)
+        }
+    }
+}
+
+priv fn Tree.measure(t: Tree, at: u64, unit: Unit) -> Size {
+    match t {
+        .Leaf { text, .. } => prefix(text, at, unit)
+        .Fork { left, right, .. } => {
+            let k = left.size().of(unit)
+            if at < k || (at == k && unit == .Line) { left.measure(at, unit) } else { left.size().plus(right.measure(at - k, unit)) }
+        }
+    }
+}
+
+priv fn Tree.gather(t: Tree, from: u64, to: u64, mut out: str) {
+    if from >= to { return }
+    match t {
+        .Leaf { text, .. } => out.push(text[from..std.num.min(to, text.len())])
+        .Fork { left, right, .. } => {
+            let k = left.size().bytes
+            if from < k { left.gather(from, to, mut out) }
+            if to > k { right.gather(if from > k { from - k } else { 0 }, to - k, mut out) }
+        }
+    }
+}
+
+priv fn Tree.for_each(t: Tree, f: |str| -> ()) {
+    match t {
+        .Leaf { text, .. } => if text.len() > 0 { f(text) }
+        .Fork { left, right, .. } => { left.for_each(f); right.for_each(f) }
+    }
+}
+
+pub fn Rope.new(text: str = "") -> Rope { Rope { tree: grown(text, 0, text.len()) } }
+
+/// The length in the given unit. A text always has at least one line.
+pub fn Rope.len(r: Rope, unit: Unit = .Char) -> u64 { r.tree.size().of(unit) + if unit == .Line { 1 } else { 0 } }
+
+/// Turns a position in one unit into another. A line stands for its start; a position inside a character counts as its start.
+pub fn Rope.convert(r: Rope, at: u64, from: Unit, to: Unit) -> u64 fails { OutOfRange } {
+    if at > r.len(from) { fail OutOfRange {} }
+    let all = r.tree.size()
+    if at > all.of(from) { all.of(to) } else { r.tree.measure(at, from).of(to) }
+}
+
+priv fn Rope.range(r: Rope, start: u64, end: u64) -> (u64, u64) fails { OutOfRange } {
+    if start > end { fail OutOfRange {} }
+    (r.convert(start, .Char, .Byte)?, r.convert(end, .Char, .Byte)?)
+}
+
+/// Puts `text` in place of the characters from `start` up to `end`.
+pub fn Rope.replace(mut r: Rope, start: u64, end: u64, text: str) fails { OutOfRange } {
+    let (from, to) = r.range(start, end)?
+    r.tree = spliced(std.mem.replace(mut r.tree, leaf("")), from, to, text)
+}
+pub fn Rope.insert(mut r: Rope, at: u64, text: str) fails { OutOfRange } { r.replace(at, at, text)? }
+pub fn Rope.remove(mut r: Rope, start: u64, end: u64) fails { OutOfRange } { r.replace(start, end, "")? }
+
+/// Cuts the text at a position and returns what came after it.
+pub fn Rope.split_off(mut r: Rope, at: u64) -> Rope fails { OutOfRange } {
+    let k = r.convert(at, .Char, .Byte)?
+    let (head, tail) = split(std.mem.replace(mut r.tree, leaf("")), k)
+    r.tree = move head
+    Rope { tree: move tail }
+}
+pub fn Rope.append(mut r: Rope, move other: Rope) { r.tree = concat(std.mem.replace(mut r.tree, leaf("")), move other.tree) }
+
+pub fn Rope.slice(r: Rope, start: u64, end: u64) -> str fails { OutOfRange } {
+    let (from, to) = r.range(start, end)?
+    let out = ""
+    r.tree.gather(from, to, mut out)
+    out
+}
+
+/// A line with the break that ends it. Lines count from zero.
+pub fn Rope.line(r: Rope, index: u64) -> str fails { OutOfRange } {
+    let out = ""
+    let (from, to) = (r.convert(index, .Line, .Byte)?, r.convert(index + 1, .Line, .Byte)?)
+    r.tree.gather(from, to, mut out)
+    out
+}
+
+/// The whole text, one piece at a time.
+pub fn Rope.for_each_chunk(r: Rope, f: |str| -> ()) { r.tree.for_each(f) }

@@ -1,0 +1,65 @@
+/// Turns JSON with comments and trailing commas (`tsconfig.json`, editor settings) into plain JSON.
+namespace playground.json_comments
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A comment or a string that starts at `at` and does not end.
+    Unclosed { at: u64 }
+    /// A `/` that starts no comment.
+    Slash { at: u64 }
+}
+
+/// Replaces `//`, `#` and `/* */` comments and trailing commas with spaces. Everything else, line ends included,
+/// stays where it was, so the positions in a JSON error still fit the original text.
+pub fn strip(text: str) -> str fails { Error } {
+    let out = std.bytes.of_str(text)
+    let n = text.len()
+    let comma: Option<u64> = .None
+    // 値の後のコンマだけが、消してよい余分なコンマになりうる。
+    let after_value = false
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        match c {
+            ' ' | '\t' | '\n' | '\r' => i += 1
+            '/' | '#' => {
+                let end = comment_end(text, i)?
+                for k in i..end { if out[k] != '\n' { out[k] = ' ' } }
+                i = end
+            }
+            '"' => {
+                i = string_end(text, i)?
+                comma = .None
+                after_value = true
+            }
+            _ => {
+                if (c == ']' || c == '}') && comma is .Some(k) { out[k] = ' ' }
+                comma = if c == ',' && after_value { .Some(i) } else { .None }
+                after_value = c != ',' && c != ':' && c != '[' && c != '{'
+                i += 1
+            }
+        }
+    }
+    out.into_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn string_end(text: str, from: u64) -> u64 fails { Error } {
+    let i = from + 1
+    while i < text.len() {
+        match text.byte(i) {
+            '"' => return i + 1
+            '\\' => i += 2
+            _ => i += 1
+        }
+    }
+    fail .Unclosed { at: from }
+}
+
+priv fn comment_end(text: str, from: u64) -> u64 fails { Error } {
+    let next = if from + 1 < text.len() { text.byte(from + 1) } else { 0 }
+    if text.byte(from) == '#' || next == '/' {
+        return text.find_from("\n", from) catch { NotFound { .. } => text.len() }
+    }
+    if next != '*' { fail .Slash { at: from } }
+    (text.find_from("*/", from + 2) catch { NotFound { .. } => fail Error.Unclosed { at: from } }) + 2
+}

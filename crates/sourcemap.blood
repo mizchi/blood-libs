@@ -1,0 +1,283 @@
+/// Source maps (`.map` files, ECMA-426): finds where a position in generated JavaScript or CSS came from, and writes such files.
+namespace playground.sourcemap
+
+@derive(Eq, Show)
+pub enum Error {
+    /// Not JSON, or a field that is missing or has the wrong type.
+    Json(std.json.Bad)
+    /// Only version 3 is known.
+    Version(u32)
+    /// The mappings are broken at this byte of theirs, or name a source or name that does not exist.
+    Mappings { at: u64 }
+    /// A section names another file instead of holding its map.
+    External
+    /// Not a `data:application/json;base64,` URL.
+    DataUrl
+}
+
+/// Where a piece of generated code came from. All lines and columns count from 0, and columns count UTF-16 units.
+@derive(Copy, Eq, Show)
+pub struct Origin {
+    /// An index into `sources`.
+    source: u32
+    line: u32
+    column: u32
+    /// An index into `names`: what the name at this place was before it was shortened.
+    name: Option<u32>
+}
+
+/// From this position of the generated code up to the next mapping, the code came from `origin`, or from no source at all.
+@derive(Copy, Eq, Show)
+pub struct Mapping { line: u32, column: u32, origin: Option<Origin> }
+
+@derive(Eq, Show, Default)
+pub struct SourceMap {
+    file: Option<str>
+    source_root: Option<str>
+    sources: Vec<Option<str>>
+    /// The texts of the sources, in the order of `sources`.
+    contents: Vec<Option<str>>
+    names: Vec<str>
+    /// In the order of the generated code.
+    mappings: Vec<Mapping>
+    /// Indexes of sources that debuggers should hide, such as libraries.
+    ignored: Vec<u32>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Raw {
+    version: u32
+    @std.Json(omit_empty: true) file: Option<str> = .None
+    @std.Json(omit_empty: true) sources: Option<Vec<Option<str>>> = .None
+    @std.Json(omit_empty: true) source_root: Option<str> = .None
+    @std.Json(omit_empty: true) sources_content: Option<Vec<Option<str>>> = .None
+    @std.Json(omit_empty: true) sections: Option<Vec<Section>> = .None
+    @std.Json(omit_empty: true) names: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) mappings: Option<str> = .None
+    @std.Json(omit_empty: true) ignore_list: Option<Vec<u32>> = .None
+}
+
+@derive(std.Json)
+priv struct Section { offset: Offset, map: Option<Raw> = .None }
+
+@derive(std.Json, Copy)
+priv struct Offset { line: u32, column: u32 }
+
+/// Reads a source map. The sections of an index map are joined into one map.
+/// A first line that starts with `)`, `]`, `}` or `'` is skipped, as browsers do.
+pub fn parse(json: str) -> SourceMap fails { Error } {
+    let d: [u8] = json
+    let at = 0
+    if d.len > 0 && (d[0] == ')' || d[0] == ']' || d[0] == '}' || d[0] == '\'') { at = std.bytes.find_byte(d, 0, d.len, '\n') }
+    match try std.json.decode_bytes<Raw>(d[at..]) { .Ok(raw) => from_raw(raw)?, .Err(e) => fail .Json(e) }
+}
+
+/// Reads a map that is inside its URL, as `find_url` may return it.
+pub fn parse_data_url(url: str) -> SourceMap fails { Error } {
+    let comma = std.text.find_byte_in(url, 0, url.len, ',')
+    let head = std.text.ascii_lower_str(url[0..comma].clone())
+    if !head.starts_with("data:application/json") || !head.ends_with(";base64") { fail .DataUrl }
+    let data = (try std.enc.base64_decode_vec(url[std.num.min(comma + 1, url.len)..], .Standard)).ok() ?? fail .DataUrl
+    parse((try std.bytes.to_str(data)).ok() ?? fail .DataUrl)?
+}
+
+priv fn from_raw(move raw: Raw) -> SourceMap fails { Error } {
+    if raw.version != 3 { fail .Version(raw.version) }
+    if raw.sections is .Some(sections) { return join(raw.file, sections)? }
+    let sources = raw.sources ?? []
+    let names = raw.names ?? []
+    let mappings = decode(raw.mappings ?? "", sources.len(), names.len())?
+    let contents = raw.sources_content ?? []
+    contents.truncate(sources.len())
+    while contents.len() < sources.len() { contents.push(.None) }
+    SourceMap {
+        file: raw.file, source_root: raw.source_root, sources, contents, names, mappings, ignored: raw.ignore_list ?? [],
+    }
+}
+
+// 同じ名前のソースと識別子は 1 つにまとめる。
+priv fn join(move file: Option<str>, move sections: Vec<Section>) -> SourceMap fails { Error } {
+    let out = SourceMap { file, ..SourceMap.default() }
+    let (sources, names): (Map<str, u32>, Map<str, u32>) = (Map.new(), Map.new())
+    sections.sort_by_key({ s => (s.offset.line, s.offset.column) })
+    for section in move sections {
+        let Section { offset, map } = section
+        let part = from_raw(map ?? fail .External)?
+        let source_ids: Vec<u32> = []
+        for k in 0..part.sources.len() {
+            let name = part.source_name(k.to_u32())
+            let id = sources.lookup(name ?? "") ?? out.sources.len().to_u32()
+            if id.to_u64() == out.sources.len() {
+                sources.insert(name.clone() ?? "", id)
+                out.sources.push(name)
+                out.contents.push(.None)
+            }
+            if part.contents[k] != .None { out.contents[id.to_u64()] = part.contents[k].clone() }
+            source_ids.push(id)
+        }
+        let name_ids: Vec<u32> = []
+        for name in part.names {
+            let id = names.lookup(name) ?? out.names.len().to_u32()
+            if id.to_u64() == out.names.len() { names.insert(name.clone(), id); out.names.push(name.clone()) }
+            name_ids.push(id)
+        }
+        for id in part.ignored { if id.to_u64() < source_ids.len() && !out.ignored.contains(source_ids[id.to_u64()]) { out.ignored.push(source_ids[id.to_u64()]) } }
+        for m in part.mappings {
+            let m = m
+            if m.line == 0 { m.column = add(m.column, offset.column)? }
+            m.line = add(m.line, offset.line)?
+            if m.origin is .Some(o) {
+                let name: Option<u32> = match o.name { .Some(n) => .Some(name_ids[n.to_u64()]), .None => .None }
+                m.origin = .Some(Origin { source: source_ids[o.source.to_u64()], name, ..o })
+            }
+            out.mappings.push(m)
+        }
+    }
+    out.mappings.sort_by_key({ m => (m.line, m.column) })
+    out.ignored.sort()
+    out
+}
+
+priv fn add(a: u32, b: u32) -> u32 fails { Error } { a.checked_add(b) ?? fail .Mappings { at: 0 } }
+
+priv const DIGITS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+priv fn digit(c: u8) -> u64 {
+    if c >= 'a' && c <= 'z' { (c - 'a').to_u64() + 26 }
+    else if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() }
+    else { std.text.find_byte_in(DIGITS, 52, 64, c) }
+}
+
+// 行は ";"、組は "," で区切る。組の数は前の同じ欄との差で、生成された側の桁だけは行ごとに 0 へ戻る。
+priv fn decode(s: str, sources: u64, names: u64) -> Vec<Mapping> fails { Error } {
+    let d: [u8] = s
+    let out: Vec<Mapping> = []
+    let last: [i64; 5] = [0; 5]
+    let limits: [u64; 5] = [2147483648, sources, 2147483648, 2147483648, names]
+    let (line, at) = (0u32, 0u64)
+    while at < d.len {
+        if d[at] == ';' { line += 1; last[0] = 0; at += 1; continue }
+        if d[at] == ',' { at += 1; continue }
+        let start = at
+        let count = 0u64
+        while at < d.len && d[at] != ',' && d[at] != ';' {
+            // 1 文字に 5 ビットずつ、下から。64 は続きの印で、最初のビットは符号。
+            let (value, shift, more) = (0u64, 0u64, true)
+            while more {
+                let bits = if at < d.len { digit(d[at]) } else { 64 }
+                if bits == 64 || shift > 30 || count == 5 { fail .Mappings { at } }
+                value |= (bits & 31) << shift
+                shift += 5
+                more = bits > 31
+                at += 1
+            }
+            let size = (value >> 1).to_i64()
+            last[count] += if (value & 1) == 1 { -size } else { size }
+            if last[count] < 0 || last[count].to_u64() >= limits[count] { fail .Mappings { at: start } }
+            count += 1
+        }
+        if count != 1 && count < 4 { fail .Mappings { at: start } }
+        let name: Option<u32> = if count == 5 { .Some(last[4].to_u32()) } else { .None }
+        let origin: Option<Origin> = if count == 1 { .None } else { .Some(Origin { source: last[1].to_u32(), line: last[2].to_u32(), column: last[3].to_u32(), name }) }
+        out.push(Mapping { line, column: last[0].to_u32(), origin })
+    }
+    out.sort_by_key({ m => (m.line, m.column) })
+    out
+}
+
+/// The mapping that covers a position: the last one that starts at or before it, which can be on an earlier line.
+/// Where several start at the very position, the first of them.
+pub fn SourceMap.lookup(m: SourceMap, line: u32, column: u32) -> Option<Mapping> {
+    let (low, high) = (0u64, m.mappings.len())
+    while low < high {
+        let middle = (low + high) / 2
+        let x = m.mappings[middle]
+        if x.line < line || x.line == line && x.column <= column { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return .None }
+    low -= 1
+    let found = m.mappings[low]
+    if found.line == line && found.column == column {
+        while low > 0 && m.mappings[low - 1].line == line && m.mappings[low - 1].column == column { low -= 1 }
+    }
+    .Some(m.mappings[low])
+}
+
+// "webpack:" や "https:" のような始まり。
+priv fn has_scheme(url: str) -> bool {
+    let d: [u8] = url
+    for c in d {
+        if c == ':' { return true }
+        if !((c | 32) >= 'a' && (c | 32) <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.') { return false }
+    }
+    false
+}
+
+/// The name of a source with `source_root` before it, unless it is a whole URL or starts with `/`.
+pub fn SourceMap.source_name(m: SourceMap, source: u32) -> Option<str> {
+    if source.to_u64() >= m.sources.len() { return .None }
+    let name = m.sources[source.to_u64()].clone()?
+    let root = m.source_root ?? ""
+    if root == "" || name.starts_with("/") || has_scheme(name) { return .Some(name) }
+    .Some(if root.ends_with("/") { "${root}${name}" } else { "${root}/${name}" })
+}
+
+// 差は ±2^32 に収まるので、7 文字まで。
+priv fn put_vlq(mut out: str, from: u32, to: u32) {
+    let rest = if to < from { ((from - to).to_u64() << 1) | 1 } else { (to - from).to_u64() << 1 }
+    loop {
+        let more = rest > 31
+        let i = (rest & 31) | if more { 32 } else { 0 }
+        out.push(DIGITS[i..i + 1])
+        if !more { return }
+        rest >>= 5
+    }
+}
+
+/// The map as JSON. The mappings can be in any order.
+pub fn SourceMap.to_json(m: SourceMap) -> str {
+    let sorted = m.mappings.clone()
+    sorted.sort_by_key({ x => (x.line, x.column) })
+    let text = ""
+    let (line, column) = (0u32, 0u32)
+    let last = Origin { source: 0, line: 0, column: 0, name: .None }
+    let last_name = 0u32
+    for i in 0..sorted.len() {
+        let x = sorted[i]
+        if i > 0 && x == sorted[i - 1] { continue }
+        if x.line > line { column = 0 } else if i > 0 { text.push(",") }
+        while line < x.line { text.push(";"); line += 1 }
+        put_vlq(mut text, column, x.column)
+        column = x.column
+        if x.origin is .Some(o) {
+            put_vlq(mut text, last.source, o.source)
+            put_vlq(mut text, last.line, o.line)
+            put_vlq(mut text, last.column, o.column)
+            if o.name is .Some(n) { put_vlq(mut text, last_name, n); last_name = n }
+            last = o
+        }
+    }
+    let known = false
+    for c in m.contents { if c != .None { known = true } }
+    std.json.encode(Raw {
+        version: 3, file: m.file.clone(), sources: .Some(m.sources.clone()), source_root: m.source_root.clone(),
+        sources_content: if known { .Some(m.contents.clone()) } else { .None }, sections: .None, names: .Some(m.names.clone()), mappings: .Some(text),
+        ignore_list: if m.ignored.is_empty() { .None } else { .Some(m.ignored.clone()) },
+    })
+}
+
+/// The URL after the last line that starts with `//# sourceMappingURL=` (or the older `//@`), or that is `/*# sourceMappingURL=… */` in CSS.
+pub fn find_url(code: str) -> Option<str> {
+    let found: Option<str> = .None
+    for line in code.lines() {
+        let line = line.trim()
+        if !(line.starts_with("//") || line.starts_with("/*")) { continue }
+        let rest = line[2..]
+        if !rest.starts_with("# sourceMappingURL=") && !rest.starts_with("@ sourceMappingURL=") { continue }
+        rest = rest[19..]
+        if line.starts_with("/*") && rest.ends_with("*/") { rest = rest[0..rest.len - 2] }
+        found = .Some(rest.trim().clone())
+    }
+    found
+}

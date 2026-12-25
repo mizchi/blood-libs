@@ -1,0 +1,316 @@
+/// DDSketch: quantiles of a stream within a relative error, in little memory, and mergeable across machines.
+/// The bytes are those of DataDog's Java and Rust sketches.
+namespace playground.ddsketch
+
+@derive(Copy)
+pub enum Error {
+    /// The two sketches were made with different accuracies.
+    Different
+    Truncated
+    Corrupt
+}
+
+priv const TINY: f64 = 0.000000001
+
+pub struct Sketch {
+    // 桶の境目の比。値の対数をこの対数で割ったものが桶の番号になる。
+    priv ratio: f64,
+    priv ln: f64,
+    priv limit: u64,
+    priv above: Bins,
+    priv below: Bins,
+    priv zeros: u64,
+    priv least: f64,
+    priv most: f64,
+    priv total: f64,
+}
+
+// low 番から始まる桶の列。上限を超えたら、いちばん下の桶へまとめる。
+priv struct Bins { counts: Vec<u64>, low: i64, high: i64, count: u64 }
+
+/// Quantiles come out within `accuracy` of the true value, as a part of it: 0.01 is one percent.
+/// `limit` is the most bins kept for each sign; when more are needed, the values closest to zero lose accuracy.
+pub fn Sketch.new(accuracy: f64, limit: u64) -> Sketch requires accuracy > 0.0 && accuracy < 1.0 && limit >= 1 && limit <= 1048576 {
+    with_ratio((1.0 + accuracy) / (1.0 - accuracy), limit)
+}
+
+/// One percent, and 2048 bins: enough for values from nanoseconds to years.
+pub fn Sketch.default() -> Sketch { Sketch.new(0.01, 2048) }
+
+priv fn with_ratio(ratio: f64, limit: u64) -> Sketch {
+    Sketch {
+        ratio, ln: ratio.ln(), limit, zeros: 0, total: 0.0,
+        above: Bins { counts: [], low: 0, high: 0, count: 0 }, below: Bins { counts: [], low: 0, high: 0, count: 0 },
+        least: std.f64.INFINITY, most: 0.0 - std.f64.INFINITY,
+    }
+}
+
+pub fn Sketch.add(mut s: Sketch, x: f64) { s.add_many(x, 1) }
+
+pub fn Sketch.add_many(mut s: Sketch, x: f64, times: u64) {
+    if times == 0 { return }
+    if x > TINY {
+        s.above.add((x.ln() / s.ln).floor().to_i64(), times, s.limit)
+    } else if x < 0.0 - TINY {
+        s.below.add(((0.0 - x).ln() / s.ln).floor().to_i64(), times, s.limit)
+    } else {
+        s.zeros += times
+    }
+    if x < s.least { s.least = x }
+    if x > s.most { s.most = x }
+    s.total += x * times.to_f64()
+}
+
+pub fn Sketch.count(s: Sketch) -> u64 { s.above.count + s.zeros + s.below.count }
+pub fn Sketch.sum(s: Sketch) -> f64 { s.total }
+/// The exact smallest value.
+pub fn Sketch.min(s: Sketch) -> Option<f64> { if s.count() == 0 { .None } else { .Some(s.least) } }
+pub fn Sketch.max(s: Sketch) -> Option<f64> { if s.count() == 0 { .None } else { .Some(s.most) } }
+
+/// The value with `q` of all values below it: 0.5 is the median. Nothing for an empty sketch.
+pub fn Sketch.quantile(s: Sketch, q: f64) -> Option<f64> requires q >= 0.0 && q <= 1.0 {
+    let n = s.count()
+    if n == 0 { return .None }
+    if q == 0.0 { return .Some(s.least) }
+    if q == 1.0 { return .Some(s.most) }
+    let rank = (q * (n.to_f64() - 1.0)).to_u64()
+    if rank < s.below.count { return .Some(0.0 - s.value(s.below.key_at(s.below.count - rank - 1))) }
+    if rank < s.below.count + s.zeros { return .Some(0.0) }
+    .Some(s.value(s.above.key_at(rank - s.zeros - s.below.count)))
+}
+
+priv fn Sketch.value(s: Sketch, key: i64) -> f64 { (key.to_f64() * s.ln).exp() * (2.0 * s.ratio / (1.0 + s.ratio)) }
+
+/// Adds everything the other sketch saw.
+pub fn Sketch.merge(mut s: Sketch, other: Sketch) fails { Error } {
+    if s.ratio != other.ratio || s.limit != other.limit { fail .Different }
+    s.above.merge(other.above, s.limit)
+    s.below.merge(other.below, s.limit)
+    s.zeros += other.zeros
+    s.least = s.least.min(other.least)
+    s.most = s.most.max(other.most)
+    s.total += other.total
+}
+
+priv fn Bins.add(mut b: Bins, key: i64, times: u64, limit: u64) {
+    if b.counts.is_empty() {
+        b.low = key
+        b.high = key
+        b.counts.push(times)
+        b.count = times
+        return
+    }
+    if key > b.high {
+        b.high = key
+        // 捨てる桶の分だけ、下の端を上げる。
+        let floor = key - limit.to_i64() + 1
+        if b.low < floor {
+            let gone = std.num.min((floor - b.low).to_u64(), b.counts.len())
+            let folded: u64 = 0
+            for i in 0..gone { folded += b.counts[i] }
+            b.counts = b.counts[gone..b.counts.len()].to_vec()
+            b.low = floor
+            if b.counts.is_empty() { b.counts.push(0) }
+            b.counts[0] += folded
+        }
+        while b.low + b.counts.len().to_i64() <= key { b.counts.push(0) }
+    }
+    let at = std.num.max(key, b.high - limit.to_i64() + 1)
+    if at < b.low {
+        // 少しずつ下がる値で毎回詰め直さないよう、余分に空ける。
+        let low = std.num.max(at - 64, b.high - limit.to_i64() + 1)
+        let wide: Vec<u64> = [0 for _ in low..b.low]
+        wide.append_copy(b.counts)
+        b.counts = move wide
+        b.low = low
+    }
+    b.counts[(at - b.low).to_u64()] += times
+    b.count += times
+}
+
+priv fn Bins.merge(mut b: Bins, other: Bins, limit: u64) {
+    // 上から足すと、まとめる桶が先に決まり、詰め直しも 1 回で済む。
+    for i in 0..other.counts.len() {
+        let k = other.counts.len() - 1 - i
+        if other.counts[k] > 0 { b.add(other.low + k.to_i64(), other.counts[k], limit) }
+    }
+}
+
+priv fn Bins.key_at(b: Bins, rank: u64) -> i64 {
+    let n: u64 = 0
+    for i in 0..b.counts.len() {
+        n += b.counts[i]
+        if n > rank { return b.low + i.to_i64() }
+    }
+    b.high
+}
+
+priv const ONE: u64 = 0x3ff0000000000000
+
+/// The sketch in DataDog's binary format, version 2.
+pub fn Sketch.encode(s: Sketch) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if s.count() > 0 {
+        out.push(0xa0)
+        push_count(mut out, s.count())
+        out.push(0x88)
+        out.push_u64_le(s.least.to_bits())
+        out.push(0x8c)
+        out.push_u64_le(s.most.to_bits())
+    }
+    if s.total != 0.0 { out.push(0x84); out.push_u64_le(s.total.to_bits()) }
+    out.push(0x02)
+    out.push_u64_le(s.ratio.to_bits())
+    out.push_u64_le(0)
+    if s.zeros > 0 { out.push(0x04); push_count(mut out, s.zeros) }
+    push_bins(mut out, s.above, 0x05)
+    push_bins(mut out, s.below, 0x07)
+    out
+}
+
+priv fn push_varint(mut out: Vec<u8>, x: u64) {
+    let rest = x
+    for _ in 0..8 {
+        if rest < 0x80 { break }
+        out.push((rest & 0x7f | 0x80).to_u8())
+        rest >>= 7
+    }
+    out.push(rest.to_u8())
+}
+
+priv fn push_signed(mut out: Vec<u8>, x: i64) { push_varint(mut out, if x < 0 { ((-1 - x).to_u64() << 1) + 1 } else { x.to_u64() << 1 }) }
+
+// 個数は小数として書く。小さい整数が短くなるよう、1 を足したビット列を回して上から 7 ビットずつ出す。
+@overflow(wrap)
+priv fn push_count(mut out: Vec<u8>, n: u64) {
+    let bits = ((n.to_f64() + 1.0).to_bits() - ONE).rotate_left(6)
+    for _ in 0..8 {
+        let next = (bits >> 57).to_u8()
+        bits <<= 7
+        if bits == 0 { out.push(next); return }
+        out.push(next | 0x80)
+    }
+    out.push((bits >> 56).to_u8())
+}
+
+priv fn push_bins(mut out: Vec<u8>, b: Bins, flag: u8) {
+    if b.count == 0 { return }
+    out.push(flag)
+    let used: u64 = 0
+    for c in b.counts { if c > 0 { used += 1 } }
+    push_varint(mut out, used)
+    let last: i64 = 0
+    for i in 0..b.counts.len() {
+        if b.counts[i] == 0 { continue }
+        let key = b.low + i.to_i64()
+        push_signed(mut out, key - last)
+        push_count(mut out, b.counts[i])
+        last = key
+    }
+}
+
+/// Reads [[Sketch.encode]]'s bytes, and those of DataDog's own libraries. The bin limit is 2048.
+pub fn decode(data: [u8]) -> Sketch fails { Error } {
+    if data.is_empty() { fail .Truncated }
+    let r = std.bytes.Reader.new(data)
+    // Java 版の直列化は、先頭に写像の種類を 1 バイト足すことがある。
+    if data.len() >= 2 && data[0] == 0x02 && known(data[1]) { let _ = r.u8() }
+    let s = Sketch.default()
+    let zeros = 0.0
+    while r.remaining() > 0 {
+        let flag = r.u8() ?? 0
+        match flag & 3 {
+            2 => {
+                let ratio = take_f64(mut r)?
+                let _ = take_f64(mut r)?
+                if !(ratio > 1.0) || !ratio.is_finite() { fail .Corrupt }
+                s.ratio = ratio
+                s.ln = ratio.ln()
+            }
+            1 => s.above = take_bins(mut r, flag >> 2)?
+            3 => s.below = take_bins(mut r, flag >> 2)?
+            _ => {
+                match flag {
+                    0x04 => zeros += take_count(mut r)?
+                    0xa0 => { let _ = take_count(mut r)? }
+                    0x84 => s.total = take_f64(mut r)?
+                    0x88 => s.least = take_f64(mut r)?
+                    0x8c => s.most = take_f64(mut r)?
+                    _ => fail .Corrupt
+                }
+            }
+        }
+    }
+    s.zeros = whole(zeros)?
+    s
+}
+
+priv fn known(flag: u8) -> bool {
+    let kind = flag >> 2
+    match flag & 3 {
+        0 => flag == 0x04 || flag == 0xa0 || flag == 0x84 || flag == 0x88 || flag == 0x8c
+        2 => kind <= 4
+        _ => kind >= 1 && kind <= 3
+    }
+}
+
+priv fn next(mut r: std.bytes.Reader) -> u8 fails { Error } { if r.u8() is .Some(b) { b } else { fail .Truncated } }
+
+priv fn take_f64(mut r: std.bytes.Reader) -> f64 fails { Error } {
+    if r.u64_le() is .Some(x) { std.f64.from_bits(x) } else { fail .Truncated }
+}
+
+priv fn take_varint(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let x: u64 = 0
+    for k: u64 in 0..9 {
+        let b = next(mut r)?
+        if b < 0x80 || k == 8 { return x | b.to_u64() << (7 * k) }
+        x |= (b & 0x7f).to_u64() << (7 * k)
+    }
+    x
+}
+
+priv fn take_signed(mut r: std.bytes.Reader) -> i64 fails { Error } {
+    let x = take_varint(mut r)?
+    let half = (x >> 1).to_i64()
+    if x & 1 == 1 { -1 - half } else { half }
+}
+
+@overflow(wrap)
+priv fn take_count(mut r: std.bytes.Reader) -> f64 fails { Error } {
+    let bits: u64 = 0
+    for k: u64 in 0..9 {
+        let b = next(mut r)?
+        if k == 8 { bits |= b.to_u64(); break }
+        bits |= (b & 0x7f).to_u64() << (57 - 7 * k)
+        if b < 0x80 { break }
+    }
+    std.f64.from_bits(bits.rotate_right(6) + ONE) - 1.0
+}
+
+priv fn whole(x: f64) -> u64 fails { Error } {
+    if !(x >= 0.0 && x < 9007199254740993.0) { fail .Corrupt }
+    x.to_u64()
+}
+
+priv fn take_bins(mut r: std.bytes.Reader, mode: u8) -> Bins fails { Error } {
+    if mode < 1 || mode > 3 { fail .Corrupt }
+    let n = take_varint(mut r)?
+    let b = Bins { counts: [], low: 0, high: 0, count: 0 }
+    let key: i64 = 0
+    let step: i64 = 0
+    if mode == 3 {
+        key = take_signed(mut r)?
+        step = take_signed(mut r)?
+    }
+    for _ in 0..n {
+        if mode < 3 { step = take_signed(mut r)? }
+        // 桶の番号は f64 の範囲に収まる。壊れた差分で桁あふれさせない。
+        if step.abs() > 2147483647 || key.abs() > 2147483647 { fail .Corrupt }
+        if mode < 3 { key += step }
+        let times: u64 = if mode == 2 { 1 } else { whole(take_count(mut r)?)? }
+        if times > 0 { b.add(key, times, 2048) }
+        if mode == 3 { key += step }
+    }
+    b
+}
