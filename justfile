@@ -202,6 +202,7 @@ wasm-rt-test:
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --ordered
     python3 tests/wasm/arithmetic.py --quiet --tool "$tools/wast"
     python3 tests/wasm/loops.py --quiet --tool "$tools/wast"
+    python3 tests/wasm/lanes.py --quiet --tool "$tools/wast"
     python3 tests/wasm/tiers.py --wasm "$tools/wasm"
     python3 tests/wasm/wasi.py --wasm "$tools/wasm"
     case "$(uname -sm)" in
@@ -212,6 +213,7 @@ wasm-rt-test:
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --fast --opt 0
     python3 tests/wasm/arithmetic.py --quiet --tool "$tools/wast" --fast --opt 0
     python3 tests/wasm/loops.py --quiet --tool "$tools/wast" --fast --opt 0
+    python3 tests/wasm/lanes.py --quiet --tool "$tools/wast" --fast --opt 0
     python3 tests/wasm/wasi.py --wasm "$tools/wasm" $first
     [ "$first" = --quick ] || exit 0
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --count --opt 0
@@ -228,6 +230,8 @@ wasm-rt-test-arm:
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --arm --opt 0 --fast
     python3 tests/wasm/arithmetic.py --quiet --tool "$tools/wast" --arm --opt 0 --fast
     python3 tests/wasm/loops.py --quiet --tool "$tools/wast" --arm --opt 0 --fast
+    python3 tests/wasm/lanes.py --quiet --tool "$tools/wast" --arm --opt 0 --fast
+    python3 tests/wasm/lanes.py --quiet --tool "$tools/wast" --arm
 
 wasm-rt-bench *args:
     python3 bench/wasm.py "$@"
