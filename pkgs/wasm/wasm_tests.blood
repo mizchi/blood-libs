@@ -153,12 +153,15 @@ test "Wasm optimizes the functions that a recorded run used and gathers the hott
 priv const BRANCHY: str = "0061736d0100000001060160017f017f030201000503010001070501016600000a49014701017f024003402000450d0120004101710440200141036a210105200141057321010b0240024020004103710e0100010b410020013602000b200041016b21000c000b0b20010b"
 
 test "Wasm derives block counts from the recorded branches" {
-    // 10 を渡して動かした回数。0 番は使わず、入口、外の block、loop、br_if、if が 2 つ、内側の block が 2 つと続く。
-    let counts: Vec<u64> = [0, 1, 0, 10, 1, 5, 0, 10, 2]
+    // 10 を渡して動かした回数。0 番は入力を見分ける値で、入口、外の block、loop、br_if、if が 2 つ、内側の block が 2 つと続く。
+    let counts: Vec<u64> = [mix_sites(SITES_SEED, 8), 1, 0, 10, 1, 5, 0, 10, 2]
     let profile = translate(bytes([BRANCHY]), "a.wasm", Split { counts: counts.clone() })?.profile.to_str() ?? ""
     // 0 行目が関数の宣言。順に、loop の中、if の条件が成り立つ側、成り立たない側、br_table、その行き先 2 つ、loop の後。
     for line in ["w0:", ":1\n", " 3: 11\n", " 5: 5\n", " 8: 5\n", " 10: 10\n", " 14: 2\n", " 16: 10\n", " 19: 1\n"] { assert std.text.contains(profile, line) }
-    // 別の入力の記録は使わない。
+    // 別の入力の記録は、場所の数の合計が同じでも使わない。
+    let other = counts.clone()
+    other[0] = mix_sites(mix_sites(SITES_SEED, 5), 3)
+    assert translate(bytes([BRANCHY]), "a.wasm", Split { counts: other })?.profile.len() == 0
     counts.push(0)
     assert translate(bytes([BRANCHY]), "a.wasm", Split { counts })?.profile.len() == 0
     provide { std.tasks.PoolTasks } {
@@ -166,6 +169,7 @@ test "Wasm derives block counts from the recorded branches" {
         count_runs(mut target)
         let d = draft(bytes([BRANCHY]), move target)?
         assert std.bytes.load_u64_le(d.blob.state.view_of(), HEAD_AT + 18 * 8) == 9
+        assert std.bytes.load_u64_le(d.blob.state.view_of(), HEAD_AT + 22 * 8) == mix_sites(SITES_SEED, 8)
         // 数えるところが 6 つと、まとまりの見出しが 1 つ。
         assert std.bytes.load_u64_le(d.blob.state.view_of(), HEAD_AT + 20 * 8) == 7
     }

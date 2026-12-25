@@ -7,7 +7,7 @@ x86-64 では、初回の実行回数の記録が、最適化した版を作る�
 同じ入力を読み直さずに済ませる仕組みが、書き換えた入力を取り違えないことも確かめる。
 clang と wasm-tools を PATH に入れておく。
 """
-import argparse, os, pathlib, platform, subprocess, sys, tempfile, time
+import argparse, os, pathlib, platform, shlex, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CORE = """(module
@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory() as scratch:
     # 記録を渡されたかどうかを残してから、本物の Clang に任せる。
     mark, compiler = work / "profiled", work / "cc"
     compiler.write_text(f"""#!/bin/sh
-case "$*" in *-fprofile-sample-use=*) : > '{mark}';; esac
+case "$*" in *-fprofile-sample-use=*) : > {shlex.quote(str(mark))};; esac
 exec clang "$@"
 """)
     compiler.chmod(0o755)

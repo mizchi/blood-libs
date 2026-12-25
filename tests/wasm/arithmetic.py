@@ -136,6 +136,9 @@ def product():
     for wrong in ("(i64.store (local.get 0) (local.get 99))", "(local.set 99 (local.get 1))", "(local.set 0 (local.get 1))", "(i64.mul)"):
         checks.append('(assert_invalid (module (memory 1) (func (call 1 (i32.const 0) (i64.const 1) (i64.const 2) (i64.const 3) (i64.const 4)))'
                       f'(func (param i32 i64 i64 i64 i64) {wrong})) "")')
+    # メモリのないモジュールの、積と同じ形の関数も同じ。
+    checks.append('(assert_invalid (module (func (call $product (i32.const 0) (i64.const 1) (i64.const 2) (i64.const 3) (i64.const 4)))'
+                  f'{PRODUCT}) "unknown memory")')
     return "\n".join(["(module (memory 1)", PRODUCT, *body, ")", *checks])
 
 

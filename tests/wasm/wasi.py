@@ -20,6 +20,8 @@ parser.add_argument("--count", action="store_true", help="--quick で実行回�
 parser.add_argument("--run", action="store_true", help="compile の代わりに run を使う。初回用の段だけを試す")
 parser.add_argument("--jobs", type=int, default=os.cpu_count())
 args = parser.parse_args()
+if args.count and args.run:
+    parser.error("--count と --run は組み合わせられない")
 args.quick |= args.count
 tool = args.wasm.resolve()
 scratch = tempfile.TemporaryDirectory()

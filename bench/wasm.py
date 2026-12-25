@@ -105,8 +105,10 @@ def build(job):
             # 作るのにかかった時間には、記録を取る実行も入る。
             count, record, source = out.with_name(name + ".count"), out.with_name(name + ".counts"), args.work / "input" / f"{name}.wasm"
             call([engine, "compile", source, count], env={**os.environ, "BLOOD_WASM_TIER": "count"})
-            run(name, [count], WASM_COUNTS=str(record))
-            call([engine, "compile", source, out, record], timeout=1800)
+            got = run(name, [count], WASM_COUNTS=str(record))
+            if "error" in got or not record.exists() or not record.stat().st_size:
+                return job, {"error": "record: " + got.get("error", "回数を数えられない環境")}
+            call([engine, "compile", source, out, record], timeout=1800, env={**os.environ, "BLOOD_WASM_TIER": ""})
         for command in runtimes[runtime][0]:
             call(fill(command, name, runtime), timeout=1800)
     except (RuntimeError, subprocess.TimeoutExpired) as e:

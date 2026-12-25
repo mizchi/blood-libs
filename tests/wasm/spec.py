@@ -49,6 +49,8 @@ elif ARM:
 else:
     FLAGS += ["-march=native", "-fno-pie", "-no-pie"]
 RUNNER = ["qemu-aarch64-static"] if args.arm else []
+if args.count and (ARM or args.ordered):
+    parser.error("--count は x86-64 だけで使え、--arm や --ordered とは組み合わせられない")
 if args.count:
     args.fast = True
     FLAGS += ["-DCOUNT_US=20", "-DCOUNT_GROWTH=1", "-DCOUNT_OFTEN=1"]
