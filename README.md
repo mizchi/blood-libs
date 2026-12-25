@@ -27,6 +27,20 @@ just ports-test       # 3 ライブラリのテストと MoonBit 版との照合
 
 [計測条件と結果](bench/PORTS.md) に、画像の差分密度、アンチエイリアス判定、スレッド数による速度差をまとめた。
 
+## 物理エンジン
+
+[2D・3D 剛体、Noita 風の落下粒子、壊れる 3D ボクセル](PHYSICS.md) を Blood の標準ライブラリだけで書いた。
+
+![ビルを鉄球で撃ち、根元を爆破する](physics/images/voxel.png)
+
+```sh
+just physics-demo voxel > voxel.png  # sand と rigid2 もある
+just physics-test                    # 4 種類のテスト
+just physics-bench                   # 計測。引数で Box2D、Box3D、Rapier などとも比べる
+```
+
+[計測条件と結果](bench/PHYSICS.md) に、既存エンジンとの速度差と、10 倍に届いたもの・届かなかったものをまとめた。
+
 ## crates.io の上位 crate を移植したライブラリ
 
 Blood の標準ライブラリーにも公式パッケージにもない 156 個を、上位 3000 位までから選んで移植した。暗号、文字コード、HTML と CSS、データ形式、画像やフォントなどがある。[移植した crate の一覧](CRATES.md) から、使い方と元の crate との違いをたどれる。

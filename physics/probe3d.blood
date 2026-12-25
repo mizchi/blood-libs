@@ -1,0 +1,294 @@
+// ボクセル物体の衝突判定。角と稜のボクセルに小さな球を置き、相手の格子・箱・球との隙間を測る。
+// 平らな面どうしなら、面の内側のボクセルを調べなくても縁の球だけで接触面が決まる。
+namespace playground.rigid
+
+// 長さはすべてボクセル単位。角の球の半径と、ボクセルの中心から外へずらす量。足して 0.5 なので球は面にちょうど接する。
+priv const BEAD: f32 = 0.25
+// この距離まで近づいたら接触として扱う。
+priv const REACH: f32 = 0.25
+
+// 見つけた接触点。n は A から B 向き。
+@derive(Copy)
+priv struct Hit {
+    p: Point
+    n: Point
+    // メートル。負ならめり込んでいる。
+    gap: f32
+    used: bool
+}
+
+// 格子の置き方。o は格子の原点、x, y, z は軸の向き (長さ 1)。
+@derive(Copy)
+priv struct Frame {
+    o: Point
+    x: Point
+    y: Point
+    z: Point
+}
+@inline(always) priv fn into_frame(f: Frame, v: Point) -> Point { point(inner(f.x, v), inner(f.y, v), inner(f.z, v)) }
+@inline(always) priv fn out_of_frame(f: Frame, v: Point) -> Point { plus(times(v.x, f.x), plus(times(v.y, f.y), times(v.z, f.z))) }
+
+// 格子 a の座標を格子 b の座標へ写す変換。x, y, z は a の軸を b から見た向き。
+priv fn between(a: Frame, b: Frame, inv_size: f32) -> Frame {
+    Frame { o: times(inv_size, into_frame(b, minus(a.o, b.o))), x: into_frame(b, a.x), y: into_frame(b, a.y), z: into_frame(b, a.z) }
+}
+
+@inline(always) priv fn floor_to(x: f32) -> i64 { x.floor().to_i64() }
+@inline(always)
+priv fn solid_at(m: Model, x: i64, y: i64, z: i64) -> bool {
+    if x < 0 || y < 0 || z < 0 || x >= m.nx.to_i64() || y >= m.ny.to_i64() || z >= m.nz.to_i64() { return false }
+    (m.solid[z.to_u64() * m.ny + y.to_u64()] >> x.to_u64()) & 1 == 1
+}
+
+// 点 p から格子の表面までの隙間と外向きの法線。REACH より遠ければ gap が REACH 以上になる。
+@derive(Copy)
+priv struct Near {
+    gap: f32
+    n: Point
+}
+@inline(always)
+priv fn near_cells(m: Model, p: Point) -> Near {
+    let far = Near { gap: 1.0e9, n: point(0.0, 1.0, 0.0) }
+    let rx = (p.x + 0.5).floor()
+    let ry = (p.y + 0.5).floor()
+    let rz = (p.z + 0.5).floor()
+    if !(rx >= 1.0 && ry >= 1.0 && rz >= 1.0 && rx < m.nx.to_f32() && ry < m.ny.to_f32() && rz < m.nz.to_f32()) { return far }
+    let cx = rx.to_u64()
+    let cy = ry.to_u64()
+    let cz = rz.to_u64()
+    // 最も近い格子点を囲む 8 マス。番号は x + 2y + 4z。
+    let k = (cz - 1) * m.ny + cy - 1
+    let around = ((m.solid[k] >> (cx - 1)) & 3) | (((m.solid[k + 1] >> (cx - 1)) & 3) << 2) | (((m.solid[k + m.ny] >> (cx - 1)) & 3) << 4)
+        | (((m.solid[k + m.ny + 1] >> (cx - 1)) & 3) << 6)
+    if around == 0 { return far }
+    let f: [f32; 3] = [p.x - rx, p.y - ry, p.z - rz]
+    let own = (if f[0] >= 0.0 { 1u64 } else { 0 }) | (if f[1] >= 0.0 { 2u64 } else { 0 }) | (if f[2] >= 0.0 { 4u64 } else { 0 })
+    if (around >> own) & 1 == 0 {
+        let best: f32 = 1.0e9
+        let side: u64 = 0
+        let rest = around
+        while rest != 0 {
+            let across = rest.trailing_zeros() ^ own
+            rest = rest & (rest - 1)
+            let d = (if across & 1 != 0 { f[0] * f[0] } else { 0.0 }) + (if across & 2 != 0 { f[1] * f[1] } else { 0.0 }) + (if across & 4 != 0 { f[2] * f[2] } else { 0.0 })
+            if d < best {
+                best = d
+                side = across
+            }
+        }
+        let d = best.sqrt()
+        if d >= BEAD + REACH { return far }
+        if d > 1.0e-4 {
+            let inv = 1.0 / d
+            return Near {
+                gap: d - BEAD
+                n: point(if side & 1 != 0 { f[0] * inv } else { 0.0 }, if side & 2 != 0 { f[1] * inv } else { 0.0 }, if side & 4 != 0 { f[2] * inv } else { 0.0 })
+            }
+        }
+        // 面の上に乗っている。
+        let axis = side.trailing_zeros()
+        return Near { gap: 0.0 - BEAD, n: along(axis, (own >> axis) & 1 == 1) }
+    }
+    // 中心が埋まったマスの中にある。空いている隣のうち最も近い面へ押し出す。
+    let best: f32 = 1.0e9
+    let n = far.n
+    for i in 0..3u64 {
+        let up = (own >> i) & 1 == 1
+        let depth = f[i].abs()
+        if depth < best && (around >> (own ^ (1u64 << i))) & 1 == 0 {
+            best = depth
+            n = along(i, !up)
+        }
+        let at: [i64; 3] = [cx.to_i64() - 1 + (own & 1).to_i64(), cy.to_i64() - 1 + ((own >> 1) & 1).to_i64(), cz.to_i64() - 1 + (own >> 2).to_i64()]
+        at[i] += if up { 1 } else { -1 }
+        if 1.0 - depth < best && !solid_at(m, at[0], at[1], at[2]) {
+            best = 1.0 - depth
+            n = along(i, up)
+        }
+    }
+    if best > 1.0 { return far }
+    Near { gap: 0.0 - best - BEAD, n }
+}
+@inline(always)
+priv fn along(axis: u64, up: bool) -> Point {
+    let s: f32 = if up { 1.0 } else { -1.0 }
+    if axis == 0 { point(s, 0.0, 0.0) } else if axis == 1 { point(0.0, s, 0.0) } else { point(0.0, 0.0, s) }
+}
+
+// 点 p から、原点を中心とする箱の表面までの隙間と外向きの法線。
+@inline(always)
+priv fn near_box(h: Point, p: Point) -> Near {
+    let dx = p.x.abs() - h.x
+    let dy = p.y.abs() - h.y
+    let dz = p.z.abs() - h.z
+    let most = std.num.max(dx, std.num.max(dy, dz))
+    if most >= BEAD + REACH { return Near { gap: 1.0e9, n: p } }
+    let sx: f32 = if p.x < 0.0 { -1.0 } else { 1.0 }
+    let sy: f32 = if p.y < 0.0 { -1.0 } else { 1.0 }
+    let sz: f32 = if p.z < 0.0 { -1.0 } else { 1.0 }
+    if most > 1.0e-4 {
+        let out = point(sx * std.num.max(dx, 0.0), sy * std.num.max(dy, 0.0), sz * std.num.max(dz, 0.0))
+        let d = length(out)
+        return Near { gap: d - BEAD, n: times(1.0 / d, out) }
+    }
+    let n = if most == dx { point(sx, 0.0, 0.0) } else if most == dy { point(0.0, sy, 0.0) } else { point(0.0, 0.0, sz) }
+    Near { gap: most - BEAD, n }
+}
+
+// 相手。格子か箱のどちらか。
+@derive(Copy)
+priv enum Wall {
+    Cells
+    Slab(Point)
+}
+
+// a の縁のボクセルを相手 b に当て、触れている点を hits に足す。
+// flip は a が接触の B 側かどうか。法線は常に A から B に向ける。
+priv fn probe(a: Shard, fa: Frame, wall: Wall, b: Shard, fb: Frame, size: f32, flip: bool, mut hits: Vec<Hit>) {
+    let rel = between(fa, fb, 1.0 / size)
+    // 相手の範囲を a の格子で囲み、調べる列を絞る。
+    let mid = point(b.model.nx.to_f32() * 0.5, b.model.ny.to_f32() * 0.5, b.model.nz.to_f32() * 0.5)
+    let half = point(mid.x - 1.0, mid.y - 1.0, mid.z - 1.0)
+    let slab = false
+    match wall {
+        Cells => {}
+        Slab(h) => {
+            mid = point(0.0, 0.0, 0.0)
+            half = h
+            slab = true
+        }
+    }
+    let d = minus(mid, rel.o)
+    let c = point(inner(rel.x, d), inner(rel.y, d), inner(rel.z, d))
+    // 角の球の中心はボクセルの中心から最大 0.25 √3、そこから半径と REACH を足した分だけ広げる。
+    let pad: f32 = 0.94
+    let ex = rel.x.x.abs() * half.x + rel.x.y.abs() * half.y + rel.x.z.abs() * half.z + pad
+    let ey = rel.y.x.abs() * half.x + rel.y.y.abs() * half.y + rel.y.z.abs() * half.z + pad
+    let ez = rel.z.x.abs() * half.x + rel.z.y.abs() * half.y + rel.z.z.abs() * half.z + pad
+    let x0 = clip_to((c.x - ex - 0.5).ceil(), a.model.nx)
+    let x1 = clip_to((c.x + ex + 0.5).floor(), a.model.nx)
+    let y0 = clip_to((c.y - ey - 0.5).ceil(), a.model.ny)
+    let y1 = clip_to((c.y + ey + 0.5).floor(), a.model.ny)
+    let z0 = clip_to((c.z - ez - 0.5).ceil(), a.model.nz)
+    let z1 = clip_to((c.z + ez + 0.5).floor(), a.model.nz)
+    if x0 >= x1 || y0 >= y1 || z0 >= z1 { return }
+    let mask = ((1u64 << (x1 - x0)) - 1) << x0
+    let limit = point(half.x + pad, half.y + pad, half.z + pad)
+    for z in z0..z1 {
+        for y in y0..y1 {
+            let k = z * a.model.ny + y
+            let bits = a.edge[k] & mask
+            if bits == 0 { continue }
+            let row = plus(rel.o, plus(times(y.to_f32() + 0.5, rel.y), times(z.to_f32() + 0.5, rel.z)))
+            while bits != 0 {
+                let x = bits.trailing_zeros()
+                bits = bits & (bits - 1)
+                let p = plus(row, times(x.to_f32() + 0.5, rel.x))
+                let q = minus(p, mid)
+                if q.x.abs() > limit.x || q.y.abs() > limit.y || q.z.abs() > limit.z { continue }
+                let own = a.model.solid[k]
+                // 外に面した向き。下位 3 ビットが負の側、上位 3 ビットが正の側。両側が空いていれば球を 2 つ置く。
+                let open = (((own >> (x - 1)) & 1) ^ 1) | ((((a.model.solid[k - 1] >> x) & 1) ^ 1) << 1) | ((((a.model.solid[k - a.model.ny] >> x) & 1) ^ 1) << 2)
+                    | ((((own >> (x + 1)) & 1) ^ 1) << 3) | ((((a.model.solid[k + 1] >> x) & 1) ^ 1) << 4) | ((((a.model.solid[k + a.model.ny] >> x) & 1) ^ 1) << 5)
+                for corner in 0..8u64 {
+                    let ox = bead_at(open, corner, 0)
+                    let oy = bead_at(open, corner, 1)
+                    let oz = bead_at(open, corner, 2)
+                    if ox > 1.0 || oy > 1.0 || oz > 1.0 { continue }
+                    let s = plus(p, plus(times(ox, rel.x), plus(times(oy, rel.y), times(oz, rel.z))))
+                    let near = if slab { near_box(half, s) } else { near_cells(b.model, s) }
+                    if near.gap >= REACH { continue }
+                    let n = out_of_frame(fb, near.n)
+                    let at = plus(fa.o, times(size, out_of_frame(fa, point(x.to_f32() + 0.5 + ox, y.to_f32() + 0.5 + oy, z.to_f32() + 0.5 + oz))))
+                    hits.push(Hit {
+                        p: minus(at, times((BEAD + near.gap * 0.5) * size, n)), n: if flip { n } else { times(-1.0, n) }
+                        gap: near.gap * size, used: false
+                    })
+                }
+            }
+        }
+    }
+}
+@inline(always)
+priv fn clip_to(x: f32, n: u64) -> u64 {
+    // ceil した下限はそのまま、floor した上限も「その番号の手前まで」としてそのまま使える。
+    if x <= 1.0 { 1 } else if x >= (n - 1).to_f32() { n - 1 } else { x.to_u64() }
+}
+// 軸 i について、corner が表す側に球を置く位置。置かないなら 2。
+@inline(always)
+priv fn bead_at(open: u64, corner: u64, i: u64) -> f32 {
+    let up = (corner >> i) & 1
+    let low = (open >> i) & 1
+    let high = (open >> (i + 3)) & 1
+    if low | high == 0 { return if up == 0 { 0.0 } else { 2.0 } }
+    if up == 1 { if high == 1 { BEAD } else { 2.0 } } else if low == 1 { 0.0 - BEAD } else { 2.0 }
+}
+
+// 箱の 8 つの角を a の格子に当てる。a は常に接触の A 側。
+priv fn probe_corners(a: Shard, fa: Frame, h: Point, fb: Frame, size: f32, mut hits: Vec<Hit>) {
+    let rel = between(fb, fa, 1.0 / size)
+    for corner in 0..8u64 {
+        let q = point(
+            (if corner & 1 == 0 { -1.0f32 } else { 1.0 }) * std.num.max(h.x - BEAD, 0.0)
+            (if corner & 2 == 0 { -1.0f32 } else { 1.0 }) * std.num.max(h.y - BEAD, 0.0)
+            (if corner & 4 == 0 { -1.0f32 } else { 1.0 }) * std.num.max(h.z - BEAD, 0.0)
+        )
+        let near = near_cells(a.model, plus(rel.o, out_of_frame(rel, q)))
+        if near.gap >= REACH { continue }
+        let n = out_of_frame(fa, near.n)
+        let at = plus(fb.o, times(size, out_of_frame(fb, q)))
+        hits.push(Hit { p: minus(at, times((BEAD + near.gap * 0.5) * size, n)), n, gap: near.gap * size, used: false })
+    }
+}
+
+// 球を a の格子に当て、最も近いボクセルとの接触を 1 つ足す。
+priv fn probe_ball(a: Shard, fa: Frame, at: Point, radius: f32, size: f32, mut hits: Vec<Hit>) {
+    let c = times(1.0 / size, into_frame(fa, minus(at, fa.o)))
+    let r = radius / size
+    let out = r + REACH
+    let m = a.model
+    let best = out * out
+    let near = point(0.0, 0.0, 0.0)
+    let found = false
+    let x = std.num.max(std.num.min(floor_to(c.x), 63), 0).to_u64()
+    for z in clip_to((c.z - out).floor(), m.nz)..clip_to((c.z + out).ceil(), m.nz) {
+        let dz = beyond(c.z, z)
+        for y in clip_to((c.y - out).floor(), m.ny)..clip_to((c.y + out).ceil(), m.ny) {
+            let w = m.solid[z * m.ny + y]
+            let dy = beyond(c.y, y)
+            if w == 0 || dy * dy + dz * dz >= best { continue }
+            // 列の中で最も近いボクセルは、c.x から見て左右それぞれ最初のもの。
+            let left = w & (std.u64.MAX >> (63 - x))
+            let right = w >> x << x
+            let dx: f32 = 1.0e9
+            if left != 0 { dx = beyond(c.x, 63 - left.leading_zeros()) }
+            if right != 0 {
+                let other = beyond(c.x, right.trailing_zeros())
+                if other.abs() < dx.abs() { dx = other }
+            }
+            let d = dx * dx + dy * dy + dz * dz
+            if d < best {
+                best = d
+                near = point(dx, dy, dz)
+                found = true
+            }
+        }
+    }
+    if !found { return }
+    let d = best.sqrt()
+    // 中心まで埋まっているときは、重心から遠ざかる向きへ押し出す。重心と重なっていたら、最も薄い軸の向きへ。
+    let away = minus(c, a.heft.mid)
+    let thin = std.num.min(m.nx, std.num.min(m.ny, m.nz))
+    let raw = if d > 1.0e-4 { near } else if inner(away, away) > 1.0e-6 { away } else {
+        if m.ny == thin { point(0.0, 1.0, 0.0) } else if m.nx == thin { point(1.0, 0.0, 0.0) } else { point(0.0, 0.0, 1.0) }
+    }
+    let n = out_of_frame(fa, times(1.0 / std.num.max(length(raw), 1.0e-6), raw))
+    let gap = (d - r) * size
+    hits.push(Hit { p: minus(at, times(radius + gap * 0.5, n)), n, gap, used: false })
+}
+// マス k の範囲から c がはみ出した量。符号はマスから見た c の向き。
+@inline(always)
+priv fn beyond(c: f32, k: u64) -> f32 {
+    let low = k.to_f32()
+    if c < low { c - low } else if c > low + 1.0 { c - low - 1.0 } else { 0.0 }
+}

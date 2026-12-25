@@ -1,0 +1,303 @@
+namespace playground.rigid.tests3
+
+priv const DT: f32 = 0.016666667
+
+priv fn floor3(friction: f32) -> playground.rigid.World3 {
+    let w = playground.rigid.World3.new(0.0, -10.0, 0.0)
+    let _ = w.add(playground.rigid.Body3 { friction, ..playground.rigid.Body3.fixed(0.0, -1.0, 0.0, 100.0, 1.0, 100.0) })
+    w
+}
+priv fn run3(mut w: playground.rigid.World3, steps: u64) { for _ in 0..steps { w.step(DT) } }
+priv fn near(a: f32, b: f32, tolerance: f32) -> bool { (a - b).abs() <= tolerance }
+priv fn size3(v: (f32, f32, f32)) -> f32 { (v.0 * v.0 + v.1 * v.1 + v.2 * v.2).sqrt() }
+
+// 軸 (x, y, z) まわりに angle だけ回した向きを与える。
+priv fn turned(b: playground.rigid.Body3, x: f32, y: f32, z: f32, angle: f32) -> playground.rigid.Body3 {
+    let s = std.f32.sin(angle * 0.5)
+    playground.rigid.Body3 { qx: x * s, qy: y * s, qz: z * s, qw: std.f32.cos(angle * 0.5), ..b }
+}
+
+test "Rigid3: a box and a ball come to rest on the floor" {
+    let w = floor3(0.6)
+    let box = w.add(playground.rigid.Body3.box(0.0, 3.0, 0.0, 0.5, 0.4, 0.3))
+    let ball = w.add(playground.rigid.Body3.ball(5.0, 3.0, 0.0, 0.5))
+    run3(mut w, 300)
+    assert near(w.position(box).1, 0.4, 0.01) && near(w.position(ball).1, 0.5, 0.01)
+    for i in [box, ball] { assert size3(w.velocity(i)) < 0.02 && size3(w.spin(i)) < 0.02 }
+    // 箱は 4 点、球は 1 点で触れる。
+    assert w.stats().points == 5
+}
+
+test "Rigid3: a box dropped on its corner ends up lying on a face" {
+    let w = floor3(0.6)
+    let b = w.add(turned(playground.rigid.Body3.box(0.0, 3.0, 0.0, 0.5, 0.5, 0.5), 0.6, 0.0, 0.8, 0.9))
+    run3(mut w, 600)
+    assert near(w.position(b).1, 0.5, 0.01) && size3(w.spin(b)) < 0.02
+}
+
+test "Rigid3: crossed bars touch along their edges" {
+    let w = playground.rigid.World3.new(0.0, -10.0, 0.0)
+    // 45° 傾けて稜線を上に向けた棒の上に、同じく稜線を下に向けた棒を直角に渡す。
+    let _ = w.add(turned(playground.rigid.Body3.fixed(0.0, 0.0, 0.0, 5.0, 0.5, 0.5), 1.0, 0.0, 0.0, 0.7853982))
+    let b = w.add(turned(playground.rigid.Body3 { friction: 1.0, ..playground.rigid.Body3.box(0.0, 1.45, 0.0, 0.5, 0.5, 3.0) }, 0.0, 0.0, 1.0, 0.7853982))
+    run3(mut w, 30)
+    // 稜線までの距離は 0.5 √2 ずつ。
+    assert near(w.position(b).1, 1.4142, 0.02)
+    assert w.stats().points == 1
+}
+
+test "Rigid3: friction holds a box on a slope and a slippery box slides" {
+    for want in [(0.5f32, true), (0.1f32, false)] {
+        let w = playground.rigid.World3.new(0.0, -10.0, 0.0)
+        // z 軸まわりに 0.3 rad 傾けた床。tan 0.3 = 0.309。
+        let _ = w.add(turned(playground.rigid.Body3 { friction: want.0, ..playground.rigid.Body3.fixed(0.0, 0.0, 0.0, 50.0, 0.5, 50.0) }, 0.0, 0.0, 1.0, 0.3))
+        let x = 0.0 - std.f32.sin(0.3)
+        let y = std.f32.cos(0.3)
+        let b = w.add(turned(playground.rigid.Body3 { friction: want.0, ..playground.rigid.Body3.box(x, y, 0.0, 0.5, 0.5, 0.5) }, 0.0, 0.0, 1.0, 0.3))
+        run3(mut w, 120)
+        let moved = (w.position(b).0 - x).abs()
+        if want.1 { assert moved < 0.02 } else {
+            // 加速度は g (sin θ - μ cos θ)。
+            let a = 10.0 * (std.f32.sin(0.3) - 0.1 * std.f32.cos(0.3))
+            assert near(moved, 0.5 * a * 4.0 * std.f32.cos(0.3), 0.1)
+        }
+    }
+}
+
+test "Rigid3: a pushed ball starts rolling without slipping" {
+    let w = floor3(0.6)
+    let b = w.add(playground.rigid.Body3 { vx: 3.0, ..playground.rigid.Body3.ball(0.0, 0.5, 0.0, 0.5) })
+    run3(mut w, 120)
+    // 滑りが止まると速さは 5/7 になり、v = ω r。
+    assert near(w.velocity(b).0, 3.0 * 5.0 / 7.0, 0.05)
+    assert near(w.spin(b).2, 0.0 - w.velocity(b).0 / 0.5, 0.05)
+}
+
+test "Rigid3: a box spinning on the floor is stopped by friction" {
+    let w = floor3(0.6)
+    let b = w.add(playground.rigid.Body3 { wy: 5.0, ..playground.rigid.Body3.box(0.0, 0.5, 0.0, 0.5, 0.5, 0.5) })
+    run3(mut w, 120)
+    assert size3(w.spin(b)) < 0.01 && near(w.position(b).0, 0.0, 0.05) && near(w.position(b).1, 0.5, 0.01)
+}
+
+test "Rigid3: a bouncing ball keeps the fraction of speed given by restitution" {
+    let w = floor3(0.6)
+    let b = w.add(playground.rigid.Body3 { restitution: 0.8, ..playground.rigid.Body3.ball(0.0, 5.5, 0.0, 0.5) })
+    let top: f32 = 0.0
+    let rising = false
+    for _ in 0..200 {
+        w.step(DT)
+        if w.velocity(b).1 > 0.5 { rising = true }
+        if rising { top = std.num.max(top, w.position(b).1) }
+    }
+    // 5m 落ちて速さが 0.8 倍になれば、高さは 0.64 倍。
+    assert near(top - 0.5, 3.2, 0.25)
+}
+
+test "Rigid3: an off-center hit conserves momentum and angular momentum" {
+    let w = playground.rigid.World3.new(0.0, 0.0, 0.0)
+    let _ = w.add(playground.rigid.Body3 { vx: 1.0, ..playground.rigid.Body3.box(0.0, 0.0, 0.0, 0.5, 0.5, 0.5) })
+    let _ = w.add(turned(playground.rigid.Body3 { vx: -1.0, vy: 0.5, ..playground.rigid.Body3.box(2.0, 0.2, 0.3, 0.5, 0.5, 0.5) }, 0.6, 0.0, 0.8, 0.7))
+    let before = momentum3(w)
+    run3(mut w, 90)
+    let after = momentum3(w)
+    for k in 0..3u64 { assert near(before[k], after[k], 1.0e-4) }
+    // 接触点の腕は 1 step の間固定するので、角運動量は近似的にだけ保たれる。
+    for k in 3..6u64 { assert near(before[k], after[k], 0.02) }
+    // 本当にぶつかっている。
+    assert w.velocity(1).0 < 0.5
+}
+// 質量 1、1 辺 1 の立方体の並進運動量と、原点まわりの角運動量。
+priv fn momentum3(w: playground.rigid.World3) -> [f32; 6] {
+    let t: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 1..w.len() + 1 {
+        let p = w.position(i)
+        let v = w.velocity(i)
+        let s = w.spin(i)
+        t[0] += v.0
+        t[1] += v.1
+        t[2] += v.2
+        t[3] += p.1 * v.2 - p.2 * v.1 + s.0 / 6.0
+        t[4] += p.2 * v.0 - p.0 * v.2 + s.1 / 6.0
+        t[5] += p.0 * v.1 - p.1 * v.0 + s.2 / 6.0
+    }
+    t
+}
+
+test "Rigid3: a body spinning about its middle axis flips over" {
+    // 中間の慣性をもつ軸まわりの回転は不安定で、向きが裏返る (ジャニベコフ効果)。
+    let w = playground.rigid.World3.new(0.0, 0.0, 0.0)
+    let b = w.add(playground.rigid.Body3 { wx: 0.01, wy: 8.0, ..playground.rigid.Body3.box(0.0, 0.0, 0.0, 1.0, 0.6, 0.2) })
+    let least: f32 = 1.0
+    for _ in 0..600 {
+        w.step(DT)
+        // 物体の y 軸の y 成分。
+        let q = w.rotation(b)
+        least = std.num.min(least, 1.0 - 2.0 * (q.0 * q.0 + q.2 * q.2))
+    }
+    assert least < -0.5
+    // 数値誤差で加速しない。
+    assert size3(w.spin(b)) < 12.0
+}
+
+test "Rigid3: a tower of thirty boxes stays standing" {
+    let w = floor3(0.6)
+    for i in 0..30u64 { let _ = w.add(playground.rigid.Body3.box(0.0, i.to_f32() + 0.5, 0.0, 0.5, 0.5, 0.5)) }
+    run3(mut w, 600)
+    for i in 0..30u64 {
+        let p = w.position(i + 2)
+        assert near(p.0, 0.0, 0.1) && near(p.2, 0.0, 0.1)
+        // 接触は柔らかく解くので、重みで高さの 2% ほど沈む (Box3D も同じだけ沈む)。
+        assert p.1 <= i.to_f32() + 0.5 && p.1 > (i.to_f32() + 0.5) * 0.97 - 0.01
+    }
+}
+
+test "Rigid3: fast bodies do not pass through thin walls" {
+    let w = playground.rigid.World3.new(0.0, 0.0, 0.0)
+    let _ = w.add(playground.rigid.Body3.fixed(0.0, 0.0, 0.0, 0.05, 10.0, 10.0))
+    let ids: Vec<u64> = []
+    for i in 0..8u64 {
+        let y = i.to_f32() * 1.5 - 5.0
+        let vx = 100.0 + i.to_f32() * 50.0
+        ids.push(w.add(playground.rigid.Body3 { vx, ..playground.rigid.Body3.ball(-20.0 - i.to_f32(), y, 0.0, 0.1) }))
+        ids.push(w.add(playground.rigid.Body3 { vx, ..playground.rigid.Body3.box(-20.0 - i.to_f32(), y, 3.0, 0.1, 0.1, 0.1) }))
+    }
+    run3(mut w, 60)
+    for i in ids { assert w.position(i).0 < 0.0 }
+}
+
+test "Rigid3: a plank touching more bodies than there are colors still supports them all" {
+    let w = floor3(0.6)
+    let plank = w.add(playground.rigid.Body3.box(0.0, 0.25, 0.0, 6.0, 0.25, 6.0))
+    let ids: Vec<u64> = []
+    for i in 0..100u64 { ids.push(w.add(playground.rigid.Body3.box((i % 10).to_f32() - 4.5, 1.2, (i / 10).to_f32() - 4.5, 0.45, 0.45, 0.45))) }
+    run3(mut w, 240)
+    assert near(w.position(plank).1, 0.25, 0.02)
+    for i in ids { assert near(w.position(i).1, 0.95, 0.03) }
+}
+
+test "Rigid3: removing the bottom of a stack lets the rest fall, and its number is reused" {
+    let w = floor3(0.6)
+    let ids: Vec<u64> = []
+    for i in 0..4u64 { ids.push(w.add(playground.rigid.Body3.box(0.0, i.to_f32() + 0.5, 0.0, 0.5, 0.5, 0.5))) }
+    run3(mut w, 60)
+    w.remove(ids[0])
+    run3(mut w, 120)
+    for i in 1..4u64 { assert near(w.position(ids[i]).1, i.to_f32() - 0.5, 0.03) }
+    let ball = w.add(playground.rigid.Body3.ball(0.0, 10.0, 0.0, 0.3))
+    assert ball == ids[0]
+    run3(mut w, 300)
+    assert w.position(ball).1 > 0.29 && w.position(ball).1 < 3.5
+}
+
+test "Rigid3: contacts disappear when bodies separate, and the same input gives the same result" {
+    let a = tumble3()
+    let b = tumble3()
+    for i in 1..a.len() + 1 {
+        assert a.position(i).0 == b.position(i).0 && a.position(i).1 == b.position(i).1 && a.position(i).2 == b.position(i).2
+    }
+    a.gravity_y = 0.0
+    for i in 2..a.len() + 1 {
+        let p = a.position(i)
+        a.set_velocity(i, (p.0 * 4.0, p.1 * 4.0 + 2.0, p.2 * 4.0), (0.0, 0.0, 0.0))
+    }
+    run3(mut a, 600)
+    assert a.stats().points == 0 && a.stats().pairs == 0
+}
+priv fn tumble3() -> playground.rigid.World3 {
+    let w = floor3(0.6)
+    for i in 0..300u64 {
+        let x = (i % 6).to_f32() * 1.1 - 3.0
+        let z = (i / 6 % 6).to_f32() * 1.1 - 3.0
+        let y = (i / 36).to_f32() * 1.2 + 1.0
+        let b = if i % 3 == 0 { playground.rigid.Body3.ball(x, y, z, 0.45) } else { turned(playground.rigid.Body3.box(x, y, z, 0.5, 0.3, 0.4), 0.6, 0.0, 0.8, i.to_f32()) }
+        let _ = w.add(b)
+    }
+    run3(mut w, 200)
+    w
+}
+
+test "Rigid3: a body spinning half a turn or more per step ends up at the right angle" {
+    for spin in [30.0f32, -180.0, 180.0, 360.0, 500.0] {
+        let w = playground.rigid.World3.new(0.0, 0.0, 0.0)
+        let b = w.add(playground.rigid.Body3 { wz: spin, ..playground.rigid.Body3.box(0.0, 0.0, 0.0, 0.5, 0.5, 0.5) })
+        w.step(DT)
+        let q = w.rotation(b)
+        let half = spin * DT * 0.5
+        // 四元数は符号を反転しても同じ向きを表す。
+        assert near((q.2 * std.f32.sin(half) + q.3 * std.f32.cos(half)).abs(), 1.0, 0.001)
+    }
+}
+
+test "Rigid3: a wall stops bodies whose speed or time step suddenly grows" {
+    for case in [(-10.0f32, 0.0f32, 1200.0f32, 0.016666667f32, 0.016666667f32), (-1.0, 60.0, 60.0, 0.001, 0.033333333)] {
+        let w = playground.rigid.World3.new(0.0, 0.0, 0.0)
+        let _ = w.add(playground.rigid.Body3.fixed(0.0, 0.0, 0.0, 0.02, 5.0, 5.0))
+        let b = w.add(playground.rigid.Body3 { vx: case.1, ..playground.rigid.Body3.ball(case.0, 0.0, 0.0, 0.1) })
+        w.step(case.3)
+        if case.2 != case.1 { w.set_velocity(b, (case.2, 0.0, 0.0), (0.0, 0.0, 0.0)) }
+        for _ in 0..4 { w.step(case.4) }
+        assert w.position(b).0 < 0.0
+    }
+}
+
+test "Rigid3: removing a body twice frees its number only once" {
+    let w = floor3(0.6)
+    let a = w.add(playground.rigid.Body3.ball(0.0, 3.0, 0.0, 0.5))
+    w.remove(a)
+    w.remove(a)
+    w.step(DT)
+    w.remove(a)
+    w.step(DT)
+    let b = w.add(playground.rigid.Body3.ball(0.0, 3.0, 0.0, 0.5))
+    let c = w.add(playground.rigid.Body3.ball(5.0, 3.0, 0.0, 0.5))
+    assert b == a && c != b
+}
+
+test "Rigid3: a settled tower rests without gaps, and falls when its bottom is taken away" {
+    let w = floor3(0.6)
+    for i in 0..12u64 { let _ = w.add(playground.rigid.Body3.box(0.0, i.to_f32() + 0.5, 0.0, 0.5, 0.5, 0.5)) }
+    run3(mut w, 300)
+    assert w.resting() == 12
+    let top = w.position(13)
+    run3(mut w, 300)
+    assert w.position(13) == top
+    for i in 3..14u64 { assert near(w.position(i).1 - w.position(i - 1).1, 1.0, 0.01) }
+    w.remove(2)
+    run3(mut w, 120)
+    for i in 3..14u64 { assert near(w.position(i).1, i.to_f32() - 2.5, 0.06) }
+}
+
+test "Rigid3: a resting plank tips over when a weight is put on its overhang" {
+    for heavy in [false, true] {
+        let w = floor3(0.6)
+        let _ = w.add(playground.rigid.Body3.fixed(0.0, 2.0, 0.0, 1.0, 2.0, 1.0))
+        let plank = w.add(playground.rigid.Body3.box(0.5, 4.1, 0.0, 2.0, 0.1, 0.5))
+        run3(mut w, 200)
+        assert w.resting() == 1
+        // ごくゆっくり載せるので、強い衝突ではなく荷重の変化だけで起きなければならない。
+        let load = playground.rigid.Body3.box(2.2, 4.4, 0.0, 0.2, 0.2, 0.2)
+        let _ = w.add(playground.rigid.Body3 { density: if heavy { 20.0 } else { 0.5 }, ..load })
+        run3(mut w, 240)
+        assert if heavy { w.position(plank).1 < 3.0 } else { near(w.position(plank).1, 4.1, 0.02) }
+    }
+}
+
+test "Rigid3: gravity over a long step does not carry a body through a thin floor" {
+    for (height, round) in [(0.15f32, true), (0.15f32, false), (1.0f32, true), (3.0f32, true), (3.0f32, false)] {
+        // 重力を最初から掛けるときと、組ができた後で掛けるとき。
+        for late in [false, true] {
+            for dt in [0.1f32, 0.25f32, 0.5f32] {
+                let w = playground.rigid.World3.new(0.0, if late { 0.0 } else { -10.0 }, 0.0)
+                let _ = w.add(playground.rigid.Body3.fixed(0.0, 0.0, 0.0, 5.0, 0.02, 5.0))
+                let b = w.add(if round { playground.rigid.Body3.ball(0.0, height, 0.0, 0.1) } else { playground.rigid.Body3.box(0.0, height, 0.0, 0.1, 0.1, 0.1) })
+                if late { w.step(DT) }
+                w.gravity_y = -10.0
+                for _ in 0..12 {
+                    w.step(dt)
+                    assert w.position(b).1 > 0.0
+                }
+            }
+        }
+    }
+}

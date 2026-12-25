@@ -1,0 +1,660 @@
+// 3D の接触。衝突判定の結果を拘束の行へ直し、8 組ずつ解く。
+// 接触面は 1 枚につき最大 4 点。4 点とも同じ平面上なので、中心での相対速度 6 成分
+// (法線 n・接線 1・接線 2 の並進と、同じ 3 軸まわりの回転) だけ求めれば、各点の速度は x と y の 1 次式になる。
+namespace playground.rigid
+
+// 4 点は、0 と 1、2 と 3 がそれぞれ向かい合うように並ぶ。隣り合う 0 と 2、1 と 3 を組にして 2 点ずつ解く。
+// N = 法線 (A から B 向き)。A1..B2 = 接線 1・2 まわりの回転を、各物体の回転の変数へ写す行。R?? = 中心からの腕。
+// X, Y = 点の位置。M = 有効質量 (組になる点の影響を見込んで小さくした値)。K = 別の組の点への影響 (01, 03, 12, 23)。
+// L = 力積。S = 今の隙間。ここまでを push3 が毎回読むので、先頭に並べる。
+priv const C3_N: u64 = 0
+priv const C3_A1: u64 = 3
+priv const C3_A2: u64 = 6
+priv const C3_B1: u64 = 9
+priv const C3_B2: u64 = 12
+priv const C3_RA1: u64 = 15
+priv const C3_RA2: u64 = 16
+priv const C3_RB1: u64 = 17
+priv const C3_RB2: u64 = 18
+priv const C3_X: u64 = 19
+priv const C3_Y: u64 = 23
+priv const C3_M: u64 = 27
+priv const C3_K: u64 = 31
+priv const C3_L: u64 = 35
+priv const C3_S: u64 = 39
+// Z = step 開始時の隙間。T1, T2 = 接線。C = 法線側の力積が摩擦側の速度に与える変化。F = 摩擦 3 成分の有効質量。
+// LT = 接線 2 方向とねじれの力積。
+priv const C3_Z: u64 = 43
+priv const C3_T1: u64 = 47
+priv const C3_T2: u64 = 50
+priv const C3_AN: u64 = 53
+priv const C3_BN: u64 = 56
+priv const C3_RAN: u64 = 59
+priv const C3_RBN: u64 = 60
+priv const C3_C: u64 = 61
+priv const C3_F: u64 = 70
+priv const C3_LT: u64 = 76
+priv const C3_LEVER: u64 = 79
+priv const C3_FRICTION: u64 = 80
+// 接触面を作ったときの隙間と、それ以降の相対移動 (接線 1, 接線 2, ねじれ)。
+priv const C3_MADE: u64 = 81
+priv const C3_SLID: u64 = 85
+// 1 点が支えられる力積の上限。壊れる物体だけが使う。
+priv const C3_CAP: u64 = 88
+priv const ROWS3: u64 = 89
+priv const NO_CAP: f32 = 1.0e30
+
+priv const E3_BOUNCE: u64 = 0
+priv const E3_V: u64 = 1
+priv const E3_PEAK: u64 = 5
+priv const EXTRA3: u64 = 9
+
+// 回転行列。x, y, z は物体の軸の向き。
+@derive(Copy)
+priv struct Basis {
+    x: V3
+    y: V3
+    z: V3
+}
+@inline(always)
+priv fn basis(q: Lanes) -> Basis {
+    let one = splat(1.0)
+    let x2 = q.x + q.x
+    let y2 = q.y + q.y
+    let z2 = q.z + q.z
+    let xx = q.x * x2
+    let yy = q.y * y2
+    let zz = q.z * z2
+    let xy = q.x * y2
+    let xz = q.x * z2
+    let yz = q.y * z2
+    let wx = q.w * x2
+    let wy = q.w * y2
+    let wz = q.w * z2
+    Basis { x: v3(one - yy - zz, xy + wz, xz - wy), y: v3(xy - wz, one - xx - zz, yz + wx), z: v3(xz + wy, yz - wx, one - xx - yy) }
+}
+@inline(always) priv fn into(b: Basis, v: V3) -> V3 { V3 { x: dot(b.x, v), y: dot(b.y, v), z: dot(b.z, v) } }
+@inline(always) priv fn out_of(b: Basis, v: V3) -> V3 { axpy(v.x, b.x, axpy(v.y, b.y, scale3(v.z, b.z))) }
+
+// 中心での法線方向の相対速度と、接線まわりの角速度。移動量に使えば隙間の変化になる。
+@derive(Copy)
+priv struct Approach {
+    n: simd<f32, 8>
+    a1: simd<f32, 8>
+    a2: simd<f32, 8>
+    b1: simd<f32, 8>
+    b2: simd<f32, 8>
+}
+@inline(always)
+priv fn approach(r: [f32], a: Twin, b: Twin) -> Approach {
+    let a1 = dot(row3(r, C3_A1), head(a.q))
+    let a2 = dot(row3(r, C3_A2), head(a.q))
+    let b1 = dot(row3(r, C3_B1), head(b.q))
+    let b2 = dot(row3(r, C3_B2), head(b.q))
+    let n = dot(row3(r, C3_N), sub3(head(b.p), head(a.p)))
+    let far = fnma(row(r, C3_RB1), b2, row(r, C3_RB2) * b1)
+    let near = fnma(row(r, C3_RA1), a2, row(r, C3_RA2) * a1)
+    Approach { n: n + (far - near), a1, a2, b1, b2 }
+}
+@inline(always)
+priv fn at_point(r: [f32], k: u64, v: Approach) -> simd<f32, 8> {
+    fma(row(r, C3_Y + k), v.b1 - v.a1, fnma(row(r, C3_X + k), v.b2 - v.a2, v.n))
+}
+
+// 力積が速度に与える変化。質量の逆数を掛ける前の値。
+@derive(Copy)
+priv struct Load {
+    push: V3
+    ua: V3
+    ub: V3
+}
+// f は法線・接線 1・接線 2 の力、t は同じ 3 軸まわりのトルク (どちらも接触面の中心で B に働く分)。
+@inline(always)
+priv fn load_of(r: [f32], f: V3, t: V3) -> Load {
+    let arm_a = v3(row(r, C3_RAN), row(r, C3_RA1), row(r, C3_RA2))
+    let arm_b = v3(row(r, C3_RBN), row(r, C3_RB1), row(r, C3_RB2))
+    let ta = add_cross(t, arm_a, f)
+    let tb = add_cross(t, arm_b, f)
+    Load {
+        push: axpy(f.x, row3(r, C3_N), axpy(f.y, row3(r, C3_T1), scale3(f.z, row3(r, C3_T2))))
+        ua: axpy(ta.x, row3(r, C3_AN), axpy(ta.y, row3(r, C3_A1), scale3(ta.z, row3(r, C3_A2))))
+        ub: axpy(tb.x, row3(r, C3_BN), axpy(tb.y, row3(r, C3_B1), scale3(tb.z, row3(r, C3_B2))))
+    }
+}
+// 行に残っている力積の合計を、中心に働く力とトルクに直したもの。
+@inline(always)
+priv fn held_load(r: [f32]) -> Load {
+    let l1 = row(r, C3_L)
+    let l2 = row(r, C3_L + 1)
+    let l3 = row(r, C3_L + 2)
+    let l4 = row(r, C3_L + 3)
+    let t1 = fma(l1, row(r, C3_Y), l2 * row(r, C3_Y + 1)) + fma(l3, row(r, C3_Y + 2), l4 * row(r, C3_Y + 3))
+    let t2 = splat(0.0) - (fma(l1, row(r, C3_X), l2 * row(r, C3_X + 1)) + fma(l3, row(r, C3_X + 2), l4 * row(r, C3_X + 3)))
+    let lt = row3(r, C3_LT)
+    load_of(r, v3((l1 + l2) + (l3 + l4), lt.x, lt.y), v3(lt.z, t1, t2))
+}
+@inline(always)
+priv fn shove(r: [f32], mut vel: [Duo], ia: [u64; 8], ib: [u64; 8], a: Twin, b: Twin, f: V3, t: V3) {
+    let l = load_of(r, f, t)
+    kick(mut vel, ia, ib, a, b, l.push, l.ua, l.ub)
+}
+@inline(always)
+priv fn add_cross(t: V3, r: V3, f: V3) -> V3 {
+    V3 { x: fma(r.y, f.z, fnma(r.z, f.y, t.x)), y: fma(r.z, f.x, fnma(r.x, f.z, t.y)), z: fma(r.x, f.y, fnma(r.y, f.x, t.z)) }
+}
+@inline(always)
+priv fn kick(mut vel: [Duo], ia: [u64; 8], ib: [u64; 8], a: Twin, b: Twin, push: V3, ua: V3, ub: V3) {
+    let ma = a.p.w
+    let mb = b.p.w
+    scatter_twin(Twin {
+        p: Lanes { x: fnma(ma, push.x, a.p.x), y: fnma(ma, push.y, a.p.y), z: fnma(ma, push.z, a.p.z), w: ma }
+        q: Lanes { x: fnma(ma, ua.x, a.q.x), y: fnma(ma, ua.y, a.q.y), z: fnma(ma, ua.z, a.q.z), w: a.q.w }
+    }, mut vel, ia)
+    scatter_twin(Twin {
+        p: Lanes { x: fma(mb, push.x, b.p.x), y: fma(mb, push.y, b.p.y), z: fma(mb, push.z, b.p.z), w: mb }
+        q: Lanes { x: fma(mb, ub.x, b.q.x), y: fma(mb, ub.y, b.q.y), z: fma(mb, ub.z, b.q.z), w: b.q.w }
+    }, mut vel, ib)
+}
+
+// 4 点の法線を隣り合う 2 点ずつ解き、力積の合計を (力, 接線 1 まわりのトルク, 接線 2 まわりのトルク) で返す。
+// aim は速度 0 のときの力積、gain は速度 1 あたりに減らす力積。
+// 2 点を同時に解くと依存の鎖が半分になり、CPU が次の束へ先に進める。
+// single は接触点が 1 点だけの束 (相手が球かカプセル)。点は接触面の中心にあるので、並進だけを見ればよい。
+@inline(always)
+priv fn normals(mut r: [f32], v: Approach, aim: [simd<f32, 8>; 4], gain: [simd<f32, 8>; 4], capped: bool, single: bool) -> V3 {
+    if single {
+        let p = held_in(r, fnma(gain[0], v.n, aim[0]), capped)
+        let d = p - row(r, C3_L)
+        put(mut r, C3_L, p)
+        return v3(d, splat(0.0), splat(0.0))
+    }
+    let p0 = held_in(r, fnma(gain[0], at_point(r, 0, v), aim[0]), capped)
+    let p2 = held_in(r, fnma(gain[2], at_point(r, 2, v), aim[2]), capped)
+    let d0 = p0 - row(r, C3_L)
+    let d2 = p2 - row(r, C3_L + 2)
+    let p1 = held_in(r, fnma(gain[1], fma(d2, row(r, C3_K + 2), fma(d0, row(r, C3_K), at_point(r, 1, v))), aim[1]), capped)
+    let p3 = held_in(r, fnma(gain[3], fma(d2, row(r, C3_K + 3), fma(d0, row(r, C3_K + 1), at_point(r, 3, v))), aim[3]), capped)
+    let d1 = p1 - row(r, C3_L + 1)
+    let d3 = p3 - row(r, C3_L + 3)
+    put(mut r, C3_L, p0)
+    put(mut r, C3_L + 1, p1)
+    put(mut r, C3_L + 2, p2)
+    put(mut r, C3_L + 3, p3)
+    V3 {
+        x: (d0 + d2) + (d1 + d3)
+        y: fma(d0, row(r, C3_Y), d2 * row(r, C3_Y + 2)) + fma(d1, row(r, C3_Y + 1), d3 * row(r, C3_Y + 3))
+        z: splat(0.0) - (fma(d0, row(r, C3_X), d2 * row(r, C3_X + 2)) + fma(d1, row(r, C3_X + 1), d3 * row(r, C3_X + 3)))
+    }
+}
+@inline(always)
+priv fn held_in(r: [f32], p: simd<f32, 8>, capped: bool) -> simd<f32, 8> {
+    let p = max(p, splat(0.0))
+    if capped { min(p, row(r, C3_CAP)) } else { p }
+}
+
+// めり込みを押し戻しながら法線方向だけを解く。
+@inline(always)
+priv fn push3(mut r: [f32], ids: [u32], mut vel: [Duo], soft: Soft, inv_h: f32, capped: bool, single: bool) {
+    let zero = splat(0.0)
+    let one = splat(1.0)
+    let scale = splat(soft.scale)
+    let bias = splat(soft.bias)
+    let rate = splat(inv_h)
+    let limit = splat(-MAX_PUSH)
+    let ia = eight(ids, 0)
+    let ib = eight(ids, 8)
+    let a = gather_twin(vel, ia)
+    let b = gather_twin(vel, ib)
+    let v = approach(r, a, b)
+    let aim: [simd<f32, 8>; 4] = [zero, zero, zero, zero]
+    let gain: [simd<f32, 8>; 4] = [zero, zero, zero, zero]
+    for k in 0..if single { 1u64 } else { 4 } {
+        let s = row(r, C3_S + k)
+        let m = row(r, C3_M + k)
+        let open = s > zero
+        let g = pick(open, one, scale)
+        aim[k] = fnma(m, pick(open, s * rate, max(s * bias, limit)), g * row(r, C3_L + k))
+        gain[k] = m * g
+    }
+    let t = normals(mut r, v, aim, gain, capped, single)
+    // 質量の逆数を先に掛け、力の成分ごとに直接足し込む。
+    let wa = a.p.w
+    let wb = b.p.w
+    let fa = t.x * wa
+    let fb = t.x * wb
+    let a1 = if single { row(r, C3_RA2) * fa } else { fma(row(r, C3_RA2), t.x, t.y) * wa }
+    let a2 = if single { zero - row(r, C3_RA1) * fa } else { fnma(row(r, C3_RA1), t.x, t.z) * wa }
+    let b1 = if single { row(r, C3_RB2) * fb } else { fma(row(r, C3_RB2), t.x, t.y) * wb }
+    let b2 = if single { zero - row(r, C3_RB1) * fb } else { fnma(row(r, C3_RB1), t.x, t.z) * wb }
+    let n = row3(r, C3_N)
+    let ja1 = row3(r, C3_A1)
+    let ja2 = row3(r, C3_A2)
+    let jb1 = row3(r, C3_B1)
+    let jb2 = row3(r, C3_B2)
+    scatter_twin(Twin {
+        p: Lanes { x: fnma(fa, n.x, a.p.x), y: fnma(fa, n.y, a.p.y), z: fnma(fa, n.z, a.p.z), w: wa }
+        q: Lanes { x: fnma(a2, ja2.x, fnma(a1, ja1.x, a.q.x)), y: fnma(a2, ja2.y, fnma(a1, ja1.y, a.q.y)), z: fnma(a2, ja2.z, fnma(a1, ja1.z, a.q.z)), w: a.q.w }
+    }, mut vel, ia)
+    scatter_twin(Twin {
+        p: Lanes { x: fma(fb, n.x, b.p.x), y: fma(fb, n.y, b.p.y), z: fma(fb, n.z, b.p.z), w: wb }
+        q: Lanes { x: fma(b2, jb2.x, fma(b1, jb1.x, b.q.x)), y: fma(b2, jb2.y, fma(b1, jb1.y, b.q.y)), z: fma(b2, jb2.z, fma(b1, jb1.z, b.q.z)), w: b.q.w }
+    }, mut vel, ib)
+}
+
+// 中心での接線 1・接線 2 方向の相対速度と、法線まわりの相対角速度。
+@inline(always)
+priv fn sliding(r: [f32], a: Twin, b: Twin, v: Approach) -> V3 {
+    let an = dot(row3(r, C3_AN), head(a.q))
+    let bn = dot(row3(r, C3_BN), head(b.q))
+    let dv = sub3(head(b.p), head(a.p))
+    let side1 = fnma(bn, row(r, C3_RB2), v.b2 * row(r, C3_RBN)) - fnma(an, row(r, C3_RA2), v.a2 * row(r, C3_RAN))
+    let side2 = fnma(v.b1, row(r, C3_RBN), bn * row(r, C3_RB1)) - fnma(v.a1, row(r, C3_RAN), an * row(r, C3_RA1))
+    V3 { x: dot(row3(r, C3_T1), dv) + side1, y: dot(row3(r, C3_T2), dv) + side2, z: bn - an }
+}
+
+// 押し戻しで付いた余計な速度を取り除き、摩擦とねじれも解く。動いた後の隙間を次の push3 のために残す。
+// last は step の最後の 1 回。接触面を使い回してよいか判断するため、相対移動を積算する。
+@inline(always)
+priv fn settle3(mut r: [f32], ids: [u32], mut vel: [Duo], shift: [Duo], inv_h: f32, last: bool, capped: bool, single: bool) {
+    let zero = splat(0.0)
+    let rate = splat(inv_h)
+    let ia = eight(ids, 0)
+    let ib = eight(ids, 8)
+    let ma = gather_twin(shift, ia)
+    let mb = gather_twin(shift, ib)
+    let moved = approach(r, ma, mb)
+    if last { put3(mut r, C3_SLID, add3(row3(r, C3_SLID), sliding(r, ma, mb, moved))) }
+    let a = gather_twin(vel, ia)
+    let b = gather_twin(vel, ib)
+    let v = approach(r, a, b)
+    let aim: [simd<f32, 8>; 4] = [zero, zero, zero, zero]
+    for k in 0..if single { 1u64 } else { 4 } {
+        let s = row(r, C3_Z + k) + if single { moved.n } else { at_point(r, k, moved) }
+        put(mut r, C3_S + k, s)
+        aim[k] = fnma(row(r, C3_M + k), max(s, zero) * rate, row(r, C3_L + k))
+    }
+    let slip = sliding(r, a, b, v)
+
+    let t = normals(mut r, v, aim, [row(r, C3_M), row(r, C3_M + 1), row(r, C3_M + 2), row(r, C3_M + 3)], capped, single)
+    let old = row3(r, C3_LT)
+    if single {
+        // 1 点の接触はねじれに抵抗しないので、摩擦は 2 方向だけになる。
+        let s1 = fma(row(r, C3_C), t.x, slip.x)
+        let s2 = fma(row(r, C3_C + 3), t.x, slip.y)
+        let g1 = fnma(row(r, C3_F), s1, fnma(row(r, C3_F + 1), s2, old.x))
+        let g2 = fnma(row(r, C3_F + 1), s1, fnma(row(r, C3_F + 3), s2, old.y))
+        let fit = within(g1, g2, row(r, C3_FRICTION) * row(r, C3_L))
+        put(mut r, C3_LT, g1 * fit)
+        put(mut r, C3_LT + 1, g2 * fit)
+        shove(r, mut vel, ia, ib, a, b, v3(t.x, g1 * fit - old.x, g2 * fit - old.y), v3(zero, zero, zero))
+        return
+    }
+    let s1 = slip.x + dot(row3(r, C3_C), t)
+    let s2 = slip.y + dot(row3(r, C3_C + 3), t)
+    let sn = slip.z + dot(row3(r, C3_C + 6), t)
+    let g1 = fnma(row(r, C3_F), s1, fnma(row(r, C3_F + 1), s2, fnma(row(r, C3_F + 2), sn, old.x)))
+    let g2 = fnma(row(r, C3_F + 1), s1, fnma(row(r, C3_F + 3), s2, fnma(row(r, C3_F + 4), sn, old.y)))
+    let gn = fnma(row(r, C3_F + 2), s1, fnma(row(r, C3_F + 4), s2, fnma(row(r, C3_F + 5), sn, old.z)))
+    let load = (row(r, C3_L) + row(r, C3_L + 1)) + (row(r, C3_L + 2) + row(r, C3_L + 3))
+    let cone = row(r, C3_FRICTION) * load
+    let fit = within(g1, g2, cone)
+    let twist = cone * row(r, C3_LEVER)
+    let p1 = g1 * fit
+    let p2 = g2 * fit
+    let pn = max(min(gn, twist), zero - twist)
+    put3(mut r, C3_LT, v3(p1, p2, pn))
+    shove(r, mut vel, ia, ib, a, b, v3(t.x, p1 - old.x, p2 - old.y), v3(pn - old.z, t.y, t.z))
+}
+// 摩擦の力積 (x, y) を大きさ most 以下に収める倍率。
+@inline(always)
+priv fn within(x: simd<f32, 8>, y: simd<f32, 8>, most: simd<f32, 8>) -> simd<f32, 8> {
+    min(splat(1.0), most / max(sqrt(fma(x, x, y * y)), splat(1.0e-12)))
+}
+
+@inline(always)
+priv fn bounce3(mut r: [f32], e: [f32], ids: [u32], mut vel: [Duo]) {
+    let zero = splat(0.0)
+    let k = row(e, E3_BOUNCE)
+    if (k > zero).bitmask() == 0 { return }
+    let ia = eight(ids, 0)
+    let ib = eight(ids, 8)
+    let a = gather_twin(vel, ia)
+    let b = gather_twin(vel, ib)
+    let v = approach(r, a, b)
+    let aim: [simd<f32, 8>; 4] = [zero, zero, zero, zero]
+    let gain: [simd<f32, 8>; 4] = [zero, zero, zero, zero]
+    for i in 0..4u64 {
+        let before = row(e, E3_V + i)
+        let on = (k > zero) & (before < splat(-BOUNCE_SPEED)) & (row(e, E3_PEAK + i) > zero)
+        // 対象でない点は gain 0 なので、力積はそのまま残る。
+        gain[i] = pick(on, row(r, C3_M + i), zero)
+        aim[i] = fnma(gain[i], k * before, row(r, C3_L + i))
+    }
+    let t = normals(mut r, v, aim, gain, true, false)
+    shove(r, mut vel, ia, ib, a, b, v3(t.x, zero, zero), v3(zero, t.y, t.z))
+}
+
+// 接触面の座標系。x = 法線 (A から B 向き)、y と z = 接線。
+// 接線は前回のものを引き継ぐので、面を選ぶ側が替わっても摩擦の向きや点の並びが変わらない。
+@inline(always)
+priv fn face_frame(r: [f32], n: V3) -> Basis {
+    let zero = splat(0.0)
+    let same = dot(row3(r, C3_N), n) > splat(0.9)
+    let fresh = pick3(abs(n.x) < splat(0.7), v3(zero, n.z, zero - n.y), v3(zero - n.z, zero, n.x))
+    let raw = pick3(same, row3(r, C3_T1), fresh)
+    let raw = axpy(zero - dot(n, raw), n, raw)
+    let t1 = scale3(splat(1.0) / sqrt(max(dot(raw, raw), splat(1.0e-12))), raw)
+    Basis { x: n, y: t1, z: cross(n, t1) }
+}
+
+// 接触面。点の位置は A の中心から接線 1・2 に沿った距離、height は法線に沿った高さ。
+priv struct Patch {
+    frame: Basis
+    height: simd<f32, 8>
+    x: [simd<f32, 8>; 4]
+    y: [simd<f32, 8>; 4]
+    z: [simd<f32, 8>; 4]
+    // 使う点は 1、使わない点は 0。
+    on: [simd<f32, 8>; 4]
+}
+// 引き継ぐ力積。
+priv struct Held {
+    l: [simd<f32, 8>; 4]
+    lt: V3
+}
+
+// 物体 1 つ分の、接触面の中心での動きやすさ。
+@derive(Copy)
+priv struct Give {
+    nn: simd<f32, 8>
+    n1: simd<f32, 8>
+    n2: simd<f32, 8>
+    q11: simd<f32, 8>
+    q12: simd<f32, 8>
+    q22: simd<f32, 8>
+    // 接線 1・接線 2・ねじれの速度が、(法線の力, 接線 1 まわり, 接線 2 まわり) から受ける変化。
+    c1: V3
+    c2: V3
+    cn: V3
+    f11: simd<f32, 8>
+    f12: simd<f32, 8>
+    f1n: simd<f32, 8>
+    f22: simd<f32, 8>
+    f2n: simd<f32, 8>
+    fnn: simd<f32, 8>
+}
+// turn は接触面の 3 軸を回転の変数へ写した行、r は (法線, 接線 1, 接線 2) で表した腕。
+@inline(always)
+priv fn give(m: simd<f32, 8>, turn: Basis, r: V3) -> Give {
+    let gnn = m * dot(turn.x, turn.x)
+    let gn1 = m * dot(turn.x, turn.y)
+    let gn2 = m * dot(turn.x, turn.z)
+    let g11 = m * dot(turn.y, turn.y)
+    let g12 = m * dot(turn.y, turn.z)
+    let g22 = m * dot(turn.z, turn.z)
+    // 法線・接線 1・接線 2 の単位の力で付く角速度。
+    let en = fnma(gn2, r.y, gn1 * r.z)
+    let e1 = fnma(g12, r.y, g11 * r.z)
+    let e2 = fnma(g22, r.y, g12 * r.z)
+    let pn = fnma(gnn, r.z, gn2 * r.x)
+    let p1 = fnma(gn1, r.z, g12 * r.x)
+    let p2 = fnma(gn2, r.z, g22 * r.x)
+    let qn = fnma(gn1, r.x, gnn * r.y)
+    let q1 = fnma(g11, r.x, gn1 * r.y)
+    let q2 = fnma(g12, r.x, gn2 * r.y)
+    Give {
+        nn: fma(e1, r.z, fnma(e2, r.y, m)), n1: e1, n2: e2, q11: g11, q12: g12, q22: g22
+        c1: v3(fnma(en, r.z, e2 * r.x), p1, p2), c2: v3(fnma(e1, r.x, en * r.y), q1, q2), cn: v3(en, gn1, gn2)
+        f11: fma(p2, r.x, fnma(pn, r.z, m)), f12: fnma(p1, r.x, pn * r.y), f1n: pn
+        f22: fma(qn, r.y, fnma(q1, r.x, m)), f2n: qn, fnn: gnn
+    }
+}
+@inline(always)
+priv fn apart(x: [simd<f32, 8>; 4], y: [simd<f32, 8>; 4], i: u64, j: u64) -> simd<f32, 8> {
+    let dx = x[i] - x[j]
+    let dy = y[i] - y[j]
+    fma(dx, dx, dy * dy)
+}
+@inline(always)
+priv fn swapped(on: simd<bool, 8>, v: [simd<f32, 8>; 4]) -> [simd<f32, 8>; 4] { [v[0], v[1], pick(on, v[3], v[2]), pick(on, v[2], v[3])] }
+@inline(always) priv fn add3(a: V3, b: V3) -> V3 { V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+// 接触面から拘束の行を作り、前回の力積を引き継いで速度に加える。
+// given なら引き継ぐ力積を held で受け取り、そうでなければ行に残っている前回の接触面と照らし合わせて決める。
+// whole なら力積の全部を、そうでなければ前回からの差だけを加える。前回の力積を引き継げなかったレーンのビット集合を返す。
+@inline(always)
+priv fn prepare3(
+    mut r: [f32], mut e: [f32], ia: [u64; 8], ib: [u64; 8], mut vel: [Duo], base: [Duo]
+    d: V3, ra: Basis, rb: Basis, inv_a: V3, inv_b: V3, patch: Patch, given: bool, held: Held, bouncy: bool, whole: bool, single: bool
+) -> u64 {
+    let before = (row(r, C3_L) + row(r, C3_L + 1)) + (row(r, C3_L + 2) + row(r, C3_L + 3))
+    let old = held_load(r)
+    let a = gather_twin(vel, ia)
+    let b = gather_twin(vel, ib)
+    let (new, push) = shape3(mut r, a, b, d, ra, rb, inv_a, inv_b, patch, given, held, single)
+    if bouncy { impact3(r, mut e, ia, ib, base) }
+    if whole { kick(mut vel, ia, ib, a, b, new.push, new.ua, new.ub) } else {
+        kick(mut vel, ia, ib, a, b, sub3(new.push, old.push), sub3(new.ua, old.ua), sub3(new.ub, old.ub))
+    }
+    (push < before * splat(0.5)).bitmask().to_u64()
+}
+// 接触面から拘束の行を作る。引き継いだ力積の合計と、そのうち法線の分を返す。
+@inline(always)
+priv fn shape3(
+    mut r: [f32], a: Twin, b: Twin, d: V3, ra: Basis, rb: Basis, inv_a: V3, inv_b: V3, patch: Patch, given: bool, held: Held, single: bool
+) -> (Load, simd<f32, 8>) {
+    let zero = splat(0.0)
+    let one = splat(1.0)
+    let frame = patch.frame
+    let points: u64 = if single { 1 } else { 4 }
+    let turn_a = Basis { x: mul3(inv_a, into(ra, frame.x)), y: mul3(inv_a, into(ra, frame.y)), z: mul3(inv_a, into(ra, frame.z)) }
+    let turn_b = Basis { x: mul3(inv_b, into(rb, frame.x)), y: mul3(inv_b, into(rb, frame.y)), z: mul3(inv_b, into(rb, frame.z)) }
+    // 同時に解く 0 と 2、1 と 3 が離れるように、2 と 3 を入れ替える。近い 2 点は互いに強く影響する。
+    let px = patch.x
+    let py = patch.y
+    let pz = patch.z
+    let on = patch.on
+    if !given && !single {
+        let swap = (on[3] > zero) & (apart(px, py, 0, 2) < apart(px, py, 0, 3) * splat(0.8))
+        if swap.any() {
+            px = swapped(swap, px)
+            py = swapped(swap, py)
+            pz = swapped(swap, pz)
+            on = swapped(swap, on)
+        }
+    }
+    let count = if single { on[0] } else { (on[0] + on[1]) + (on[2] + on[3]) }
+    let share = one / max(count, one)
+    let cx = if single { px[0] } else { (fma(px[0], on[0], px[1] * on[1]) + fma(px[2], on[2], px[3] * on[3])) * share }
+    let cy = if single { py[0] } else { (fma(py[0], on[0], py[1] * on[1]) + fma(py[2], on[2], py[3] * on[3])) * share }
+    let arm_a = v3(patch.height, cx, cy)
+    let arm_b = sub3(arm_a, into(frame, d))
+    let ka = give(a.q.w, turn_a, arm_a)
+    let kb = give(b.q.w, turn_b, arm_b)
+
+    let x: [simd<f32, 8>; 4] = [zero, zero, zero, zero]
+    let y: [simd<f32, 8>; 4] = [zero, zero, zero, zero]
+    let lever = zero
+    for k in 0..if single { 0 } else { points } {
+        x[k] = (px[k] - cx) * on[k]
+        y[k] = (py[k] - cy) * on[k]
+        lever = lever + sqrt(fma(x[k], x[k], y[k] * y[k]))
+    }
+    let lever = lever * share
+
+    let live = count > zero
+    let l = held.l
+    let lt = held.lt
+    if !given {
+        // 同じ番号の点が、動く側の物体から見て前回と同じ場所にあれば、力積を引き継ぐ。
+        let use_b = b.p.w > zero
+        let old_x = pick(use_b, row(r, C3_RB1), row(r, C3_RA1))
+        let old_y = pick(use_b, row(r, C3_RB2), row(r, C3_RA2))
+        let new_x = pick(use_b, arm_b.y, arm_a.y)
+        let new_y = pick(use_b, arm_b.z, arm_a.z)
+        let same = dot(row3(r, C3_N), frame.x) > splat(0.9)
+        let near = fma(lever, splat(0.25), splat(SLOP * 4.0))
+        let near = near * near
+        for k in 0..points {
+            // 2 と 3 は入れ替わっていることがある。
+            let other = if k < 2 { k } else { 5 - k }
+            for i in [other, k] {
+                let dx = (new_x + x[k]) - (old_x + row(r, C3_X + i))
+                let dy = (new_y + y[k]) - (old_y + row(r, C3_Y + i))
+                l[k] = pick(same & (fma(dx, dx, dy * dy) < near) & (on[k] > zero), row(r, C3_L + i), l[k])
+            }
+        }
+        lt = pick3(same & live, row3(r, C3_LT), v3(zero, zero, zero))
+    }
+
+    // 点 k に単位の力積を加えたときの、中心での速度の変化。
+    let nn = ka.nn + kb.nn
+    let n1 = ka.n1 + kb.n1
+    let n2 = ka.n2 + kb.n2
+    let q11 = ka.q11 + kb.q11
+    let q12 = ka.q12 + kb.q12
+    let q22 = ka.q22 + kb.q22
+    let gn: [simd<f32, 8>; 4] = [zero, zero, zero, zero]
+    let g1: [simd<f32, 8>; 4] = [zero, zero, zero, zero]
+    let g2: [simd<f32, 8>; 4] = [zero, zero, zero, zero]
+    let own: [simd<f32, 8>; 4] = [zero, zero, zero, zero]
+    for k in 0..points {
+        gn[k] = fma(n1, y[k], fnma(n2, x[k], nn))
+        g1[k] = fma(q11, y[k], fnma(q12, x[k], n1))
+        g2[k] = fma(q12, y[k], fnma(q22, x[k], n2))
+        own[k] = fma(y[k], g1[k], fnma(x[k], g2[k], gn[k]))
+        put(mut r, C3_X + k, x[k])
+        put(mut r, C3_Y + k, y[k])
+        put(mut r, C3_L + k, l[k])
+        put(mut r, C3_S + k, pz[k])
+        put(mut r, C3_Z + k, pz[k])
+        put(mut r, C3_MADE + k, pz[k])
+    }
+    if single { put(mut r, C3_M, pick(on[0] > zero, one / own[0], zero)) } else {
+        // 組になる 2 点は互いの力積を見ずに解く。2 点が近すぎて行き過ぎる分だけ、有効質量を小さくする。
+        let near: [simd<f32, 8>; 2] = [
+            abs(fma(y[2], g1[0], fnma(x[2], g2[0], gn[0]))) * on[0] * on[2]
+            abs(fma(y[3], g1[1], fnma(x[3], g2[1], gn[1]))) * on[1] * on[3]
+        ]
+        for k in 0..4u64 { put(mut r, C3_M + k, pick(on[k] > zero, one / max(own[k], splat(0.65) * (own[k] + near[k % 2])), zero)) }
+        put(mut r, C3_K, fma(y[1], g1[0], fnma(x[1], g2[0], gn[0])))
+        put(mut r, C3_K + 1, fma(y[3], g1[0], fnma(x[3], g2[0], gn[0])))
+        put(mut r, C3_K + 2, fma(y[2], g1[1], fnma(x[2], g2[1], gn[1])))
+        put(mut r, C3_K + 3, fma(y[3], g1[2], fnma(x[3], g2[2], gn[2])))
+    }
+
+    // 摩擦 2 方向とねじれは 3 元の連立方程式としてまとめて解く。
+    let f11 = ka.f11 + kb.f11
+    let f12 = ka.f12 + kb.f12
+    let f1n = ka.f1n + kb.f1n
+    let f22 = ka.f22 + kb.f22
+    let f2n = ka.f2n + kb.f2n
+    let fnn = ka.fnn + kb.fnn
+    let i11 = fnma(f2n, f2n, f22 * fnn)
+    let i12 = fnma(f12, fnn, f1n * f2n)
+    let i1n = fnma(f22, f1n, f12 * f2n)
+    let det = if single { fnma(f12, f12, f11 * f22) } else { fma(f11, i11, fma(f12, i12, f1n * i1n)) }
+    let inv = pick(live & (det > zero), one / det, zero)
+    if single {
+        put(mut r, C3_F, f22 * inv)
+        put(mut r, C3_F + 1, zero - f12 * inv)
+        put(mut r, C3_F + 3, f11 * inv)
+    } else {
+        put(mut r, C3_F, i11 * inv)
+        put(mut r, C3_F + 1, i12 * inv)
+        put(mut r, C3_F + 2, i1n * inv)
+        put(mut r, C3_F + 3, fnma(f1n, f1n, f11 * fnn) * inv)
+        put(mut r, C3_F + 4, fnma(f11, f2n, f12 * f1n) * inv)
+        put(mut r, C3_F + 5, fnma(f12, f12, f11 * f22) * inv)
+    }
+
+    put3(mut r, C3_N, frame.x)
+    put3(mut r, C3_T1, frame.y)
+    put3(mut r, C3_T2, frame.z)
+    put3(mut r, C3_AN, turn_a.x)
+    put3(mut r, C3_A1, turn_a.y)
+    put3(mut r, C3_A2, turn_a.z)
+    put3(mut r, C3_BN, turn_b.x)
+    put3(mut r, C3_B1, turn_b.y)
+    put3(mut r, C3_B2, turn_b.z)
+    put(mut r, C3_RAN, arm_a.x)
+    put(mut r, C3_RA1, arm_a.y)
+    put(mut r, C3_RA2, arm_a.z)
+    put(mut r, C3_RBN, arm_b.x)
+    put(mut r, C3_RB1, arm_b.y)
+    put(mut r, C3_RB2, arm_b.z)
+    put3(mut r, C3_C, add3(ka.c1, kb.c1))
+    put3(mut r, C3_C + 3, add3(ka.c2, kb.c2))
+    put3(mut r, C3_C + 6, add3(ka.cn, kb.cn))
+    put3(mut r, C3_LT, lt)
+    put(mut r, C3_LEVER, lever)
+    put3(mut r, C3_SLID, v3(zero, zero, zero))
+    let push = (l[0] + l[1]) + (l[2] + l[3])
+    let t1 = fma(l[0], y[0], l[1] * y[1]) + fma(l[2], y[2], l[3] * y[3])
+    let t2 = zero - (fma(l[0], x[0], l[1] * x[1]) + fma(l[2], x[2], l[3] * x[3]))
+    (load_of(r, v3(push, lt.x, lt.y), v3(lt.z, t1, t2)), push)
+}
+
+@inline(always)
+priv fn nothing_held() -> Held {
+    let zero = splat(0.0)
+    Held { l: [zero, zero, zero, zero], lt: v3(zero, zero, zero) }
+}
+
+// 跳ね返りのため、衝突前の相対速度を残す。
+@inline(never)
+priv fn impact3(r: [f32], mut e: [f32], ia: [u64; 8], ib: [u64; 8], base: [Duo]) {
+    let v = approach(r, gather_twin(base, ia), gather_twin(base, ib))
+    for k in 0..4u64 {
+        put(mut e, E3_V + k, at_point(r, k, v))
+        put(mut e, E3_PEAK + k, splat(0.0))
+    }
+}
+
+// 接触面を作ってからの相対移動が、8 組とも REUSE 未満か。
+priv const REUSE: f32 = 0.02
+@inline(always)
+priv fn steady3(r: [f32], single: bool) -> bool {
+    if single {
+        let slid = row3(r, C3_SLID)
+        let far = max(abs(row(r, C3_S) - row(r, C3_MADE)), sqrt(fma(slid.x, slid.x, slid.y * slid.y)))
+        return (far < splat(REUSE)).all()
+    }
+    let a = max(abs(row(r, C3_S) - row(r, C3_MADE)), abs(row(r, C3_S + 1) - row(r, C3_MADE + 1)))
+    let b = max(abs(row(r, C3_S + 2) - row(r, C3_MADE + 2)), abs(row(r, C3_S + 3) - row(r, C3_MADE + 3)))
+    let slid = row3(r, C3_SLID)
+    let turn = slid.z * row(r, C3_LEVER)
+    let far = max(max(a, b), sqrt(fma(slid.x, slid.x, fma(slid.y, slid.y, turn * turn))))
+    (far < splat(REUSE)).all()
+}
+// 前の step の接触面をそのまま使う。隙間だけを進める。whole でなければ、前回の力積はもう速度に入っている。
+// 形を作り直すより速いうえ、わずかな傾きで腕の長さが変わり続けることもないので、高く積んでも倒れにくい。
+@inline(always)
+priv fn reuse3(mut r: [f32], mut e: [f32], ids: [u32], mut vel: [Duo], base: [Duo], bouncy: bool, whole: bool) {
+    for k in 0..4u64 { put(mut r, C3_Z + k, row(r, C3_S + k)) }
+    if !bouncy && !whole { return }
+    let ia = eight(ids, 0)
+    let ib = eight(ids, 8)
+    if bouncy { impact3(r, mut e, ia, ib, base) }
+    if whole { apply_held(r, ia, ib, mut vel) }
+}
+@inline(never)
+priv fn apply_held(r: [f32], ia: [u64; 8], ib: [u64; 8], mut vel: [Duo]) {
+    let l = held_load(r)
+    kick(mut vel, ia, ib, gather_twin(vel, ia), gather_twin(vel, ib), l.push, l.ua, l.ub)
+}
+
+// 触れなくなった束の力積を消す。whole でなければ、速度に入っている分も取り除く。力積が残っていたレーンのビット集合を返す。
+priv fn release3(mut r: [f32], ids: [u32], mut vel: [Duo], whole: bool) -> u64 {
+    let zero = splat(0.0)
+    let lost = ((row(r, C3_L) + row(r, C3_L + 1)) + (row(r, C3_L + 2) + row(r, C3_L + 3)) > zero).bitmask().to_u64()
+    if lost != 0 && !whole {
+        let ia = eight(ids, 0)
+        let ib = eight(ids, 8)
+        let l = held_load(r)
+        kick(mut vel, ia, ib, gather_twin(vel, ia), gather_twin(vel, ib), sub3(v3(zero, zero, zero), l.push), sub3(v3(zero, zero, zero), l.ua), sub3(v3(zero, zero, zero), l.ub))
+    }
+    for k in 0..4u64 { put(mut r, C3_L + k, zero) }
+    put3(mut r, C3_LT, v3(zero, zero, zero))
+    lost
+}

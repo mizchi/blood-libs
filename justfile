@@ -39,6 +39,25 @@ crates-tables *args:
 ports-bench *args:
     python3 bench/ports.py "$@"
 
+physics-demo *args:
+    blood run --release playground.physdemo.main -- "$@"
+
+physics-test:
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/sand_tests.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/rigid2d_tests.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/rigid2d_inner_tests.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/rigid3d_tests.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/rigid3d_inner_tests.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/voxel_tests.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/crew.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/bands2d_tests.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/bands3d_tests.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/tiles_tests.blood --engine native
+    BLOOD_NO_VERDICT_CACHE=1 blood test physics/strips_tests.blood --engine native
+
+physics-bench *args:
+    python3 bench/physics.py "$@"
+
 sqlite *args:
     blood run --release playground.sqlite.main -- "$@"
 

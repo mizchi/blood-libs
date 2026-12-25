@@ -1,0 +1,185 @@
+// 外からは見えない組の管理を、総当たりと比べて確かめる。
+namespace playground.rigid
+
+priv fn scatter_bodies2(n: u64) -> World2 {
+    let w = World2.new(0.0, -10.0)
+    let _ = w.add(Body2.fixed(0.0, -1.0, 40.0, 1.0))
+    let _ = w.add(Body2.fixed(-14.0, 10.0, 1.0, 10.0))
+    let _ = w.add(Body2.fixed(14.0, 10.0, 1.0, 10.0))
+    let seed: u32 = 11
+    for i in 0..n {
+        let v: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        for k in 0..4 {
+            seed = seed ^ (seed << 13)
+            seed = seed ^ (seed >> 17)
+            seed = seed ^ (seed << 5)
+            v[k] = (seed % 1000).to_f32() / 500.0 - 1.0
+        }
+        let x = (i % 16).to_f32() * 1.5 - 11.5
+        let y = (i / 16).to_f32() * 1.5 + 1.0
+        let b = if i % 5 == 0 { Body2.circle(x, y, 0.2 + v[0].abs() * 0.4) } else { Body2.box(x, y, 0.3 + v[0].abs() * 0.4, 0.2 + v[1].abs() * 0.4) }
+        let _ = w.add(Body2 { angle: v[2] * 3.0, vx: v[3] * 12.0, vy: v[1] * 12.0, ..b })
+    }
+    w
+}
+
+// 登録されている組の数え上げ。重なる AABB の組は 1 度だけ現れ、待っている組は必ず重なっている。
+priv fn pairs_match(w: World2) -> bool {
+    let seen: Pairs = Pairs { slots: [], len: 0 }
+    for c in 0..LISTS {
+        for i in 0..w.colors[c].ids.len() / 16 {
+            for lane in 0..8u64 {
+                let a = w.colors[c].ids[i * 16 + lane]
+                let b = w.colors[c].ids[i * 16 + lane + 8]
+                if b == 0 { continue }
+                if !insert_pair(mut seen, pair_key(a, b)) { return false }
+                if c == WAITING && !overlap2(w.was, a, b) { return false }
+            }
+        }
+    }
+    for a in 1..w.count.to_u32() {
+        for b in a + 1..w.count.to_u32() {
+            if w.vel[a.to_u64()].lane(3) == 0.0 && w.vel[b.to_u64()].lane(3) == 0.0 { continue }
+            if overlap2(w.was, a, b) && !has_pair(seen, pair_key(a, b)) { return false }
+        }
+    }
+    true
+}
+
+test "Rigid2: tracked pairs always equal the overlapping boxes found by brute force" {
+    for rest in [true, false] {
+        let w = scatter_bodies2(240)
+        w.rest = rest
+        for k in 0..400u64 {
+            w.step(0.016666667)
+            if k % 5 == 0 { assert pairs_match(w) }
+            // 途中で物体を足し、休んでいる物体にも速度を与える。
+            if k % 40 == 20 { let _ = w.add(Body2 { vy: -30.0, ..Body2.circle((k % 7).to_f32() * 2.0 - 6.0, 30.0, 0.4) }) }
+            if k % 60 == 50 { w.set_velocity(4 + k % 200, 15.0, 10.0, 3.0) }
+        }
+        assert pairs_match(w)
+    }
+}
+
+test "Rigid2: forgetting the reuse baselines does not disturb a resting stack" {
+    let w = World2.new(0.0, -10.0)
+    let _ = w.add(Body2.fixed(0.0, -1.0, 40.0, 1.0))
+    for i in 0..8u64 { let _ = w.add(Body2.box(0.0, i.to_f32() + 0.5, 0.5, 0.5)) }
+    w.rest = false
+    for _ in 0..200 { w.step(0.016666667) }
+    let before = w.position(9)
+    w.steps = 4095
+    for _ in 0..200 { w.step(0.016666667) }
+    let after = w.position(9)
+    assert (after.0 - before.0).abs() < 0.001 && (after.1 - before.1).abs() < 0.001
+}
+
+// 色ごとの接触は、起きている物体に触れるものが前に集まり、物体から置き場所をたどれて、同じ物体が 2 度現れない。
+// 起きたか休んだばかりの物体の接触は、次の step の初めに並べ替えるので除く。
+priv fn lists_match2(w: World2) -> bool {
+    let late = std.Vec.filled<bool>(w.count, false)
+    for i in w.stirred { late[i.to_u64()] = true }
+    for c in 0..LISTS {
+        let used = std.Vec.filled<u8>(w.count, 0)
+        for at in 0..w.colors[c].ids.len() / 2 {
+            let k = at / 8 * 16 + at % 8
+            let a = w.colors[c].ids[k].to_u64()
+            let b = w.colors[c].ids[k + 8].to_u64()
+            if b == 0 { continue }
+            let on = (w.awake[a] | w.awake[b]) != 0
+            if c == SPILL { continue }
+            if !late[a] && !late[b] && on != (at < w.colors[c].stir) { return false }
+            if c == WAITING { continue }
+            for i in [a, b] {
+                if w.vel[i].lane(3) == 0.0 { continue }
+                if used[i] != 0 || w.slot[i * SLOTS + c].to_u64() != at { return false }
+                used[i] = 1
+            }
+        }
+    }
+    true
+}
+
+test "Rigid2: contact lists keep the awake contacts in front while bodies rest and wake" {
+    let w = scatter_bodies2(240)
+    let slept: u64 = 0
+    for k in 0..600u64 {
+        w.step(0.016666667)
+        slept = std.num.max(slept, w.resting())
+        if k % 6 == 0 {
+            assert lists_match2(w)
+        }
+        if k % 60 == 50 { w.set_velocity(4 + k % 200, 15.0, 10.0, 3.0) }
+    }
+    assert slept > 60
+}
+
+// 前の step の力積の合計を物体ごとに引き継いでも、接触ごとに加え直しても、ほぼ同じ動きになる。
+// 隙間 0 を境に押し戻し方が変わるので、丸め誤差が広がることはある。1 step ごとに状態をそろえて比べる。
+test "Rigid2: carrying the total impulse over gives the same motion as applying every contact again" {
+    let a = scatter_bodies2(80)
+    a.pin(4, 5, 0.0, 1.0)
+    a.rest = false
+    let sum: f32 = 0.0
+    for _ in 0..80 {
+        let b = a.clone()
+        b.holding = false
+        a.step(0.016666667)
+        b.step(0.016666667)
+        for i in 1..a.count {
+            let e = strayed2(a, b, i)
+            assert e < 0.004
+            sum += e
+        }
+    }
+    assert sum / (80 * a.count).to_f32() < 0.00002
+}
+priv fn strayed2(a: World2, b: World2, i: u64) -> f32 {
+    let most: f32 = 0.0
+    for c in 0..2u64 { most = std.num.max(most, (a.pose[i].lane(c) - b.pose[i].lane(c)).abs()) }
+    most
+}
+
+test "Rigid2: a body that has let go of everything keeps its velocity exactly" {
+    let w = World2.new(0.0, 0.0)
+    for i in 0..12u64 { let _ = w.add(Body2 { vx: 9.0 - i.to_f32() * 1.7, ..Body2.box(i.to_f32() * 1.3, 0.1 * (i % 4).to_f32(), 0.5, 0.5) }) }
+    for _ in 0..240 { w.step(0.016666667) }
+    let free: u64 = 0
+    for i in 1..w.count {
+        if w.used[i] != 0 { continue }
+        free += 1
+        for c in 0..3u64 { assert w.hold[i].lane(c) == 0.0 }
+    }
+    assert free >= 8
+}
+
+test "Rigid2: forgetting the reuse baselines does not hide a floor from a spinning body" {
+    let w = World2.new(0.0, 0.0)
+    let _ = w.add(Body2.fixed(0.0, 0.0, 5.0, 0.02))
+    let b = w.add(Body2 { spin: 40.0, ..Body2.circle(0.0, 0.15, 0.1) })
+    for _ in 0..200 { w.step(0.016666667) }
+    w.steps = 4095
+    w.set_velocity(b, 0.0, -60.0, 40.0)
+    for _ in 0..4 {
+        w.step(0.016666667)
+        assert w.position(b).1 > 0.0
+    }
+}
+
+test "Rigid2: a pinned body never makes its neighbour in the list look awake" {
+    // 留めた物体の印は 1 より大きい。
+    let awake: [u8; 4] = [0, 3, 1, 0]
+    let ids: [u32; 16] = [1, 3, 2, 3, 3, 3, 3, 3, 0, 0, 1, 0, 0, 0, 0, 1]
+    assert awake_lanes(ids, awake) == 0b10000101
+
+    let w = scatter_bodies2(240)
+    for i in 0..12u64 { w.pin(4 + i * 16, 5 + i * 16, w.pose[4 + i * 16].lane(0) + 0.7, w.pose[4 + i * 16].lane(1)) }
+    let slept: u64 = 0
+    for k in 0..900u64 {
+        w.step(0.016666667)
+        slept = std.num.max(slept, w.resting())
+        if k % 6 == 0 { assert lists_match2(w) }
+        if k % 60 == 50 { w.set_velocity(4 + k % 200, 5.0, 5.0, 3.0) }
+    }
+    assert slept > 60
+}
