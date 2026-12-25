@@ -27,34 +27,31 @@ priv fn name_at(data: [u8], from: u64) -> str {
     std.text.from_utf8_lossy(data[from..end])
 }
 
-/// 台の写しの末尾に塊を足し、同じ番地に空けておいた区画がそれを指すように、ヘッダを書き換える。
-priv fn attach(base: [u8], parts: [(u64, [u8])]) -> Vec<u8> fails { Error } {
-    let headers = u64_at(base, 32)?
-    let count = u16_at(base, 56)?
-    // 記号表は要らないので、読み込まれる範囲だけを写す。
+/// 台の末尾に区画を足せるように、ヘッダを書き換え、記号表を落とす。同じ番地に空けておいた区画が、足したものを指す。
+/// places は番地と長さで、返すのはファイルの中の位置。
+priv fn attach(mut base: std.bytes.Bytes, places: [(u64, u64)]) -> Vec<u64> fails { Error } {
+    let headers = u64_at(base.view_of(), 32)?
+    let count = u16_at(base.view_of(), 56)?
     let end: u64 = 0
-    let size: u64 = 65536
-    for i in 0..count { end = std.num.max(end, u64_at(base, headers + i * 56 + 8)? + u64_at(base, headers + i * 56 + 32)?) }
-    for (_, part) in parts { size += part.len }
-    if end > base.len || headers + count * 56 > end { fail .Unsupported("truncated ELF file") }
-    let out = std.bytes.Bytes.with_capacity(end + size)
-    out.push_bytes(base[0..end])
-    out.put_u64_le(40, 0)
-    out.put_u32_le(60, 0)
-    let found: u64 = 0
-    for i in 0..count {
-        let h = headers + i * 56
-        if u32_at(base, h)? != 1 { continue }
-        for (place, part) in parts {
-            if u64_at(base, h + 16)? != place { continue }
-            out.resize((out.len() + 4095) & 0xfffffffffffff000, 0)
-            out.put_u64_le(h + 8, out.len())
-            out.put_u64_le(h + 32, part.len)
-            out.put_u64_le(h + 40, part.len)
-            out.push_bytes(part)
-            found += 1
+    for i in 0..count { end = std.num.max(end, u64_at(base.view_of(), headers + i * 56 + 8)? + u64_at(base.view_of(), headers + i * 56 + 32)?) }
+    if end > base.len() || end < 64 || headers + count * 56 > end { fail .Unsupported("truncated ELF file") }
+    base.truncate(end)
+    base.put_u64_le(40, 0)
+    base.put_u32_le(60, 0)
+    let out: Vec<u64> = []
+    for (place, len) in places {
+        for i in 0..count {
+            let h = headers + i * 56
+            if u32_at(base.view_of(), h)? != 1 || u64_at(base.view_of(), h + 16)? != place { continue }
+            let at = (end + 4095) & 0xfffffffffffff000
+            base.put_u64_le(h + 8, at)
+            base.put_u64_le(h + 32, len)
+            base.put_u64_le(h + 40, len)
+            out.push(at)
+            end = at + len
+            break
         }
     }
-    if found != parts.len { fail .Unsupported("unexpected layout of the base executable") }
-    out.into_vec()
+    if out.len() != places.len { fail .Unsupported("unexpected layout of the base executable") }
+    out
 }

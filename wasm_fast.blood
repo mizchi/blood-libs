@@ -78,12 +78,19 @@ priv struct Fast {
     target: Target
     code: std.bytes.Bytes = std.bytes.Bytes.new()
     pool: std.bytes.Bytes = std.bytes.Bytes.new()
+    // pool の先頭の番地。
+    pool_at: u64 = 0
     numbers: Map<u64, u64> = Map.new()
     vectors: Map<(u64, u64), u64> = Map.new()
     plan: Plan = Plan {}
     // 関数番号ごとの、コードの中の位置。
     entries: Vec<u64> = []
+    // ここまでに変換した関数の位置と番号。
+    starts: Vec<Fix> = []
     calls: Vec<Fix> = []
+    // 全体で共有するコードへの分岐と、飛び先を書いた表の位置。まとまりごとに変換したものをつなぐときに直す。
+    outs: Vec<Fix> = []
+    tables: Vec<u64> = []
     traps: Vec<u64> = []
     stubs: Vec<u64> = []
 
@@ -153,7 +160,7 @@ priv fn reg_of(f: Fast, e: Entry) -> u64 {
 /// 同じ 8 バイトの定数は 1 か所にまとめる。
 priv fn number_at(mut f: Fast, bits: u64) -> u64 {
     if f.numbers.lookup(bits) is .Some(at) { return at }
-    let at = f.target.pool + f.pool.len()
+    let at = f.pool_at + f.pool.len()
     f.pool.push_u64_le(bits)
     f.numbers.insert(bits, at)
     at
@@ -161,7 +168,7 @@ priv fn number_at(mut f: Fast, bits: u64) -> u64 {
 
 priv fn vector_at(mut f: Fast, lo: u64, hi: u64) -> u64 {
     if f.vectors.lookup((lo, hi)) is .Some(at) { return at }
-    let at = f.target.pool + f.pool.len()
+    let at = f.pool_at + f.pool.len()
     f.pool.push_u64_le(lo)
     f.pool.push_u64_le(hi)
     f.vectors.insert((lo, hi), at)
@@ -1128,12 +1135,15 @@ priv fn fast_function(mut f: Fast, l: Layout, m: Module, inst: Instance, data: [
     align_code(mut f)
     let start = f.code.len()
     let calls = f.calls.len()
+    let outs = f.outs.len()
+    f.starts.push(Fix { at: start, to: inst.funcs[index] })
     f.far = false
     function_body(mut f, l, m, inst, data, index, facts)?
     if f.target.arm && f.code.len() - start > A64_NEAR {
         // 分岐が届かない大きさになった。届く書き方で作り直す。
         f.code.truncate(start)
         f.calls.truncate(calls)
+        f.outs.truncate(outs)
         f.far = true
         function_body(mut f, l, m, inst, data, index, facts)?
     }
@@ -1150,7 +1160,6 @@ priv fn function_body(mut f: Fast, l: Layout, m: Module, inst: Instance, data: [
     f.used = 0
     f.fresh = 0
     f.dead = false
-    f.entries[inst.funcs[index]] = f.code.len()
     assign_homes(mut f, facts, t.params.len())
     lay_frame(mut f, facts)
     prologue(mut f, facts, t.params.len())

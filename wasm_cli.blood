@@ -58,22 +58,25 @@ priv fn cached(path: str, o: playground.wasm.Options) -> str needs { std.sys.Fs,
 
 // 最適化した実行ファイルを裏で作る。同じ入力の作業が動いていれば何もしない。
 priv const OPTIMIZE: str = r#"
-(
-  if ! mkdir "$1" 2>/dev/null; then
-    kill -0 "$(cat "$1/pid" 2>/dev/null)" 2>/dev/null && exit
-    mkdir -p "$1" || exit
-  fi
-  sh -c 'echo $PPID' > "$1/pid"
-  nice -n 10 "$2" prepare "$3"
-  rm -rf "$1"
-) </dev/null >/dev/null 2>&1 &
+if ! mkdir "$1" 2>/dev/null; then
+  kill -0 "$(cat "$1/pid" 2>/dev/null)" 2>/dev/null && exit
+  mkdir -p "$1" || exit
+fi
+echo $$ > "$1/pid"
+nice -n 10 "$2" prepare "$3"
+rm -rf "$1"
 "#
 
-/// 実行できるファイルとして書き出す。
-priv fn write_program(path: str, bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+/// 実行できるファイルとして書き出す。parts は、ファイルの中の位置と、そこに置くもの。
+priv fn write_program(path: str, parts: [(u64, [u8])]) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let temp = "$path.${std.sys.Process.pid()}"
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o755)?
-    let written = try std.sys.Fs.write_all(fd, bytes)
+    let written = try {
+        for (at, bytes) in parts {
+            let done: u64 = 0
+            while done < bytes.len { done += std.sys.Fs.write_at(fd, at + done, bytes[done..])? }
+        }
+    }
     std.sys.Fs.close(move fd)?
     written?
     std.sys.Fs.rename(temp, path)?
@@ -121,7 +124,7 @@ priv fn loader_of(path: str, o: playground.wasm.Options) -> Option<str> needs { 
 
 /// 関数本体を C を経ずに機械語にする。対象外の入力や環境なら、何もせずに理由を返す。
 /// 出来上がるのは実行ファイル。ただし whole でなければ、台に読み込ませる塊のこともある。
-priv fn assemble(path: str, output: str, o: playground.wasm.Options, whole: bool) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc }
+priv fn assemble(path: str, output: str, o: playground.wasm.Options, whole: bool) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks }
     fails { playground.wasm.Error, std.sys.IoError, std.sys.Nonzero } {
     let .Some(target) = playground.wasm.first_target() else { return .Some("neither x86-64 Linux nor AArch64 Linux or macOS") }
     refuse_special(output)?
@@ -134,14 +137,21 @@ priv fn assemble(path: str, output: str, o: playground.wasm.Options, whole: bool
             build_base(at, d, o)?
         }
         if std.sys.Fs.stat(at)?.len == 0 { return .Some(playground.wasm.NO_BASE.clone()) }
-        write_program(output, if !arm { playground.wasm.finish_program(std.sys.Fs.read(at)?, d)? }
-            else if whole { playground.wasm.append_blob(std.sys.Fs.read(at)?, d) } else { playground.wasm.finish_blob(d) })?
+        if !arm {
+            let base = std.bytes.Bytes.from_vec(std.sys.Fs.read(at)?)
+            let places = playground.wasm.finish_program(mut base, d)?
+            let b = d.blob
+            write_program(output, [(0, base.view_of()), (places[0], b.state.view_of()), (places[1], b.pool.view_of()), (places[2], b.code.view_of())])?
+        } else {
+            let out = if whole { playground.wasm.append_blob(std.sys.Fs.read(at)?, d) } else { playground.wasm.finish_blob(d) }
+            write_program(output, [(0, out.view_of())])?
+        }
         .None
     } catch { playground.wasm.Error.Unsupported(why) => .Some(why.clone()), _ => ? }
 }
 
 /// すぐ動かせる実行ファイルか塊を返す。初めての入力では速い段で済ませ、最適化した版は裏で作って次から使う。
-priv fn ready(path: str, o: playground.wasm.Options, background: bool) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc }
+priv fn ready(path: str, o: playground.wasm.Options, background: bool) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks }
     fails { playground.wasm.Error, std.sys.IoError, std.sys.Nonzero } {
     let best = cached(path, o)?
     if std.sys.Fs.exists(best)? { return best }
@@ -161,7 +171,13 @@ priv fn ready(path: str, o: playground.wasm.Options, background: bool) -> str ne
     if !background { return quick }
     let c = std.sys.command("/bin/sh")
     for a in ["-c", OPTIMIZE, "sh", "$best.lock", std.sys.Process.self_path()?, path.clone()] { std.sys.arg(mut c, a) }
-    let _ = std.sys.Process.run(c)?
+    // 待たずに切り離す。このプロセスは、続けて Wasm のプログラムに置き換わる。
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false, detached: true }
+    if std.sys.spawn_io(c, how)?.detach() is .Err(e) {
+        let std.sys.IoDetachError { child, error } = move e
+        child.abort()
+        fail error
+    }
     quick
 }
 
@@ -177,7 +193,7 @@ priv fn options() -> playground.wasm.Options needs { std.sys.Env } {
     }
 }
 
-priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.os.Libc }
+priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.os.Libc, std.tasks.Tasks }
     fails { Stop, playground.wasm.Error, std.sys.IoError, std.sys.Nonzero, std.os.Errno, std.Malformed } {
     if args.len() < 2 { fail .Usage }
     let o = options()
@@ -228,7 +244,7 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Proces
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.os.Libc } {
-    try { run(std.os.args())? } catch {
+    try { provide { std.tasks.PoolTasks } { run(std.os.args())? } } catch {
         Stop.Usage => { std.sys.Stdio.eprintln(USAGE); 2 }
         playground.wasm.Error.Malformed(reason) => { std.sys.Stdio.eprintln("malformed: $reason"); 2 }
         playground.wasm.Error.Invalid(reason) => { std.sys.Stdio.eprintln("invalid: $reason"); 2 }

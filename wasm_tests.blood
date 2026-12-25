@@ -182,36 +182,40 @@ test "Wasm recognizes only a proven 128-bit product" {
 }
 
 test "Wasm first tier turns a core module into machine code and nothing else" {
-    // _start だけのモジュール。
-    let data = bytes(["0061736d01000000", "0104", "01600000", "0302", "0100", "070a", "01065f73746172740000", "0a04", "0102000b"])
-    let d = draft(data.clone(), x64_target())?
-    assert base_name(d) == "core"
-    assert d.blob.code.len() > 0
-    let entry = std.bytes.load_u64_le(d.blob.state.view_of(), HEAD_AT)
-    let code = d.blob.target.code
-    assert entry >= code && entry < code + d.blob.code.len()
-    // 本体の end を欠く。
-    data.truncate(data.len() - 1)
-    assert (try draft(data, x64_target())) is .Err(_)
+    provide { std.tasks.PoolTasks } {
+        // _start だけのモジュール。
+        let data = bytes(["0061736d01000000", "0104", "01600000", "0302", "0100", "070a", "01065f73746172740000", "0a04", "0102000b"])
+        let d = draft(data.clone(), x64_target())?
+        assert base_name(d) == "core"
+        assert d.blob.code.len() > 0
+        let entry = std.bytes.load_u64_le(d.blob.state.view_of(), HEAD_AT)
+        let code = d.blob.target.code
+        assert entry >= code && entry < code + d.blob.code.len()
+        // 本体の end を欠く。
+        data.truncate(data.len() - 1)
+        assert (try draft(data, x64_target())) is .Err(_)
+    }
 }
 
 test "Wasm first tier keeps AArch64 code in a file that the loader maps" {
-    let data = bytes(["0061736d01000000", "0104", "01600000", "0302", "0100", "070a", "01065f73746172740000", "0a04", "0102000b"])
-    let d = draft(data, a64_target())?
-    let blob = finish_blob(d)
-    assert blob_base(blob) == .Some("core")
-    assert blob.len() == 64 + d.blob.state.len() + d.blob.pool.len() + d.blob.code.len()
-    // コードの番地は、読み込むまで先頭からの距離のまま。
-    assert std.bytes.load_u64_le(d.blob.state.view_of(), HEAD_AT) < d.blob.code.len()
-    // 命令の大きさにそろい、本体のない関数は ret だけで終わる。
-    assert d.blob.code.len() % 4 == 0
-    assert std.bytes.load_u32_le(d.blob.code.view_of(), d.blob.entries[0]) == 0xd65f03c0
-    // 1 つのファイルにすると、末尾に塊の位置が付く。
-    let whole = append_blob([1, 2, 3], d)
-    assert std.bytes.load_u64_le(whole, whole.len() - 16) == 16
-    assert whole[16..16 + blob.len()] == blob[..]
-    assert blob_base(blob[0..63]) is .None
-    assert blob_base(whole) is .None
+    provide { std.tasks.PoolTasks } {
+        let data = bytes(["0061736d01000000", "0104", "01600000", "0302", "0100", "070a", "01065f73746172740000", "0a04", "0102000b"])
+        let d = draft(data, a64_target())?
+        let blob = finish_blob(d)
+        assert blob_base(blob) == .Some("core")
+        assert blob.len() == 64 + d.blob.state.len() + d.blob.pool.len() + d.blob.code.len()
+        // コードの番地は、読み込むまで先頭からの距離のまま。
+        assert std.bytes.load_u64_le(d.blob.state.view_of(), HEAD_AT) < d.blob.code.len()
+        // 命令の大きさにそろい、本体のない関数は ret だけで終わる。
+        assert d.blob.code.len() % 4 == 0
+        assert std.bytes.load_u32_le(d.blob.code.view_of(), d.blob.entries[0]) == 0xd65f03c0
+        // 1 つのファイルにすると、末尾に塊の位置が付く。
+        let whole = append_blob([1, 2, 3], d)
+        assert std.bytes.load_u64_le(whole, whole.len() - 16) == 16
+        assert whole[16..16 + blob.len()] == blob[..]
+        assert blob_base(blob[0..63]) is .None
+        assert blob_base(whole) is .None
+    }
 }
 
 test "Wasm AArch64 immediates use the shortest encoding" {
@@ -231,15 +235,17 @@ test "Wasm AArch64 immediates use the shortest encoding" {
 }
 
 test "Wasm first tier compiles components without C of their own" {
-    let d = draft(bytes(TWO_COMPONENTS), x64_target())?
-    assert base_name(d) == "component-p2"
-    let base = base_source(d).to_str() ?? ""
-    assert std.text.contains(base, "return handle_take(COMP(a0),a1,a2);")
-    // 待ち合わせを使わない台には、そのための関数を入れない。
-    assert !std.text.contains(base, "sync_enter(COMP(a0));")
-    let e = draft(bytes(ASYNC_RUN), x64_target())?
-    assert base_name(e) == "component-async-p2"
-    assert std.text.contains(base_source(e).to_str() ?? "", "sync_enter(COMP(a0));")
+    provide { std.tasks.PoolTasks } {
+        let d = draft(bytes(TWO_COMPONENTS), x64_target())?
+        assert base_name(d) == "component-p2"
+        let base = base_source(d).to_str() ?? ""
+        assert std.text.contains(base, "return handle_take(COMP(a0),a1,a2);")
+        // 待ち合わせを使わない台には、そのための関数を入れない。
+        assert !std.text.contains(base, "sync_enter(COMP(a0));")
+        let e = draft(bytes(ASYNC_RUN), x64_target())?
+        assert base_name(e) == "component-async-p2"
+        assert std.text.contains(base_source(e).to_str() ?? "", "sync_enter(COMP(a0));")
+    }
 }
 
 test "Wasm glue helpers fit in their slots and every body has its declared type" {
@@ -266,13 +272,15 @@ test "Wasm first tier attaches parts to the segments reserved for them" {
     }
     b.put_u64_le(64 + 32, 64 + 2 * 56)
     let base = b.into_vec()
-    let part: Vec<u8> = [1, 2, 3]
-    let out = attach(base, [(0x2000, part.view_of())])?
-    assert out.len() == 4096 + 3
-    assert out[4096..] == [1, 2, 3]
-    assert std.bytes.load_u64_le(out, 64 + 56 + 8) == 4096
-    assert std.bytes.load_u64_le(out, 64 + 56 + 32) == 3
-    assert std.bytes.load_u64_le(out, 64 + 8) == 0
-    assert (try attach(base, [(0x3000, part.view_of())])) is .Err(_)
-    assert (try attach(base[0..100], [(0x2000, part.view_of())])) is .Err(_)
+    let out = std.bytes.Bytes.from_vec(base.clone())
+    // 読み込まれない記号表。
+    out.push_byte(9)
+    assert attach(mut out, [(0x2000, 5000), (0x1000, 3)])? == [4096, 12288]
+    assert out.len() == base.len()
+    assert std.bytes.load_u64_le(out.view_of(), 64 + 56 + 8) == 4096
+    assert std.bytes.load_u64_le(out.view_of(), 64 + 56 + 32) == 5000
+    assert std.bytes.load_u64_le(out.view_of(), 64 + 8) == 12288
+    assert std.bytes.load_u64_le(out.view_of(), 64 + 32) == 3
+    assert (try attach(mut std.bytes.Bytes.from_vec(base.clone()), [(0x3000, 3)])) is .Err(_)
+    assert (try attach(mut std.bytes.Bytes.from_vec(base[0..100].to_vec()), [(0x2000, 3)])) is .Err(_)
 }

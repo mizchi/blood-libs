@@ -234,17 +234,157 @@ priv fn emit_start(mut f: Fast, p: Program, instance: u64) -> u64 {
     f.target.code + at
 }
 
+// ---- 分けて変換する ----
+
+// 関数はどれも、ほかの関数の中身を見ずに変換できる。大きさのそろったまとまりに分けて、コアに配る。
+// 分け方は入力だけで決めるので、コアの数が違っても同じ機械語になる。
+
+@derive(Copy)
+priv struct Job { instance: u64, index: u64 }
+
+priv struct Batch {
+    // jobs のうち、受け持つ範囲。
+    first: u64
+    end: u64
+    facts: Vec<Facts> = []
+    census: Census = Census {}
+    error: Option<Error> = .None
+    // 定数を置く場所と、その広さ。
+    pool_at: u64 = 0
+    room: u64 = 0
+    made: Option<Fast> = .None
+}
+
+// まとまりの大きさの下限（バイト）と、個数の目安。
+priv const BATCH_BYTES: u64 = 16384
+priv const BATCHES: u64 = 16
+
+priv fn split_jobs(p: Program, mut jobs: Vec<Job>) -> Vec<Batch> {
+    let total: u64 = 0
+    for i in 0..p.layout.instances.len() {
+        let m = p.modules[p.layout.instances[i].module]
+        for c in m.codes { total += c.end - c.start }
+        for index in m.imported_funcs..m.funcs.len() { jobs.push(Job { instance: i, index }) }
+    }
+    let size = std.num.max(BATCH_BYTES, total / BATCHES)
+    let out: Vec<Batch> = []
+    let first: u64 = 0
+    let bytes: u64 = 0
+    for k in 0..jobs.len() {
+        let m = p.modules[p.layout.instances[jobs[k].instance].module]
+        let c = m.codes[jobs[k].index - m.imported_funcs]
+        bytes += c.end - c.start
+        if bytes < size && k + 1 < jobs.len() { continue }
+        out.push(Batch { first, end: k + 1 })
+        first = k + 1
+        bytes = 0
+    }
+    out
+}
+
+priv fn check_batch(mut b: Batch, p: Program, jobs: Vec<Job>) {
+    b.census = Census { accesses: Vec.filled<u64>(p.layout.memories.len(), 0), lookups: Vec.filled<u64>(p.layout.tables.len(), 0) }
+    for k in b.first..b.end {
+        let inst = p.layout.instances[jobs[k].instance]
+        let m = p.modules[inst.module]
+        match try check_function(mut b.census, p.layout, m, inst, p.files[m.file].view_of(), jobs[k].index) {
+            .Ok(x) => {
+                b.room += x.pool
+                b.facts.push(x)
+            }
+            .Err(e) => {
+                b.error = .Some(e)
+                return
+            }
+        }
+    }
+}
+
+/// まとまり 1 つを、先頭を 0 番地とする機械語にする。base は、全体で共有する部分。
+priv fn translate_batch(mut b: Batch, base: Fast, p: Program, jobs: Vec<Job>) {
+    let f = Fast { target: base.target.clone(), plan: base.plan.clone(), traps: base.traps.clone(), stubs: base.stubs.clone(), pool_at: b.pool_at }
+    let most: u64 = if f.target.arm { 0x07000000 } else { 0x0f000000 }
+    for k in b.first..b.end {
+        let inst = p.layout.instances[jobs[k].instance]
+        let m = p.modules[inst.module]
+        let done = try fast_function(mut f, p.layout, m, inst, p.files[m.file].view_of(), jobs[k].index, b.facts[k - b.first])
+        if done is .Err(e) { b.error = .Some(e) }
+        if f.code.len() > most || f.pool_at - f.target.pool + f.pool.len() > 0x7f00000 { b.error = .Some(.Unsupported("program is too large")) }
+        if b.error is .Some(_) { return }
+    }
+    b.made = .Some(f)
+}
+
+// 命令の中身によらず要る定数の分。
+priv const POOL_SPARE: u64 = 1024
+
+priv fn pool_used(b: Batch) -> u64 { if b.made is .Some(x) { x.pool.len() } else { 0 } }
+
+priv fn translate_all(mut f: Fast, p: Program, jobs: Vec<Job>, mut batches: Vec<Batch>) needs { std.tasks.Tasks } fails { Error } {
+    // 初期値の並びは大きいことがあり、関数の変換には要らないので、配る前に外しておく。
+    let state = std.bytes.Bytes.new()
+    std.mem.swap(mut state, mut f.plan.state)
+    let at = (f.pool.len() + 15) & ~15u64
+    for i in 0..batches.len() {
+        batches[i].pool_at = f.target.pool + at
+        // 最後のまとまりの後ろには何もないので、いくらでも使える。
+        batches[i].room = if i + 1 == batches.len() { ~0u64 } else { (batches[i].room + POOL_SPARE + 15) & ~15u64 }
+        if i + 1 < batches.len() { at += batches[i].room }
+    }
+    std.tasks.par_for_chunks_mut(mut batches.view_of_mut(), 1, |_: u64, mut b: [Batch]| -> () { translate_batch(mut b[0], f, p, jobs) })
+    for i in 0..batches.len() { if batches[i].error is .Some(e) { fail e.clone() } }
+    // 見込みより多く使ったまとまりは、次のまとまりの場所にはみ出している。空いている後ろを使って作り直す。
+    let late: Vec<bool> = []
+    if batches.len() > 0 { at += pool_used(batches[batches.len() - 1]) }
+    for i in 0..batches.len() {
+        late.push(pool_used(batches[i]) > batches[i].room)
+        if !late[i] { continue }
+        at = (at + 15) & ~15u64
+        batches[i].pool_at = f.target.pool + at
+        translate_batch(mut batches[i], f, p, jobs)
+        if batches[i].error is .Some(e) { fail e.clone() }
+        at += pool_used(batches[i])
+    }
+    std.mem.swap(mut state, mut f.plan.state)
+    let most: u64 = if f.target.arm { 0x07000000 } else { 0x0f000000 }
+    let froms: Vec<u64> = []
+    for b in batches {
+        align_code(mut f)
+        let from = f.code.len()
+        froms.push(from)
+        let .Some(x) = b.made else { continue }
+        if from + x.code.len() > most { fail .Unsupported("program is too large") }
+        f.code.push_bytes(x.code.view_of())
+        for s in x.starts { f.entries[s.to] = from + s.at }
+        for c in x.calls { f.calls.push(Fix { at: from + c.at, to: c.to }) }
+        for o in x.outs { patch(mut f, from + o.at, o.to) }
+    }
+    for again in [false, true] {
+        for i in 0..batches.len() {
+            if late[i] != again { continue }
+            let .Some(x) = batches[i].made else { continue }
+            let home = batches[i].pool_at - f.target.pool
+            f.pool.resize(home, 0)
+            f.pool.push_bytes(x.pool.view_of())
+            for t in x.tables { f.pool.put_u64_le(home + t, std.bytes.load_u64_le(f.pool.view_of(), home + t) + froms[i]) }
+        }
+    }
+}
+
 /// リンク済みのプログラムの全関数を、検証しながら機械語にする。
 /// entry があれば、初期化に続けてそれを呼ぶ入口も作り、番地を状態の領域の先頭に入れる。
-priv fn machine(p: Program, entry: Option<u64>, move target: Target) -> Blob fails { Error } {
+priv fn machine(p: Program, entry: Option<u64>, move target: Target) -> Blob needs { std.tasks.Tasks } fails { Error } {
     let l = p.layout
+    let jobs: Vec<Job> = []
+    let batches = split_jobs(p, mut jobs)
+    std.tasks.par_for_chunks_mut(mut batches.view_of_mut(), 1, |_: u64, mut b: [Batch]| -> () { check_batch(mut b[0], p, jobs) })
     let n = Census { accesses: Vec.filled<u64>(l.memories.len(), 0), lookups: Vec.filled<u64>(l.tables.len(), 0) }
-    let facts: Vec<Facts> = []
-    for inst in l.instances {
-        let m = p.modules[inst.module]
-        for i in m.imported_funcs..m.funcs.len() { facts.push(check_function(mut n, l, m, inst, p.files[m.file].view_of(), i)?) }
+    for i in 0..batches.len() {
+        if batches[i].error is .Some(e) { fail e.clone() }
+        for k in 0..n.accesses.len() { n.accesses[k] += batches[i].census.accesses[k] }
+        for k in 0..n.lookups.len() { n.lookups[k] += batches[i].census.lookups[k] }
     }
-    let f = Fast { target }
+    let f = Fast { pool_at: target.pool, target }
     f.plan = make_plan(f.target, p, n, mut f.pool)?
     f.entries = Vec.filled<u64>(l.funcs.len(), 0)
     if f.target.arm { a64_stubs(mut f) } else { x64_stubs(mut f) }
@@ -254,16 +394,7 @@ priv fn machine(p: Program, entry: Option<u64>, move target: Target) -> Blob fai
         f.entries[id] = f.code.len()
         call_direct(mut f, id, true)
     }
-    let most: u64 = if f.target.arm { 0x07000000 } else { 0x0f000000 }
-    let k: u64 = 0
-    for inst in l.instances {
-        let m = p.modules[inst.module]
-        for i in m.imported_funcs..m.funcs.len() {
-            fast_function(mut f, l, m, inst, p.files[m.file].view_of(), i, facts[k])?
-            if f.code.len() > most || f.pool.len() > 0x7f00000 { fail .Unsupported("program is too large") }
-            k += 1
-        }
-    }
+    translate_all(mut f, p, jobs, mut batches)?
     let inits: Vec<u64> = []
     for i in 0..l.instances.len() { inits.push(emit_start(mut f, p, i)) }
     // 入口。スタックの位置は関数の約束事に合わせる。

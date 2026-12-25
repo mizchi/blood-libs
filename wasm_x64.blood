@@ -265,17 +265,21 @@ priv fn x64_branch(mut f: Fast, cc: u64, l: u64) {
 priv fn x64_trap_if(mut f: Fast, cc: u64, kind: u64) {
     put_bytes(mut f.code, 0x800f | cc << 8, 2)
     let to = f.traps[kind]
-    jump_back(mut f.code, to)
+    jump_out(mut f, to)
 }
 
 priv fn x64_trap(mut f: Fast, kind: u64) {
     f.code.push_byte(0xe9)
     let to = f.traps[kind]
-    jump_back(mut f.code, to)
+    jump_out(mut f, to)
 }
 
+/// 全体で共有するコードへの分岐の飛び先。
 @overflow(wrap)
-priv fn jump_back(mut c: std.bytes.Bytes, to: u64) { imm32(mut c, to - c.len() - 4) }
+priv fn jump_out(mut f: Fast, to: u64) {
+    f.outs.push(Fix { at: f.code.len(), to })
+    imm32(mut f.code, to - f.code.len() - 4)
+}
 
 priv fn x64_jump_table(mut f: Fast, targets: Vec<u64>) {
     let n = targets.len() - 1
@@ -290,9 +294,10 @@ priv fn x64_jump_table(mut f: Fast, targets: Vec<u64>) {
     alu_imm(mut f.code, 0, 7, Rm { reg: R11 }, n)
     branch_raw(mut f, CC_AE, targets[n])
     while f.pool.len() & 7 != 0 { f.pool.push_byte(0) }
-    rmem(mut f.code, 0, 0xff, 4, Mem { index: R11, scale: 3, disp: f.target.pool + f.pool.len() })
+    rmem(mut f.code, 0, 0xff, 4, Mem { index: R11, scale: 3, disp: f.pool_at + f.pool.len() })
     for i in 0..n {
         f.switches.push(Switch { at: f.pool.len(), to: targets[i] })
+        f.tables.push(f.pool.len())
         f.pool.push_u64_le(0)
     }
 }

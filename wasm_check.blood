@@ -20,6 +20,8 @@ priv struct Facts {
     vectors: bool = false
     // 最初の命令の位置。
     code: u64 = 0
+    // 定数と飛び先の表に要る、おおよそのバイト数。
+    pool: u64 = 0
 }
 
 /// プログラム全体で数えるもの。
@@ -255,10 +257,12 @@ priv fn check_simd(mut c: Check, mut n: Census, m: Module, inst: Instance, mut r
         }
         12 => {
             let _ = take(mut r, 16)?
+            c.facts.pool += 16
             give(mut c, V128)
         }
         13 => {
             for _ in 0..16 { let _ = lane(mut r, 32)? }
+            c.facts.pool += 32
             let _ = want(mut c, V128)?
             let _ = want(mut c, V128)?
             give(mut c, V128)
@@ -322,15 +326,17 @@ priv fn check_step(mut c: Check, mut n: Census, l: Layout, m: Module, inst: Inst
             give(mut c, I32)
         }
         0x42 => {
-            let _ = leb_s(mut r, 64)?
+            if leb_s(mut r, 64)?.to_u64() >= 0x80000000 { c.facts.pool += 8 }
             give(mut c, I64)
         }
         0x43 => {
             let _ = take(mut r, 4)?
+            c.facts.pool += 8
             give(mut c, F32)
         }
         0x44 => {
             let _ = take(mut r, 8)?
+            c.facts.pool += 8
             give(mut c, F64)
         }
         0x00 => dead_end(mut c)
@@ -373,6 +379,7 @@ priv fn check_step(mut c: Check, mut n: Census, l: Layout, m: Module, inst: Inst
         }
         0x0e => {
             let k = count(mut r)?
+            c.facts.pool += k * 8 + 8
             let targets: Vec<CheckScope> = []
             for _ in 0..k + 1 { targets.push(scope_at(c, leb32(mut r)?)?) }
             let _ = want(mut c, I32)?
