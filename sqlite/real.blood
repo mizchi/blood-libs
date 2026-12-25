@@ -1,0 +1,518 @@
+namespace playground.sqlite
+
+// 10進テキストと IEEE754 倍精度の相互変換。
+// SQLite 3.55 の util.c (public domain) と同じ丸めになるよう、同じ算法と表を使う。
+
+priv const POW10_BASE: [u64; 27] = [
+    0x8000000000000000, 0xa000000000000000, 0xc800000000000000, 0xfa00000000000000,
+    0x9c40000000000000, 0xc350000000000000, 0xf424000000000000, 0x9896800000000000,
+    0xbebc200000000000, 0xee6b280000000000, 0x9502f90000000000, 0xba43b74000000000,
+    0xe8d4a51000000000, 0x9184e72a00000000, 0xb5e620f480000000, 0xe35fa931a0000000,
+    0x8e1bc9bf04000000, 0xb1a2bc2ec5000000, 0xde0b6b3a76400000, 0x8ac7230489e80000,
+    0xad78ebc5ac620000, 0xd8d726b7177a8000, 0x878678326eac9000, 0xa968163f0a57b400,
+    0xd3c21bcecceda100, 0x84595161401484a0, 0xa56fa5b99019a5c8,
+]
+
+priv const POW10_SCALE: [u64; 26] = [
+    0x8049a4ac0c5811ae, 0xcf42894a5dce35ea, 0xa76c582338ed2621, 0x873e4f75e2224e68,
+    0xda7f5bf590966848, 0xb080392cc4349dec, 0x8e938662882af53e, 0xe65829b3046b0afa,
+    0xba121a4650e4ddeb, 0x964e858c91ba2655, 0xf2d56790ab41c2a2, 0xc428d05aa4751e4c,
+    0x9e74d1b791e07e48, 0xcccccccccccccccc, 0xcecb8f27f4200f3a, 0xa70c3c40a64e6c51,
+    0x86f0ac99b4e8dafd, 0xda01ee641a708de9, 0xb01ae745b101e9e4, 0x8e41ade9fbebc27d,
+    0xe5d3ef282a242e81, 0xb9a74a0637ce2ee1, 0x95f83d0a1fb69cd9, 0xf24a01a73cf2dccf,
+    0xc3b8358109e84f07, 0x9e19db92b4e31ba9,
+]
+
+priv const POW10_SCALE_LO: [u64; 26] = [
+    0x205b896d, 0x52064cad, 0xaf2af2b8, 0x5a7744a7, 0xaf39a475, 0xbd8d794e, 0x547eb47b,
+    0x0cb4a5a3, 0x92f34d62, 0x3a6a07f9, 0xfae27299, 0xaa97e14c, 0x775ea265, 0xcccccccc,
+    0x00000000, 0x999090b6, 0x69a028bb, 0xe80e6f48, 0x5ec05dd0, 0x14588f14, 0x8f1668c9,
+    0x6d953e2c, 0x4abdaf10, 0xbc633b39, 0x0a862f81, 0x6c07a2c2,
+]
+
+priv const LOW32: u64 = 0xffffffff
+priv const TOP_BIT: u64 = 0x8000000000000000
+
+/// 96bit 値 (a, a_lo) と b の積の上位 96bit。
+@overflow(wrap)
+priv fn multiply160(a: u64, a_lo: u64, b: u64) -> (u64, u64) {
+    let x2 = a >> 32
+    let x1 = a & LOW32
+    let x0 = a_lo
+    let y1 = b >> 32
+    let y0 = b & LOW32
+    let x2y1 = x2 * y1
+    let x2y0 = x2 * y0
+    let x1y1 = x1 * y1
+    let r4 = x2y1 >> 32
+    let r3 = (x2y1 & LOW32) + (x2y0 >> 32) + (x1y1 >> 32)
+    let x1y0 = x1 * y0
+    let x0y1 = x0 * y1
+    let r2 = (x2y0 & LOW32) + (x1y1 & LOW32) + (x1y0 >> 32) + (x0y1 >> 32)
+    let x0y0 = x0 * y0
+    let r1 = (x1y0 & LOW32) + (x0y1 & LOW32) + (x0y0 >> 32)
+    r2 += r1 >> 32
+    r3 += r2 >> 32
+    ((r4 << 32) + r3, r2 & LOW32)
+}
+
+/// 10^p の上位 64bit と、続く 32bit。
+@overflow(wrap)
+priv fn power_of_ten(p: i64) -> (u64, u64) {
+    if p == -1 {
+        return (POW10_SCALE[13], POW10_SCALE_LO[13])
+    }
+    if p >= 0 && p < 27 {
+        return (POW10_BASE[p.to_u64()], 0)
+    }
+    let g = p / 27
+    let n = p % 27
+    if n < 0 {
+        g -= 1
+        n += 27
+    }
+    let at = (g + 13).to_u64()
+    let s = POW10_SCALE[at]
+    if n == 0 {
+        return (s, POW10_SCALE_LO[at])
+    }
+    let (x, lo) = multiply160(s, POW10_SCALE_LO[at], POW10_BASE[n.to_u64()])
+    if (x & TOP_BIT) == 0 {
+        x = (x << 1) | ((lo >> 31) & 1)
+        lo = ((lo << 1) | 1) & LOW32
+    }
+    (x, lo)
+}
+
+priv fn pow10_to_2(p: i64) -> i64 {
+    (p * 108853) >> 15
+}
+
+priv fn pow2_to_10(p: i64) -> i64 {
+    (p * 78913) >> 18
+}
+
+/// m * 2^e を n 桁以上の 10進 (仮数, 指数) へ変える。
+@overflow(wrap)
+priv fn binary_to_decimal(m: u64, e: i64, n: i64) -> (u64, i64) {
+    let p = n - 1 - pow2_to_10(e + 63)
+    let (ten, _) = power_of_ten(p)
+    let h = std.u64.mul_wide(m, ten).hi
+    let d = if n == 18 {
+        h = h >> (-(e + pow10_to_2(p) + 2)).to_u64()
+        (h + ((h << 1) & 2)) >> 1
+    } else {
+        h >> (-(e + pow10_to_2(p) + 1)).to_u64()
+    }
+    (d, -p)
+}
+
+/// d * 10^p に最も近い倍精度。
+@overflow(wrap)
+priv fn decimal_to_real(d: u64, p: i64) -> f64 {
+    if p < -348 {
+        return 0.0
+    }
+    if p > 347 {
+        return std.f64.INFINITY
+    }
+    let b = 64 - d.leading_zeros().to_i64()
+    let lp = pow10_to_2(p)
+    let e = 53 - b - lp
+    if e > 1074 {
+        if e >= 1130 {
+            return 0.0
+        }
+        e = 1074
+    }
+    let s = (-(e - (64 - b) + lp + 3)).to_u64()
+    let (ten_hi, ten_lo) = power_of_ten(p)
+    if ten_lo != 0 {
+        ten_hi += 1
+        ten_lo = ~ten_lo & LOW32
+    }
+    let x = d << (64 - b).to_u64()
+    let wide = std.u64.mul_wide(x, ten_hi)
+    let hi = wide.hi
+    let mid1 = wide.lo >> 32
+    let sticky: u64 = 1
+    if (hi & ((1 << s) - 1)) == 0 {
+        let mid2 = std.u64.mul_wide(x, ten_lo << 32).hi >> 32
+        sticky = if ((mid1 - mid2) & LOW32) > 1 { 1 } else { 0 }
+        if mid1 < mid2 {
+            hi -= 1
+        }
+    }
+    let u = (hi >> s) | sticky
+    if u >= (1 << 55) - 2 {
+        u = (u >> 1) | (u & 1)
+        e -= 1
+    }
+    let m = (u + 1 + ((u >> 2) & 1)) >> 2
+    if e <= -972 {
+        return std.f64.INFINITY
+    }
+    let hidden: u64 = 1 << 52
+    if (m & hidden) != 0 {
+        m = (m & ~hidden) | ((1075 - e).to_u64() << 52)
+    }
+    std.f64.from_bits(m)
+}
+
+/// 数値テキストの解釈結果。
+@derive(Copy)
+pub struct ScanReal {
+    value: f64
+    /// 数値として読める接頭辞がある。
+    prefix: bool
+    /// 前後の空白を除いて全体が数値である。
+    whole: bool
+    /// 小数点・指数・Inf を含まない。
+    integer: bool
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || (c >= 9 && c <= 13)
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn at_or_zero(z: [u8], i: u64) -> u8 {
+    if i < z.len() { z[i] } else { 0 }
+}
+
+/// NUL 終端の C 文字列と同じく、最初の NUL までを見る。
+@overflow(wrap)
+priv fn scan_real(z: [u8]) -> ScanReal {
+    let limit: u64 = (std.u64.MAX - 9) / 10
+    let i: u64 = 0
+    while is_space(at_or_zero(z, i)) {
+        i += 1
+    }
+    let neg = false
+    if at_or_zero(z, i) == '-' {
+        neg = true
+        i += 1
+    } else if at_or_zero(z, i) == '+' {
+        i += 1
+    }
+    let s: u64 = 0
+    let d: i64 = 0
+    let seen = false
+    let integer = true
+    if is_digit(at_or_zero(z, i)) {
+        seen = true
+        while is_digit(at_or_zero(z, i)) {
+            s = s * 10 + (z[i] - '0').to_u64()
+            i += 1
+            if s >= limit {
+                while is_digit(at_or_zero(z, i)) {
+                    i += 1
+                    d += 1
+                }
+                break
+            }
+        }
+    }
+    if at_or_zero(z, i) == '.' {
+        i += 1
+        if is_digit(at_or_zero(z, i)) {
+            seen = true
+            while is_digit(at_or_zero(z, i)) {
+                if s < limit {
+                    s = s * 10 + (z[i] - '0').to_u64()
+                    d -= 1
+                }
+                i += 1
+            }
+        } else if !seen {
+            return ScanReal { value: 0.0, prefix: false, whole: false, integer: false }
+        }
+        integer = false
+    } else if !seen {
+        let rest = c_text(z[i..])
+        if rest.len() == 3 && std.bytes.eq_ignore_ascii_case(rest, 0, 3, "inf") {
+            let inf = if neg { -std.f64.INFINITY } else { std.f64.INFINITY }
+            return ScanReal { value: inf, prefix: true, whole: true, integer: false }
+        }
+        return ScanReal { value: 0.0, prefix: false, whole: false, integer: false }
+    }
+    if at_or_zero(z, i) == 'e' || at_or_zero(z, i) == 'E' {
+        let j = i + 1
+        let sign: i64 = 1
+        if at_or_zero(z, j) == '-' {
+            sign = -1
+            j += 1
+        } else if at_or_zero(z, j) == '+' {
+            j += 1
+        }
+        if is_digit(at_or_zero(z, j)) {
+            let exp: i64 = 0
+            while is_digit(at_or_zero(z, j)) {
+                if exp < 100000000 {
+                    exp = exp * 10 + (z[j] - '0').to_i64()
+                }
+                j += 1
+            }
+            integer = false
+            d += sign * exp
+            i = j
+        }
+    }
+    let value = if s == 0 { 0.0 } else { decimal_to_real(s, d) }
+    if neg {
+        value = -value
+    }
+    while is_space(at_or_zero(z, i)) {
+        i += 1
+    }
+    ScanReal { value, prefix: true, whole: at_or_zero(z, i) == 0, integer }
+}
+
+/// 最初の NUL より前だけを見る view。
+priv fn c_text(z: [u8]) -> [u8] {
+    z[0..z.find_byte(0, z.len(), 0)]
+}
+
+/// 整数テキストの解釈結果。code は sqlite3Atoi64 の戻り値。
+@derive(Copy)
+pub struct ScanInt { value: i64, code: i64 }
+
+@overflow(wrap)
+priv fn scan_int(z: [u8]) -> ScanInt {
+    let i: u64 = 0
+    while is_space(at_or_zero(z, i)) {
+        i += 1
+    }
+    let neg = false
+    if at_or_zero(z, i) == '-' {
+        neg = true
+        i += 1
+    } else if at_or_zero(z, i) == '+' {
+        i += 1
+    }
+    let start = i
+    while at_or_zero(z, i) == '0' {
+        i += 1
+    }
+    let first = i
+    let u: u64 = 0
+    let big = false
+    while is_digit(at_or_zero(z, i)) {
+        let digit = (z[i] - '0').to_u64()
+        if u > (std.u64.MAX - digit) / 10 {
+            big = true
+        }
+        u = u * 10 + digit
+        i += 1
+    }
+    let top: u64 = 1 << 63
+    let code: i64 = 0
+    if i == start {
+        code = -1
+    } else {
+        let j = i
+        while j < z.len() && is_space(z[j]) {
+            j += 1
+        }
+        if j < z.len() {
+            code = 1
+        }
+    }
+    if big || i - first > 19 || u > top {
+        return ScanInt { value: if neg { std.i64.MIN } else { std.i64.MAX }, code: 2 }
+    }
+    if u == top {
+        return if neg { ScanInt { value: std.i64.MIN, code } } else { ScanInt { value: std.i64.MAX, code: 3 } }
+    }
+    let v = u.to_i64()
+    ScanInt { value: if neg { -v } else { v }, code }
+}
+
+/// 倍精度を 10進桁列へ分解した結果。
+pub struct Decimal {
+    negative: bool
+    /// 0: 有限, 1: 無限大, 2: NaN
+    special: u8
+    digits: Vec<u8>
+    /// 小数点の位置 (先頭の桁からの距離)
+    point: i64
+}
+
+/// sqlite3FpDecode と同じ桁列を作る。
+@overflow(wrap)
+priv fn decode_real(value: f64, round: i64, max_round: i64) -> Decimal {
+    let r = value
+    let negative = false
+    if r < 0.0 {
+        negative = true
+        r = -r
+    } else if r == 0.0 {
+        return Decimal { negative: false, special: 0, digits: b"0", point: 1 }
+    }
+    let bits = r.to_bits()
+    let e = ((bits >> 52) & 0x7ff).to_i64()
+    let v = bits & 0x000fffffffffffff
+    if e == 0x7ff {
+        return Decimal { negative, special: if v == 0 { 1 } else { 2 }, digits: [], point: 0 }
+    }
+    if e == 0 {
+        let nn = v.leading_zeros().to_i64()
+        v = v << nn.to_u64()
+        e = -1074 - nn
+    } else {
+        v = (v << 11) | TOP_BIT
+        e -= 1086
+    }
+    let want = if round <= 0 || round >= 16 { 18 } else { round + 3 }
+    let (d, exp) = binary_to_decimal(v, e, want)
+    let z: Vec<u8> = []
+    z.push_u64(d)
+    let n = z.len().to_i64()
+    let point = n + exp
+    let keep = round
+    if keep <= 0 {
+        keep = point - keep
+        if keep == 0 && z[0] >= '5' {
+            keep = 1
+            z.insert(0, '0') ?? ()
+            n += 1
+            point += 1
+        }
+    }
+    if keep > 0 && (keep < n || n > max_round) {
+        if keep > max_round {
+            keep = max_round
+        }
+        if keep == 17 {
+            keep = shorten17(z, r, point, exp)
+        }
+        n = keep
+        if at_or_zero(z, keep.to_u64()) >= '5' {
+            let j = keep - 1
+            loop {
+                let at = j.to_u64()
+                z[at] = z[at] + 1
+                if z[at] <= '9' {
+                    break
+                }
+                z[at] = '0'
+                if j == 0 {
+                    z.insert(0, '1') ?? ()
+                    n += 1
+                    point += 1
+                    break
+                }
+                j -= 1
+                continue()
+            }
+        }
+        z.truncate(n.to_u64())
+    }
+    while z.len() > 1 && z[z.len() - 1] == '0' {
+        z.truncate(z.len() - 1)
+    }
+    Decimal { negative, special: 0, digits: z, point }
+}
+
+/// 17桁表示のとき、往復変換できるならより短い桁数を返す。
+@overflow(wrap)
+priv fn shorten17(z: [u8], r: f64, point: i64, exp: i64) -> i64 {
+    let n = z.len().to_i64()
+    if z[15] == '9' && z[14] == '9' {
+        let jj: u64 = 14
+        while jj > 0 && z[jj - 1] == '9' {
+            jj -= 1
+        }
+        let v2: u64 = 1
+        if jj > 0 {
+            v2 = digits_value(z, jj) + 1
+        }
+        if r == decimal_to_real(v2, exp + n - jj.to_i64()) {
+            return jj.to_i64() + 1
+        }
+    } else if point >= n || (z[15] == '0' && z[14] == '0' && z[13] == '0') {
+        let jj: u64 = 13
+        while jj > 1 && z[jj - 1] == '0' {
+            jj -= 1
+        }
+        if r == decimal_to_real(digits_value(z, jj), exp + n - jj.to_i64()) {
+            return jj.to_i64() + 1
+        }
+    }
+    17
+}
+
+@overflow(wrap)
+priv fn digits_value(z: [u8], n: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..n {
+        v = v * 10 + (z[k] - '0').to_u64()
+    }
+    v
+}
+
+/// REAL を SQLite と同じテキスト (`%!.17g`) にする。
+priv fn real_text(value: f64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_real(mut out, value)
+    out
+}
+
+priv fn push_real(mut out: Vec<u8>, value: f64) {
+    let d = decode_real(value, 17, 17)
+    if d.special == 2 {
+        out.push_bytes(b"NULL")
+        return
+    }
+    if d.negative {
+        out.push('-')
+    }
+    if d.special == 1 {
+        out.push_bytes(b"Inf")
+        return
+    }
+    let exp = d.point - 1
+    if exp < -4 || exp > 16 {
+        out.push(d.digits[0])
+        out.push('.')
+        if d.digits.len() == 1 {
+            out.push('0')
+        } else {
+            out.push_bytes(d.digits[1..])
+        }
+        out.push('e')
+        let mag = exp
+        if exp < 0 {
+            out.push('-')
+            mag = -exp
+        } else {
+            out.push('+')
+        }
+        if mag < 10 {
+            out.push('0')
+        }
+        out.push_i64(mag)
+        return
+    }
+    let n = d.digits.len().to_i64()
+    if d.point <= 0 {
+        out.push_bytes(b"0.")
+        for _ in 0..(-d.point) {
+            out.push('0')
+        }
+        out.push_bytes(d.digits.view_of())
+        return
+    }
+    for i in 0..d.point {
+        out.push(if i < n { d.digits[i.to_u64()] } else { '0' })
+    }
+    out.push('.')
+    if n > d.point {
+        out.push_bytes(d.digits[d.point.to_u64()..])
+    } else {
+        out.push('0')
+    }
+}

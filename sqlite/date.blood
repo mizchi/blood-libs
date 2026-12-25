@@ -1,0 +1,887 @@
+namespace playground.sqlite
+
+// 日付・時刻関数。src/date.c に対応する。ユリウス通日をミリ秒単位の整数で持つ。
+
+priv const DAY_MS: i64 = 86400000
+priv const UNIX_MS: i64 = 210866760000000
+priv const LAST_MS: i64 = 464269060799999
+
+@derive(Copy)
+priv struct Moment {
+    jd: i64 = 0
+    year: i64 = 0
+    month: i64 = 0
+    day: i64 = 0
+    hour: i64 = 0
+    minute: i64 = 0
+    tz: i64 = 0
+    second: f64 = 0.0
+    valid_jd: bool = false
+    valid_ymd: bool = false
+    valid_hms: bool = false
+    floor: i64 = 0
+    raw: bool = false
+    bad: bool = false
+    subsec: bool = false
+    utc: bool = false
+    local: bool = false
+}
+
+/// digits 桁ちょうどの整数を読む。範囲外なら None。
+priv fn digits_at(z: [u8], at: u64, digits: u64, lo: i64, hi: i64) -> Option<i64> {
+    let v: i64 = 0
+    for k in 0..digits {
+        let c = at_or_zero(z, at + k)
+        if !is_digit(c) {
+            return .None
+        }
+        v = v * 10 + (c - '0').to_i64()
+    }
+    if v < lo || v > hi { .None } else { .Some(v) }
+}
+
+priv fn skip_space(z: [u8], at: u64) -> u64 {
+    let i = at
+    while i < z.len() && is_space(z[i]) {
+        i += 1
+    }
+    i
+}
+
+/// 成功なら真。
+priv fn parse_zone(z: [u8], start: u64, mut p: Moment) -> bool {
+    let i = skip_space(z, start)
+    p.tz = 0
+    let c = at_or_zero(z, i)
+    if c == 'Z' || c == 'z' {
+        p.local = false
+        p.utc = true
+        return skip_space(z, i + 1) >= z.len()
+    }
+    if c != '+' && c != '-' {
+        return c == 0
+    }
+    let .Some(h) = digits_at(z, i + 1, 2, 0, 14) else { return false }
+    if at_or_zero(z, i + 3) != ':' {
+        return false
+    }
+    let .Some(m) = digits_at(z, i + 4, 2, 0, 59) else { return false }
+    p.tz = (h * 60 + m) * (if c == '-' { -1 } else { 1 })
+    if p.tz == 0 {
+        p.local = false
+        p.utc = true
+    }
+    skip_space(z, i + 6) >= z.len()
+}
+
+priv fn parse_time(z: [u8], start: u64, mut p: Moment, zone: bool) -> bool {
+    let .Some(h) = digits_at(z, start, 2, 0, 24) else { return false }
+    if at_or_zero(z, start + 2) != ':' {
+        return false
+    }
+    let .Some(m) = digits_at(z, start + 3, 2, 0, 59) else { return false }
+    let i = start + 5
+    let s: i64 = 0
+    let ms: f64 = 0.0
+    if at_or_zero(z, i) == ':' {
+        let .Some(v) = digits_at(z, i + 1, 2, 0, 59) else { return false }
+        s = v
+        i += 3
+        if at_or_zero(z, i) == '.' && is_digit(at_or_zero(z, i + 1)) {
+            let scale: f64 = 1.0
+            i += 1
+            while is_digit(at_or_zero(z, i)) {
+                ms = ms * 10.0 + (z[i] - '0').to_f64()
+                scale *= 10.0
+                i += 1
+            }
+            ms /= scale
+            if ms > 0.999 {
+                ms = 0.999
+            }
+        }
+    }
+    if h == 24 && (m != 0 || s != 0 || ms != 0.0) {
+        return false
+    }
+    p.valid_jd = false
+    p.raw = false
+    p.valid_hms = true
+    p.hour = h
+    p.minute = m
+    p.second = s.to_f64() + ms
+    if !zone {
+        i = skip_space(z, i)
+        if i < z.len() {
+            return false
+        }
+    }
+    parse_zone(z, i, mut p)
+}
+
+priv fn date_error(mut p: Moment) {
+    p = Moment { bad: true }
+}
+
+priv fn compute_jd(mut p: Moment) {
+    if p.valid_jd {
+        return
+    }
+    let y: i64 = 2000
+    let m: i64 = 1
+    let d: i64 = 1
+    if p.valid_ymd {
+        y = p.year
+        m = p.month
+        d = p.day
+    } else if p.valid_hms && p.hour == 24 {
+        p.hour = 0
+        d = 2
+    }
+    if y < -4713 || y > 9999 || p.raw {
+        date_error(mut p)
+        return
+    }
+    if m <= 2 {
+        y -= 1
+        m += 12
+    }
+    let a = (y + 4800) / 100
+    let b = 38 - a + a / 4
+    let x1 = 36525 * (y + 4716) / 100
+    let x2 = 306001 * (m + 1) / 10000
+    p.jd = (((x1 + x2 + d + b).to_f64() - 1524.5) * 86400000.0).to_i64()
+    p.valid_jd = true
+    if p.valid_hms {
+        p.jd += p.hour * 3600000 + p.minute * 60000 + (p.second * 1000.0 + 0.5).to_i64()
+        if p.tz != 0 {
+            p.jd -= p.tz * 60000
+            p.valid_ymd = false
+            p.valid_hms = false
+            p.tz = 0
+            p.utc = true
+            p.local = false
+        }
+    }
+}
+
+priv fn days_of_month(y: i64, m: i64) -> i64 {
+    if m == 2 {
+        return if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 29 } else { 28 }
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+}
+
+priv fn compute_floor(mut p: Moment) {
+    let most = days_of_month(p.year, p.month)
+    p.floor = if p.day > most { p.day - most } else { 0 }
+}
+
+priv fn parse_ymd(z: [u8], mut p: Moment) -> bool {
+    let i: u64 = if at_or_zero(z, 0) == '-' { 1 } else { 0 }
+    let .Some(y) = digits_at(z, i, 4, 0, 14712) else { return false }
+    let .Some(m) = digits_at(z, i + 5, 2, 1, 12) else { return false }
+    let .Some(d) = digits_at(z, i + 8, 2, 1, 31) else { return false }
+    if at_or_zero(z, i + 4) != '-' || at_or_zero(z, i + 7) != '-' {
+        return false
+    }
+    if i == 1 {
+        y = -y
+    }
+    i += 10
+    while at_or_zero(z, i) == 'T' || is_space(at_or_zero(z, i)) {
+        i += 1
+    }
+    if parse_time(z, i, mut p, true) {
+        if p.hour == 24 {
+            let most = days_of_month(y, m)
+            p.hour = 0
+            d += 1
+            if d > most {
+                d -= most
+                m += 1
+                if m > 12 {
+                    m = 1
+                    y += 1
+                }
+            }
+        }
+    } else if i >= z.len() {
+        p.valid_hms = false
+    } else {
+        return false
+    }
+    p.valid_jd = false
+    p.valid_ymd = true
+    p.year = y
+    p.month = m
+    p.day = d
+    compute_floor(mut p)
+    if p.tz != 0 {
+        compute_jd(mut p)
+    }
+    true
+}
+
+priv fn clear_parts(mut p: Moment) {
+    p.valid_ymd = false
+    p.valid_hms = false
+    p.tz = 0
+}
+
+/// 文を始めた時刻。read は、時刻や現地時間帯を読んだかどうか。
+priv struct Clock { now: i64, read: bool }
+
+priv fn set_now(mut p: Moment, mut clock: Clock) {
+    clock.read = true
+    p.jd = clock.now + UNIX_MS
+    p.valid_jd = true
+    p.utc = true
+    p.local = false
+    clear_parts(mut p)
+}
+
+priv fn set_number(mut p: Moment, r: f64) {
+    p.second = r
+    p.raw = true
+    if r >= 0.0 && r < 5373484.5 {
+        p.jd = (r * 86400000.0 + 0.5).to_i64()
+        p.valid_jd = true
+    }
+}
+
+priv fn word_is(z: [u8], word: str) -> bool {
+    z.len() == word.len() && std.bytes.eq_ignore_ascii_case(z, 0, z.len(), word)
+}
+
+priv fn word_starts(z: [u8], word: str) -> bool {
+    z.len() >= word.len() && std.bytes.eq_ignore_ascii_case(z, 0, word.len(), word)
+}
+
+priv fn parse_moment(z: [u8], mut p: Moment, mut clock: Clock) -> bool {
+    if parse_ymd(z, mut p) {
+        return true
+    }
+    if parse_time(z, 0, mut p, true) {
+        return true
+    }
+    if word_is(z, "now") {
+        set_now(mut p, mut clock)
+        return true
+    }
+    let s = scan_real(z)
+    if s.whole {
+        set_number(mut p, s.value)
+        return true
+    }
+    if word_is(z, "subsec") || word_is(z, "subsecond") {
+        p.subsec = true
+        set_now(mut p, mut clock)
+        return true
+    }
+    false
+}
+
+priv fn compute_ymd(mut p: Moment) {
+    if p.valid_ymd {
+        return
+    }
+    if !p.valid_jd {
+        p.year = 2000
+        p.month = 1
+        p.day = 1
+    } else if p.jd < 0 || p.jd > LAST_MS {
+        date_error(mut p)
+        return
+    } else {
+        let z = (p.jd + 43200000) / DAY_MS
+        let alpha = ((z.to_f64() + 32044.75) / 36524.25).to_i64() - 52
+        let a = z + 1 + alpha - (alpha + 100) / 4 + 25
+        let b = a + 1524
+        let c = ((b.to_f64() - 122.1) / 365.25).to_i64()
+        let d = 36525 * (c & 32767) / 100
+        let e = ((b - d).to_f64() / 30.6001).to_i64()
+        p.day = b - d - (30.6001 * e.to_f64()).to_i64()
+        p.month = if e < 14 { e - 1 } else { e - 13 }
+        p.year = if p.month > 2 { c - 4716 } else { c - 4715 }
+    }
+    p.valid_ymd = true
+}
+
+priv fn compute_hms(mut p: Moment) {
+    if p.valid_hms {
+        return
+    }
+    compute_jd(mut p)
+    let ms = (p.jd + 43200000) % DAY_MS
+    p.second = (ms % 60000).to_f64() / 1000.0
+    p.minute = ms / 60000 % 60
+    p.hour = ms / 3600000
+    p.raw = false
+    p.valid_hms = true
+}
+
+priv fn compute_parts(mut p: Moment) {
+    compute_ymd(mut p)
+    compute_hms(mut p)
+}
+
+/// 月の繰り上がりを年へ移す。
+priv fn carry_month(mut p: Moment) {
+    let x = if p.month > 0 { (p.month - 1) / 12 } else { (p.month - 12) / 12 }
+    p.year += x
+    p.month -= x * 12
+}
+
+priv fn start_of(mut p: Moment, z: [u8], end: bool) -> bool {
+    if !p.valid_jd && !p.valid_ymd && !p.valid_hms {
+        return false
+    }
+    compute_ymd(mut p)
+    p.valid_hms = true
+    p.hour = if end { 23 } else { 0 }
+    p.minute = if end { 59 } else { 0 }
+    p.second = if end { 59.999 } else { 0.0 }
+    p.raw = false
+    p.tz = 0
+    p.valid_jd = false
+    if word_is(z, "month") {
+        p.day = if end { days_of_month(p.year, p.month) } else { 1 }
+        p.floor = 0
+        return true
+    }
+    if word_is(z, "year") {
+        p.month = if end { 12 } else { 1 }
+        p.day = if end { 31 } else { 1 }
+        p.floor = 0
+        return true
+    }
+    word_is(z, "day")
+}
+
+priv fn apply_modifier(z: [u8], mut p: Moment, index: u64, mut clock: Clock) -> bool {
+    match lower_byte(at_or_zero(z, 0)) {
+        'a' => {
+            if !word_is(z, "auto") || index > 1 {
+                return false
+            }
+            if !p.raw || p.valid_jd {
+                p.raw = false
+            } else if p.second >= -210866760000.0 && p.second <= 253402300799.0 {
+                let r = p.second * 1000.0 + 210866760000000.0
+                clear_parts(mut p)
+                p.jd = (r + 0.5).to_i64()
+                p.valid_jd = true
+                p.raw = false
+            }
+            true
+        }
+        'c' => {
+            if !word_is(z, "ceiling") {
+                return false
+            }
+            compute_jd(mut p)
+            clear_parts(mut p)
+            p.floor = 0
+            true
+        }
+        'e' => word_starts(z, "end of ") && start_of(mut p, z[7..z.len()], true)
+        'f' => {
+            if !word_is(z, "floor") {
+                return false
+            }
+            compute_jd(mut p)
+            p.jd -= p.floor * DAY_MS
+            p.floor = 0
+            clear_parts(mut p)
+            true
+        }
+        'j' => {
+            if !word_is(z, "julianday") || index > 1 || !(p.valid_jd && p.raw) {
+                return false
+            }
+            p.raw = false
+            true
+        }
+        'l' => {
+            if !word_is(z, "localtime") {
+                return false
+            }
+            clock.read = true
+            if !p.local {
+                // この処理系の現地時刻は UTC に固定している。
+                compute_jd(mut p)
+                if p.jd < 0 || p.jd > LAST_MS {
+                    date_error(mut p)
+                } else {
+                    let x = p
+                    x.valid_ymd = false
+                    x.valid_hms = false
+                    compute_parts(mut x)
+                    x.valid_jd = false
+                    x.raw = false
+                    x.tz = 0
+                    p = x
+                }
+            }
+            p.utc = false
+            p.local = true
+            true
+        }
+        'u' => {
+            if word_is(z, "unixepoch") && p.raw {
+                if index > 1 {
+                    return false
+                }
+                let r = p.second * 1000.0 + 210866760000000.0
+                if r < 0.0 || r >= 464269060800000.0 {
+                    return false
+                }
+                clear_parts(mut p)
+                p.jd = (r + 0.5).to_i64()
+                p.valid_jd = true
+                p.raw = false
+                return true
+            }
+            if !word_is(z, "utc") {
+                return false
+            }
+            clock.read = true
+            if !p.utc {
+                compute_jd(mut p)
+                if p.jd < 0 || p.jd > LAST_MS {
+                    date_error(mut p)
+                    return true
+                }
+                p = Moment { jd: p.jd, valid_jd: true, utc: true, subsec: p.subsec }
+            }
+            true
+        }
+        'w' => {
+            if !word_starts(z, "weekday ") {
+                return false
+            }
+            let s = scan_real(z[8..z.len()])
+            if !s.whole || s.value < -6.0 || s.value > 6.0 || std.f64.trunc(s.value) != s.value {
+                return false
+            }
+            let n = s.value.to_i64()
+            compute_parts(mut p)
+            p.tz = 0
+            p.valid_jd = false
+            compute_jd(mut p)
+            let day = (p.jd + 129600000) / DAY_MS % 7
+            n = if n < 0 { -n } else { n }
+            if day != n {
+                if day > n {
+                    day -= 7
+                }
+                p.jd += (n - day) * DAY_MS
+                if z.find_byte(8, z.len(), '-') < z.len() {
+                    p.jd -= 7 * DAY_MS
+                }
+            }
+            clear_parts(mut p)
+            p.floor = 0
+            true
+        }
+        's' => {
+            if word_starts(z, "start of ") {
+                return start_of(mut p, z[9..z.len()], false)
+            }
+            if word_is(z, "subsec") || word_is(z, "subsecond") {
+                p.subsec = true
+                return true
+            }
+            false
+        }
+        '+' | '-' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => shift_moment(z, mut p)
+        _ => false
+    }
+}
+
+priv struct Step2 { name: str, limit: f64, seconds: f64 }
+
+/// "+N days" や "+HH:MM" や "+YYYY-MM-DD" の形
+priv fn shift_moment(whole: [u8], mut p: Moment) -> bool {
+    let z = whole
+    let sign = z[0]
+    let n: u64 = 1
+    while n < z.len() {
+        if z[n] == ':' || is_space(z[n]) {
+            break
+        }
+        if z[n] == '-' {
+            if n == 5 && digits_at(z, 1, 4, 0, 14712) is .Some(_) {
+                break
+            }
+            if n == 6 && digits_at(z, 1, 5, 0, 14712) is .Some(_) {
+                break
+            }
+        }
+        n += 1
+    }
+    let s = scan_real(z[0..n])
+    if !s.whole {
+        return false
+    }
+    let r = s.value
+    let time_at: u64 = 0
+    let date_part = false
+    if at_or_zero(z, n) == '-' {
+        if sign != '+' && sign != '-' {
+            return false
+        }
+        let wide: u64 = if n == 5 { 4 } else { 5 }
+        let .Some(y) = digits_at(z, 1, wide, 0, 14712) else { return false }
+        let .Some(m) = digits_at(z, n + 1, 2, 0, 12) else { return false }
+        let .Some(d) = digits_at(z, n + 4, 2, 0, 31) else { return false }
+        if at_or_zero(z, n + 3) != '-' || m >= 12 || d >= 31 {
+            return false
+        }
+        compute_parts(mut p)
+        p.valid_jd = false
+        if sign == '-' {
+            p.year -= y
+            p.month -= m
+            d = -d
+        } else {
+            p.year += y
+            p.month += m
+        }
+        carry_month(mut p)
+        compute_floor(mut p)
+        compute_jd(mut p)
+        p.valid_hms = false
+        p.valid_ymd = false
+        p.jd += d * DAY_MS
+        let rest = n + 6
+        if rest >= z.len() {
+            return true
+        }
+        if !is_space(z[rest]) || digits_at(z, rest + 1, 2, 0, 24) is .None || at_or_zero(z, rest + 3) != ':' || digits_at(z, rest + 4, 2, 0, 59) is .None {
+            return false
+        }
+        time_at = rest + 1
+        n = rest + 3
+        date_part = true
+    }
+    if at_or_zero(z, n) == ':' {
+        if !is_digit(z[time_at]) {
+            time_at += 1
+        }
+        let t = Moment {}
+        if !parse_time(z, time_at, mut t, false) {
+            return false
+        }
+        let full = t.hour == 24
+        compute_jd(mut t)
+        t.jd -= 43200000
+        t.jd -= t.jd / DAY_MS * DAY_MS
+        if full {
+            t.jd += DAY_MS
+        }
+        compute_jd(mut p)
+        clear_parts(mut p)
+        p.jd += if sign == '-' { -t.jd } else { t.jd }
+        if !date_part {
+            p.floor = 0
+        }
+        return true
+    }
+    let from = skip_space(z, n)
+    let to = z.len()
+    if to - from < 3 || to - from > 10 {
+        return false
+    }
+    if lower_byte(z[to - 1]) == 's' {
+        to -= 1
+    }
+    compute_jd(mut p)
+    p.floor = 0
+    let round = if r < 0.0 { -0.5 } else { 0.5 }
+    let units: Vec<Step2> = [
+        Step2 { name: "second", limit: 464269989576704.0, seconds: 1.0 }, Step2 { name: "minute", limit: 7737900171264.0, seconds: 60.0 },
+        Step2 { name: "hour", limit: 128969998336.0, seconds: 3600.0 }, Step2 { name: "day", limit: 5373485.0, seconds: 86400.0 },
+        Step2 { name: "month", limit: 176546.0, seconds: 2592000.0 }, Step2 { name: "year", limit: 14713.0, seconds: 31536000.0 },
+    ]
+    let ok = false
+    for u in units {
+        if word_is(z[from..to], u.name) && r > -u.limit && r < u.limit {
+            if u.name == "month" || u.name == "year" {
+                compute_parts(mut p)
+                if u.name == "month" {
+                    p.month += r.to_i64()
+                    carry_month(mut p)
+                } else {
+                    p.year += r.to_i64()
+                }
+                compute_floor(mut p)
+                p.valid_jd = false
+                r -= std.f64.trunc(r)
+            }
+            compute_jd(mut p)
+            p.jd += (r * 1000.0 * u.seconds + round).to_i64()
+            ok = true
+            break
+        }
+    }
+    clear_parts(mut p)
+    ok
+}
+
+/// 引数から時点を求める。解釈できなければ None。
+priv fn moment_of(args: [Value], mut clock: Clock) -> Option<Moment> {
+    let p = Moment {}
+    if args.is_empty() {
+        set_now(mut p, mut clock)
+        return .Some(p)
+    }
+    match args[0] {
+        .Null => { return .None }
+        .Int(_) | .Real(_) => set_number(mut p, value_real(args[0]))
+        .Text(t) | .Blob(t) => {
+            if !parse_moment(c_text(t), mut p, mut clock) {
+                return .None
+            }
+        }
+    }
+    for i in 1..args.len() {
+        if args[i].is_null() {
+            return .None
+        }
+        let t = value_text(args[i])
+        if !apply_modifier(c_text(t), mut p, i, mut clock) || p.bad {
+            return .None
+        }
+    }
+    compute_jd(mut p)
+    if p.bad || p.jd < 0 || p.jd > LAST_MS {
+        return .None
+    }
+    if p.valid_ymd && p.day > 28 {
+        p.valid_ymd = false
+    }
+    .Some(p)
+}
+
+priv fn push_padded(mut out: Vec<u8>, v: i64, width: u64, fill: u8) {
+    let text: Vec<u8> = []
+    text.push_i64(v)
+    for k in text.len()..width {
+        out.push(fill)
+    }
+    out.push_bytes(text)
+}
+
+priv fn push_year(mut out: Vec<u8>, y: i64) {
+    if y < 0 {
+        out.push('-')
+    }
+    push_padded(mut out, if y < 0 { -y } else { y }, 4, '0')
+}
+
+priv fn push_date(mut out: Vec<u8>, p: Moment) {
+    push_year(mut out, p.year)
+    out.push('-')
+    push_padded(mut out, p.month, 2, '0')
+    out.push('-')
+    push_padded(mut out, p.day, 2, '0')
+}
+
+priv fn push_clock(mut out: Vec<u8>, p: Moment) {
+    push_padded(mut out, p.hour, 2, '0')
+    out.push(':')
+    push_padded(mut out, p.minute, 2, '0')
+    out.push(':')
+    if p.subsec {
+        let ms = (1000.0 * p.second + 0.5).to_i64()
+        push_padded(mut out, ms / 1000, 2, '0')
+        out.push('.')
+        push_padded(mut out, ms % 1000, 3, '0')
+    } else {
+        push_padded(mut out, p.second.to_i64(), 2, '0')
+    }
+}
+
+priv fn date_function(f: Fn, args: [Value], mut clock: Clock) -> Value {
+    if f == .Timediff {
+        return time_difference(args, mut clock)
+    }
+    if f == .Strftime {
+        return strftime(args, mut clock)
+    }
+    let .Some(p) = moment_of(args, mut clock) else { return .Null }
+    let out: Vec<u8> = []
+    match f {
+        .Julianday => .Real(p.jd.to_f64() / 86400000.0)
+        .Unixepoch => if p.subsec { .Real((p.jd - UNIX_MS).to_f64() / 1000.0) } else { .Int(p.jd / 1000 - UNIX_MS / 1000) }
+        .Date | .CurrentDate => {
+            compute_ymd(mut p)
+            push_date(mut out, p)
+            .Text(move out)
+        }
+        .Time | .CurrentTime => {
+            compute_hms(mut p)
+            push_clock(mut out, p)
+            .Text(move out)
+        }
+        _ => {
+            compute_parts(mut p)
+            push_date(mut out, p)
+            out.push(' ')
+            push_clock(mut out, p)
+            .Text(move out)
+        }
+    }
+}
+
+priv fn after_january(p: Moment) -> i64 {
+    let j = p
+    j.valid_jd = false
+    j.month = 1
+    j.day = 1
+    compute_jd(mut j)
+    (p.jd - j.jd + 43200000) / DAY_MS
+}
+
+priv fn after_monday(p: Moment) -> i64 {
+    (p.jd + 43200000) / DAY_MS % 7
+}
+
+priv fn after_sunday(p: Moment) -> i64 {
+    (p.jd + 129600000) / DAY_MS % 7
+}
+
+/// 同じ週の木曜日
+priv fn thursday_of(p: Moment) -> Moment {
+    let y = p
+    y.jd += (3 - after_monday(p)) * DAY_MS
+    y.valid_ymd = false
+    compute_ymd(mut y)
+    y
+}
+
+priv fn strftime(args: [Value], mut clock: Clock) -> Value {
+    if args.is_empty() || args[0].is_null() {
+        return .Null
+    }
+    let whole = value_text(args[0])
+    let f = c_text(whole)
+    let .Some(p) = moment_of(args[1..args.len()], mut clock) else { return .Null }
+    compute_parts(mut p)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < f.len() {
+        if f[i] != '%' {
+            out.push(f[i])
+            i += 1
+            continue
+        }
+        let c = at_or_zero(f, i + 1)
+        i += 2
+        let h12 = if p.hour > 12 { p.hour - 12 } else if p.hour == 0 { 12 } else { p.hour }
+        match c {
+            'd' => push_padded(mut out, p.day, 2, '0')
+            'e' => push_padded(mut out, p.day, 2, ' ')
+            'f' => format_real(mut out, 'f', Spec { left: false, sign: 0, alt: false, bang: false, zero: true, comma: false, width: 6, precision: 3 }, std.f64.min(p.second, 59.999))
+            'F' => push_date(mut out, p)
+            'G' => push_year(mut out, thursday_of(p).year)
+            'g' => {
+                let y = thursday_of(p).year
+                push_padded(mut out, (if y < 0 { -y } else { y }) % 100, 2, '0')
+            }
+            'H' => push_padded(mut out, p.hour, 2, '0')
+            'k' => push_padded(mut out, p.hour, 2, ' ')
+            'I' => push_padded(mut out, h12, 2, '0')
+            'l' => push_padded(mut out, h12, 2, ' ')
+            'j' => push_padded(mut out, after_january(p) + 1, 3, '0')
+            'J' => format_real(mut out, 'g', Spec { left: false, sign: 0, alt: false, bang: false, zero: false, comma: false, width: 0, precision: 16 }, p.jd.to_f64() / 86400000.0)
+            'm' => push_padded(mut out, p.month, 2, '0')
+            'M' => push_padded(mut out, p.minute, 2, '0')
+            'p' => out.push_bytes(if p.hour >= 12 { b"PM" } else { b"AM" })
+            'P' => out.push_bytes(if p.hour >= 12 { b"pm" } else { b"am" })
+            'R' => {
+                push_padded(mut out, p.hour, 2, '0')
+                out.push(':')
+                push_padded(mut out, p.minute, 2, '0')
+            }
+            's' => {
+                if p.subsec {
+                    format_real(mut out, 'f', Spec { left: false, sign: 0, alt: false, bang: false, zero: false, comma: false, width: 0, precision: 3 }, (p.jd - UNIX_MS).to_f64() / 1000.0)
+                } else {
+                    out.push_i64(p.jd / 1000 - UNIX_MS / 1000)
+                }
+            }
+            'S' => push_padded(mut out, p.second.to_i64(), 2, '0')
+            'T' => {
+                let q = p
+                q.subsec = false
+                push_clock(mut out, q)
+            }
+            'u' => out.push_i64(if after_sunday(p) == 0 { 7 } else { after_sunday(p) })
+            'w' => out.push_i64(after_sunday(p))
+            'U' => push_padded(mut out, (after_january(p) - after_sunday(p) + 7) / 7, 2, '0')
+            'V' => push_padded(mut out, after_january(thursday_of(p)) / 7 + 1, 2, '0')
+            'W' => push_padded(mut out, (after_january(p) - after_monday(p) + 7) / 7, 2, '0')
+            'Y' => push_year(mut out, p.year)
+            '%' => out.push('%')
+            _ => { return .Null }
+        }
+    }
+    .Text(move out)
+}
+
+priv fn time_difference(args: [Value], mut clock: Clock) -> Value {
+    let .Some(a) = moment_of(args[0..1], mut clock) else { return .Null }
+    let .Some(b) = moment_of(args[1..2], mut clock) else { return .Null }
+    compute_parts(mut a)
+    compute_parts(mut b)
+    let forward = a.jd >= b.jd
+    let years = if forward { a.year - b.year } else { b.year - a.year }
+    if years != 0 {
+        b.year = a.year
+        b.valid_jd = false
+        compute_jd(mut b)
+    }
+    let months = if forward { a.month - b.month } else { b.month - a.month }
+    if months < 0 {
+        years -= 1
+        months += 12
+    }
+    if months != 0 {
+        b.month = a.month
+        b.valid_jd = false
+        compute_jd(mut b)
+    }
+    while if forward { a.jd < b.jd } else { a.jd > b.jd } {
+        months -= 1
+        if months < 0 {
+            months = 11
+            years -= 1
+        }
+        b.month += if forward { -1 } else { 1 }
+        if b.month < 1 {
+            b.month = 12
+            b.year -= 1
+        } else if b.month > 12 {
+            b.month = 1
+            b.year += 1
+        }
+        b.valid_jd = false
+        compute_jd(mut b)
+    }
+    a.jd = (if forward { a.jd - b.jd } else { b.jd - a.jd }) + 148699540800000
+    clear_parts(mut a)
+    compute_parts(mut a)
+    let out: Vec<u8> = [if forward { '+' } else { '-' }]
+    push_padded(mut out, years, 4, '0')
+    out.push('-')
+    push_padded(mut out, months, 2, '0')
+    out.push('-')
+    push_padded(mut out, a.day - 1, 2, '0')
+    out.push(' ')
+    a.subsec = true
+    push_clock(mut out, a)
+    .Text(move out)
+}

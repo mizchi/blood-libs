@@ -1,0 +1,176 @@
+namespace playground.sqlite
+
+// データベース接続の状態。main / temp / ATTACH した各ファイルを持つ。
+
+pub struct File {
+    name: str
+    /// メモリ上のデータベースなら空
+    path: str
+    pager: Pager
+    schema: Schema
+    /// 読み込んだ時点のファイル
+    stamp: Stamp
+    /// 明示的なトランザクションの中で触れたか (DETACH できない)
+    used: bool
+    /// 最新の内容を読めなかった理由。このファイルを使う文だけが失敗する。
+    trouble: Option<Error> = .None
+}
+
+/// SAVEPOINT を作ったときの遅延制約の状態
+pub struct Point { name: str, deferred: i64, deferred_now: i64 }
+
+pub struct Db {
+    /// 0: main, 1: temp, 2 以降: ATTACH
+    files: Vec<File>
+    changes: i64
+    total: i64
+    last_rowid: i64
+    /// 1970-01-01 からのミリ秒。呼び出し側が文ごとに与える。
+    now: i64
+    random: u64
+    foreign_keys: bool
+    recursive_triggers: bool
+    like_sensitive: bool
+    ignore_check: bool
+    defer_foreign: bool
+    query_only: bool
+    writable_schema: bool
+    reverse_unordered: bool
+    /// BEGIN で始めた明示的なトランザクション
+    explicit: bool
+    /// SAVEPOINT が始めたトランザクション。その RELEASE でコミットする。
+    by_savepoint: bool
+    savepoints: Vec<Point>
+    /// 遅延した外部キー違反の数
+    deferred: i64
+    /// defer_foreign_keys で先送りした即時制約の違反の数
+    deferred_now: i64
+    /// 書き換えのたびに増える。コンパイル済みトリガーの破棄に使う。
+    generation: u64
+    pragmas: Map<str, i64>
+    /// 一括実行を試みる行数の下限。0 なら必ず試み、u64 の最大値なら使わない。
+    batch: u64
+    /// SELECT が返す行数の上限 (logic.blood が途中までの行を調べるのに使う)
+    most: u64 = std.u64.MAX
+    /// 一括実行で一度に扱う行数。CHUNK 以下
+    chunk: u64
+    /// 一括実行の成否の内訳 (batch が 0 のときだけ数える)
+    notes: Map<str, u64>
+}
+
+pub fn Db.new() -> Db {
+    let d = Db {
+        files: [], changes: 0, total: 0, last_rowid: 0, now: 0, random: 0x9e3779b97f4a7c15, foreign_keys: false, recursive_triggers: false,
+        like_sensitive: false, ignore_check: false, defer_foreign: false, query_only: false, writable_schema: false, reverse_unordered: false,
+        explicit: false, by_savepoint: false, savepoints: [], deferred: 0, deferred_now: 0, generation: 0, pragmas: Map.new(), batch: BATCH_ROWS, chunk: CHUNK, notes: Map.new(),
+    }
+    d.files.push(memory_file("main"))
+    d.files.push(memory_file("temp"))
+    d
+}
+
+priv fn memory_file(name: str) -> File {
+    File { name: name.clone(), path: "", pager: blank_pager(4096), schema: Schema { tables: [], views: [], triggers: [] }, stamp: Stamp { size: 0, head: [] }, used: false }
+}
+
+pub fn Db.schema_index(d: Db, name: str) -> u32 {
+    for i in 0..d.files.len() {
+        if same_name(d.files[i].name, name) {
+            return i.to_u32()
+        }
+    }
+    if same_name(name, "main") { 0 } else { NONE }
+}
+
+/// 修飾のない名前を探す順序。temp が main より先に見つかる。
+priv fn search_order(d: Db, db: str, home: u32) -> Vec<u32> {
+    if !db.is_empty() {
+        let i = d.schema_index(db)
+        return if i == NONE { [] } else { [i] }
+    }
+    if home != NONE && home != 1 {
+        return [home]
+    }
+    let out: Vec<u32> = [1, 0]
+    for i in 2..d.files.len() {
+        out.push(i.to_u32())
+    }
+    out
+}
+
+priv fn is_schema_table(name: str) -> bool {
+    same_name(name, "sqlite_master") || same_name(name, "sqlite_schema") || same_name(name, "sqlite_temp_master") || same_name(name, "sqlite_temp_schema")
+}
+
+/// sqlite_schema 自身の定義
+priv fn schema_table(db: u32) -> Table {
+    let cols: Vec<Column> = []
+    for n in ["type", "name", "tbl_name", "rootpage", "sql"] {
+        let num = n == "rootpage"
+        cols.push(Column { decl: if num { "INT" } else { "TEXT" }, aff: if num { AFF_INTEGER } else { AFF_TEXT }, ..plain_def(n) })
+    }
+    Table { root: 1, cols: move cols, ..empty_table(db, if db == 1 { "sqlite_temp_master" } else { "sqlite_master" }) }
+}
+
+priv fn plain_def(name: str) -> Column {
+    Column {
+        name: name.clone(), decl: "", aff: AFF_BLOB, coll: 0, coll_name: "BINARY", not_null: false, not_null_on: .Default, pk: 0, default: "", has_default: false,
+        generated: "", gen_kind: 0, fill: .Null,
+    }
+}
+
+priv fn empty_table(db: u32, name: str) -> Table {
+    Table {
+        db, name: name.clone(), root: 0, cols: [], indexes: [], checks: [], foreigns: [], ipk: NONE, ipk_conflict: .Default, without_rowid: false,
+        strict: false, autoincrement: false, sql: "", place: [], plain: true,
+    }
+}
+
+pub fn Schema.table_at(s: Schema, name: str) -> u32 {
+    for i in 0..s.tables.len() {
+        if same_name(s.tables[i].name, name) {
+            return i.to_u32()
+        }
+    }
+    NONE
+}
+
+pub fn Schema.view_at(s: Schema, name: str) -> u32 {
+    for i in 0..s.views.len() {
+        if same_name(s.views[i].name, name) {
+            return i.to_u32()
+        }
+    }
+    NONE
+}
+
+@derive(Copy)
+pub enum Found { Nothing, Table { db: u32, at: u32 }, View { db: u32, at: u32 }, Master(u32) }
+
+/// 表またはビューを探す。
+pub fn Db.find(d: Db, db: str, name: str, home: u32) -> Found {
+    if is_schema_table(name) {
+        let temp = same_name(name, "sqlite_temp_master") || same_name(name, "sqlite_temp_schema")
+        if db.is_empty() {
+            return .Master(if temp { 1 } else if home == NONE { 0 } else { home })
+        }
+        let i = d.schema_index(db)
+        return if i == NONE || (temp && i != 1) { .Nothing } else { .Master(i) }
+    }
+    for i in search_order(d, db, home) {
+        let s = d.files[i.to_u64()].schema
+        let t = s.table_at(name)
+        if t != NONE {
+            return .Table { db: i, at: t }
+        }
+        let v = s.view_at(name)
+        if v != NONE {
+            return .View { db: i, at: v }
+        }
+    }
+    .Nothing
+}
+
+pub fn Db.table_copy(d: Db, db: u32, at: u32) -> Table {
+    d.files[db.to_u64()].schema.tables[at.to_u64()].clone()
+}

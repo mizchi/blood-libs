@@ -1,0 +1,2322 @@
+namespace playground.sqlite
+
+// JSON 関数。本家 src/json.c と同じく、文字列をいったん JSONB へ直してから操作する。
+
+const J_NULL: u8 = 0
+const J_TRUE: u8 = 1
+const J_FALSE: u8 = 2
+const J_INT: u8 = 3
+const J_INT5: u8 = 4
+const J_FLOAT: u8 = 5
+const J_FLOAT5: u8 = 6
+const J_TEXT: u8 = 7
+const J_TEXTJ: u8 = 8
+const J_TEXT5: u8 = 9
+const J_TEXTRAW: u8 = 10
+const J_ARRAY: u8 = 11
+const J_OBJECT: u8 = 12
+const J_MAX_DEPTH: u64 = 1000
+
+/// 編集の種類
+const EDIT_NONE: u8 = 0
+const EDIT_DEL: u8 = 1
+const EDIT_REPLACE: u8 = 2
+const EDIT_INSERT: u8 = 3
+const EDIT_SET: u8 = 4
+const EDIT_ARRAY: u8 = 5
+
+pub struct Doc {
+    blob: Vec<u8>
+    depth: u64
+    /// 解析に失敗した位置
+    err: u64
+    /// 標準の JSON にない書き方を含む。
+    nonstd: bool
+    edit: u8
+    ins: Vec<u8>
+    /// 編集で変わった長さ。外側の入れ物の大きさを直すのに使う。
+    delta: i64
+    label: u64
+    index: u64
+}
+
+priv fn new_doc() -> Doc {
+    Doc { blob: [], depth: 0, err: 0, nonstd: false, edit: EDIT_NONE, ins: [], delta: 0, label: 0, index: 0 }
+}
+
+priv fn malformed() -> Error { sql_error("malformed JSON") }
+
+priv fn too_deep() -> Error { sql_error("JSON nested too deep") }
+
+priv fn is_plain(c: u8) -> bool {
+    c > 0x1f && c != '"' && c != 0x27 && c != '\\'
+}
+
+priv fn json_space(c: u8) -> bool {
+    c == ' ' || c == 9 || c == 10 || c == 13
+}
+
+priv fn hex_at(z: [u8], at: u64, n: u64) -> bool {
+    for i in 0..n {
+        if !is_hex(at_or_zero(z, at + i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hex4(z: [u8], at: u64) -> u32 {
+    let v: u32 = 0
+    for i in 0..4u64 {
+        v = v * 16 + hex_value(at_or_zero(z, at + i)).to_u32()
+    }
+    v
+}
+
+priv fn is_alnum(c: u8) -> bool {
+    is_digit(c) || is_alpha(c)
+}
+
+priv fn is_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn label_start(c: u8) -> bool {
+    is_alpha(c) || c == '_' || c == '$' || c >= 0x80
+}
+
+/// JSON5 の空白と注釈の長さ
+priv fn space5(z: [u8], from: u64) -> u64 {
+    let n = from
+    loop {
+        let a = at_or_zero(z, n)
+        let b = at_or_zero(z, n + 1)
+        let c = at_or_zero(z, n + 2)
+        if json_space(a) || a == 11 || a == 12 {
+            n += 1
+        } else if a == '/' && b == '*' && c != 0 {
+            let j = n + 3
+            while at_or_zero(z, j) != '/' || at_or_zero(z, j - 1) != '*' {
+                if at_or_zero(z, j) == 0 {
+                    return n - from
+                }
+                j += 1
+            }
+            n = j + 1
+        } else if a == '/' && b == '/' {
+            let j = n + 2
+            while at_or_zero(z, j) != 0 {
+                let k = at_or_zero(z, j)
+                if k == 10 || k == 13 {
+                    break
+                }
+                if k == 0xe2 && at_or_zero(z, j + 1) == 0x80 && (at_or_zero(z, j + 2) == 0xa8 || at_or_zero(z, j + 2) == 0xa9) {
+                    j += 2
+                    break
+                }
+                j += 1
+            }
+            n = j
+            if at_or_zero(z, n) != 0 {
+                n += 1
+            }
+        } else if a == 0xc2 && b == 0xa0 {
+            n += 2
+        } else if (a == 0xe1 && b == 0x9a && c == 0x80) || (a == 0xe3 && b == 0x80 && c == 0x80) || (a == 0xef && b == 0xbb && c == 0xbf) {
+            n += 3
+        } else if a == 0xe2 && ((b == 0x80 && c >= 0x80 && (c <= 0x8a || c == 0xa8 || c == 0xa9 || c == 0xaf)) || (b == 0x81 && c == 0x9f)) {
+            n += 3
+        } else {
+            return n - from
+        }
+        continue()
+    }
+}
+
+// ---- JSONB の節 ----
+
+priv fn json_header(mut out: Vec<u8>, kind: u8, size: u64) {
+    if size <= 11 {
+        out.push(kind | (size.to_u8() << 4))
+    } else if size <= 0xff {
+        out.push(kind | 0xc0)
+        out.push(size.to_u8())
+    } else if size <= 0xffff {
+        out.push(kind | 0xd0)
+        out.push((size >> 8).to_u8())
+        out.push((size & 0xff).to_u8())
+    } else {
+        out.push(kind | 0xe0)
+        out.push_u32_be(size.to_u32())
+    }
+}
+
+priv fn json_node(mut out: Vec<u8>, kind: u8, body: [u8]) {
+    json_header(mut out, kind, body.len())
+    out.push_bytes(body)
+}
+
+priv fn big_endian(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..n {
+        v = v * 256 + at_or_zero(b, at + k).to_u64()
+    }
+    v
+}
+
+/// 頭部の長さと本文の長さ。範囲は調べない。
+priv fn raw_size(b: [u8], i: u64) -> (u64, u64) {
+    let x = at_or_zero(b, i) >> 4
+    match x {
+        12 => (2, big_endian(b, i + 1, 1))
+        13 => (3, big_endian(b, i + 1, 2))
+        14 => (5, big_endian(b, i + 1, 4))
+        15 => if big_endian(b, i + 1, 4) != 0 { (0, 0) } else { (9, big_endian(b, i + 5, 4)) }
+        _ => (1, x.to_u64())
+    }
+}
+
+/// 頭部と本文の長さ。壊れていれば頭部を 0 にする。
+pub fn Doc.size(d: Doc, i: u64) -> (u64, u64) {
+    if i >= d.blob.len() {
+        return (0, 0)
+    }
+    let (n, sz) = raw_size(d.blob, i)
+    if n == 0 {
+        return (0, 0)
+    }
+    let end = (i + n + sz).to_i64()
+    let len = d.blob.len().to_i64()
+    if i + n > d.blob.len() || (end > len && end > len - d.delta) {
+        return (0, 0)
+    }
+    (n, sz)
+}
+
+pub fn Doc.kind(d: Doc, i: u64) -> u8 {
+    at_or_zero(d.blob, i) & 15
+}
+
+priv fn splice(mut b: Vec<u8>, at: u64, del: u64, ins: [u8]) {
+    let out: Vec<u8> = Vec.with_capacity(b.len() + ins.len())
+    out.push_bytes(b[0..at])
+    out.push_bytes(ins)
+    out.push_bytes(b[at + del..b.len()])
+    b = move out
+}
+
+/// 頭部の大きさを書き直し、頭部の伸び縮みを返す。
+pub fn Doc.resize(mut d: Doc, i: u64, size: u64) -> i64 {
+    let (n, _) = raw_size(d.blob, i)
+    let old = std.num.max(n, 1)
+    let head: Vec<u8> = []
+    json_header(mut head, d.kind(i), size)
+    if head.len() == old {
+        for k in 0..old {
+            d.blob[i + k] = head[k]
+        }
+        return 0
+    }
+    splice(mut d.blob, i, old, head)
+    head.len().to_i64() - old.to_i64()
+}
+
+// ---- 文字列から JSONB へ ----
+
+/// 値を 1 つ読んで次の位置を返す。0: 終わり, -1: 誤り, -2: }, -3: ], -4: カンマ, -5: コロン
+/// 位置 i から word が大文字・小文字を問わず続くか
+priv fn word_like(z: [u8], i: u64, word: str) -> bool {
+    let w = std.bytes.of_str(word)
+    for k in 0..w.len() {
+        if lower_byte(at_or_zero(z, i + k)) != w[k] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Doc.parse(mut d: Doc, z: [u8], start: u64) -> i64 {
+    let i = start
+    loop {
+        let c = at_or_zero(z, i)
+        match c {
+            '{' => { return d.parse_object(z, i) }
+            '[' => { return d.parse_array(z, i) }
+            '"' | 0x27 => { return d.parse_string(z, i) }
+            '+' | '-' | '.' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => { return d.parse_number(z, i) }
+            '}' | ']' | ',' | ':' => {
+                d.err = i
+                return if c == '}' { -2 } else if c == ']' { -3 } else if c == ',' { -4 } else { -5 }
+            }
+            0 => { return 0 }
+            9 | 10 | 13 | ' ' => {
+                i += 1
+                continue
+            }
+            11 | 12 | '/' | 0xc2 | 0xe1 | 0xe2 | 0xe3 | 0xef => {
+                let n = space5(z, i)
+                if n > 0 {
+                    i += n
+                    d.nonstd = true
+                    continue
+                }
+                d.err = i
+                return -1
+            }
+            _ => {}
+        }
+        if word_at(z, i, "true") && !is_alnum(at_or_zero(z, i + 4)) {
+            d.blob.push(J_TRUE)
+            return (i + 4).to_i64()
+        }
+        if word_at(z, i, "false") && !is_alnum(at_or_zero(z, i + 5)) {
+            d.blob.push(J_FALSE)
+            return (i + 5).to_i64()
+        }
+        if word_at(z, i, "null") && !is_alnum(at_or_zero(z, i + 4)) {
+            d.blob.push(J_NULL)
+            return (i + 4).to_i64()
+        }
+        if c != 't' && c != 'f' {
+            for w in ["inf", "infinity", "nan", "qnan", "snan"] {
+                if word_like(z, i, lower_name(w)) && !is_alnum(at_or_zero(z, i + w.len())) {
+                    if w.starts_with("inf") {
+                        json_node(mut d.blob, J_FLOAT, b"9e999")
+                    } else {
+                        d.blob.push(J_NULL)
+                    }
+                    d.nonstd = true
+                    return (i + w.len()).to_i64()
+                }
+            }
+        }
+        d.err = i
+        return -1
+    }
+}
+
+priv fn word_at(z: [u8], i: u64, w: str) -> bool {
+    i + w.len() <= z.len() && std.bytes.eq(z[i..i + w.len()], std.bytes.of_str(w))
+}
+
+/// エスケープで書いた識別子の文字 (\uXXXX)
+priv fn escaped_label(z: [u8], i: u64) -> bool {
+    at_or_zero(z, i) == '\\' && at_or_zero(z, i + 1) == 'u' && hex_at(z, i + 2, 4)
+}
+
+pub fn Doc.parse_object(mut d: Doc, z: [u8], i: u64) -> i64 {
+    let this = d.blob.len()
+    d.blob.push(J_OBJECT)
+    d.depth += 1
+    if d.depth > J_MAX_DEPTH {
+        d.err = i
+        return -1
+    }
+    let start = d.blob.len()
+    let j = i + 1
+    loop {
+        let label = d.blob.len()
+        let x = d.parse(z, j)
+        let bare = false
+        if x <= 0 {
+            if x == -2 {
+                j = d.err
+                if d.blob.len() != start {
+                    d.nonstd = true
+                }
+                break
+            }
+            bare = true
+        } else {
+            let t = d.kind(label)
+            if t < J_TEXT || t > J_TEXTRAW {
+                if !label_start(at_or_zero(z, j + space5(z, j))) {
+                    d.err = j
+                    return -1
+                }
+                d.blob.truncate(label)
+                x = 0
+                bare = true
+            }
+        }
+        if bare {
+            j += space5(z, j)
+            let kind = J_TEXT
+            let k = j
+            loop {
+                let c = at_or_zero(z, k)
+                if escaped_label(z, k) {
+                    kind = J_TEXTJ
+                } else if !label_start(c) && !(k > j && is_digit(c)) || (k > j && space5(z, k) != 0) {
+                    break
+                }
+                k += 1
+                continue()
+            }
+            if k == j {
+                if x != -1 {
+                    d.err = j
+                }
+                return -1
+            }
+            json_node(mut d.blob, kind, z[j..k])
+            d.nonstd = true
+            x = k.to_i64()
+        }
+        j = x.to_u64()
+        while json_space(at_or_zero(z, j)) {
+            j += 1
+        }
+        if at_or_zero(z, j) == ':' {
+            j += 1
+        } else {
+            let y = d.parse(z, j)
+            if y != -5 {
+                if y != -1 {
+                    d.err = j
+                }
+                return -1
+            }
+            j = d.err + 1
+        }
+        let y = d.parse(z, j)
+        if y <= 0 {
+            if y != -1 {
+                d.err = j
+            }
+            return -1
+        }
+        j = y.to_u64()
+        while json_space(at_or_zero(z, j)) {
+            j += 1
+        }
+        if at_or_zero(z, j) == ',' {
+            j += 1
+            continue
+        }
+        if at_or_zero(z, j) == '}' {
+            break
+        }
+        let e = d.parse(z, j)
+        if e == -4 {
+            j = d.err + 1
+            continue
+        }
+        if e == -2 {
+            j = d.err
+            break
+        }
+        d.err = j
+        return -1
+    }
+    let _ = d.resize(this, d.blob.len() - start)
+    d.depth -= 1
+    (j + 1).to_i64()
+}
+
+pub fn Doc.parse_array(mut d: Doc, z: [u8], i: u64) -> i64 {
+    let this = d.blob.len()
+    d.blob.push(J_ARRAY)
+    let start = d.blob.len()
+    d.depth += 1
+    if d.depth > J_MAX_DEPTH {
+        d.err = i
+        return -1
+    }
+    let j = i + 1
+    loop {
+        let x = d.parse(z, j)
+        if x <= 0 {
+            if x == -3 {
+                j = d.err
+                if d.blob.len() != start {
+                    d.nonstd = true
+                }
+                break
+            }
+            if x != -1 {
+                d.err = j
+            }
+            return -1
+        }
+        j = x.to_u64()
+        while json_space(at_or_zero(z, j)) {
+            j += 1
+        }
+        if at_or_zero(z, j) == ',' {
+            j += 1
+            continue
+        }
+        if at_or_zero(z, j) == ']' {
+            break
+        }
+        let e = d.parse(z, j)
+        if e == -4 {
+            j = d.err + 1
+            continue
+        }
+        if e == -3 {
+            j = d.err
+            break
+        }
+        d.err = j
+        return -1
+    }
+    let _ = d.resize(this, d.blob.len() - start)
+    d.depth -= 1
+    (j + 1).to_i64()
+}
+
+pub fn Doc.parse_string(mut d: Doc, z: [u8], i: u64) -> i64 {
+    let quote = z[i]
+    if quote != '"' {
+        d.nonstd = true
+    }
+    let kind = J_TEXT
+    let j = i + 1
+    loop {
+        let c = at_or_zero(z, j)
+        if is_plain(c) {
+            j += 1
+            continue
+        }
+        if c == quote {
+            break
+        }
+        if c == '\\' {
+            j += 1
+            let e = at_or_zero(z, j)
+            let n = at_or_zero(z, j + 1)
+            if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' || (e == 'u' && hex_at(z, j + 1, 4)) {
+                if kind == J_TEXT {
+                    kind = J_TEXTJ
+                }
+            } else if e == 0x27 || e == 'v' || e == 10 || (e == '0' && !is_digit(n)) || (e == 'x' && hex_at(z, j + 1, 2)) || (e == 0xe2 && n == 0x80 && (at_or_zero(z, j + 2) == 0xa8 || at_or_zero(z, j + 2) == 0xa9)) {
+                kind = J_TEXT5
+                d.nonstd = true
+            } else if e == 13 {
+                if n == 10 {
+                    j += 1
+                }
+                kind = J_TEXT5
+                d.nonstd = true
+            } else {
+                d.err = j
+                return -1
+            }
+        } else if c <= 0x1f {
+            if c == 0 {
+                d.err = j
+                return -1
+            }
+            kind = J_TEXT5
+            d.nonstd = true
+        } else if c == '"' {
+            kind = J_TEXT5
+        }
+        j += 1
+        continue()
+    }
+    json_node(mut d.blob, kind, z[i + 1..j])
+    (j + 1).to_i64()
+}
+
+pub fn Doc.parse_number(mut d: Doc, z: [u8], i: u64) -> i64 {
+    // 1: 標準にない書き方, 2: 実数
+    let t: u8 = 0
+    let c = z[i]
+    let a = at_or_zero(z, i + 1)
+    if c == '+' {
+        d.nonstd = true
+    }
+    if c == '.' {
+        if !is_digit(a) {
+            d.err = i
+            return -1
+        }
+        d.nonstd = true
+        t = 3
+    } else if c == '0' {
+        if (a == 'x' || a == 'X') && is_hex(at_or_zero(z, i + 2)) {
+            d.nonstd = true
+            let j = i + 3
+            while is_hex(at_or_zero(z, j)) {
+                j += 1
+            }
+            json_node(mut d.blob, J_INT5, z[i..j])
+            return j.to_i64()
+        }
+        if is_digit(a) {
+            d.err = i + 1
+            return -1
+        }
+    } else if c == '+' || c == '-' {
+        let b = at_or_zero(z, i + 2)
+        if !is_digit(a) {
+            if word_like(z, i + 1, "inf") {
+                d.nonstd = true
+                if c == '-' {
+                    json_node(mut d.blob, J_FLOAT, b"-9e999")
+                } else {
+                    json_node(mut d.blob, J_FLOAT, b"9e999")
+                }
+                return (i + (if word_like(z, i + 4, "inity") { 9 } else { 4 })).to_i64()
+            }
+            if a != '.' {
+                d.err = i
+                return -1
+            }
+            d.nonstd = true
+            t = 1
+        } else if a == '0' {
+            if is_digit(b) {
+                d.err = i + 1
+                return -1
+            }
+            if (b == 'x' || b == 'X') && is_hex(at_or_zero(z, i + 3)) {
+                d.nonstd = true
+                let j = i + 4
+                while is_hex(at_or_zero(z, j)) {
+                    j += 1
+                }
+                json_node(mut d.blob, J_INT5, z[(if c == '+' { i + 1 } else { i })..j])
+                return j.to_i64()
+            }
+        }
+    }
+    let exp = false
+    let j = i + 1
+    loop {
+        let k = at_or_zero(z, j)
+        if is_digit(k) {
+            j += 1
+            continue
+        }
+        if k == '.' {
+            if (t & 2) != 0 {
+                d.err = j
+                return -1
+            }
+            t = t | 2
+            j += 1
+            continue
+        }
+        if k == 'e' || k == 'E' {
+            if z[j - 1] < '0' {
+                if z[j - 1] == '.' && j >= i + 2 && is_digit(z[j - 2]) {
+                    d.nonstd = true
+                    t = t | 1
+                } else {
+                    d.err = j
+                    return -1
+                }
+            }
+            if exp {
+                d.err = j
+                return -1
+            }
+            t = t | 2
+            exp = true
+            let s = at_or_zero(z, j + 1)
+            if s == '+' || s == '-' {
+                j += 1
+                s = at_or_zero(z, j + 1)
+            }
+            if !is_digit(s) {
+                d.err = j
+                return -1
+            }
+            j += 1
+            continue
+        }
+        break
+    }
+    if z[j - 1] < '0' {
+        if z[j - 1] == '.' && j >= i + 2 && is_digit(z[j - 2]) {
+            d.nonstd = true
+            t = t | 1
+        } else {
+            d.err = j
+            return -1
+        }
+    }
+    json_node(mut d.blob, J_INT + t, z[(if c == '+' { i + 1 } else { i })..j])
+    j.to_i64()
+}
+
+/// 文字列全体を読む。失敗したら err に位置を残して偽を返す。
+pub fn Doc.read(mut d: Doc, z: [u8]) -> bool {
+    let i = d.parse(z, 0)
+    if i <= 0 {
+        return false
+    }
+    let at = i.to_u64()
+    while json_space(at_or_zero(z, at)) {
+        at += 1
+    }
+    if at_or_zero(z, at) != 0 {
+        at += space5(z, at)
+        if at_or_zero(z, at) != 0 {
+            d.err = at
+            return false
+        }
+        d.nonstd = true
+    }
+    true
+}
+
+priv fn json_to_blob(z: [u8]) -> Vec<u8> {
+    let d = new_doc()
+    let _ = d.parse(z, 0)
+    let Doc { blob, .. } = move d
+    blob
+}
+
+// ---- 検査 ----
+
+/// JSONB の誤りの位置 (1 始まり)。正しければ 0。
+pub fn Doc.check(d: Doc, i: u64, end: u64, depth: u64) -> u64 {
+    if depth > J_MAX_DEPTH {
+        return i + 1
+    }
+    let (n, sz) = d.size(i)
+    if n == 0 || i + n + sz != end {
+        return i + 1
+    }
+    let z = d.blob
+    let x = z[i] & 15
+    let from = i + n
+    let k = from + sz
+    match x {
+        0 | 1 | 2 => if n + sz == 1 { 0 } else { i + 1 }
+        3 => {
+            if sz < 1 {
+                return i + 1
+            }
+            let j = from
+            if z[j] == '-' {
+                j += 1
+                if sz < 2 {
+                    return i + 1
+                }
+            }
+            if z[j] == '0' && j + 1 < k {
+                return j + 1
+            }
+            while j < k {
+                if !is_digit(z[j]) {
+                    return j + 1
+                }
+                j += 1
+            }
+            0
+        }
+        4 => {
+            if sz < 3 {
+                return i + 1
+            }
+            let j = from
+            if z[j] == '-' {
+                if sz < 4 {
+                    return i + 1
+                }
+                j += 1
+            }
+            if z[j] != '0' {
+                return i + 1
+            }
+            if z[j + 1] != 'x' && z[j + 1] != 'X' {
+                return j + 2
+            }
+            j += 2
+            while j < k {
+                if !is_hex(z[j]) {
+                    return j + 1
+                }
+                j += 1
+            }
+            0
+        }
+        5 | 6 => {
+            let seen: u8 = 0
+            if sz < 2 {
+                return i + 1
+            }
+            let j = from
+            if z[j] == '-' {
+                j += 1
+                if sz < 3 {
+                    return i + 1
+                }
+            }
+            if z[j] == '.' {
+                if x == 5 || !is_digit(at_or_zero(z, j + 1)) {
+                    return j + 1
+                }
+                j += 2
+                seen = 1
+            } else if z[j] == '0' {
+                let next = at_or_zero(z, j + 1)
+                if x == 5 {
+                    if j + 3 > k || (next != '.' && next != 'e' && next != 'E') {
+                        return j + 1
+                    }
+                    j += 1
+                } else if is_digit(next) {
+                    return j + 1
+                }
+            }
+            while j < k {
+                if is_digit(z[j]) {
+                    j += 1
+                    continue
+                }
+                if z[j] == '.' {
+                    if seen > 0 || (x == 5 && (j == k - 1 || !is_digit(z[j + 1]))) {
+                        return j + 1
+                    }
+                    seen = 1
+                    j += 1
+                    continue
+                }
+                if z[j] == 'e' || z[j] == 'E' {
+                    if seen == 2 || j == from || (j == from + 1 && z[from] == '-') || j == k - 1 {
+                        return j + 1
+                    }
+                    if z[j + 1] == '+' || z[j + 1] == '-' {
+                        j += 1
+                        if j == k - 1 {
+                            return j + 1
+                        }
+                    }
+                    seen = 2
+                    j += 1
+                    continue
+                }
+                return j + 1
+            }
+            if seen == 0 { i + 1 } else { 0 }
+        }
+        7 => {
+            for j in from..k {
+                if !is_plain(z[j]) && z[j] != 0x27 {
+                    return j + 1
+                }
+            }
+            0
+        }
+        8 | 9 => {
+            let j = from
+            while j < k {
+                let c = z[j]
+                if !is_plain(c) && c != 0x27 {
+                    if c == '"' || c <= 0x1f {
+                        if x == 8 {
+                            return j + 1
+                        }
+                    } else if j + 1 >= k {
+                        return j + 1
+                    } else {
+                        let e = z[j + 1]
+                        if e == 0 || e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' {
+                            j += 1
+                        } else if e == 'u' {
+                            if j + 5 >= k || !hex_at(z, j + 2, 4) {
+                                return j + 1
+                            }
+                            j += 1
+                        } else if x != 9 {
+                            return j + 1
+                        } else {
+                            let (len, v) = unescape_one(z[j..k])
+                            if v == BAD_CHAR {
+                                return j + 1
+                            }
+                            j += len - 1
+                        }
+                    }
+                }
+                j += 1
+            }
+            0
+        }
+        10 => 0
+        11 | 12 => {
+            let count: u64 = 0
+            let j = from
+            while j < k {
+                let (m, len) = d.size(j)
+                if m == 0 || j + m + len > k {
+                    return j + 1
+                }
+                if x == 12 && count % 2 == 0 && (d.kind(j) < 7 || d.kind(j) > 10) {
+                    return j + 1
+                }
+                let sub = d.check(j, j + m + len, depth + 1)
+                if sub != 0 {
+                    return sub
+                }
+                count += 1
+                j += m + len
+            }
+            if x == 12 && count % 2 != 0 { j + 1 } else { 0 }
+        }
+        _ => i + 1
+    }
+}
+
+const BAD_CHAR: u32 = 0x99999
+
+/// 改行のエスケープを飛ばす長さ
+priv fn skip_breaks(z: [u8]) -> u64 {
+    let i: u64 = 0
+    let n = z.len()
+    while i + 1 < n && z[i] == '\\' {
+        let c = z[i + 1]
+        if c == 10 {
+            i += 2
+        } else if c == 13 {
+            i += if i + 2 < n && z[i + 2] == 10 { 3 } else { 2 }
+        } else if c == 0xe2 && i + 3 < n && z[i + 2] == 0x80 && (z[i + 3] == 0xa8 || z[i + 3] == 0xa9) {
+            i += 4
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// エスケープ 1 つの長さと文字
+priv fn unescape_one(z: [u8]) -> (u64, u32) {
+    let n = z.len()
+    if n < 2 {
+        return (n, BAD_CHAR)
+    }
+    match z[1] {
+        'u' => {
+            if n < 6 {
+                return (n, BAD_CHAR)
+            }
+            let v = hex4(z, 2)
+            if (v & 0xfc00) == 0xd800 && n >= 12 && z[6] == '\\' && z[7] == 'u' {
+                let lo = hex4(z, 8)
+                if (lo & 0xfc00) == 0xdc00 {
+                    return (12, ((v & 0x3ff) << 10) + (lo & 0x3ff) + 0x10000)
+                }
+            }
+            (6, v)
+        }
+        'b' => (2, 8)
+        'f' => (2, 12)
+        'n' => (2, 10)
+        'r' => (2, 13)
+        't' => (2, 9)
+        'v' => (2, 11)
+        '0' => (2, if n > 2 && is_digit(z[2]) { BAD_CHAR } else { 0 })
+        0x27 | '"' | '/' | '\\' => (2, z[1].to_u32())
+        'x' => if n < 4 { (n, BAD_CHAR) } else { (4, hex_value(z[2]).to_u32() * 16 + hex_value(z[3]).to_u32()) }
+        0xe2 | 13 | 10 => {
+            let skip = skip_breaks(z)
+            if skip == 0 {
+                return (n, BAD_CHAR)
+            }
+            if skip == n {
+                return (n, 0)
+            }
+            if z[skip] == '\\' {
+                let (len, v) = unescape_one(z[skip..n])
+                return (skip + len, v)
+            }
+            let at = skip
+            let v = read_utf8(z, mut at)
+            (at, v)
+        }
+        _ => (2, BAD_CHAR)
+    }
+}
+
+// ---- JSONB から文字列へ ----
+
+/// 整数の本文を読む。0: 整数, 1: 実数, 2: 不正
+priv fn json_integer(z: [u8]) -> (u8, i64, f64) {
+    let k: u64 = 0
+    let neg = false
+    if z.is_empty() {
+        return (2, 0, 0.0)
+    }
+    if z[0] == '-' || z[0] == '+' {
+        neg = z[0] == '-'
+        k = 1
+    }
+    let u: u64 = 0
+    let scale: f64 = 1.0
+    let hex = k + 2 < z.len() && z[k] == '0' && (z[k + 1] == 'x' || z[k + 1] == 'X')
+    if hex {
+        k += 2
+    }
+    if k >= z.len() {
+        return (2, 0, 0.0)
+    }
+    while k < z.len() {
+        if !(if hex { is_hex(z[k]) } else { is_digit(z[k]) }) {
+            return (2, 0, 0.0)
+        }
+        if (u >> 60) != 0 {
+            scale *= if hex { 16.0 } else { 10.0 }
+        } else if hex {
+            u = u * 16 + hex_value(z[k]).to_u64()
+        } else {
+            u = u * 10 + (z[k] - '0').to_u64()
+        }
+        k += 1
+    }
+    if scale > 1.0 || (u > 0x7fffffffffffffff && (!neg || u > 0x8000000000000000)) {
+        let r = scale * u.to_f64()
+        return (1, 0, if neg { -r } else { r })
+    }
+    if u == 0x8000000000000000 {
+        return (0, std.i64.MIN, 0.0)
+    }
+    (0, if neg { -u.to_i64() } else { u.to_i64() }, 0.0)
+}
+
+priv fn push_json_real(mut out: Vec<u8>, r: f64) {
+    format_real(mut out, 'g', Spec { left: false, sign: 0, alt: false, bang: true, zero: true, comma: false, width: 0, precision: 17 }, r)
+}
+
+/// 節を JSON の文字列にして、次の位置を返す。
+pub fn Doc.render(d: Doc, i: u64, mut out: Vec<u8>, depth: u64) -> u64 fails { Error } {
+    let (n, sz) = d.size(i)
+    if n == 0 {
+        fail malformed()
+    }
+    let from = i + n
+    let end = from + sz
+    if end > d.blob.len() {
+        fail malformed()
+    }
+    let kind = d.kind(i)
+    let z = d.blob[from..end]
+    match kind {
+        0 => {
+            out.push_bytes(b"null")
+            return i + 1
+        }
+        1 => {
+            out.push_bytes(b"true")
+            return i + 1
+        }
+        2 => {
+            out.push_bytes(b"false")
+            return i + 1
+        }
+        3 | 5 => {
+            if sz == 0 {
+                fail malformed()
+            }
+            out.push_bytes(z)
+        }
+        4 => {
+            let (how, v, r) = json_integer(z)
+            if how == 2 {
+                fail malformed()
+            }
+            if how == 0 {
+                out.push_i64(v)
+            } else {
+                push_json_real(mut out, r)
+            }
+        }
+        6 => {
+            let k: u64 = 0
+            if sz == 0 {
+                fail malformed()
+            }
+            if z[0] == '-' {
+                out.push('-')
+                if sz <= 1 {
+                    fail malformed()
+                }
+                k = 1
+            }
+            if z[k] == '.' {
+                out.push('0')
+            }
+            while k < sz {
+                out.push(z[k])
+                if z[k] == '.' && !is_digit(at_or_zero(z, k + 1)) {
+                    out.push('0')
+                }
+                k += 1
+            }
+        }
+        7 | 8 => {
+            out.push('"')
+            out.push_bytes(z)
+            out.push('"')
+        }
+        9 => render_text5(mut out, z)?
+        10 => {
+            out.push('"')
+            push_json_text(mut out, z)
+            out.push('"')
+        }
+        11 | 12 => {
+            if depth + 1 > J_MAX_DEPTH {
+                fail too_deep()
+            }
+            out.push(if kind == 11 { '[' } else { '{' })
+            let j = from
+            let count: u64 = 0
+            while j < end {
+                if count > 0 {
+                    out.push(if kind == 12 && count % 2 == 1 { ':' } else { ',' })
+                }
+                j = d.render(j, mut out, depth + 1)?
+                count += 1
+            }
+            if j > end || (kind == 12 && count % 2 != 0) {
+                fail malformed()
+            }
+            out.push(if kind == 11 { ']' } else { '}' })
+        }
+        _ => fail malformed()
+    }
+    end
+}
+
+priv fn render_text5(mut out: Vec<u8>, z: [u8]) fails { Error } {
+    out.push('"')
+    let i: u64 = 0
+    while i < z.len() {
+        let c = z[i]
+        if is_plain(c) || c == 0x27 {
+            out.push(c)
+            i += 1
+            continue
+        }
+        if c == '"' || c <= 0x1f {
+            push_json_text(mut out, z[i..i + 1])
+            i += 1
+            continue
+        }
+        if i + 2 > z.len() {
+            fail malformed()
+        }
+        match z[i + 1] {
+            0x27 => out.push(0x27)
+            'v' => out.push_bytes(b"\\u000b")
+            'x' => {
+                if z.len() - i < 4 {
+                    fail malformed()
+                }
+                out.push_bytes(b"\\u00")
+                out.push_bytes(z[i + 2..i + 4])
+                i += 2
+            }
+            '0' => out.push_bytes(b"\\u0000")
+            13 => if z.len() - i > 2 && z[i + 2] == 10 { i += 1 }
+            10 => {}
+            0xe2 => {
+                if z.len() - i < 4 || z[i + 2] != 0x80 || (z[i + 3] != 0xa8 && z[i + 3] != 0xa9) {
+                    fail malformed()
+                }
+                i += 2
+            }
+            _ => out.push_bytes(z[i..i + 2])
+        }
+        i += 2
+    }
+    out.push('"')
+}
+
+pub fn Doc.pretty(d: Doc, i: u64, mut out: Vec<u8>, indent: [u8], depth: u64) -> u64 fails { Error } {
+    let (n, sz) = d.size(i)
+    if n == 0 {
+        fail malformed()
+    }
+    let kind = d.kind(i)
+    if kind != J_ARRAY && kind != J_OBJECT {
+        return d.render(i, mut out, 0)?
+    }
+    let j = i + n
+    let end = j + sz
+    out.push(if kind == J_ARRAY { '[' } else { '{' })
+    if j < end {
+        out.push(10)
+        if depth + 1 >= J_MAX_DEPTH {
+            fail too_deep()
+        }
+        loop {
+            for k in 0..depth + 1 {
+                out.push_bytes(indent)
+            }
+            if kind == J_OBJECT {
+                j = d.render(j, mut out, 0)?
+                if j > end {
+                    fail malformed()
+                }
+                out.push_bytes(b": ")
+            }
+            j = d.pretty(j, mut out, indent, depth + 1)?
+            if j >= end {
+                if j > end && kind == J_ARRAY {
+                    fail malformed()
+                }
+                break
+            }
+            out.push_bytes(b",\n")
+            continue()
+        }
+        out.push(10)
+        for k in 0..depth {
+            out.push_bytes(indent)
+        }
+    }
+    out.push(if kind == J_ARRAY { ']' } else { '}' })
+    end
+}
+
+// ---- パス ----
+
+@derive(Copy)
+pub enum Found2 { At(u64), Missing, NotArray, TooDeep, Bad, Broken }
+
+priv fn next_label_char(z: [u8], mut at: u64, raw: bool) -> u32 {
+    if at >= z.len() {
+        return 0
+    }
+    if raw || z[at] != '\\' {
+        if z[at] >= 0xc0 {
+            return read_utf8(z, mut at)
+        }
+        at += 1
+        return z[at - 1].to_u32()
+    }
+    let (n, v) = unescape_one(z[at..z.len()])
+    at += n
+    v
+}
+
+priv fn same_label(a: [u8], raw_a: bool, b: [u8], raw_b: bool) -> bool {
+    if raw_a && raw_b {
+        return std.bytes.eq(a, b)
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        let x = next_label_char(a, mut i, raw_a)
+        let y = next_label_char(b, mut j, raw_b)
+        if x != y {
+            return false
+        }
+        if x == 0 {
+            return true
+        }
+        continue()
+    }
+}
+
+pub fn Doc.array_count(d: Doc, root: u64) -> u64 {
+    let (n, sz) = d.size(root)
+    let i = root + n
+    let end = i + sz
+    let count: u64 = 0
+    while n > 0 && i < end {
+        let (m, len) = d.size(i)
+        n = m
+        i += m + len
+        count += 1
+    }
+    count
+}
+
+/// 中身を編集したあと、入れ物の大きさを直す。
+pub fn Doc.adjust(mut d: Doc, root: u64) {
+    let (_, sz) = raw_size(d.blob, root)
+    d.delta += d.resize(root, (sz.to_i64() + d.delta).to_u64())
+}
+
+pub fn Doc.replace_at(mut d: Doc, at: u64, del: u64, ins: [u8]) {
+    // 少しだけ短いときは、頭部を長めに書いて全体の移動を避ける (結果のバイト列に現れる)。
+    if ins.len() < del && del - ins.len() <= 8 && ins.len() > 0 {
+        let gap = del - ins.len()
+        let (n, sz) = raw_size(ins, 0)
+        let wide: u64 = 0
+        if (ins[0] & 15) > 2 {
+            if n == 1 && (gap == 1 || gap == 2 || gap == 4 || gap == 8) {
+                wide = gap
+            } else if n == 2 && (gap == 1 || gap == 3 || gap == 7) {
+                wide = gap + 1
+            } else if n == 3 && (gap == 2 || gap == 6) {
+                wide = gap + 2
+            } else if n == 5 && gap == 4 {
+                wide = 8
+            }
+        }
+        if wide > 0 {
+            let head: u8 = if wide == 1 { 0xc0 } else if wide == 2 { 0xd0 } else if wide == 4 { 0xe0 } else { 0xf0 }
+            d.blob[at] = (ins[0] & 15) | head
+            let rest = sz
+            for k in 0..wide {
+                d.blob[at + wide - k] = (rest & 0xff).to_u8()
+                rest = rest >> 8
+            }
+            for k in 0..sz {
+                d.blob[at + 1 + wide + k] = ins[n + k]
+            }
+            return
+        }
+    }
+    splice(mut d.blob, at, del, ins)
+    d.delta += ins.len().to_i64() - del.to_i64()
+}
+
+/// パスの残りに合わせて、挿入する値を入れ物で包む。
+pub fn Doc.substructure(d: Doc, path: [u8], at: u64) -> (Found2, Vec<u8>) {
+    let c = at_or_zero(path, at)
+    if c == 0 {
+        return (.At(0), d.ins.clone())
+    }
+    let v = new_doc()
+    v.blob.push(if c == '.' { J_OBJECT } else { J_ARRAY })
+    v.edit = d.edit
+    v.ins = d.ins.clone()
+    v.depth = d.depth + 1
+    if v.depth >= J_MAX_DEPTH {
+        return (.TooDeep, [])
+    }
+    let r = v.lookup(0, path, at, 0)
+    let Doc { blob, .. } = move v
+    (r, move blob)
+}
+
+/// path[at..] を root からたどる。編集中なら見つけた場所を書き換える。
+pub fn Doc.lookup(mut d: Doc, root: u64, path: [u8], at: u64, label: u64) -> Found2 {
+    let c = at_or_zero(path, at)
+    if c == 0 {
+        if d.edit != EDIT_NONE {
+            let (n, sz) = d.size(root)
+            let len = n + sz
+            if d.edit == EDIT_DEL {
+                let from = if label > 0 { label } else { root }
+                splice(mut d.blob, from, len + root - from, [])
+                d.delta -= (len + root - from).to_i64()
+            } else if d.edit == EDIT_ARRAY {
+                if path[at - 1] != ']' || label != 0 {
+                    return .NotArray
+                }
+                let ins = d.ins.clone()
+                d.replace_at(root, 0, ins)
+            } else if d.edit != EDIT_INSERT {
+                let ins = d.ins.clone()
+                d.replace_at(root, len, ins)
+            }
+        }
+        d.label = label
+        return .At(root)
+    }
+    if c == '.' {
+        return d.lookup_key(root, path, at + 1)
+    }
+    if c == '[' {
+        return d.lookup_element(root, path, at)
+    }
+    .Bad
+}
+
+pub fn Doc.lookup_key(mut d: Doc, root: u64, path: [u8], at: u64) -> Found2 {
+    let raw = true
+    let i = at
+    let key = path[at..at]
+    if at_or_zero(path, at) == '"' {
+        i = at + 1
+        while at_or_zero(path, i) != 0 && path[i] != '"' {
+            if path[i] == '\\' {
+                raw = false
+                if at_or_zero(path, i + 1) != 0 {
+                    i += 1
+                }
+            }
+            i += 1
+        }
+        key = path[at + 1..i]
+        if at_or_zero(path, i) == 0 {
+            return .Bad
+        }
+        i += 1
+    } else {
+        while at_or_zero(path, i) != 0 && path[i] != '.' && path[i] != '[' {
+            i += 1
+        }
+        key = path[at..i]
+        if key.is_empty() {
+            return .Bad
+        }
+    }
+    if d.kind(root) != J_OBJECT {
+        return .Missing
+    }
+    let (n, sz) = d.size(root)
+    let j = root + n
+    let end = j + sz
+    while j < end {
+        let x = d.kind(j)
+        let (m, len) = d.size(j)
+        if x < J_TEXT || x > J_TEXTRAW || m == 0 {
+            return .Broken
+        }
+        let k = j + m
+        if k + len >= end {
+            return .Broken
+        }
+        let v = k + len
+        if d.kind(v) > J_OBJECT {
+            return .Broken
+        }
+        let (vn, vsz) = d.size(v)
+        if vn == 0 {
+            return .Broken
+        }
+        if same_label(key, raw, d.blob[k..v], x == J_TEXT || x == J_TEXTRAW) {
+            if v + vn + vsz > end {
+                return .Broken
+            }
+            d.depth += 1
+            if d.depth >= J_MAX_DEPTH {
+                return .TooDeep
+            }
+            let r = d.lookup(v, path, i, j)
+            d.depth -= 1
+            if d.delta != 0 {
+                d.adjust(root)
+            }
+            return r
+        }
+        j = v + vn + vsz
+    }
+    if j > end {
+        return .Broken
+    }
+    if d.edit >= EDIT_INSERT {
+        if d.edit == EDIT_ARRAY && (path.len() <= i || path[path.len() - 1] != ']') {
+            return .NotArray
+        }
+        let (r, body) = d.substructure(path, i)
+        if r is .At(_) | .Missing {
+            if r is .At(_) {
+                let ins: Vec<u8> = []
+                json_node(mut ins, if raw { J_TEXTRAW } else { J_TEXT5 }, key)
+                ins.push_bytes(body)
+                splice(mut d.blob, j, 0, ins)
+                d.delta += ins.len().to_i64()
+                d.adjust(root)
+            }
+        }
+        return r
+    }
+    .Missing
+}
+
+pub fn Doc.lookup_element(mut d: Doc, root: u64, path: [u8], at: u64) -> Found2 {
+    if d.kind(root) != J_ARRAY {
+        return .Missing
+    }
+    let (n, sz) = d.size(root)
+    let i = at + 1
+    let want: u64 = 0
+    while is_digit(at_or_zero(path, i)) {
+        if want < 0xffffffff {
+            want = want * 10 + (path[i] - '0').to_u64()
+        }
+        i += 1
+    }
+    if i == at + 1 || at_or_zero(path, i) != ']' {
+        if at_or_zero(path, at + 1) != '#' {
+            return .Bad
+        }
+        want = d.array_count(root)
+        i = at + 2
+        if at_or_zero(path, i) == '-' && is_digit(at_or_zero(path, i + 1)) {
+            let back: u64 = 0
+            i += 1
+            while is_digit(at_or_zero(path, i)) {
+                if back < 0xffffffff {
+                    back = back * 10 + (path[i] - '0').to_u64()
+                }
+                i += 1
+            }
+            if back > want {
+                return .Missing
+            }
+            want -= back
+        }
+        if at_or_zero(path, i) != ']' {
+            return .Bad
+        }
+    }
+    let left = want
+    let j = root + n
+    let end = j + sz
+    while j < end {
+        if left == 0 {
+            d.depth += 1
+            if d.depth >= J_MAX_DEPTH {
+                return .TooDeep
+            }
+            d.index = want
+            let r = d.lookup(j, path, i + 1, 0)
+            d.depth -= 1
+            if d.delta != 0 {
+                d.adjust(root)
+            }
+            return r
+        }
+        left -= 1
+        let (m, len) = d.size(j)
+        if m == 0 {
+            return .Broken
+        }
+        j += m + len
+    }
+    if j > end {
+        return .Broken
+    }
+    if left > 0 {
+        return .Missing
+    }
+    if d.edit >= EDIT_INSERT {
+        let (r, body) = d.substructure(path, i + 1)
+        if r is .At(_) {
+            splice(mut d.blob, j, 0, body)
+            d.delta += body.len().to_i64()
+        }
+        if d.delta != 0 {
+            d.adjust(root)
+        }
+        return r
+    }
+    .Missing
+}
+
+priv fn path_error(path: [u8], r: Found2) -> Error {
+    match r {
+        .NotArray => sql_error("not an array element: ${quote_text(lossy(path))}")
+        .Broken => malformed()
+        .TooDeep => sql_error("JSON path too deep")
+        _ => sql_error("bad JSON path: ${quote_text(lossy(path))}")
+    }
+}
+
+// ---- RFC 7396 の合成 ----
+
+pub fn Doc.merge(mut d: Doc, target: u64, p: Doc, patch: u64, depth: u64) fails { Error } {
+    let (pn, psz) = p.size(patch)
+    if p.kind(patch) != J_OBJECT {
+        let (n, sz) = d.size(target)
+        d.replace_at(target, n + sz, p.blob[patch..patch + pn + psz])
+        return
+    }
+    if d.kind(target) != J_OBJECT {
+        let (n, sz) = d.size(target)
+        splice(mut d.blob, target + n, sz, [])
+        d.delta -= sz.to_i64()
+        d.blob[target] = (d.blob[target] & 0xf0) | J_OBJECT
+    }
+    let at = patch + pn
+    let stop = at + psz
+    let (tn, tsz) = d.size(target)
+    let start = target + tn
+    let base = (start + tsz).to_i64()
+    while at < stop {
+        let label = at
+        let lk = p.kind(label)
+        let (ln, lsz) = p.size(label)
+        if lk < J_TEXT || lk > J_TEXTRAW || ln == 0 {
+            fail malformed()
+        }
+        let value = label + ln + lsz
+        let (vn, vsz) = p.size(value)
+        if value >= stop || vn == 0 || value + vn + vsz > stop {
+            fail malformed()
+        }
+        at = value + vn + vsz
+        let cur = start
+        let end = (base + d.delta).to_u64()
+        let len: u64 = 0
+        let tv: u64 = 0
+        while cur < end {
+            let tk = d.kind(cur)
+            let (n, sz) = d.size(cur)
+            if tk < J_TEXT || tk > J_TEXTRAW || n == 0 {
+                fail malformed()
+            }
+            tv = cur + n + sz
+            let (m, msz) = d.size(tv)
+            if tv >= end || m == 0 || tv + m + msz > end {
+                fail malformed()
+            }
+            len = n + sz + m + msz
+            if same_label(p.blob[label + ln..value], lk == J_TEXT || lk == J_TEXTRAW, d.blob[cur + n..tv], tk == J_TEXT || tk == J_TEXTRAW) {
+                break
+            }
+            cur = tv + m + msz
+        }
+        let x = p.kind(value)
+        if cur < end {
+            if x == J_NULL {
+                splice(mut d.blob, cur, len, [])
+                d.delta -= len.to_i64()
+            } else {
+                let saved = d.delta
+                d.delta = 0
+                if depth >= J_MAX_DEPTH {
+                    fail too_deep()
+                }
+                d.merge(tv, p, value, depth + 1)?
+                d.delta += saved
+            }
+        } else if x != J_NULL {
+            let ins = p.blob[label..value].to_vec()
+            if x != J_OBJECT {
+                ins.push_bytes(p.blob[value..at])
+                splice(mut d.blob, end, 0, ins)
+                d.delta += ins.len().to_i64()
+            } else {
+                ins.push(J_NULL)
+                splice(mut d.blob, end, 0, ins)
+                let saved = d.delta + ins.len().to_i64()
+                d.delta = 0
+                if depth >= J_MAX_DEPTH {
+                    fail too_deep()
+                }
+                d.merge(end + ins.len() - 1, p, value, depth + 1)?
+                d.delta += saved
+            }
+        }
+    }
+    if d.delta != 0 {
+        d.adjust(target)
+    }
+}
+
+// ---- SQL の値との変換 ----
+
+/// JSONB とみなせる BLOB なら文書にする。
+priv fn blob_doc(b: [u8]) -> Option<Doc> {
+    let d = new_doc()
+    d.blob = b.to_vec()
+    if b.is_empty() {
+        return .None
+    }
+    let kind = d.kind(0)
+    let (n, sz) = d.size(0)
+    if kind > J_OBJECT || n == 0 || n + sz != b.len() || (kind <= J_FALSE && sz != 0) {
+        return .None
+    }
+    if sz <= 7 && (b[0] == 0x7b || b[0] == 0x5b || is_digit(b[0])) && d.check(0, b.len(), 1) != 0 {
+        return .None
+    }
+    .Some(move d)
+}
+
+/// 引数を JSON として読む。NULL なら None。
+priv fn json_arg(v: Value) -> Option<Doc> fails { Error } {
+    if v.is_null() {
+        return .None
+    }
+    if v is .Blob(b) {
+        if blob_doc(b) is .Some(d) {
+            return .Some(move d)
+        }
+    }
+    let z = value_text(v)
+    let d = new_doc()
+    if z.is_empty() || !d.read(z) {
+        fail malformed()
+    }
+    d.depth = 0
+    .Some(move d)
+}
+
+/// SQL の値を JSON の文字列として書く。
+priv fn json_item(mut out: Vec<u8>, v: Value, json: bool) fails { Error } {
+    match v {
+        .Null => out.push_bytes(b"null")
+        .Real(r) => push_json_real(mut out, r)
+        .Int(i) => out.push_i64(i)
+        .Text(t) => {
+            if json {
+                out.push_bytes(t)
+            } else {
+                out.push('"')
+                push_json_text(mut out, t)
+                out.push('"')
+            }
+        }
+        .Blob(b) => {
+            let .Some(d) = blob_doc(b) else {
+                fail sql_error("JSON cannot hold BLOB values")
+            }
+            let _ = d.render(0, mut out, 0)?
+        }
+    }
+}
+
+priv fn json_label(mut out: Vec<u8>, z: [u8]) {
+    out.push('"')
+    push_json_text(mut out, z)
+    out.push_bytes(b"\":")
+}
+
+/// 編集で差し込む値
+priv fn insert_value(v: Value, json: bool) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    match v {
+        .Null => out.push(J_NULL)
+        .Blob(b) => {
+            let .Some(d) = blob_doc(b) else {
+                fail sql_error("JSON cannot hold BLOB values")
+            }
+            out.push_bytes(d.blob)
+        }
+        .Text(t) => {
+            if json {
+                let d = new_doc()
+                if !d.read(t) {
+                    fail malformed()
+                }
+                out.push_bytes(d.blob)
+            } else {
+                json_node(mut out, J_TEXTRAW, t)
+            }
+        }
+        .Real(r) => {
+            if r.is_infinite() {
+                if r < 0.0 {
+                    json_node(mut out, J_FLOAT, b"-9e999")
+                } else {
+                    json_node(mut out, J_FLOAT, b"9e999")
+                }
+            } else {
+                json_node(mut out, J_FLOAT, real_text(r))
+            }
+        }
+        .Int(i) => json_node(mut out, J_INT, value_text(v))
+    }
+    out
+}
+
+pub fn Doc.text(d: Doc, i: u64) -> Value fails { Error } {
+    let out: Vec<u8> = []
+    let _ = d.render(i, mut out, 0)?
+    .Text(move out)
+}
+
+/// 節を SQL の値にする。配列とオブジェクトは blob なら JSONB、そうでなければ文字列。
+pub fn Doc.value(d: Doc, i: u64, blob: bool) -> Value fails { Error } {
+    let (n, sz) = d.size(i)
+    let kind = d.kind(i)
+    if n == 0 || (kind <= J_FALSE && sz != 0) {
+        fail malformed()
+    }
+    let z = d.blob[i + n..i + n + sz]
+    match kind {
+        0 => .Null
+        1 => .Int(1)
+        2 => .Int(0)
+        3 | 4 => {
+            let (how, v, r) = json_integer(z)
+            if how == 2 {
+                fail malformed()
+            }
+            if how == 0 {
+                return .Int(v)
+            }
+            let k: u64 = if z[0] == '-' || z[0] == '+' { 1 } else { 0 }
+            if z[k] == '0' && (at_or_zero(z, k + 1) == 'x' || at_or_zero(z, k + 1) == 'X') {
+                return .Real(r)
+            }
+            .Real(scan_real(z).value)
+        }
+        5 | 6 => {
+            let r = scan_real(z)
+            if sz == 0 || !r.whole {
+                fail malformed()
+            }
+            real_value(r.value)
+        }
+        7 | 10 => .Text(z.to_vec())
+        8 | 9 => {
+            let out: Vec<u8> = []
+            let at: u64 = 0
+            while at < sz {
+                if z[at] != '\\' {
+                    out.push(z[at])
+                    at += 1
+                    continue
+                }
+                let (len, v) = unescape_one(z[at..sz])
+                let e = at_or_zero(z, at + 1)
+                if !(v == 0 && at + len == sz && (e == 10 || e == 13 || e == 0xe2)) && v != BAD_CHAR {
+                    push_utf8_raw(mut out, v)
+                }
+                at += len
+            }
+            .Text(move out)
+        }
+        11 | 12 => if blob { .Blob(d.blob[i..i + n + sz].to_vec()) } else { d.text(i)? }
+        _ => fail malformed()
+    }
+}
+
+/// サロゲートも区別せずに UTF-8 の形で書く。
+priv fn push_utf8_raw(mut out: Vec<u8>, v: u32) {
+    if v <= 0x7f {
+        out.push(v.to_u8())
+    } else if v <= 0x7ff {
+        out.push((0xc0 | (v >> 6)).to_u8())
+        out.push((0x80 | (v & 0x3f)).to_u8())
+    } else if v < 0x10000 {
+        out.push((0xe0 | (v >> 12)).to_u8())
+        out.push((0x80 | ((v >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (v & 0x3f)).to_u8())
+    } else {
+        out.push((0xf0 | (v >> 18)).to_u8())
+        out.push((0x80 | ((v >> 12) & 0x3f)).to_u8())
+        out.push((0x80 | ((v >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (v & 0x3f)).to_u8())
+    }
+}
+
+// ---- 関数 ----
+
+priv fn is_json_function(f: Fn) -> bool {
+    f is .Json | .Jsonb | .JsonArray | .JsonbArray | .JsonArrayLength | .JsonErrorPosition | .JsonExtract | .JsonbExtract | .Arrow | .Arrow2 | .JsonInsert | .JsonbInsert | .JsonArrayInsert | .JsonbArrayInsert | .JsonObject | .JsonbObject | .JsonPatch | .JsonbPatch | .JsonPretty | .JsonQuote | .JsonRemove | .JsonbRemove | .JsonReplace | .JsonbReplace | .JsonSet | .JsonbSet | .JsonType | .JsonValid
+}
+
+/// 組み立てた文字列を結果にする。blob なら JSONB に直す。
+priv fn json_result(mut x: Exec, move z: Vec<u8>, blob: bool) -> Value {
+    if blob {
+        return .Blob(json_to_blob(z))
+    }
+    x.json = true
+    .Text(move z)
+}
+
+priv fn doc_result(mut x: Exec, move d: Doc, blob: bool) -> Value fails { Error } {
+    if blob {
+        let Doc { blob: b, .. } = move d
+        return .Blob(move b)
+    }
+    let v = d.text(0)?
+    x.json = true
+    v
+}
+
+priv fn path_arg(v: Value) -> Option<Vec<u8>> {
+    if v.is_null() { .None } else { .Some(c_text(value_text(v)).to_vec()) }
+}
+
+priv fn json_function(mut x: Exec, f: Fn, args: [Value], marks: Vec<u32>) -> Value fails { Error } {
+    let n = args.len()
+    match f {
+        .Json | .Jsonb => {
+            let .Some(d) = json_arg(args[0])? else { return .Null }
+            doc_result(mut x, move d, f is .Jsonb)?
+        }
+        .JsonArray | .JsonbArray => {
+            let out: Vec<u8> = ['[']
+            for i in 0..n {
+                if i > 0 {
+                    out.push(',')
+                }
+                json_item(mut out, args[i], marks.contains(i.to_u32()))?
+            }
+            out.push(']')
+            json_result(mut x, move out, f is .JsonbArray)
+        }
+        .JsonObject | .JsonbObject => {
+            if n % 2 != 0 {
+                fail sql_error("json_object() requires an even number of arguments")
+            }
+            let out: Vec<u8> = ['{']
+            let i: u64 = 0
+            while i < n {
+                let .Text(z) = args[i] else {
+                    fail sql_error("json_object() labels must be TEXT")
+                }
+                if i > 0 {
+                    out.push(',')
+                }
+                json_label(mut out, z)
+                json_item(mut out, args[i + 1], marks.contains(i.to_u32() + 1))?
+                i += 2
+            }
+            out.push('}')
+            json_result(mut x, move out, f is .JsonbObject)
+        }
+        .JsonQuote => {
+            let out: Vec<u8> = []
+            json_item(mut out, args[0], marks.len() > 0)?
+            json_result(mut x, move out, false)
+        }
+        .JsonArrayLength => {
+            let .Some(d) = json_arg(args[0])? else { return .Null }
+            let at: u64 = 0
+            if n == 2 {
+                let .Some(p) = path_arg(args[1]) else { return .Null }
+                if at_or_zero(p, 0) != '$' {
+                    fail path_error(p, .Bad)
+                }
+                match d.lookup(0, p, 1, 0) {
+                    .At(i) => { at = i }
+                    .Missing => { return .Null }
+                    other => fail path_error(p, other)
+                }
+            }
+            .Int(if d.kind(at) == J_ARRAY { d.array_count(at).to_i64() } else { 0 })
+        }
+        .JsonErrorPosition => {
+            if args[0].is_null() {
+                return .Null
+            }
+            if args[0] is .Blob(b) {
+                if blob_doc(b) is .Some(d) {
+                    return .Int(d.check(0, b.len(), 1).to_i64())
+                }
+            }
+            let z = value_text(args[0])
+            let d = new_doc()
+            if d.read(z) {
+                return .Int(0)
+            }
+            let count: i64 = 1
+            for k in 0..std.num.min(d.err, z.len()) {
+                if (z[k] & 0xc0) != 0x80 {
+                    count += 1
+                }
+            }
+            .Int(count)
+        }
+        .JsonExtract | .JsonbExtract | .Arrow | .Arrow2 => json_extract(mut x, f, args)?
+        .JsonInsert | .JsonbInsert | .JsonSet | .JsonbSet | .JsonReplace | .JsonbReplace | .JsonArrayInsert | .JsonbArrayInsert => json_edit(mut x, f, args, marks)?
+        .JsonPatch | .JsonbPatch => {
+            let .Some(d) = json_arg(args[0])? else { return .Null }
+            let .Some(p) = json_arg(args[1])? else { return .Null }
+            d.merge(0, p, 0, 0)?
+            doc_result(mut x, move d, f is .JsonbPatch)?
+        }
+        .JsonRemove | .JsonbRemove => {
+            if n < 1 {
+                return .Null
+            }
+            let .Some(d) = json_arg(args[0])? else { return .Null }
+            for i in 1..n {
+                let .Some(p) = path_arg(args[i]) else { return .Null }
+                if at_or_zero(p, 0) != '$' {
+                    fail path_error(p, .Bad)
+                }
+                if p.len() == 1 {
+                    return .Null
+                }
+                d.edit = EDIT_DEL
+                d.delta = 0
+                match d.lookup(0, p, 1, 0) {
+                    .At(_) | .Missing => {}
+                    other => fail path_error(p, other)
+                }
+            }
+            doc_result(mut x, move d, f is .JsonbRemove)?
+        }
+        .JsonType => {
+            let .Some(d) = json_arg(args[0])? else { return .Null }
+            let at: u64 = 0
+            if n == 2 {
+                let .Some(p) = path_arg(args[1]) else { return .Null }
+                if at_or_zero(p, 0) != '$' {
+                    fail path_error(p, .Bad)
+                }
+                match d.lookup(0, p, 1, 0) {
+                    .At(i) => { at = i }
+                    .Missing => { return .Null }
+                    other => fail path_error(p, other)
+                }
+            }
+            text_value(json_type_name(d.kind(at)))
+        }
+        .JsonPretty => {
+            let .Some(d) = json_arg(args[0])? else { return .Null }
+            let indent: Vec<u8> = [' ', ' ', ' ', ' ']
+            if n == 2 {
+                if path_arg(args[1]) is .Some(p) {
+                    indent = move p
+                }
+            }
+            let out: Vec<u8> = []
+            let _ = d.pretty(0, mut out, indent, 0)?
+            .Text(move out)
+        }
+        _ => {
+            // json_valid
+            let flags: i64 = 1
+            if n == 2 {
+                flags = value_int(args[1])
+                if flags < 1 || flags > 15 {
+                    fail sql_error("FLAGS parameter to json_valid() must be between 1 and 15")
+                }
+            }
+            if args[0].is_null() {
+                return .Null
+            }
+            if args[0] is .Blob(b) {
+                if blob_doc(b) is .Some(d) {
+                    return bool_value((flags & 4) != 0 || ((flags & 8) != 0 && d.check(0, b.len(), 1) == 0))
+                }
+            }
+            if (flags & 3) == 0 {
+                return .Int(0)
+            }
+            let z = value_text(args[0])
+            let d = new_doc()
+            bool_value(d.read(z) && ((flags & 2) != 0 || !d.nonstd))
+        }
+    }
+}
+
+priv fn json_type_name(kind: u8) -> str {
+    match kind {
+        0 => "null"
+        1 => "true"
+        2 => "false"
+        3 | 4 => "integer"
+        5 | 6 => "real"
+        7 | 8 | 9 | 10 => "text"
+        11 => "array"
+        12 => "object"
+        _ => ""
+    }
+}
+
+priv fn json_extract(mut x: Exec, f: Fn, args: [Value]) -> Value fails { Error } {
+    let n = args.len()
+    if n < 2 {
+        return .Null
+    }
+    let .Some(d) = json_arg(args[0])? else { return .Null }
+    let out: Vec<u8> = ['[']
+    for i in 1..n {
+        let .Some(p) = path_arg(args[i]) else { return .Null }
+        let path = p.clone()
+        let from: u64 = 1
+        if at_or_zero(p, 0) != '$' {
+            if !(f is .Arrow | .Arrow2) {
+                fail path_error(p, .Bad)
+            }
+            path = []
+            from = 0
+            if args[i] is .Int(_) {
+                path.push('[')
+                if p[0] == '-' {
+                    path.push('#')
+                }
+                path.push_bytes(p)
+                path.push(']')
+            } else if label_only(p) {
+                path.push('.')
+                path.push_bytes(p)
+            } else if p[0] == '[' && p.len() >= 3 && p[p.len() - 1] == ']' {
+                path.push_bytes(p)
+            } else {
+                path.push_bytes(b".\"")
+                path.push_bytes(p)
+                path.push('"')
+            }
+        }
+        match d.lookup(0, path, from, 0) {
+            .At(j) => {
+                if n > 2 {
+                    if i > 1 {
+                        out.push(',')
+                    }
+                    let _ = d.render(j, mut out, 0)?
+                } else if f is .Arrow {
+                    let v = d.text(j)?
+                    x.json = true
+                    return v
+                } else {
+                    let v = d.value(j, f is .JsonbExtract)?
+                    x.json = f is .JsonExtract && d.kind(j) >= J_ARRAY
+                    return v
+                }
+            }
+            .Missing => {
+                if n == 2 {
+                    return .Null
+                }
+                if i > 1 {
+                    out.push(',')
+                }
+                out.push_bytes(b"null")
+            }
+            other => fail path_error(p, other)
+        }
+    }
+    out.push(']')
+    json_result(mut x, move out, f is .JsonbExtract)
+}
+
+priv fn label_only(z: [u8]) -> bool {
+    for c in z {
+        if !is_alnum(c) && c != '_' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn json_edit(mut x: Exec, f: Fn, args: [Value], marks: Vec<u32>) -> Value fails { Error } {
+    let n = args.len()
+    let (edit, name): (u8, str) = match f {
+        .JsonInsert | .JsonbInsert => (EDIT_INSERT, "insert")
+        .JsonSet | .JsonbSet => (EDIT_SET, "set")
+        .JsonReplace | .JsonbReplace => (EDIT_REPLACE, "replace")
+        _ => (EDIT_ARRAY, "array_insert")
+    }
+    if n < 1 {
+        return .Null
+    }
+    if n % 2 == 0 {
+        fail sql_error("json_$name() needs an odd number of arguments")
+    }
+    let .Some(d) = json_arg(args[0])? else { return .Null }
+    let i: u64 = 1
+    while i + 1 < n {
+        if args[i].is_null() {
+            i += 2
+            continue
+        }
+        let path = c_text(value_text(args[i])).to_vec()
+        if at_or_zero(path, 0) != '$' {
+            fail path_error(path, .Bad)
+        }
+        let ins = insert_value(args[i + 1], marks.contains(i.to_u32() + 1))?
+        i += 2
+        if path.len() == 1 {
+            if edit == EDIT_REPLACE || edit == EDIT_SET {
+                let len = d.blob.len()
+                d.replace_at(0, len, ins)
+            } else if edit == EDIT_ARRAY {
+                fail path_error(path, .NotArray)
+            }
+            continue
+        }
+        d.edit = edit
+        d.ins = move ins
+        d.delta = 0
+        d.depth = 0
+        match d.lookup(0, path, 1, 0) {
+            .At(_) | .Missing => {}
+            other => fail path_error(path, other)
+        }
+    }
+    doc_result(mut x, move d, f is .JsonbInsert | .JsonbSet | .JsonbReplace | .JsonbArrayInsert)?
+}
+
+// ---- json_each / json_tree ----
+
+@derive(Copy)
+pub struct Parent { head: u64, value: u64, end: u64, key: i64, path: u64 }
+
+pub struct Walker {
+    d: Doc
+    i: u64
+    end: u64
+    kind: u8
+    parents: Vec<Parent>
+    path: Vec<u8>
+    row: u64
+    tree: bool
+    root_key: u64
+    root_len: u64
+}
+
+pub fn Walker.skip_label(w: Walker) -> u64 {
+    if w.kind != J_OBJECT {
+        return w.i
+    }
+    let (n, sz) = w.d.size(w.i)
+    if w.i + n + sz >= w.d.blob.len() { w.i } else { w.i + n + sz }
+}
+
+pub fn Walker.push_name(mut w: Walker) {
+    if w.kind == J_ARRAY {
+        w.path.push('[')
+        w.path.push_i64(w.parents[w.parents.len() - 1].key)
+        w.path.push(']')
+        return
+    }
+    let (n, sz) = w.d.size(w.i)
+    let z = w.d.blob[w.i + n..w.i + n + sz].to_vec()
+    let quote = sz == 0 || !is_alpha(z[0])
+    for c in z {
+        if !is_alnum(c) {
+            quote = true
+        }
+    }
+    w.path.push('.')
+    if !quote {
+        w.path.push_bytes(z)
+        return
+    }
+    w.path.push('"')
+    let raw = w.d.kind(w.i) == J_TEXTRAW
+    let k: u64 = 0
+    while k < sz {
+        if z[k] == '\\' && !raw && k + 1 < sz {
+            w.path.push('\\')
+            k += 1
+        } else if z[k] == '"' || z[k] == '\\' {
+            w.path.push('\\')
+        }
+        w.path.push(z[k])
+        k += 1
+    }
+    w.path.push('"')
+}
+
+pub fn Walker.next(mut w: Walker) fails { Error } {
+    let i = w.skip_label()
+    let (n, sz) = w.d.size(i)
+    if n == 0 {
+        fail malformed()
+    }
+    if w.tree {
+        let x = w.d.kind(i)
+        let changed = false
+        if x == J_OBJECT || x == J_ARRAY {
+            changed = true
+            let p = Parent { head: w.i, value: i, end: i + n + sz, key: -1, path: w.path.len() }
+            if w.kind != 0 && w.parents.len() > 0 {
+                w.push_name()
+            }
+            w.parents.push(move p)
+            w.i = i + n
+        } else {
+            w.i = i + n + sz
+        }
+        while w.parents.len() > 0 && w.i >= w.parents[w.parents.len() - 1].end {
+            w.path.truncate(w.parents[w.parents.len() - 1].path)
+            w.parents.truncate(w.parents.len() - 1)
+            changed = true
+        }
+        if changed {
+            w.kind = if w.parents.is_empty() { 0 } else { w.d.kind(w.parents[w.parents.len() - 1].value) }
+        }
+    } else {
+        w.i = i + n + sz
+    }
+    if w.kind == J_ARRAY && w.parents.len() > 0 {
+        w.parents[w.parents.len() - 1].key += 1
+    }
+    w.row += 1
+}
+
+/// 列: key, value, type, atom, id, parent, fullkey, path, json, root と、値が JSON かどうかの印
+priv fn json_rows(v: Virtual, args: [Value]) -> Vec<Vec<Value>> fails { Error } {
+    let blob = v is .JsonbEach | .JsonbTree
+    if args.is_empty() || args[0].is_null() {
+        return []
+    }
+    let w = Walker { d: new_doc(), i: 0, end: 0, kind: 0, parents: [], path: ['$'], row: 0, tree: v is .JsonTree | .JsonbTree, root_key: 0, root_len: 1 }
+    let source: Value = .Null
+    let done = false
+    if args[0] is .Blob(b) {
+        if blob_doc(b) is .Some(d) {
+            w.d = move d
+            source = args[0].clone()
+            done = true
+        }
+    }
+    if !done {
+        let z = value_text(args[0])
+        if !w.d.read(z) {
+            fail malformed()
+        }
+        w.d.depth = 0
+        source = .Text(move z)
+    }
+    let at: u64 = 0
+    if args.len() > 1 {
+        let .Some(p) = path_arg(args[1]) else { return [] }
+        if at_or_zero(p, 0) != '$' {
+            fail path_error(p, .Bad)
+        }
+        if p.len() > 1 {
+            match w.d.lookup(0, p, 1, 0) {
+                .At(i) => { at = i }
+                .Missing => { return [] }
+                _ => fail path_error(p, .Bad)
+            }
+            if w.d.label != 0 {
+                w.i = w.d.label
+                w.kind = J_OBJECT
+            } else {
+                w.i = at
+                w.kind = J_ARRAY
+                w.root_key = w.d.index
+            }
+        }
+        w.path = move p
+    }
+    w.root_len = w.path.len()
+    let root = w.path.clone()
+    let (n, sz) = w.d.size(at)
+    w.end = at + n + sz
+    if w.d.kind(at) >= J_ARRAY && !w.tree {
+        w.i = at + n
+        w.kind = w.d.kind(at)
+        w.parents.push(Parent { head: w.i, value: at, end: w.end, key: 0, path: 0 })
+    }
+    let rows: Vec<Vec<Value>> = []
+    while w.i < w.end {
+        let i = w.skip_label()
+        let kind = w.d.kind(i)
+        let top = w.parents.len()
+        let key: Value = if top == 0 && (w.root_len == 1 || !w.tree) {
+            .Null
+        } else if w.kind == J_OBJECT {
+            w.d.value(w.i, false)?
+        } else if top == 0 {
+            .Int(w.root_key.to_i64())
+        } else {
+            .Int(w.parents[top - 1].key)
+        }
+        let value = w.d.value(i, blob)?
+        let atom: Value = if kind < J_ARRAY { value.clone() } else { .Null }
+        let base = w.path.len()
+        // 最初の行の path は、根のパスから最後の部分を除いたもの。
+        let len = base
+        if w.row == 0 && w.tree && len >= 2 {
+            while len > 1 {
+                len -= 1
+                if (w.path[len] == '[' || w.path[len] == '.') && w.d.lookup(0, w.path[0..len].to_vec(), 1, 0) is .At(_) {
+                    break
+                }
+            }
+        }
+        let path: Vec<u8> = w.path[0..len].to_vec()
+        if top > 0 {
+            w.push_name()
+        }
+        let full = w.path.clone()
+        w.path.truncate(base)
+        let parent: Value = if top > 0 && w.tree { .Int(w.parents[top - 1].head.to_i64()) } else { .Null }
+        rows.push([
+            move key, move value, text_value(json_type_name(kind)), move atom, .Int(w.i.to_i64()), move parent, .Text(move full), .Text(move path), source.clone(),
+            .Text(root.clone()), .Int(if kind >= J_ARRAY { 1 } else { 0 }),
+        ])
+        w.next()?
+    }
+    rows
+}

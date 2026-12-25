@@ -39,6 +39,31 @@ crates-tables *args:
 ports-bench *args:
     python3 bench/ports.py "$@"
 
+sqlite *args:
+    blood run --release playground.sqlite.main -- "$@"
+
+# 本家 SQLite (Python の sqlite3) との差分テスト。差が 1 件でもあれば失敗する。
+sqlite-test:
+    BLOOD_NO_VERDICT_CACHE=1 blood test -k 'sqlite:' --engine native
+    python3 tests/sqlite/check.py
+    python3 tests/sqlite/check.py --bin dist/sqlite --batch 0:3
+    python3 tests/sqlite/files.py --bin dist/sqlite
+    python3 tests/sqlite/files.py --bin dist/sqlite --batch 0
+    python3 tests/sqlite/fuzz.py --bin dist/sqlite
+    python3 tests/sqlite/fuzz.py --bin dist/sqlite --batch 0:3
+    python3 tests/sqlite/bulk.py --bin dist/sqlite
+
+# 公式の sqllogictest 全ファイル。初回だけ約 116 MB を取得する。
+sqlite-logic *args:
+    python3 tests/sqlite/logic.py "$@"
+
+# 未対応の機能も含めた監査。件数を報告するだけで、差があっても失敗しない。
+sqlite-audit *args:
+    python3 tests/sqlite/check.py features --report dist/sqlite-audit.json "$@"
+
+sqlite-bench *args:
+    python3 bench/sqlite.py "$@"
+
 plan *args:
     blood run playground.plan.main -- "$@"
 

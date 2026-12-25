@@ -1,0 +1,1181 @@
+namespace playground.sqlite
+
+// 名前解決。列・関数・副問い合わせを結び付け、比較の親和性と照合順序を決める。
+
+pub struct Bind {
+    /// 別名、または表名
+    tab: str
+    db: u32
+    cur: u32
+    /// Ast.tables の番号
+    table: u32
+    cols: Vec<ColInfo>
+    join: Join
+    using: Vec<str>
+    rowid: bool
+    /// new / old / excluded は修飾しない名前では参照できない。
+    qualified: bool
+    /// tab が表名ではなく別名
+    alias: bool = false
+}
+
+/// 名前変更のための記録。最初に読んだ SQL の中の位置だけを残す。
+@derive(Copy)
+pub struct Link {
+    at: Span
+    /// 表名の修飾の位置 (なければ空)
+    tab: Span
+    /// Ast.tables の番号
+    table: u32
+    col: u32
+    alias: bool
+}
+
+/// 書き込み先の列名として現れた名前
+pub struct Word { at: Span, name: str, file: u32, table: str }
+
+pub struct Trace {
+    on: bool
+    /// 二重引用符の文字列を認めない
+    strict: bool
+    links: Vec<Link>
+    words: Vec<Word>
+    /// 書き込み先として現れた表名
+    targets: Vec<Word>
+    /// 文字列として扱った二重引用符の名前
+    quotes: Vec<Span>
+    cores: Vec<u32>
+    hit: (u32, u32, bool)
+}
+
+pub struct Scope {
+    binds: Vec<Bind>
+    core: u32
+    sel: u32
+    /// 参照できる binds の数 (ON 句は左側だけを見る)
+    visible: u64
+    aliases: bool
+    agg: bool
+    win: bool
+    /// 集約関数の引数を解決している。
+    in_agg: bool
+}
+
+pub struct Comp {
+    q: Ast
+    scopes: Vec<Scope>
+    ctes: Vec<Vec<u32>>
+    /// 解決した名前が属する Scope の番号
+    refs: Vec<u64>
+    /// CHECK や索引の式を解決しているときの文脈
+    ban: str
+    /// ビューやトリガーの定義があるデータベース
+    home: u32
+    views: Vec<str>
+    /// 仮想生成列の計算式 (cur << 32 | col)
+    gens: Map<u64, u32>
+    /// PRAGMA case_sensitive_like
+    like_sensitive: bool = false
+    trace: Trace
+}
+
+pub fn Comp.new(move q: Ast) -> Comp {
+    Comp { q: move q, scopes: [], ctes: [], refs: [], ban: "", home: NONE, views: [], gens: Map.new(), trace: Trace { on: false, strict: false, links: [], words: [], targets: [], quotes: [], cores: [], hit: (NONE, NONE, false) } }
+}
+
+/// トリガーの new / old だけが見える文脈。トリガーの外では空。
+pub fn Comp.row_scope(c: Comp) -> Vec<Scope> {
+    if c.scopes.len() > 0 && c.scopes[0].binds.len() > 0 && c.scopes[0].binds[0].qualified {
+        return [c.scopes[0].clone()]
+    }
+    []
+}
+
+priv fn empty_scope() -> Scope {
+    Scope { binds: [], core: NONE, sel: NONE, visible: std.u64.MAX, aliases: false, agg: false, win: false, in_agg: false }
+}
+
+priv fn plain_column(name: str, aff: u8, coll: u8, decl: str) -> ColInfo {
+    ColInfo { name: name.clone(), aff, coll, decl: decl.clone(), hidden: false }
+}
+
+pub fn Comp.set(mut c: Comp, e: u32, x: Expr) {
+    c.q.exprs[e.to_u64()] = x
+}
+
+pub fn Comp.select_of(c: Comp, sel: u32) -> view Select {
+    c.q.selects[sel.to_u64()]
+}
+
+pub fn Comp.first_core(c: Comp, sel: u32) -> view Core {
+    c.q.cores[c.q.selects[sel.to_u64()].cores[0].to_u64()]
+}
+
+/// 別の SQL 断片を今の構文木へ読み込む。
+pub fn Comp.parse_stmt(mut c: Comp, sql: str) -> Stmt fails { Error } {
+    let p = Parser.new(sql)
+    p.q = std.mem.replace(mut c.q, Ast.new())
+    let s = p.command()?
+    c.q = std.mem.replace(mut p.q, Ast.new())
+    s
+}
+
+pub fn Comp.parse_expr(mut c: Comp, sql: str) -> u32 fails { Error } {
+    let p = Parser.new(sql)
+    p.q = std.mem.replace(mut c.q, Ast.new())
+    let e = p.expression()?
+    if !p.is_tok(.End) {
+        fail p.syntax()
+    }
+    c.q = std.mem.replace(mut p.q, Ast.new())
+    e
+}
+
+// ---- 式の性質 ----
+
+/// 式の親和性 (sqlite3ExprAffinity)
+/// 複合問い合わせの最後の項。比較の規則はこの項の列で決まる。
+priv fn last_core(q: Ast, sel: u32) -> u32 {
+    let cores = q.selects[sel.to_u64()].cores
+    cores[cores.len() - 1]
+}
+
+/// 比較に使う列の式。複数行の VALUES は最後の行を見る。
+priv fn column_expr(q: Ast, sel: u32, i: u64) -> u32 {
+    let core = q.cores[last_core(q, sel).to_u64()]
+    if core.values.len() > 1 {
+        return core.values[core.values.len() - 1][i]
+    }
+    if i < core.cols.len() { core.cols[i].e } else { NONE }
+}
+
+/// 副問い合わせの列 i を比較するときの親和性と照合順序
+priv fn column_rule(q: Ast, sel: u32, i: u64) -> (u8, u8) {
+    let core = q.cores[last_core(q, sel).to_u64()]
+    if core.values.len() > 1 && i < core.values[0].len() {
+        let e = core.values[core.values.len() - 1][i]
+        return (q.affinity(e), q.collation(e) ?? COLL_BINARY)
+    }
+    if i < core.affs.len() { (core.affs[i], core.colls[i]) } else { (AFF_NONE, COLL_BINARY) }
+}
+
+pub fn Ast.affinity(q: Ast, e: u32) -> u8 {
+    match q.expr(e) {
+        .Col { aff, .. } => aff
+        .Store { aff, .. } => aff
+        .Cast { aff, .. } => aff
+        .Collate { a, .. } => q.affinity(a)
+        .Merge { a, .. } => {
+            let aff = q.affinity(a)
+            if aff == AFF_REAL { AFF_NUMERIC } else { aff }
+        }
+        .Sub(s) => {
+            column_rule(q, s, 0).0
+        }
+        .Pick { sel, at } => {
+            column_rule(q, sel, at.to_u64()).0
+        }
+        .Row(l) => q.affinity(q.lists[l.to_u64()][0])
+        _ => AFF_NONE
+    }
+}
+
+/// 明示的な COLLATE を含む。
+pub fn Ast.has_collate(q: Ast, e: u32) -> bool {
+    match q.expr(e) {
+        .Collate { .. } => true
+        .Un { a, .. } | .Cast { a, .. } | .IsNull { a, .. } | .Truth { a, .. } => q.has_collate(a)
+        .Bin { a, b, .. } | .Cmp { a, b, .. } => q.has_collate(a) || q.has_collate(b)
+        .Func(f) => {
+            for a in q.calls[f.to_u64()].args {
+                if q.has_collate(a) {
+                    return true
+                }
+            }
+            false
+        }
+        .Case { list, last, .. } => {
+            for a in q.lists[list.to_u64()] {
+                if q.has_collate(a) {
+                    return true
+                }
+            }
+            last != NONE && q.has_collate(last)
+        }
+        .Row(list) => {
+            for a in q.lists[list.to_u64()] {
+                if q.has_collate(a) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// 式の照合順序。指定がなければ None。
+pub fn Ast.collation(q: Ast, e: u32) -> Option<u8> {
+    match q.expr(e) {
+        // rowid に照合順序はない。比較や UNION では、相手や次の SELECT の照合順序を使う。
+        .Col { col, coll, .. } => if col == ROWID_COL { .None } else { .Some(coll) }
+        .Store { coll, .. } => .Some(coll)
+        .Collate { coll, .. } => .Some(coll)
+        .Cast { a, .. } => q.collation(a)
+        .Un { op: .Plus, a } => q.collation(a)
+        .Merge { a, .. } => q.collation(a)
+        .Row(l) => q.collation(q.lists[l.to_u64()][0])
+        .Un { a, .. } => if q.has_collate(a) { q.collation(a) } else { .None }
+        .Bin { a, b, .. } | .Cmp { a, b, .. } => {
+            if q.has_collate(a) {
+                return q.collation(a)
+            }
+            if q.has_collate(b) { q.collation(b) } else { .None }
+        }
+        .Func(f) => {
+            for a in q.calls[f.to_u64()].args {
+                if q.has_collate(a) {
+                    return q.collation(a)
+                }
+            }
+            .None
+        }
+        .Case { list, last, .. } => {
+            for a in q.lists[list.to_u64()] {
+                if q.has_collate(a) {
+                    return q.collation(a)
+                }
+            }
+            if last != NONE && q.has_collate(last) { q.collation(last) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// 二項比較の照合順序 (sqlite3BinaryCompareCollSeq)
+priv fn compare_collation(q: Ast, a: u32, b: u32) -> u8 {
+    if q.has_collate(a) {
+        return q.collation(a) ?? COLL_BINARY
+    }
+    if q.has_collate(b) {
+        return q.collation(b) ?? COLL_BINARY
+    }
+    q.collation(a) ?? (q.collation(b) ?? COLL_BINARY)
+}
+
+priv fn combine_affinity(x: u8, y: u8) -> u8 {
+    if x > AFF_NONE && y > AFF_NONE {
+        return if x >= AFF_NUMERIC || y >= AFF_NUMERIC { AFF_NUMERIC } else { AFF_BLOB }
+    }
+    if x <= AFF_NONE { y } else { x }
+}
+
+/// 結果としてあり得る型 (1: 数値, 2: TEXT, 4: BLOB)
+priv fn data_types(q: Ast, e: u32) -> u8 {
+    match q.expr(e) {
+        .Collate { a, .. } => data_types(q, a)
+        .Un { op: .Plus, a } => data_types(q, a)
+        .Lit(i) => match q.lits[i.to_u64()] {
+            .Null => 0
+            .Text(_) => 2
+            .Blob(_) => 4
+            _ => 1
+        }
+        .Bin { op: .Concat, .. } => 6
+        .Param(_) | .Func(_) | .Agg(_) | .Win(_) => 7
+        .Col { .. } | .Store { .. } | .Sub(_) | .Cast { .. } | .Row(_) | .Pick { .. } | .Merge { .. } => {
+            let aff = q.affinity(e)
+            if aff >= AFF_NUMERIC { 5 } else if aff == AFF_TEXT { 6 } else { 7 }
+        }
+        .Case { list, last, .. } => {
+            let items = q.lists[list.to_u64()]
+            let r: u8 = 0
+            let i: u64 = 1
+            while i < items.len() {
+                r = r | data_types(q, items[i])
+                i += 2
+            }
+            if last != NONE { r | data_types(q, last) } else { r }
+        }
+        _ => 1
+    }
+}
+
+/// 解決済みの二つの式が同じ計算をするか。
+pub fn Ast.same(q: Ast, x: u32, y: u32) -> bool {
+    if x == y {
+        return true
+    }
+    if x == NONE || y == NONE {
+        return false
+    }
+    match (q.expr(x), q.expr(y)) {
+        (.Lit(a), .Lit(b)) => match (q.lits[a.to_u64()], q.lits[b.to_u64()]) {
+            (.Null, .Null) => true
+            (.Int(i), .Int(j)) => i == j
+            (.Real(i), .Real(j)) => i.to_bits() == j.to_bits()
+            (.Text(i), .Text(j)) => std.bytes.eq(i, j)
+            (.Blob(i), .Blob(j)) => std.bytes.eq(i, j)
+            _ => false
+        }
+        (.Param(a), .Param(b)) => a == b
+        (.Col { cur: a, col: b, .. }, .Col { cur: c, col: d, .. }) => a == c && b == d
+        (.Store { a, cur, .. }, .Store { a: b, cur: d, .. }) => cur == d && q.same(a, b)
+        (.Strict { a, .. }, .Strict { a: b, .. }) => q.same(a, b)
+        (.Un { op, a }, .Un { op: o, a: b }) => op == o && q.same(a, b)
+        (.Bin { op, a, b }, .Bin { op: o, a: c, b: d }) => op == o && q.same(a, c) && q.same(b, d)
+        (.Cmp { op, a, b, .. }, .Cmp { op: o, a: c, b: d, .. }) => op == o && q.same(a, c) && q.same(b, d)
+        (.IsNull { a, neg }, .IsNull { a: b, neg: m }) => neg == m && q.same(a, b)
+        (.Truth { a, want, neg }, .Truth { a: b, want: w, neg: m }) => want == w && neg == m && q.same(a, b)
+        (.Cast { a, aff }, .Cast { a: b, aff: f }) => aff == f && q.same(a, b)
+        (.Collate { a, coll }, .Collate { a: b, coll: d }) => coll == d && q.same(a, b)
+        (.Between { a, list, neg }, .Between { a: b, list: l, neg: m }) => neg == m && q.same(a, b) && q.same_list(q.lists[list.to_u64()], q.lists[l.to_u64()])
+        (.InList { a, list, neg, .. }, .InList { a: b, list: l, neg: m, .. }) => neg == m && q.same(a, b) && q.same_list(q.lists[list.to_u64()], q.lists[l.to_u64()])
+        (.Case { base, list, last, .. }, .Case { base: b, list: l, last: t, .. }) => {
+            (base == b || q.same(base, b)) && (last == t || q.same(last, t)) && q.same_list(q.lists[list.to_u64()], q.lists[l.to_u64()])
+        }
+        (.Func(a), .Func(b)) => {
+            let f = q.calls[a.to_u64()]
+            let g = q.calls[b.to_u64()]
+            f.f == g.f && same_name(f.name, g.name) && !is_volatile(f.f) && q.same_list(f.args, g.args)
+        }
+        (.Agg(a), .Agg(b)) => {
+            let f = q.calls[a.to_u64()]
+            let g = q.calls[b.to_u64()]
+            f.agg == g.agg && f.distinct == g.distinct && f.filter == g.filter && f.order.is_empty() && g.order.is_empty() && same_name(f.name, g.name) && q.same_list(f.args, g.args)
+        }
+        _ => false
+    }
+}
+
+pub fn Ast.same_list(q: Ast, a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if !q.same(a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// COLLATE と likely() を外す。
+priv fn skip_collate(q: Ast, e: u32) -> u32 {
+    let x = e
+    loop {
+        match q.expr(x) {
+            .Collate { a, .. } => { x = a }
+            .Func(f) if q.calls[f.to_u64()].f is .Likely => { x = q.calls[f.to_u64()].args[0] }
+            _ => { break x }
+        }
+        continue()
+    }
+}
+
+/// 値の列数。副問い合わせと行値は 2 以上になりうる。
+priv fn width_of(q: Ast, e: u32) -> u64 {
+    match q.expr(e) {
+        .Row(l) => q.lists[l.to_u64()].len()
+        .Sub(s) => q.cores[q.selects[s.to_u64()].cores[0].to_u64()].affs.len()
+        _ => 1
+    }
+}
+
+// ---- 名前 ----
+
+/// カーソル cur の列 col を参照する式を作る。
+pub fn Comp.column_ref(mut c: Comp, db: Db, cur: u32, table: u32, cols: [ColInfo], col: u32) -> u32 fails { Error } {
+    let info = cols[col.to_u64()]
+    if table != NONE {
+        let t = c.q.tables[table.to_u64()]
+        if t.ipk == col {
+            let e = c.q.add(.Col { cur, col: ROWID_COL, aff: AFF_INTEGER, coll: info.coll })
+            c.q.done[e.to_u64()] = true
+            c.q.labels.insert(e, info.name.clone())
+            return e
+        }
+        if t.cols[col.to_u64()].gen_kind == 1 {
+            let key = (cur.to_u64() << 32) | col.to_u64()
+            let made = c.gens.lookup(key) ?? NONE
+            if made == NONE {
+                let sql = t.cols[col.to_u64()].generated.clone()
+                // 循環を検出するため、先に印を付ける。
+                c.gens.insert(key, NONE - 5)
+                made = c.generated(db, cur, table, sql)?
+                c.gens.insert(key, made)
+            }
+            if made == NONE - 5 {
+                fail sql_error("generated column loop on \"${info.name}\"")
+            }
+            let e = c.q.add(.Store { a: c.strict_column(made, table, col), aff: info.aff, coll: info.coll, cur })
+            c.q.done[e.to_u64()] = true
+            c.q.labels.insert(e, info.name.clone())
+            return e
+        }
+    }
+    let e = c.q.add(.Col { cur, col, aff: info.aff, coll: info.coll })
+    c.q.done[e.to_u64()] = true
+    c.q.labels.insert(e, info.name.clone())
+    e
+}
+
+/// 生成列の計算式を、その行だけが見える文脈で解決する。
+pub fn Comp.generated(mut c: Comp, db: Db, cur: u32, table: u32, sql: str) -> u32 fails { Error } {
+    let e = c.parse_expr(sql)?
+    let on = c.trace.on
+    c.trace.on = false
+    c.resolve_on_row(db, e, cur, table, "generated columns")?
+    c.trace.on = on
+    e
+}
+
+/// STRICT の表の仮想生成列なら、値の型を確かめる式で包む。
+pub fn Comp.strict_column(mut c: Comp, e: u32, table: u32, col: u32) -> u32 {
+    let t = c.q.tables[table.to_u64()]
+    let x = t.cols[col.to_u64()]
+    if t.strict && x.gen_kind == 1 && !same_name(x.decl, "ANY") { c.q.add(.Strict { a: e, table, col }) } else { e }
+}
+
+/// 表の 1 行だけを参照できる式 (CHECK・索引・生成列) を解決する。
+pub fn Comp.resolve_on_row(mut c: Comp, db: Db, e: u32, cur: u32, table: u32, ban: str) fails { Error } {
+    let scopes = std.mem.replace(mut c.scopes, [])
+    let refs = std.mem.replace(mut c.refs, [])
+    let old = std.mem.replace(mut c.ban, ban.clone())
+    let s = empty_scope()
+    s.binds.push(table_bind(c.q.tables[table.to_u64()], table, cur, ""))
+    c.scopes.push(move s)
+    c.expr(db, e)?
+    c.scopes = move scopes
+    c.refs = move refs
+    c.ban = move old
+}
+
+priv fn table_columns(t: Table) -> Vec<ColInfo> {
+    [ColInfo { name: x.name.clone(), aff: x.aff, coll: x.coll, decl: x.decl.clone(), hidden: false } for x in t.cols]
+}
+
+priv fn table_bind(t: Table, table: u32, cur: u32, alias: str) -> Bind {
+    Bind {
+        tab: if alias.is_empty() { t.name.clone() } else { alias.clone() }, db: t.db, cur, table, cols: table_columns(t), join: .Comma,
+        using: [], rowid: !t.without_rowid, qualified: false, alias: !alias.is_empty(),
+    }
+}
+
+priv fn has_name(names: [str], name: str) -> bool {
+    for n in names {
+        if same_name(n, name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_master_name(tab: str, t: Table) -> bool {
+    t.root == 1 && if t.db == 1 { same_name(tab, "sqlite_temp_master") || same_name(tab, "sqlite_temp_schema") || same_name(tab, "sqlite_master") || same_name(tab, "sqlite_schema") } else { same_name(tab, "sqlite_master") || same_name(tab, "sqlite_schema") }
+}
+
+/// 一つの Scope の中で名前を探す。見つからなければ None。
+pub fn Comp.lookup(mut c: Comp, db: Db, depth: u64, n: NameRef) -> Option<u32> fails { Error } {
+    let count: u64 = 0
+    let found = NONE
+    let rowid_binds: u64 = 0
+    let rowid_at: u64 = 0
+    let limit = std.num.min(c.scopes[depth].visible, c.scopes[depth].binds.len())
+    let want_db = NONE
+    if !n.db.is_empty() {
+        want_db = db.schema_index(n.db)
+        if want_db == NONE {
+            return .None
+        }
+    }
+    for i in 0..limit {
+        let hits: Vec<u32> = []
+        let table_ok = false
+        {
+            let b = c.scopes[depth].binds[i]
+            if b.qualified && n.tab.is_empty() {
+                continue
+            }
+            if n.tab.is_empty() {
+                table_ok = true
+            } else {
+                let nested = false
+                for k in 0..b.cols.len() {
+                    if !b.cols[k].tab.is_empty() && same_name(b.cols[k].tab, n.tab) && same_name(b.cols[k].name, n.col) {
+                        hits.push(k.to_u32())
+                        nested = true
+                    }
+                }
+                table_ok = !nested && (want_db == NONE || b.db == want_db) && (same_name(b.tab, n.tab) || (b.table != NONE && is_master_name(n.tab, c.q.tables[b.table.to_u64()])))
+            }
+            if table_ok {
+                for k in 0..b.cols.len() {
+                    if same_name(b.cols[k].name, n.col) {
+                        hits.push(k.to_u32())
+                        if b.cols[k].tab.is_empty() {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        for k in hits {
+            if count > 0 {
+                let b = c.scopes[depth].binds[i]
+                if has_name(b.using, n.col) {
+                    if !(b.join is .Right | .Full) {
+                        continue
+                    }
+                    if b.join is .Right {
+                        count = 0
+                    } else {
+                        let cols = b.cols.clone()
+                        let (cur, table) = (b.cur, b.table)
+                        let right = c.column_ref(db, cur, table, cols, k)?
+                        found = c.q.add(.Merge { a: found, b: right })
+                        c.q.done[found.to_u64()] = true
+                        continue
+                    }
+                }
+            }
+            count += 1
+            if count == 1 {
+                let b = c.scopes[depth].binds[i]
+                let cols = b.cols.clone()
+                let (cur, table) = (b.cur, b.table)
+                c.trace.hit = (table, k, b.alias)
+                found = c.column_ref(db, cur, table, cols, k)?
+            }
+        }
+        if count == 0 && table_ok && c.scopes[depth].binds[i].rowid {
+            rowid_binds += 1
+            rowid_at = i
+        }
+    }
+    if count > 1 {
+        fail sql_error("ambiguous column name: ${full_name_text(n)}")
+    }
+    if count == 1 {
+        if c.q.labels.lookup(found) is .None {
+            c.q.labels.insert(found, n.col.clone())
+        }
+        return .Some(found)
+    }
+    if rowid_binds > 0 && is_rowid_name(n.col) && !(c.ban == "index expressions" || c.ban == "generated columns") {
+        if rowid_binds > 1 {
+            fail sql_error("ambiguous column name: ${full_name_text(n)}")
+        }
+        let b = c.scopes[depth].binds[rowid_at]
+        let label = if b.table != NONE && c.q.tables[b.table.to_u64()].ipk != NONE { b.cols[c.q.tables[b.table.to_u64()].ipk.to_u64()].name.clone() } else { "rowid" }
+        let e = c.q.add(.Col { cur: b.cur, col: ROWID_COL, aff: AFF_INTEGER, coll: 0 })
+        c.q.done[e.to_u64()] = true
+        c.q.labels.insert(e, move label)
+        c.trace.hit = (b.table, ROWID_COL, b.alias)
+        return .Some(e)
+    }
+    if c.scopes[depth].aliases && n.tab.is_empty() {
+        let core = c.scopes[depth].core.to_u64()
+        for i in 0..c.q.cores[core].cols.len() {
+            let r = c.q.cores[core].cols[i]
+            if r.has_alias && same_name(r.alias, n.col) {
+                let e = r.e
+                let alias = r.alias.clone()
+                c.expr(db, e)?
+                if !c.scopes[depth].agg && c.contains_agg(e) {
+                    fail sql_error("misuse of aliased aggregate $alias")
+                }
+                if !c.scopes[depth].win && c.contains_win(e) {
+                    fail sql_error("misuse of aliased window function $alias")
+                }
+                if width_of(c.q, e) != 1 {
+                    fail sql_error("row value misused")
+                }
+                return .Some(e)
+            }
+        }
+    }
+    .None
+}
+
+priv fn full_name_text(n: NameRef) -> str {
+    let out = ""
+    if !n.db.is_empty() {
+        out.push(n.db)
+        out.push(".")
+    }
+    if !n.tab.is_empty() {
+        out.push(n.tab)
+        out.push(".")
+    }
+    out.push(n.col)
+    out
+}
+
+/// 集約の結果を (副問い合わせの外で) 含む。
+pub fn Comp.contains_agg(c: Comp, e: u32) -> bool {
+    find_node(c.q, e, 'a')
+}
+
+pub fn Comp.contains_win(c: Comp, e: u32) -> bool {
+    find_node(c.q, e, 'w')
+}
+
+/// 式の中に、集約 'a' / ウィンドウ 'w' / 副問い合わせ 's' があるか。
+priv fn find_node(q: Ast, e: u32, what: u8) -> bool {
+    match q.expr(e) {
+        .Agg(_) => what == 'a'
+        .Win(i) => {
+            if what == 'w' {
+                return true
+            }
+            let call = q.calls[i.to_u64()]
+            for a in call.args {
+                if find_node(q, a, what) {
+                    return true
+                }
+            }
+            if call.window != NONE {
+                let w = q.windows[call.window.to_u64()]
+                for p in w.partition {
+                    if find_node(q, p, what) {
+                        return true
+                    }
+                }
+                for o in w.order {
+                    if find_node(q, o.e, what) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        .Sub(_) | .Exists(_) | .Pick { .. } => what == 's'
+        .InSel { a, .. } => what == 's' || find_node(q, a, what)
+        .Un { a, .. } | .IsNull { a, .. } | .Truth { a, .. } | .Cast { a, .. } | .Collate { a, .. } | .Store { a, .. } | .Strict { a, .. } => find_node(q, a, what)
+        .Bin { a, b, .. } | .Cmp { a, b, .. } | .CmpRow { a, b, .. } | .Merge { a, b } => find_node(q, a, what) || find_node(q, b, what)
+        .Between { a, list, .. } | .InList { a, list, .. } => find_node(q, a, what) || find_in_list(q, q.lists[list.to_u64()], what)
+        .Case { base, list, last, .. } => {
+            (base != NONE && find_node(q, base, what)) || (last != NONE && find_node(q, last, what)) || find_in_list(q, q.lists[list.to_u64()], what)
+        }
+        .Row(list) => find_in_list(q, q.lists[list.to_u64()], what)
+        .Func(f) => find_in_list(q, q.calls[f.to_u64()].args, what)
+        .Raise { msg, .. } => msg != NONE && find_node(q, msg, what)
+        _ => false
+    }
+}
+
+priv fn find_in_list(q: Ast, items: [u32], what: u8) -> bool {
+    for a in items {
+        if find_node(q, a, what) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Comp.name(mut c: Comp, db: Db, e: u32, id: u32) fails { Error } {
+    let n = c.q.names[id.to_u64()].clone()
+    if !n.tab.is_empty() && (c.ban == "index expressions" || c.ban == "generated columns") {
+        fail sql_error("the \".\" operator prohibited in ${c.ban}")
+    }
+    let depth = c.scopes.len()
+    while depth > 0 {
+        depth -= 1
+        c.trace.hit = (NONE, NONE, false)
+        if c.lookup(db, depth, n)? is .Some(x) {
+            c.refs.push(depth)
+            if c.trace.on && c.trace.hit.0 != NONE {
+                let (table, col, alias) = c.trace.hit
+                c.trace.links.push(Link { at: Span { start: n.start, end: n.end }, tab: Span { start: n.tab_start, end: n.tab_end }, table, col, alias })
+            }
+            // 外側の列を使う問い合わせは、外側の行ごとに計算し直す。
+            for k in depth + 1..c.scopes.len() {
+                let s = c.scopes[k].sel
+                if s != NONE {
+                    c.q.selects[s.to_u64()].correlated = true
+                }
+            }
+            let found = c.q.expr(x)
+            c.set(e, found)
+            if c.q.labels.lookup(x) is .Some(label) {
+                c.q.labels.insert(e, move label)
+            }
+            return
+        }
+    }
+    if n.tab.is_empty() {
+        if n.quoted {
+            if c.trace.strict {
+                fail sql_error("no such column: \"${n.col}\" - should this be a string literal in single-quotes?")
+            }
+            if c.trace.on {
+                c.trace.quotes.push(Span { start: n.start, end: n.end })
+            }
+            c.q.lits.push(text_value(n.col))
+            c.set(e, .Lit((c.q.lits.len() - 1).to_u32()))
+            return
+        }
+        if same_name(n.col, "true") || same_name(n.col, "false") {
+            c.q.lits.push(.Int(if same_name(n.col, "true") { 1 } else { 0 }))
+            c.set(e, .Lit((c.q.lits.len() - 1).to_u32()))
+            return
+        }
+    }
+    fail sql_error("no such column: ${full_name_text(n)}")
+}
+
+// ---- 式 ----
+
+pub fn Comp.is_truth_name(c: Comp, e: u32) -> bool {
+    if c.q.expr(e) is .Name(i) {
+        let n = c.q.names[i.to_u64()]
+        return n.tab.is_empty() && !n.quoted && (same_name(n.col, "true") || same_name(n.col, "false"))
+    }
+    false
+}
+
+/// 単一の値を返す式を解決する。
+pub fn Comp.scalar(mut c: Comp, db: Db, e: u32) fails { Error } {
+    c.expr(db, e)?
+    c.single(e)?
+}
+
+pub fn Comp.single(c: Comp, e: u32) fails { Error } {
+    let w = width_of(c.q, e)
+    if w != 1 {
+        if c.q.expr(e) is .Sub(_) {
+            fail sql_error("sub-select returns $w columns - expected 1")
+        }
+        fail sql_error("row value misused")
+    }
+}
+
+pub fn Comp.expr(mut c: Comp, db: Db, e: u32) fails { Error } {
+    if c.q.done[e.to_u64()] {
+        return
+    }
+    c.q.done[e.to_u64()] = true
+    match c.q.expr(e) {
+        .Name(id) => c.name(db, e, id)?
+        .Un { a, .. } | .Cast { a, .. } | .Collate { a, .. } | .Truth { a, .. } => c.scalar(db, a)?
+        .IsNull { a, .. } => c.scalar(db, a)?
+        .Bin { a, b, .. } => {
+            c.scalar(db, a)?
+            c.scalar(db, b)?
+        }
+        .Cmp { op, a, b, .. } => c.compare(db, e, op, a, b)?
+        .Between { a, list, neg } => {
+            c.expr(db, a)?
+            let items = c.q.lists[list.to_u64()].clone()
+            let lo = c.q.add(.Cmp { op: .Ge, a, b: items[0], aff: 0, coll: 0 })
+            let hi = c.q.add(.Cmp { op: .Le, a, b: items[1], aff: 0, coll: 0 })
+            c.expr(db, lo)?
+            c.expr(db, hi)?
+            let both = c.q.add(.Bin { op: .And, a: lo, b: hi })
+            c.q.done[both.to_u64()] = true
+            c.q.ranges.insert(if neg { both } else { e }, true)
+            c.set(e, if neg { .Un { op: .Not, a: both } } else { c.q.expr(both) })
+        }
+        .InList { a, list, neg, .. } => {
+            let items = c.q.lists[list.to_u64()].clone()
+            if items.is_empty() {
+                c.expr(db, a)?
+            } else {
+                c.scalar(db, a)?
+            }
+            let fixed = true
+            for x in items {
+                c.scalar(db, x)?
+                if !(c.q.expr(x) is .Lit(_) | .Param(_)) {
+                    fixed = false
+                }
+            }
+            let aff = c.q.affinity(a)
+            if aff <= AFF_NONE {
+                aff = AFF_BLOB
+            }
+            if aff == AFF_REAL {
+                aff = AFF_NUMERIC
+            }
+            let coll = c.q.collation(a) ?? COLL_BINARY
+            c.set(e, .InList { a, list, neg, aff, coll, fixed })
+        }
+        .InSel { a, sel, neg, .. } => {
+            c.expr(db, a)?
+            c.deny_subquery()?
+            c.select(db, sel)?
+            let want = width_of(c.q, a)
+            let affs = c.first_core(sel).affs.clone()
+            if want != affs.len() {
+                if want == 1 {
+                    fail sql_error("sub-select returns ${affs.len()} columns - expected 1")
+                }
+                fail sql_error("sub-select returns ${affs.len()} columns - expected $want")
+            }
+            let rules: Vec<u32> = []
+            for i in 0..want {
+                let (la, lc, explicit) = c.part_rule(a, i)
+                if c.q.expr(a) is .Sub(_) {
+                    // 左辺が副問い合わせなら照合順序を持たず、右辺のものを使う (sqlite3VectorFieldCollExpr)。
+                    lc = .None
+                }
+                let (ra, rc) = column_rule(c.q, sel, i)
+                let r = column_expr(c.q, sel, i)
+                let coll = lc ?? COLL_BINARY
+                if !explicit {
+                    if r != NONE && c.q.has_collate(r) {
+                        coll = c.q.collation(r) ?? COLL_BINARY
+                    } else if lc is .None {
+                        coll = rc
+                    }
+                }
+                rules.push(combine_affinity(la, ra).to_u32() | (coll.to_u32() << 8))
+            }
+            let list = c.q.list(move rules)
+            c.set(e, .InSel { a, sel, neg, rules: list })
+        }
+        .Case { base, list, last, .. } => {
+            let items = c.q.lists[list.to_u64()].clone()
+            if base != NONE && c.q.expr(base) is .Row(_) {
+                // 行値の CASE は、枝ごとの行の比較へ書き換える。
+                let i: u64 = 0
+                while i < items.len() {
+                    items[i] = c.q.add(.Cmp { op: .Eq, a: base, b: items[i], aff: 0, coll: 0 })
+                    i += 2
+                }
+                let whens = c.q.list(items.clone())
+                c.set(e, .Case { base: NONE, list: whens, last, rules: NONE })
+                for x in items {
+                    c.scalar(db, x)?
+                }
+                if last != NONE {
+                    c.scalar(db, last)?
+                }
+                return
+            }
+            if base != NONE {
+                c.scalar(db, base)?
+            }
+            for x in items {
+                c.scalar(db, x)?
+            }
+            if last != NONE {
+                c.scalar(db, last)?
+            }
+            if base != NONE {
+                let rules: Vec<u32> = []
+                let i: u64 = 0
+                while i < items.len() {
+                    let aff = combine_affinity(c.q.affinity(base), c.q.affinity(items[i]))
+                    rules.push(aff.to_u32() | (compare_collation(c.q, base, items[i]).to_u32() << 8))
+                    i += 2
+                }
+                let r = c.q.list(move rules)
+                c.set(e, .Case { base, list, last, rules: r })
+            }
+        }
+        .Func(f) => c.call(db, e, f)?
+        .Sub(s) => {
+            c.deny_subquery()?
+            c.select(db, s)?
+        }
+        .Exists(s) => {
+            c.deny_subquery()?
+            c.select(db, s)?
+        }
+        .Row(list) => {
+            let items = c.q.lists[list.to_u64()].clone()
+            for x in items {
+                c.scalar(db, x)?
+            }
+        }
+        .Raise { msg, .. } => {
+            if msg != NONE {
+                c.scalar(db, msg)?
+            }
+        }
+        .Param(_) => if !c.ban.is_empty() {
+            fail sql_error("parameters prohibited in ${c.ban}")
+        }
+        _ => {}
+    }
+}
+
+pub fn Comp.deny_subquery(c: Comp) fails { Error } {
+    if !c.ban.is_empty() {
+        fail sql_error("subqueries prohibited in ${c.ban}")
+    }
+}
+
+/// 行値の i 番目の (親和性, 照合順序, 明示的な COLLATE か)
+pub fn Comp.part_rule(c: Comp, e: u32, i: u64) -> (u8, Option<u8>, bool) {
+    match c.q.expr(e) {
+        .Row(l) => {
+            let x = c.q.lists[l.to_u64()][i]
+            (c.q.affinity(x), c.q.collation(x), c.q.has_collate(x))
+        }
+        .Sub(s) => {
+            let (aff, coll) = column_rule(c.q, s, i)
+            (aff, .Some(coll), false)
+        }
+        _ => (c.q.affinity(e), c.q.collation(e), c.q.has_collate(e))
+    }
+}
+
+pub fn Comp.compare(mut c: Comp, db: Db, e: u32, op: Op, a: u32, b: u32) fails { Error } {
+    if op is .Is | .IsNot {
+        let r = skip_collate(c.q, b)
+        if c.is_truth_name(r) {
+            c.expr(db, r)?
+            if c.q.expr(r) is .Lit(i) {
+                let want = c.q.lits[i.to_u64()] is .Int(1)
+                c.scalar(db, a)?
+                c.set(e, .Truth { a, want, neg: op is .IsNot })
+                return
+            }
+        }
+    }
+    c.expr(db, a)?
+    c.expr(db, b)?
+    let wa = width_of(c.q, a)
+    let wb = width_of(c.q, b)
+    if wa != wb {
+        if wa == 1 && c.q.expr(b) is .Sub(_) {
+            fail sql_error("sub-select returns $wb columns - expected 1")
+        }
+        if c.q.expr(a) is .Sub(_) || c.q.expr(b) is .Sub(_) {
+            fail sql_error("sub-select returns ${if c.q.expr(a) is .Sub(_) { wa } else { wb }} columns - expected ${if c.q.expr(a) is .Sub(_) { wb } else { wa }}")
+        }
+        fail sql_error("row value misused")
+    }
+    if wa == 1 {
+        let aff = combine_affinity(c.q.affinity(a), c.q.affinity(b))
+        let coll = compare_collation(c.q, a, b)
+        c.set(e, .Cmp { op, a, b, aff, coll })
+        return
+    }
+    let rules: Vec<u32> = []
+    for i in 0..wa {
+        let (aa, ac, ax) = c.part_rule(a, i)
+        let (ba, bc, bx) = c.part_rule(b, i)
+        let coll = if ax { ac ?? COLL_BINARY } else if bx { bc ?? COLL_BINARY } else { ac ?? (bc ?? COLL_BINARY) }
+        rules.push(combine_affinity(aa, ba).to_u32() | (coll.to_u32() << 8))
+    }
+    let r = c.q.list(move rules)
+    c.set(e, .CmpRow { op, a, b, rules: r })
+}
+
+pub fn Comp.call(mut c: Comp, db: Db, e: u32, id: u32) fails { Error } {
+    let at = id.to_u64()
+    let name = c.q.calls[at].name.clone()
+    let args = c.q.calls[at].args.clone()
+    let star = c.q.calls[at].star
+    let over = c.q.calls[at].window != NONE || !c.q.calls[at].over_name.is_empty()
+    let m = find_function(name, args.len())
+    let (agg, agg_fits) = find_aggregate(name, args.len(), star)
+    if agg != .None && (m.f is .None || !m.fits || args.len() == 1) {
+        if !agg_fits || (star && !(agg is .CountStar)) {
+            fail sql_error("wrong number of arguments to function $name()")
+        }
+        c.aggregate(db, e, id, agg, over)?
+        return
+    }
+    if !m.known {
+        fail sql_error("no such function: $name")
+    }
+    if !m.fits || star {
+        fail sql_error("wrong number of arguments to function $name()")
+    }
+    if over {
+        fail sql_error("$name() may not be used as a window function")
+    }
+    if c.q.calls[at].filter != NONE {
+        fail sql_error("FILTER may not be used with non-aggregate $name()")
+    }
+    if c.q.calls[at].order.len() > 0 {
+        fail sql_error("ORDER BY may not be used with non-aggregate $name()")
+    }
+    if is_volatile(m.f) && !c.ban.is_empty() && c.ban != "CHECK constraints" {
+        fail sql_error("non-deterministic functions prohibited in ${c.ban}")
+    }
+    for a in args {
+        c.scalar(db, a)?
+    }
+    if same_name(name, "likelihood") {
+        let p: f64 = -1.0
+        if c.q.expr(args[1]) is .Lit(i) {
+            if c.q.lits[i.to_u64()] is .Real(r) {
+                p = r
+            }
+        }
+        if p < 0.0 || p > 1.0 {
+            fail sql_error("second argument to likelihood() must be a constant between 0.0 and 1.0")
+        }
+    }
+    if m.f is .Match | .Regexp {
+        fail sql_error("unable to use function $name in the requested context")
+    }
+    c.q.calls[at].f = m.f
+    c.q.calls[at].pure = match c.ban {
+        "" => ""
+        "CHECK constraints" => if is_volatile(m.f) { "" } else { "a CHECK constraint" }
+        "generated columns" => "a generated column"
+        _ => "an index"
+    }
+    for a in args {
+        if c.q.collation(a) is .Some(x) {
+            c.q.calls[at].coll = x
+            break
+        }
+    }
+}
+
+pub fn Comp.aggregate(mut c: Comp, db: Db, e: u32, id: u32, agg: Agg, over: bool) fails { Error } {
+    let at = id.to_u64()
+    let name = c.q.calls[at].name.clone()
+    let here = c.scopes.len()
+    if window_only(agg) && !over {
+        fail sql_error("misuse of window function $name()")
+    }
+    if !c.ban.is_empty() || here == 0 || c.scopes[here - 1].in_agg {
+        fail sql_error("misuse of ${if over { "window" } else { "aggregate" }} function $name()")
+    }
+    let args = c.q.calls[at].args.clone()
+    let filter = c.q.calls[at].filter
+    let order = c.q.calls[at].order.clone()
+    if c.q.calls[at].distinct {
+        if over {
+            fail sql_error("DISTINCT is not supported for window functions")
+        }
+        if args.len() != 1 {
+            fail sql_error("DISTINCT aggregates must have exactly one argument")
+        }
+    }
+    let mark = c.refs.len()
+    if !over {
+        c.scopes[here - 1].in_agg = true
+    }
+    let win = c.scopes[here - 1].win
+    c.scopes[here - 1].win = false
+    for a in args {
+        c.scalar(db, a)?
+    }
+    if filter != NONE {
+        c.scalar(db, filter)?
+    }
+    for o in order {
+        c.scalar(db, o.e)?
+    }
+    c.scopes[here - 1].in_agg = false
+    c.scopes[here - 1].win = win
+    for i in 0..order.len() {
+        c.q.calls[at].order[i].coll = c.q.collation(order[i].e) ?? COLL_BINARY
+    }
+    if args.len() > 0 {
+        c.q.calls[at].coll = c.q.collation(args[0]) ?? COLL_BINARY
+    }
+    c.q.calls[at].agg = agg
+    c.q.calls[at].slot = c.q.slot()
+    if over {
+        if !win {
+            fail sql_error("misuse of window function $name()")
+        }
+        c.window(db, id)?
+        let core = c.scopes[here - 1].core.to_u64()
+        c.q.cores[core].wins.push(id)
+        c.set(e, .Win(id))
+        return
+    }
+    // 引数が外側の列だけなら、集約は外側の問い合わせに属する。
+    let owner: i64 = -1
+    for i in mark..c.refs.len() {
+        if c.refs[i] < here {
+            owner = std.num.max(owner, c.refs[i].to_i64())
+        }
+    }
+    let home = if owner < 0 { here - 1 } else { owner.to_u64() }
+    if !c.scopes[home].agg || c.scopes[home].core == NONE {
+        fail sql_error("misuse of aggregate function $name()")
+    }
+    if c.scopes[home].in_agg {
+        fail sql_error("misuse of aggregate: $name()")
+    }
+    let core = c.scopes[home].core.to_u64()
+    c.q.cores[core].aggs.push(id)
+    c.q.cores[core].aggregate = true
+    for k in home + 1..here {
+        let s = c.scopes[k].sel
+        if s != NONE {
+            c.q.selects[s.to_u64()].correlated = true
+        }
+    }
+    c.set(e, .Agg(id))
+}
+
+/// OVER 句を解決する。名前付きウィンドウの継承もここで展開する。
+pub fn Comp.window(mut c: Comp, db: Db, id: u32) fails { Error } {
+    let at = id.to_u64()
+    let core = c.scopes[c.scopes.len() - 1].core.to_u64()
+    if c.q.calls[at].window == NONE {
+        let name = c.q.calls[at].over_name.clone()
+        c.q.calls[at].window = find_window(c.q, core, name)?
+    }
+    let w = c.q.calls[at].window.to_u64()
+    let hops: u64 = 0
+    while !c.q.windows[w].base.is_empty() {
+        let name = c.q.windows[w].base.clone()
+        let b = find_window(c.q, core, name)?.to_u64()
+        if b == w || hops > 100 {
+            fail sql_error("no such window: $name")
+        }
+        hops += 1
+        if c.q.windows[w].partition.len() > 0 {
+            fail sql_error("cannot override PARTITION clause of window: $name")
+        }
+        if c.q.windows[b].order.len() > 0 && c.q.windows[w].order.len() > 0 {
+            fail sql_error("cannot override ORDER BY clause of window: $name")
+        }
+        if c.q.windows[b].framed {
+            fail sql_error("cannot override frame specification of window: $name")
+        }
+        c.q.windows[w].partition = c.q.windows[b].partition.clone()
+        if c.q.windows[w].order.is_empty() {
+            c.q.windows[w].order = c.q.windows[b].order.clone()
+        }
+        c.q.windows[w].base = c.q.windows[b].base.clone()
+    }
+    let win = c.scopes[c.scopes.len() - 1].win
+    let last = c.scopes.len() - 1
+    c.scopes[last].win = false
+    let partition = c.q.windows[w].partition.clone()
+    for p in partition {
+        c.scalar(db, p)?
+    }
+    let order = c.q.windows[w].order.clone()
+    for i in 0..order.len() {
+        c.scalar(db, order[i].e)?
+        c.q.windows[w].order[i].coll = c.q.collation(order[i].e) ?? COLL_BINARY
+    }
+    for bound in [c.q.windows[w].start, c.q.windows[w].end] {
+        if bound is .Offset(x) {
+            c.scalar(db, x)?
+            if c.q.windows[w].unit is .Range && order.len() != 1 {
+                fail sql_error("RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression")
+            }
+        }
+    }
+    if c.q.windows[w].unit is .Groups && order.is_empty() {
+        fail sql_error("GROUPS mode requires an ORDER BY clause")
+    }
+    c.scopes[last].win = win
+}
+
+priv fn find_window(q: Ast, core: u64, name: str) -> u32 fails { Error } {
+    for w in q.cores[core].windows {
+        if same_name(w.0, name) {
+            return w.1
+        }
+    }
+    fail sql_error("no such window: $name")
+}

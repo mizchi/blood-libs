@@ -1,0 +1,454 @@
+namespace playground.sqlite
+
+// ウィンドウ関数。行の写しを区画と順序で並べ、関数ごとに枠を求めて計算する。
+
+priv fn same_window(q: Ast, a: u32, b: u32) -> bool {
+    let x = q.windows[a.to_u64()]
+    let y = q.windows[b.to_u64()]
+    if a == b {
+        return true
+    }
+    if x.partition.len() != y.partition.len() || x.order.len() != y.order.len() || x.unit != y.unit || x.exclude != y.exclude {
+        return false
+    }
+    if x.start_following != y.start_following || x.end_following != y.end_following || !same_bound(q, x.start, y.start) || !same_bound(q, x.end, y.end) {
+        return false
+    }
+    for i in 0..x.partition.len() {
+        if !q.same(x.partition[i], y.partition[i]) {
+            return false
+        }
+    }
+    for i in 0..x.order.len() {
+        if !q.same(x.order[i].e, y.order[i].e) || x.order[i].desc != y.order[i].desc || x.order[i].nulls != y.order[i].nulls {
+            return false
+        }
+    }
+    true
+}
+
+priv fn same_bound(q: Ast, a: Bound, b: Bound) -> bool {
+    match a {
+        .Unbounded => b is .Unbounded
+        .Current => b is .Current
+        .Offset(x) => b is .Offset(y) && q.same(x, y)
+    }
+}
+
+/// 区画の中での 1 行
+pub struct Placed { shot: u64, part: Vec<Value>, order: Vec<Value> }
+
+pub struct WinResults { slots: Vec<Vec<Value>> }
+
+priv fn run_windows(q: Ast, db: Db, mut x: Exec, mut out: Sink) fails { Error } {
+    let c = q.cores[out.core.to_u64()]
+    let shots = std.mem.replace(mut out.shots, [])
+    // 最初に現れたウィンドウの並べ替えがいちばん外側になる。
+    let kinds: Vec<Vec<u32>> = []
+    for id in c.wins {
+        let w = q.calls[id.to_u64()].window
+        let found = false
+        for k in mut kinds {
+            if !found && same_window(q, q.calls[k[0].to_u64()].window, w) {
+                k.push(id)
+                found = true
+            }
+        }
+        if !found {
+            kinds.push([id])
+        }
+    }
+    let line: Vec<u64> = [i for i in 0..shots.len()]
+    let results: Vec<Vec<Value>> = [[] for i in 0..shots.len()]
+    let slots: Vec<u64> = []
+    let n = kinds.len()
+    for i in 0..n {
+        let ids = kinds[n - 1 - i].clone()
+        let w = q.calls[ids[0].to_u64()].window
+        let rows = place_rows(q, db, mut x, c, shots, line, w)?
+        line = [r.shot for r in rows]
+        for id in ids {
+            slots.push(q.calls[id.to_u64()].slot.to_u64())
+        }
+        let from: u64 = 0
+        while from < rows.len() {
+            let to = from + 1
+            while to < rows.len() && same_values(rows[from].part, rows[to].part, q, q.windows[w.to_u64()].partition) {
+                to += 1
+            }
+            for id in ids {
+                let vals = window_values(q, db, mut x, c, shots, rows, from, to, id)?
+                let k: u64 = from
+                for v in move vals {
+                    results[rows[k].shot].push(move v)
+                    k += 1
+                }
+            }
+            if i + 1 == n {
+                // 区画ごとに結果を出し、LIMIT に達したら残りの区画は計算しない。
+                for at in line[from..to] {
+                    load_shot(q, mut x, c, shots[at])
+                    for k in 0..slots.len() {
+                        x.slots[slots[k]] = results[at][k].clone()
+                    }
+                    push_result(q, db, mut x, mut out)?
+                    if out.items.len() >= out.stop {
+                        return
+                    }
+                }
+            }
+            from = to
+        }
+    }
+}
+
+priv fn load_shot(q: Ast, mut x: Exec, c: Core, s: Shot) {
+    restore(mut x, c, s)
+    for i in 0..s.slots.len() {
+        x.slots[q.calls[c.aggs[i].to_u64()].slot.to_u64()] = s.slots[i].clone()
+    }
+}
+
+priv fn same_values(a: [Value], b: [Value], q: Ast, exprs: [u32]) -> bool {
+    for i in 0..a.len() {
+        if !(compare_values(a[i], b[i], q.collation(exprs[i]) ?? COLL_BINARY) is .Equal) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn place_rows(q: Ast, db: Db, mut x: Exec, c: Core, shots: [Shot], line: [u64], w: u32) -> Vec<Placed> fails { Error } {
+    let win = q.windows[w.to_u64()]
+    let rows: Vec<Placed> = Vec.with_capacity(line.len())
+    for at in line {
+        load_shot(q, mut x, c, shots[at])
+        let p = Placed { shot: at, part: [], order: [] }
+        for i in 0..win.partition.len() {
+            p.part.push(eval(q, db, mut x, win.partition[i])?)
+        }
+        for i in 0..win.order.len() {
+            p.order.push(eval(q, db, mut x, win.order[i].e)?)
+        }
+        rows.push(move p)
+    }
+    let colls: Vec<u8> = [q.collation(e) ?? COLL_BINARY for e in win.partition]
+    rows.sort_by(|a, b| {
+        let o = compare_columns(a.part, b.part, colls)
+        if o is .Equal { compare_order(a.order, b.order, win.order) } else { o }
+    })
+    rows
+}
+
+priv fn peers(a: Placed, b: Placed, order: [Order]) -> bool {
+    compare_order(a.order, b.order, order) is .Equal
+}
+
+/// 枠の端に書いた値を検査する。
+priv fn frame_offset(v: Value, starting: bool, range: bool) -> Value fails { Error } {
+    let edge = if starting { "starting" } else { "ending" }
+    if range {
+        let ok = match v {
+            .Int(i) => i >= 0
+            .Real(r) => r >= 0.0
+            .Text(_) => if numeric_text_value(v) is .Some(n) { value_real(n) >= 0.0 } else { false }
+            _ => false
+        }
+        if !ok {
+            fail sql_error("frame $edge offset must be a non-negative number")
+        }
+        return numeric_text_value(v) ?? v.clone()
+    }
+    let n = apply_affinity(v.clone(), AFF_NUMERIC)
+    let i: i64 = match n {
+        .Int(k) => k
+        .Real(r) => if real_to_int(r).to_f64() == r { real_to_int(r) } else { -1 }
+        _ => -1
+    }
+    if i < 0 {
+        fail sql_error("frame $edge offset must be a non-negative integer")
+    }
+    .Int(i)
+}
+
+priv fn numeric_text_value(v: Value) -> Option<Value> {
+    match v {
+        .Text(_) => {
+            let n = apply_affinity(v.clone(), AFF_NUMERIC)
+            if n is .Text(_) { .None } else { .Some(n) }
+        }
+        .Int(i) => .Some(.Int(i))
+        .Real(r) => .Some(.Real(r))
+        _ => .None
+    }
+}
+
+/// 区画 [from, to) の全行について、関数 id の値を求める。
+priv fn window_values(q: Ast, db: Db, mut x: Exec, c: Core, shots: [Shot], rows: [Placed], from: u64, to: u64, id: u32) -> Vec<Value> fails { Error } {
+    let call = q.calls[id.to_u64()]
+    let win = q.windows[call.window.to_u64()]
+    let n = to - from
+    let out: Vec<Value> = Vec.with_capacity(n)
+    // 同順位の組の始まりと終わり、組の番号
+    let first: Vec<u64> = std.Vec.filled(n, 0u64)
+    let last: Vec<u64> = std.Vec.filled(n, 0u64)
+    let number: Vec<u64> = std.Vec.filled(n, 0u64)
+    let groups: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        while j < n && peers(rows[from + i], rows[from + j], win.order) {
+            j += 1
+        }
+        for k in i..j {
+            first[k] = i
+            last[k] = j
+            number[k] = groups.len()
+        }
+        groups.push((i, j))
+        i = j
+    }
+    // 引数を各行で評価しておく。
+    let args: Vec<Held> = []
+    let pass: Vec<bool> = []
+    for k in 0..n {
+        load_shot(q, mut x, c, shots[rows[from + k].shot])
+        if agg_args(q, db, mut x, id)? is .Some(h) {
+            args.push(move h)
+            pass.push(true)
+        } else {
+            args.push(Held { args: [], json: 0, key: [] })
+            pass.push(false)
+        }
+    }
+    match call.agg {
+        .RowNumber => {
+            for k in 0..n {
+                out.push(.Int(k.to_i64() + 1))
+            }
+            return out
+        }
+        .Rank => {
+            for k in 0..n {
+                out.push(.Int(first[k].to_i64() + 1))
+            }
+            return out
+        }
+        .DenseRank => {
+            for k in 0..n {
+                out.push(.Int(number[k].to_i64() + 1))
+            }
+            return out
+        }
+        .PercentRank => {
+            for k in 0..n {
+                out.push(.Real(if n == 1 { 0.0 } else { first[k].to_f64() / (n - 1).to_f64() }))
+            }
+            return out
+        }
+        .CumeDist => {
+            for k in 0..n {
+                out.push(.Real(last[k].to_f64() / n.to_f64()))
+            }
+            return out
+        }
+        .Ntile => {
+            let parts = value_int(args[0].args[0])
+            if parts <= 0 {
+                fail sql_error("argument of ntile() must be a positive integer")
+            }
+            let size = n.to_i64() / parts
+            for k in 0..n {
+                let row = k.to_i64()
+                if size == 0 {
+                    out.push(.Int(row + 1))
+                    continue
+                }
+                let large = n.to_i64() - parts * size
+                let small = large * (size + 1)
+                out.push(.Int(if row < small { 1 + row / (size + 1) } else { 1 + large + (row - small) / size }))
+            }
+            return out
+        }
+        .Lag | .Lead => {
+            for k in 0..n {
+                // 行番号に足し引きした値が整数でなければ、その行はない。
+                let off: Value = if args[k].args.len() > 1 { args[k].args[1].clone() } else { .Int(1) }
+                let at: i64 = match binary_op(if call.agg is .Lag { .Sub } else { .Add }, .Int(k.to_i64()), off)? {
+                    .Int(i) => i
+                    .Real(r) => if real_to_int(r).to_f64() == r { real_to_int(r) } else { -1 }
+                    _ => -1
+                }
+                if at >= 0 && at < n.to_i64() {
+                    out.push(args[at.to_u64()].args[0].clone())
+                } else if args[k].args.len() > 2 {
+                    out.push(args[k].args[2].clone())
+                } else {
+                    out.push(.Null)
+                }
+            }
+            return out
+        }
+        _ => {}
+    }
+    // 枠の端の値。区画の最初の行で評価する。
+    load_shot(q, mut x, c, shots[rows[from].shot])
+    let lo_by: Value = if win.start is .Offset(e) { frame_offset(eval(q, db, mut x, e)?, true, win.unit is .Range)? } else { .Null }
+    let hi_by: Value = if win.end is .Offset(e) { frame_offset(eval(q, db, mut x, e)?, false, win.unit is .Range)? } else { .Null }
+    let state = AggState.new()
+    let at_lo: u64 = 0
+    let at_hi: u64 = 0
+    let slides = win.exclude is .NoOthers && !(call.agg is .FirstValue | .LastValue | .NthValue)
+    for k in 0..n {
+        let lo = frame_edge(rows, from, n, k, win, win.start, win.start_following, lo_by, first, last, number, groups, true)
+        let hi = frame_edge(rows, from, n, k, win, win.end, win.end_following, hi_by, first, last, number, groups, false)
+        if hi < lo {
+            hi = lo
+        }
+        match call.agg {
+            .FirstValue | .LastValue | .NthValue => {
+                let want: i64 = 1
+                if call.agg is .NthValue {
+                    let v = numeric_arg(args[k].args[1]) ?? .Null
+                    want = match v {
+                        .Int(i) => i
+                        .Real(r) => if real_to_int(r).to_f64() == r { real_to_int(r) } else { 0 }
+                        _ => 0
+                    }
+                    if want <= 0 {
+                        fail sql_error("second argument to nth_value must be a positive integer")
+                    }
+                }
+                let got: Value = .Null
+                let seen: i64 = 0
+                for j in lo..hi {
+                    if excluded(win.exclude, k, j, first[k], last[k]) {
+                        continue
+                    }
+                    seen += 1
+                    if call.agg is .LastValue {
+                        got = args[j].args[0].clone()
+                    } else if seen == want {
+                        got = args[j].args[0].clone()
+                        break
+                    }
+                }
+                out.push(move got)
+                continue
+            }
+            _ => {}
+        }
+        if slides && lo >= at_lo && hi >= at_hi {
+            let fresh = lo > at_lo
+            if lo <= at_hi {
+                let ok = true
+                for j in at_lo..lo {
+                    if pass[j] && !agg_inverse(mut state, call.agg, args[j].args) {
+                        ok = false
+                        break
+                    }
+                }
+                if ok {
+                    fresh = false
+                }
+            } else {
+                fresh = true
+            }
+            if fresh {
+                state = AggState.new()
+                at_hi = lo
+            }
+            for j in at_hi..hi {
+                if pass[j] {
+                    let _ = agg_step(mut state, call.agg, call.name, args[j].args, args[j].json, call.coll)?
+                }
+            }
+            at_lo = lo
+            at_hi = hi
+            out.push(agg_value(mut state, call.agg)?)
+            continue
+        }
+        let s = AggState.new()
+        for j in lo..hi {
+            if pass[j] && !excluded(win.exclude, k, j, first[k], last[k]) {
+                let _ = agg_step(mut s, call.agg, call.name, args[j].args, args[j].json, call.coll)?
+            }
+        }
+        out.push(agg_value(mut s, call.agg)?)
+    }
+    out
+}
+
+priv fn excluded(how: Exclude, k: u64, j: u64, first: u64, last: u64) -> bool {
+    match how {
+        .NoOthers => false
+        .CurrentRow => j == k
+        .Group => j >= first && j < last
+        .Ties => j != k && j >= first && j < last
+    }
+}
+
+/// 行 k の枠の端を、区画の中の位置で返す。start なら始まり、そうでなければ終わりの次。
+priv fn frame_edge(rows: [Placed], from: u64, n: u64, k: u64, win: Window, b: Bound, following: bool, by: Value, first: [u64], last: [u64], number: [u64], groups: [(u64, u64)], start: bool) -> u64 {
+    match b {
+        .Unbounded => { return if following { n } else { 0 } }
+        .Current => {
+            return match win.unit {
+                .Rows => if start { k } else { k + 1 }
+                _ => if start { first[k] } else { last[k] }
+            }
+        }
+        _ => {}
+    }
+    match win.unit {
+        .Rows => {
+            let by_rows = std.num.min(value_int(by), 0x7fffffffffff).to_u64()
+            if following {
+                return std.num.min(if start { k + by_rows } else { k + by_rows + 1 }, n)
+            }
+            if start {
+                return if by_rows > k { 0 } else { k - by_rows }
+            }
+            if by_rows > k { 0 } else { k - by_rows + 1 }
+        }
+        .Groups => {
+            let by_groups = std.num.min(value_int(by), 0x7fffffffffff).to_u64()
+            let g = number[k]
+            if following {
+                if g + by_groups >= groups.len() {
+                    return n
+                }
+                return if start { groups[g + by_groups].0 } else { groups[g + by_groups].1 }
+            }
+            if by_groups > g {
+                return 0
+            }
+            if start { groups[g - by_groups].0 } else { groups[g - by_groups].1 }
+        }
+        .Range => {
+            // 並べ替えの値に by を足し引きした値と比べる。
+            let v = rows[from + k].order[0]
+            let o = win.order[0]
+            if !(v is .Int(_) || v is .Real(_)) {
+                return if start { first[k] } else { last[k] }
+            }
+            let up = following != o.desc
+            let edge = arithmetic(if up { .Add } else { .Sub }, v, by)
+            let count: u64 = 0
+            // 端より前にある行を数える。
+            let lo: u64 = 0
+            let hi = n
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let c = compare_order([rows[from + mid].order[0].clone()], [edge.clone()], [o])
+                if c is .Less || (!start && c is .Equal) {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            count = lo
+            count
+        }
+    }
+}
