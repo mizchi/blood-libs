@@ -1,0 +1,431 @@
+namespace wasm_bind
+
+/// The JavaScript side as it is being written.
+priv struct Script {
+    module: Module
+    classes: Vec<u64>
+    /// Descriptions of types, and then those made of others.
+    types: str = ""
+    joined: str = ""
+    known: Set<str> = []
+    imports: str = ""
+    body: str = ""
+    names: Vec<(str, str)> = []
+}
+
+priv fn array_name(n: Number) -> str {
+    match n {
+        .U8 => "Uint8Array", .U16 => "Uint16Array", .U32 => "Uint32Array", .U64 => "BigUint64Array"
+        .I8 => "Int8Array", .I16 => "Int16Array", .I32 => "Int32Array", .I64 => "BigInt64Array"
+        .F32 => "Float32Array", .F64 => "Float64Array"
+    }
+}
+
+/// A string as JavaScript writes it.
+priv fn quoted(s: str) -> str {
+    let out = "'"
+    for c in s.chars() {
+        match c {
+            '\'' => out.push("\\'"),
+            '\\' => out.push("\\\\"),
+            '\n' => out.push("\\n"),
+            _ => out.push_char(c),
+        }
+    }
+    "$out'"
+}
+
+/// The name of what reads and writes values of `t` inside others.
+priv fn descriptor(mut s: Script, t: Type) -> str {
+    match t.shape {
+        .Bool => return "$$bool",
+        .Text => return "$$str",
+        .Char => return "$$char",
+        .Json => return "$$json",
+        .Number => return "$$${if t.big { "big_" } else { "" }}${number_name(t.number)}",
+        _ => {},
+    }
+    let name = "$$${if t.args.any({ a => a.big }) { "big_" } else { "" }}${label(s.module, t)}"
+    if !s.known.insert(name.clone()) { return name }
+    if t.shape == .Named {
+        let d = s.module.types[t.def].clone()
+        s.types.push("const $name = ${describe(mut s, d, t)};\n")
+        return name
+    }
+    let size = if t.shape == .Array { ", ${t.len}" } else { "" }
+    let args: Vec<str> = []
+    if !is_numbers(t) { for a in t.args { args.push(descriptor(mut s, a)) } }
+    let made = if is_numbers(t) { "$$nums($$${number_name(item_number(t))}s$size)" } else {
+        "$$${match t.shape { .Maybe => "maybe", .Tuple => "tuple", .Map => "map", .Set => "set", _ => "many" }}(${commas(args)}$size)"
+    }
+    s.joined.push("const $name = $made;\n")
+    name
+}
+
+priv fn describe(mut s: Script, d: Def, t: Type) -> str {
+    if d.form == .Class { return "{ r: () => $$wrap(${d.name}, $$own_${d.name}, $$u32.r()) }" }
+    if d.form == .Record {
+        let reads: Vec<str> = []
+        let writes = ""
+        for f in d.fields {
+            let type = descriptor(mut s, f.type)
+            reads.push("${camel(f.name)}: $type.r()")
+            writes.push(" ${write_field(type, "x.${camel(f.name)}", f)}")
+        }
+        return "{ r: () => (${if reads.is_empty() { "{}" } else { "{ ${commas(reads)} }" }}), w(x) { $$object(x, ${quoted(d.name)});$writes } }"
+    }
+    if d.plain { return "$$names(${commas([quoted(v.name) for v in d.variants])})" }
+    let reads = ""
+    let writes = ""
+    for i in 0..d.variants.len() {
+        let v = d.variants[i].clone()
+        let parts: Vec<str> = ["tag: ${quoted(v.name)}"]
+        let values: Vec<str> = []
+        writes.push("      case ${quoted(v.name)}: $$u32.w($i);")
+        if v.positional { writes.push(" $$sized(x.values, ${v.fields.len()});") }
+        for j in 0..v.fields.len() {
+            let type = descriptor(mut s, v.fields[j].type)
+            if v.positional { values.push("$type.r()") } else { parts.push("${camel(v.fields[j].name)}: $type.r()") }
+            writes.push(" ${write_field(type, if v.positional { "x.values[$j]" } else { "x.${camel(v.fields[j].name)}" }, v.fields[j])}")
+        }
+        if v.positional { parts.push("values: [${commas(values)}]") }
+        reads.push("      case $i: return { ${commas(parts)} };\n")
+        writes.push(" break;\n")
+    }
+    let _ = t
+    "{\n  r() {\n    switch ($$u32.r()) {\n$reads    }\n  },\n  w(x) {\n    switch ($$object(x, ${quoted(d.name)}).tag) {\n$writes      default: throw $$wrong(${quoted("a tag of ${d.name}")}, x.tag);\n    }\n  },\n}"
+}
+
+priv fn write_field(type: str, value: str, f: Param) -> str {
+    "$type.w($value${if f.default is .Some(d) { " ?? $d" } else { "" }});"
+}
+
+/// `value` from JavaScript as what a call passes directly.
+priv fn passed(mut s: Script, t: Type, value: str) -> str {
+    if t.shape == .Bool { return "$value ? 1 : 0" }
+    if t.shape == .Maybe { return "$value == null ? ${if t.args[0].shape == .Number { "NaN" } else { "-1" }} : ${passed(mut s, t.args[0], value)}" }
+    if is_plain(s.module, t) { return "${descriptor(mut s, t)}.n($value)" }
+    if t.shape == .Char { return "$$as_char($value)" }
+    "$$as_${if t.big { "big_" } else { "" }}${number_name(if t.number == .F32 { .F64 } else { t.number })}($value)"
+}
+
+/// What a call gave directly, as JavaScript means it.
+priv fn received(mut s: Script, t: Type, value: str) -> str {
+    if t.shape == .Bool { return "$value !== 0" }
+    if t.shape == .Maybe {
+        if t.args[0].shape == .Bool { return "$$some_bool($value)" }
+        if t.args[0].shape == .Char { return "$$some_char($value)" }
+        return if t.args[0].shape == .Number { "$$some($value)" } else { received(mut s, t.args[0], value) }
+    }
+    if is_plain(s.module, t) { return "${descriptor(mut s, t)}.at[$value]" }
+    if t.shape == .Char { return "$$String.fromCodePoint($value)" }
+    if is_class(s.module, t) { return "$$wrap(${s.module.types[t.def].name}, $$own_${s.module.types[t.def].name}, $value)" }
+    match t.number {
+        .U8 | .U16 | .U32 => "$value >>> 0",
+        .U64 if t.big => "$$BigInt.asUintN(64, $value)",
+        .U64 | .I64 if !t.big => "$$safe($value)",
+        _ => value.clone(),
+    }
+}
+
+/// Writes the import that answers `ask_<id>` with the JavaScript function `target`.
+priv fn answer(mut s: Script, id: str, target: str, lead: bool, params: Vec<Param>, result: Type, fails: bool) {
+    let given: Vec<str> = if lead { ["f"] } else { [] }
+    let args: Vec<str> = []
+    let wired = false
+    for i in 0..params.len() {
+        let t = params[i].type.clone()
+        if !border(s.module, t).is_empty() {
+            given.push("a$i")
+            args.push(received(mut s, t, "a$i"))
+        } else if t.shape == .Text || is_numbers(t) {
+            given.push("a$i")
+            given.push("n$i")
+            args.push(if t.shape == .Text { "$$text(a$i, n$i)" } else { "$$list($$${number_name(item_number(t))}s, a$i, n$i)" })
+        } else {
+            wired = true
+            args.push("${descriptor(mut s, t)}.r()")
+        }
+    }
+    let first = ""
+    if wired {
+        given.push("w")
+        first = "$$at = w >>> 0; $$mem(); "
+    }
+    let call = "$target(${commas(args)})"
+    let direct = !border(s.module, result).is_empty()
+    let value = if direct && !fails { passed(mut s, result, call) }
+        else if result.shape == .Text { "$$say_str($call)" }
+        else if result.shape == .Unit { call.clone() }
+        else { "$$say(${descriptor(mut s, result)}, $call)" }
+    let body = if result.shape == .Unit { "$value; $$depth--;${if fails { " return 0;" } else { "" }}" } else { "const r = $value; $$depth--; return r;" }
+    let whole = if fails { "const d = $$depth++; try { $first$body } catch (e) { $$depth = d; return $$deny(e); }" } else { "$$depth++; $first$body" }
+    s.imports.push("    js_ask_$id: (${commas(given)}) => { $whole },\n")
+}
+
+/// The arguments of the call to `f`, after what must come first in `before` and with what must follow in `after`.
+priv fn call_text(mut s: Script, f: Function, names: Vec<str>, same: bool, mut before: str, mut after: str) -> str {
+    let m = s.module.clone()
+    let args: Vec<str> = []
+    if holds_class(m, f.result) || f.params.any({ p => is_class(m, p.type) }) { args.push("$$bg") }
+    let twin: Option<(u64, u64)> = if same { twins(m, f) } else { .None }
+    let writes = ""
+    before = ""
+    after = ""
+    for i in 0..f.params.len() {
+        let t = f.params[i].type.clone()
+        let name = names[i]
+        if twin is .Some((_, second)) && i == second { continue }
+        if !border(m, t).is_empty() { args.push(passed(mut s, t, name)) }
+        else if t.shape == .Text {
+            args.push("$$put_str($name)")
+            args.push("$$n")
+        } else if is_numbers(t) {
+            let array = "$$${number_name(item_number(t))}s"
+            let put = "$$put_list($array, $name${if t.shape == .Array { ", ${t.len}" } else { "" }})"
+            if f.params[i].mode == .Change {
+                before.push("let $$p$i; ")
+                put = "$$p$i = $put"
+                after.push("$$back($array, $name, $$p$i); ")
+            }
+            args.push(put)
+            args.push("$$n")
+        } else if is_class(m, t) {
+            let class = m.types[t.def].name
+            args.push("$$id($name, $class, ${quoted(class)})")
+            if f.params[i].mode == .Move { after.push("$$moved($name, $$own_$class); ") }
+        } else if t.shape == .Call { args.push("$$fn($name)") }
+        else { writes.push("${descriptor(mut s, t)}.w($name); ") }
+    }
+    if !writes.is_empty() {
+        before.push(writes)
+        args.push("$$send($$w)")
+        args.push("$$n")
+    }
+    "$$x.bg_${id_of(f)}${if same { "__same" } else { "" }}(${commas(args)})"
+}
+
+/// The lines inside the function of JavaScript that calls `f`.
+priv fn call_body(mut s: Script, f: Function, names: Vec<str>, makes: bool, by: str) -> str {
+    let m = s.module.clone()
+    let before = ""
+    let after = ""
+    let call = call_text(mut s, f, names, false, mut before, mut after)
+    if twins(m, f) is .Some((a, b)) {
+        let same = call_text(mut s, f, names, true, mut before, mut after)
+        call = "${names[a]} === ${names[b]} ? $same : $call"
+    }
+    let checks = !f.fails.is_empty() || f.params.any { p => is_class(m, p.type) }
+    let check = if checks { "$$check(); " } else { "" }
+    let direct = is_class(m, f.result) || !border(m, f.result).is_empty()
+    let line = ""
+    if direct {
+        let once = after.is_empty() && !checks && twins(m, f) is .None
+        let value = if once { call.clone() } else { "$$r" }
+        let given = if makes { "$$adopt(this, $$own_${m.types[f.result.def].name}, $value)" } else { received(mut s, f.result, value) }
+        line = "${if once { "" } else { "const $$r = $call; $after$check" }}return $given;"
+    } else if f.result.shape == .Unit {
+        line = std.text.trim_end("$call; $after$check")
+    } else {
+        line = "$call; $after${check}return $$take();"
+    }
+    let stacked = f.params.any { p => !is_class(m, p.type) && border(m, p.type).is_empty() }
+    let calls_back = !f.needs.is_empty() || f.params.any { p => p.type.shape == .Call }
+    let kept: Vec<str> = []
+    let back: Vec<str> = []
+    if stacked {
+        kept.push("$$m = $$enter()")
+        back.push("$$leave($$m);")
+    }
+    if call.contains("$$send(") {
+        kept.push("$$w = $$end")
+        back.push("$$end = $$w;")
+    }
+    if call.contains("$$fn(") {
+        kept.push("$$f = $$fns.length")
+        back.push("$$fns.length = $$f;")
+    }
+    if calls_back { kept.push("$$d = $$depth") }
+    let first = if kept.is_empty() { "" } else { "${by}const ${commas(kept)};\n" }
+    let last = if back.is_empty() { "" } else { " finally { ${std.text.join(back, " ")} }" }
+    "$first${by}try { $before$line } catch (e) { ${if calls_back { "$$depth = $$d; " } else { "" }}throw $$trap(e); }$last\n"
+}
+
+/// The parameters of `f` as JavaScript declares them, but for the one that is `this`.
+priv fn parameters(f: Function, names: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for i in 0..names.len() {
+        if names[i] == "this" { continue }
+        out.push("${names[i]}${if f.params[i].default is .Some(d) { " = $d" } else { "" }}")
+    }
+    commas(out)
+}
+
+/// Whether `f` is called on an object of its type's class.
+priv fn is_method(m: Module, f: Function, class: u64) -> bool {
+    f.params.len() > 0 && f.params[0].type.shape == .Named && f.params[0].type.def == class
+}
+
+priv fn is_maker(m: Module, f: Function, class: u64) -> bool { f.name == "new" && f.result.shape == .Named && f.result.def == class }
+
+priv fn member_name(f: Function) -> str { if f.name == "constructor" || f.name == "prototype" { "${f.name}_" } else { camel(f.name) } }
+
+priv fn names_of(f: Function, this: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..f.params.len() { out.push(if i == 0 && this { "this" } else { variable(f.params[i].name) }) }
+    out
+}
+
+priv fn write_class(mut s: Script, i: u64, number: Option<u64>) {
+    let m = s.module.clone()
+    let d = m.types[i]
+    let class = d.name
+    let free = if number is .Some(n) { "bg__free_$n" } else { "" }
+    let body = ""
+    let made = false
+    for f in m.functions {
+        if f.owner != class { continue }
+        let maker = is_maker(m, f, i)
+        let method = is_method(m, f, i)
+        let names = names_of(f, method)
+        let head = if maker { "constructor" } else { "${if method { "" } else { "static " }}${member_name(f)}" }
+        made = made || maker
+        body.push("  $head(${parameters(f, names)}) {\n${call_body(mut s, f, names, maker, "    ")}  }\n")
+    }
+    if !made { body.push("  constructor() { throw new $$TypeError(${quoted("a $class comes from Blood: it has no constructor")}); }\n") }
+    s.body.push("\nexport class $class {\n$body  free() { $$free(this, $class, ${quoted(class)}, $$own_$class, ${quoted(free)}); }\n  [$$Symbol.dispose ?? '$$dispose']() { this.free(); }\n}\nconst $$own_$class = $$registry(${quoted(free)});\n")
+}
+
+/// Whether `text` names `name`, and not only a longer name.
+priv fn mentions(text: str, name: str) -> bool {
+    let from: u64 = 0
+    while from < text.len() {
+        let at = text[from..].find(name) ?? text.len()
+        let end = from + at + name.len()
+        if end > text.len() { return false }
+        if end == text.len() || !is_word(text.byte(end)) { return true }
+        from = end
+    }
+    false
+}
+
+/// The JavaScript module, from what the glue was written from.
+priv fn write_script(g: Glue, name: str, from: str) -> str {
+    let s = Script { module: g.module.clone(), classes: g.classes.clone() }
+    let m = g.module
+    for c in m.constants { s.body.push("export const ${c.name} = ${c.value};\n") }
+    for i in 0..m.types.len() {
+        if m.types[i].form != .Class { continue }
+        let number: Option<u64> = .None
+        for k in 0..g.classes.len() { if g.classes[k] == i { number = .Some(k) } }
+        if number is .Some(_) { write_class(mut s, i, number) }
+    }
+    // 型の名前の下に置く関数と、そのまま出す関数。
+    let owners: Vec<str> = []
+    for f in m.functions {
+        if f.owner.is_empty() || (class_of(g, f.owner) is .Some(_)) { continue }
+        if !owners.contains(f.owner) { owners.push(f.owner.clone()) }
+    }
+    for owner in owners {
+        s.body.push("\nexport const ${camel(owner)} = {\n")
+        for f in m.functions {
+            if f.owner != owner { continue }
+            let names = names_of(f, false)
+            let body = call_body(mut s, f, names, false, "    ")
+            s.body.push("  ${member_name(f)}(${parameters(f, names)}) {\n$body  },\n")
+        }
+        s.body.push("};\n")
+    }
+    for f in m.functions {
+        if !f.owner.is_empty() { continue }
+        let names = names_of(f, false)
+        let own = variable(f.name)
+        let body = call_body(mut s, f, names, false, "  ")
+        s.body.push("\n${if own == camel(f.name) { "export " } else { "" }}function $own(${parameters(f, names)}) {\n$body}\n")
+        if own != camel(f.name) { s.body.push("export { $own as ${camel(f.name)} };\n") }
+        for p in f.params {
+            if p.type.shape != .Call { continue }
+            let n = p.type.args.len() - 1
+            let given: Vec<Param> = []
+            for j in 0..n { given.push(Param { name: "", type: p.type.args[j].clone() }) }
+            answer(mut s, "${id_of(f)}_${p.name}", "$$fns[f]", true, given, p.type.args[n], false)
+        }
+    }
+    for f in m.functions {
+        if f.owner.is_empty() { continue }
+        for p in f.params {
+            if p.type.shape != .Call { continue }
+            let n = p.type.args.len() - 1
+            let given: Vec<Param> = []
+            for j in 0..n { given.push(Param { name: "", type: p.type.args[j].clone() }) }
+            answer(mut s, "${id_of(f)}_${p.name}", "$$fns[f]", true, given, p.type.args[n], false)
+        }
+    }
+    let given = ""
+    for v in m.services {
+        given.push("  const ${v.name} = options.services?.${v.name};\n  if (!${v.name}) throw new $$TypeError(${quoted("init needs services.${v.name}")});\n")
+        for op in v.ops { answer(mut s, "${v.name}_${op.name}", "${v.name}.${camel(op.name)}", false, op.params, op.result, !op.fails.is_empty()) }
+    }
+    if g.known.contains("Js.text") { s.imports.push("    js_text: (p, n) => { $$got = $$text(p, n); },\n") }
+    for (kind, number) in NUMBERS { if g.known.contains("Js.list_$kind") { s.imports.push("    js_list_$kind: (p, n) => { $$got = $$list($$${kind}s, p, n); },\n") } }
+    if g.known.contains("Js.result") { s.imports.push("    js_result: (k, p) => { $$at = p >>> 0; $$mem(); $$got = $$results[k].r(); },\n") }
+    if g.known.contains("Js.fetch") { s.imports.push("    js_fetch: p => { $$mem(); $$b.set($$reply, p >>> 0); },\n") }
+    if g.known.contains("Js.refuse") {
+        let fails = if g.failures.is_empty() { "$$refusal = $$in_use();" } else {
+            let caught = g.failures.any { t => is_exception(m, t) && g.known.contains("Js.fetch") }
+            let cause = if caught { ", $$cause !== undefined && value?.message === $$String($$cause?.message ?? $$cause) ? $$cause : undefined" } else { "" }
+            "if (k === 0) { $$refusal = $$in_use(); return; } $$at = p >>> 0; $$mem(); const [name, type] = $$failures[k - 1], value = type.r(); $$refusal = new BloodError(name, value$cause);${if caught { " $$cause = undefined;" } else { "" }}"
+        }
+        s.imports.push("    js_refuse: (k, p) => { $fails },\n")
+    }
+    let tail = ""
+    if !g.results.is_empty() { tail.push("const $$results = [${commas([descriptor(mut s, t) for t in g.results])}];\n") }
+    if !g.failures.is_empty() { tail.push("const $$failures = [${commas(["[${quoted(m.types[t.def].name)}, ${descriptor(mut s, t)}]" for t in g.failures])}];\n") }
+
+    let start: Vec<str> = []
+    if !g.classes.is_empty() { start.push("  $$bg = $$x.bg__open();") }
+    let body = "${s.body}\n${s.types}${s.joined}$tail\nfunction $$imports(options) {\n$given  return { env: {\n${s.imports}  } };\n}\n"
+    let end = std.text.replace(START, "NAME", name)
+    // バンドラは `new URL('…', import.meta.url)` の形を探すので、隠されていない限りそのまま書く。
+    if global(m, "URL") != "URL" { end = std.text.replace(end, "new URL(", "new $$URL(") }
+    assemble(body, end, start, !g.classes.is_empty(), from)
+}
+
+priv fn class_of(g: Glue, owner: str) -> Option<u64> {
+    for i in g.classes { if g.module.types[i].name == owner { return .Some(i) } }
+    .None
+}
+
+/// Puts the parts of the runtime that `body` and `end` need before them.
+priv fn assemble(body: str, end: str, move start: Vec<str>, boxed: bool, from: str) -> str {
+    let used: Vec<bool> = Vec.filled(RUNTIME.len() + SCALARS.len(), false)
+    let runtime = ""
+    let scalars = ""
+    loop {
+        let grew = false
+        for i in 0..used.len() {
+            if used[i] { continue }
+            let (name, text) = if i < RUNTIME.len() { RUNTIME[i] } else { SCALARS[i - RUNTIME.len()] }
+            if !(mentions(body, name) || mentions(runtime, name) || mentions(scalars, name)) { continue }
+            used[i] = true
+            grew = true
+            if i < RUNTIME.len() { runtime.push("$text\n") } else { scalars.push("const $name = $text;\n") }
+        }
+        if !grew { break }
+    }
+    let code = "$runtime$scalars$body"
+    if mentions(code, "$$trap") { start.push("  $$stack = $$x.__stack_pointer;\n  $$floor = $$stack?.value;") }
+    if mentions(code, "$$space") { start.push("  $$top = $$x.blood_alloc(65536, 16) >>> 0;\n  $$limit = $$top + 65536;") }
+    let last = std.text.replace(end, "START", std.text.join(start, "\n"))
+    let all = "$code$last"
+    let state = "let $$x, $$memory;\n${if boxed { "let $$bg;\n" } else { "" }}"
+    for (name, text) in STATE { if mentions(all, name) || (name == "$$b" || name == "$$v") && mentions(all, "$$mem") { state.push("$text\n") } }
+    if mentions(all, "$$decoder") { state.push("const $$decoder = new $$TextDecoder('utf-8', { ignoreBOM: true });\n") }
+    if mentions(all, "$$encoder") { state.push("const $$encoder = new $$TextEncoder();\n") }
+    if mentions(all, "$$mem") {
+        state.push("\n// Looks at the memory again when it has grown, and so moved.\nfunction $$mem() {\n  if ($$b.buffer === $$memory.buffer) return;\n  $$b = new $$Uint8Array($$memory.buffer);\n  $$v = new $$DataView($$memory.buffer);\n}\n")
+    }
+    let globals: Vec<str> = []
+    for g in GLOBALS { if mentions(all, "$$$g") || mentions(state, "$$$g") { globals.push("$g: $$$g") } }
+    "// Written by wasm_bind from $from. Changes are lost when it is written again.\nconst { ${commas(globals)} } = globalThis;\n$state\n$all"
+}

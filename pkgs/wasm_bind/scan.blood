@@ -1,0 +1,134 @@
+namespace wasm_bind
+
+@derive(Copy, Eq)
+priv enum Kind { Word, Number, Text, Doc, Mark, End }
+
+/// A piece of Blood: the bytes from `start` to `end`.
+@derive(Copy)
+priv struct Token {
+    kind: Kind
+    start: u64
+    end: u64
+    /// Whether it is the first on its line.
+    first: bool
+}
+
+priv fn is_word_start(c: u8) -> bool { (c | 32 >= 'a' && c | 32 <= 'z') || c == '_' }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_word(c: u8) -> bool { is_word_start(c) || is_digit(c) }
+priv fn at_or_zero(s: [u8], at: u64) -> u8 { if at < s.len() { s[at] } else { 0 } }
+
+priv fn starts_at(s: [u8], at: u64, what: str) -> bool {
+    at + what.len() <= s.len() && std.bytes.eq(s[at..at + what.len()], what)
+}
+
+/// The end of the text literal whose first quote is at `from`, after `hashes` marks of a raw one.
+priv fn text_end(s: [u8], from: u64, raw: bool, hashes: u64) -> u64 {
+    let block = starts_at(s, from, "\"\"\"") && !raw
+    let i = from + (if block { 3 } else { 1 })
+    while i < s.len() {
+        if raw {
+            let n: u64 = 0
+            if s[i] == '"' {
+                while n < hashes && at_or_zero(s, i + 1 + n) == '#' { n += 1 }
+                if n == hashes { return i + 1 + n }
+            }
+            i += 1
+        } else if s[i] == '\\' {
+            i += 2
+        } else if s[i] == '$' && at_or_zero(s, i + 1) == '$' {
+            i += 2
+        } else if s[i] == '$' && at_or_zero(s, i + 1) == '{' {
+            i = code_end(s, i + 2)
+        } else if s[i] == '"' && (!block || starts_at(s, i, "\"\"\"")) {
+            return i + (if block { 3 } else { 1 })
+        } else {
+            i += 1
+        }
+    }
+    s.len()
+}
+
+/// The end of the code put into a text, after its closing brace.
+priv fn code_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    let depth: u64 = 1
+    while i < s.len() {
+        if s[i] == '"' { i = text_end(s, i, false, 0); continue }
+        if s[i] == '\'' { i = letter_end(s, i); continue }
+        if s[i] == '{' { depth += 1 }
+        if s[i] == '}' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn letter_end(s: [u8], from: u64) -> u64 {
+    let i = from + 1
+    while i < s.len() && s[i] != '\'' && s[i] != '\n' { i += if s[i] == '\\' { 2 } else { 1 } }
+    i + 1
+}
+
+/// Where the text literal at `at` ends, prefix and all; `at` when there is none.
+priv fn literal_end(s: [u8], at: u64) -> u64 {
+    let i = at
+    if s[i] == '"' { return text_end(s, i, false, 0) }
+    if s[i] != 'r' && s[i] != 'b' && s[i] != 'c' { return at }
+    let raw = s[i] == 'r'
+    i += 1
+    let hashes: u64 = 0
+    while raw && at_or_zero(s, i) == '#' {
+        hashes += 1
+        i += 1
+    }
+    if at_or_zero(s, i) == '"' { text_end(s, i, raw, hashes) } else { at }
+}
+
+priv fn scan(s: [u8]) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    let first = true
+    while i < s.len() {
+        let c = s[i]
+        if c == '\n' { first = true; i += 1; continue }
+        if c <= ' ' { i += 1; continue }
+        let start = i
+        if starts_at(s, i, "//") {
+            while i < s.len() && s[i] != '\n' { i += 1 }
+            if starts_at(s, start, "///") { out.push(Token { kind: .Doc, start, end: i, first }) }
+            continue
+        }
+        let end = literal_end(s, i)
+        let kind: Kind = .Mark
+        if end > i {
+            i = end
+            kind = .Text
+        } else if c == '\'' {
+            i = letter_end(s, i)
+            kind = .Text
+        } else if is_word_start(c) {
+            while i < s.len() && is_word(s[i]) { i += 1 }
+            // `r#if` は予約語を名前にする書き方。
+            if i == start + 1 && c == 'r' && at_or_zero(s, i) == '#' && is_word_start(at_or_zero(s, i + 1)) {
+                i += 1
+                while i < s.len() && is_word(s[i]) { i += 1 }
+            }
+            kind = .Word
+        } else if is_digit(c) {
+            while i < s.len() && (is_word(s[i]) || (s[i] == '.' && is_digit(at_or_zero(s, i + 1)))
+                || ((s[i] == '-' || s[i] == '+') && s[i - 1] | 32 == 'e' && !starts_at(s, start, "0x"))) { i += 1 }
+            kind = .Number
+        } else if starts_at(s, i, "->") || starts_at(s, i, "=>") {
+            i += 2
+        } else {
+            i += 1
+        }
+        out.push(Token { kind, start, end: std.num.min(i, s.len()), first })
+        first = false
+    }
+    out.push(Token { kind: .End, start: s.len(), end: s.len(), first: true })
+    out
+}

@@ -1,0 +1,107 @@
+/// Calls between Blood and JavaScript: from the public functions, types and services of Blood files, writes the exports
+/// of a WebAssembly module and the JavaScript and TypeScript that call them.
+namespace wasm_bind
+
+/// What `bind` writes.
+pub struct Output {
+    /// The name of the package to build, `demo_wasm` for the package `demo`.
+    package: str
+    /// `package.blood` of that package.
+    manifest: str
+    /// Its only Blood file.
+    glue: str
+    /// The JavaScript module, to stand beside `<name>.wasm`.
+    script: str
+    /// Its types.
+    types: str
+    /// What was left out, and why; empty unless `Options.skip` was set.
+    skipped: Vec<Error>
+}
+
+pub struct Options {
+    /// The package that holds the files; the first part of their namespace when empty.
+    package: str = ""
+    /// Whether to leave out the functions that can't cross instead of failing.
+    skip: bool = false
+    /// What the package may do besides computing, such as `Scheduler`, when it asks for that.
+    caps: Vec<str> = []
+}
+
+/// The place `at` in `sources[source]`, with `reason`.
+priv fn error_at(sources: [Source], source: u64, at: u64, reason: str) -> Error {
+    let line: u64 = 1
+    let from: u64 = 0
+    let text = sources[source].text
+    for i in 0..std.num.min(at, text.len()) {
+        if text.byte(i) == '\n' {
+            line += 1
+            from = i + 1
+        }
+    }
+    Error { path: sources[source].path.clone(), line, column: at - from + 1, reason: reason.clone() }
+}
+
+/// Everything public that the files declare.
+priv fn read_all(sources: [Source]) -> Module fails { Error } {
+    let m = Module {}
+    for i in 0..sources.len() {
+        try { read(mut m, sources[i].text, i)? } catch { e => fail error_at(sources, i, e.at, e.reason) }
+    }
+    m
+}
+
+/// Names what each file declares, one to a line: `fn demo.add`, `type demo.Point`, `service demo.Page`.
+pub fn declarations(sources: [Source]) -> str fails { Error } {
+    let m = read_all(sources)?
+    let out = ""
+    for f in m.functions { out.push("fn ${f.path}\n") }
+    for t in m.types { out.push("type ${t.path}\n") }
+    for s in m.services { out.push("service ${s.path}\n") }
+    out
+}
+
+/// Writes what lets JavaScript call the public functions of `sources`.
+///
+/// A function crosses when its types do: numbers, `bool`, `str`, lists, `Option`, tuples, `Map`, `Set`, and the
+/// structs, enums and services that the files declare. The first one that can't cross is the error, or goes to
+/// `Output.skipped` when `options.skip` is set.
+pub fn bind(sources: [Source], options: Options = Options {}) -> Output fails { Error } {
+    let m = read_all(sources)?
+    if m.space.is_empty() { fail Error { path: "", line: 0, column: 0, reason: "no file with a namespace was given" } }
+    resolve(mut m)
+    let skipped: Vec<Error> = []
+    for s in m.services {
+        for op in s.ops { if !op.refused.is_empty() { fail error_at(sources, op.source, op.at, op.refused) } }
+    }
+    let kept: Vec<Function> = []
+    let names: Set<str> = []
+    for f in m.functions {
+        let name = "${f.owner}.${camel(f.name)}"
+        let reason = if f.refused.is_empty() && !names.insert(name.clone()) { "another function is also called `${camel(f.name)}` in JavaScript" } else { f.refused.clone() }
+        if reason.is_empty() {
+            kept.push(f.clone())
+            continue
+        }
+        let e = error_at(sources, f.source, f.at, reason)
+        if !options.skip { fail e }
+        skipped.push(move e)
+    }
+    m.functions = move kept
+    let home = if options.package.is_empty() { m.space[..m.space.find(".") ?? m.space.len()].clone() } else { options.package.clone() }
+    let name = std.text.replace(m.space, ".", "_")
+    let package = "${name}_wasm"
+    let from = std.text.join([last_part(s.path) for s in sources], ", ")
+    let caps = std.text.join([".$c" for c in options.caps], ", ")
+    let g = Glue { module: move m }
+    let glue = write_glue(mut g, package, from)
+    Output {
+        package: package.clone()
+        manifest: "// Written by wasm_bind from $from.\nPackage {\n    name: \"$package\"\n    version: \"0.1.0\"\n    caps: [$caps]\n    deps: [Dep { name: \"$home\", caps: [$caps] }]\n    ffi: Ffi { symbols: [\"bg_*\", \"js_*\"], common: Link { ld_flags: [\"--allow-undefined\"] } }\n}\n"
+        glue
+        script: write_script(g, name, from)
+        types: write_types(g, from)
+        skipped
+    }
+}
+
+priv fn last_part(path: str) -> str { path[(path.rfind("/") ?? 0) + (if path.contains("/") { 1 } else { 0 })..].clone() }

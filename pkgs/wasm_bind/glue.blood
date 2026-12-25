@@ -1,0 +1,647 @@
+namespace wasm_bind
+
+/// The Blood side as it is being written.
+priv struct Glue {
+    module: Module
+    /// Functions that turn values into bytes and back, written when first asked for.
+    helpers: str = ""
+    known: Set<str> = []
+    externs: str = ""
+    exports: str = ""
+    /// The types that results are read as in JavaScript, by number.
+    results: Vec<Type> = []
+    failures: Vec<Type> = []
+    classes: Vec<u64> = []
+}
+
+priv fn commas(xs: Vec<str>) -> str { std.text.join(xs, ", ") }
+
+priv fn spell(m: Module, t: Type) -> str {
+    if t.view { return "view ${spell_view(m, bare(t))}" }
+    match t.shape {
+        .Unit => "()",
+        .Bool => "bool",
+        .Number => number_name(t.number),
+        .Text => "str",
+        .Char => "std.text.Char",
+        .Json => "std.json.Value",
+        .Bytes => "std.bytes.Bytes",
+        .List => "Vec<${spell(m, t.args[0])}>",
+        .Array => "[${spell(m, t.args[0])}; ${t.len}]",
+        .Maybe => "Option<${spell(m, t.args[0])}>",
+        .Tuple => "(${commas([spell(m, a) for a in t.args])})",
+        .Map => "Map<${spell(m, t.args[0])}, ${spell(m, t.args[1])}>",
+        .Set => "Set<${spell(m, t.args[0])}>",
+        .Named => m.types[t.def].path.clone(),
+        .Call | .Name => "",
+    }
+}
+
+/// `t` without the word `view`.
+priv fn bare(t: Type) -> Type {
+    let out = t.clone()
+    out.view = false
+    out
+}
+
+/// As `spell`, for a parameter that is only read.
+priv fn spell_view(m: Module, t: Type) -> str {
+    if t.shape == .List { "[${spell(m, t.args[0])}]" } else { spell(m, t) }
+}
+
+/// A name for `t` that a function can carry.
+priv fn label(m: Module, t: Type) -> str {
+    let out = ""
+    let last = false
+    for c in spell(m, t).chars() {
+        let word = c < 128 && is_word(c.to_u8())
+        if word { out.push_char(c) } else if !last { out.push("_") }
+        last = !word
+    }
+    if out.ends_with("_") { out[..out.len() - 1].clone() } else { out }
+}
+
+priv fn is_class(m: Module, t: Type) -> bool { t.shape == .Named && m.types[t.def].form == .Class }
+priv fn is_plain(m: Module, t: Type) -> bool { t.shape == .Named && m.types[t.def].form == .Choice && m.types[t.def].plain }
+
+/// Whether `t` holds an object that JavaScript is to own.
+priv fn holds_class(m: Module, t: Type) -> bool {
+    is_class(m, t) || ((t.shape == .List || t.shape == .Maybe || t.shape == .Tuple) && t.args.any { a => holds_class(m, a) })
+}
+
+/// The type of a number, a truth or a plain enum on the border, or empty when it doesn't fit in one.
+priv fn border(m: Module, t: Type) -> str {
+    if t.shape == .Bool { return "bool" }
+    if is_plain(m, t) || t.shape == .Char { return "u32" }
+    if t.shape == .Maybe {
+        // 無いことを、整数なら NaN で、真偽と名前なら -1 で表す。
+        let inside = border(m, t.args[0])
+        if t.args[0].shape == .Number { return if inside == "u32" || inside == "i32" || (inside == "f64" && is_wide(t.args[0].number)) { "f64" } else { "" } }
+        return if inside.is_empty() || t.args[0].shape == .Maybe { "" } else { "i32" }
+    }
+    if t.shape != .Number { return "" }
+    match t.number {
+        .U8 | .U16 | .U32 => "u32",
+        .I8 | .I16 | .I32 => "i32",
+        .U64 | .I64 if !t.big => "f64",
+        _ => number_name(t.number),
+    }
+}
+
+/// `value`, which has the border's type, as `t`.
+priv fn inward(mut g: Glue, t: Type, value: str) -> str {
+    if t.shape == .Maybe {
+        let name = "some_${label(g.module, t.args[0])}"
+        if g.once(name) {
+            let inside = t.args[0].clone()
+            let (given, none, some) = if inside.shape == .Number { ("f64", "x.is_nan()", "x.to_${number_name(inside.number)}()") }
+                else if inside.shape == .Bool { ("i32", "x < 0", "x != 0") }
+                else { ("i32", "x < 0", inward(mut g, inside, "x.to_u32()")) }
+            g.helpers.push("priv fn $name(x: $given) -> ${spell(g.module, t)} { if $none { .None } else { .Some($some) } }\n")
+        }
+        return "$name($value)"
+    }
+    if is_plain(g.module, t) { return "${decoder(mut g, t, "of")}($value)" }
+    if t.shape == .Char { return "std.text.Char($value)" }
+    if border(g.module, t) == spell(g.module, t) { value.clone() } else { "$value.to_${number_name(t.number)}()" }
+}
+
+priv fn outward(mut g: Glue, t: Type, value: str) -> str {
+    if t.shape == .Maybe {
+        let name = "or_none_${label(g.module, t.args[0])}"
+        if g.once(name) {
+            let inside = t.args[0].clone()
+            let (to, none, some) = if inside.shape == .Number { ("f64", "std.f64.NAN", "x.to_f64()") }
+                else if inside.shape == .Bool { ("i32", "-1", "if x { 1 } else { 0 }") }
+                else { ("i32", "-1", "${outward(mut g, inside, "x")}.to_i32()") }
+            g.helpers.push("priv fn $name(v: ${spell(g.module, t)}) -> $to { match v { .Some(x) => $some, .None => $none } }\n")
+        }
+        return "$name($value)"
+    }
+    if is_plain(g.module, t) { return "${encoder(mut g, t, "at")}($value)" }
+    if t.shape == .Char { return value.clone() }
+    let to = border(g.module, t)
+    if to == spell(g.module, t) { value.clone() } else { "$value.to_$to()" }
+}
+
+priv fn zero(kind: str) -> str { match kind { "" => "()", "bool" => "false", "f32" | "f64" => "0.0", _ => "0" } }
+
+priv fn Glue.once(mut g: Glue, name: str) -> bool { g.known.insert(name.clone()) }
+
+/// Fields as `f0, f1` in a pattern or a value of `v`.
+priv fn pattern(v: Variant) -> str {
+    if v.fields.is_empty() { return "" }
+    if v.positional { return "(${commas(["f$i" for i in 0..v.fields.len()])})" }
+    let names: Vec<str> = []
+    for i in 0..v.fields.len() { names.push("${v.fields[i].name}: f$i") }
+    " { ${commas(names)} }"
+}
+
+/// The name of the function that adds a value of `t` to bytes; with `kind` "at", the one that gives a plain enum's number.
+priv fn encoder(mut g: Glue, t: Type, kind: str = "enc") -> str {
+    let l = label(g.module, t)
+    let name = "${kind}_$l"
+    if !g.once(name) { return name }
+    if kind == "at" {
+        let arms: Vec<str> = []
+        let d = g.module.types[t.def].clone()
+        for i in 0..d.variants.len() { arms.push(".${d.variants[i].name} => $i") }
+        g.helpers.push("priv fn $name(v: ${d.path}) -> u32 { match v { ${commas(arms)} } }\n")
+        return name
+    }
+    let b = ""
+    match t.shape {
+        .Bool => b.push("w.push_byte(if v { 1 } else { 0 })"),
+        .Number => b.push(match t.number {
+            .U8 => "w.push_byte(v)", .I8 => "w.push_byte(v.to_u8())"
+            .U16 => "w.push_u16_le(v)", .I16 => "w.push_u16_le(v.to_u16())"
+            .U32 => "w.push_u32_le(v)", .I32 => "w.push_u32_le(v.to_u32())", .F32 => "w.push_u32_le(v.to_bits())"
+            .U64 => "w.push_u64_le(v)", .I64 => "w.push_u64_le(v.to_u64())", .F64 => "w.push_u64_le(v.to_bits())"
+        }),
+        .Char => b.push("w.push_u32_le(v)"),
+        .Json => b.push("${encoder(mut g, Type { shape: .Text })}(mut w, v.encode())"),
+        .Text => b.push("w.push_u32_le(v.len().to_u32())\n    w.push_str(v)"),
+        .Bytes => b.push("w.push_u32_le(v.len().to_u32())\n    w.push_bytes(v.view_of())"),
+        .List | .Array => {
+            b.push("w.push_u32_le(${if t.shape == .Array { "${t.len}" } else { "v.len().to_u32()" }})\n    ")
+            b.push(if is_numbers(t) && item_number(t) == .U8 { "w.push_bytes(v)" } else { "for x in v { ${encoder(mut g, t.args[0])}(mut w, x) }" })
+        },
+        .Maybe => b.push("match v {\n        .Some(x) => { w.push_byte(1); ${encoder(mut g, t.args[0])}(mut w, x) },\n        .None => w.push_byte(0),\n    }"),
+        .Tuple => {
+            let lines: Vec<str> = []
+            for i in 0..t.args.len() { lines.push("${encoder(mut g, t.args[i])}(mut w, v.$i)") }
+            b.push(std.text.join(lines, "\n    "))
+        },
+        .Map => b.push("w.push_u32_le(v.len().to_u32())\n    for i in 0..v.len() {\n        ${encoder(mut g, t.args[0])}(mut w, v.keys_view()[i])\n        ${encoder(mut g, t.args[1])}(mut w, v.values_view()[i])\n    }"),
+        .Set => b.push("w.push_u32_le(v.len().to_u32())\n    for x in v.items_view() { ${encoder(mut g, t.args[0])}(mut w, x) }"),
+        .Named => {
+            let d = g.module.types[t.def].clone()
+            let lines: Vec<str> = []
+            if d.form == .Record {
+                for f in d.fields { lines.push("${encoder(mut g, f.type)}(mut w, v.${f.name})") }
+            } else if d.plain {
+                lines.push("w.push_u32_le(${encoder(mut g, t, "at")}(v))")
+            } else {
+                lines.push("match v {")
+                for i in 0..d.variants.len() {
+                    let v = d.variants[i].clone()
+                    let arm = "        .${v.name}${pattern(v)} => { w.push_u32_le($i)"
+                    for j in 0..v.fields.len() { arm.push("; ${encoder(mut g, v.fields[j].type)}(mut w, f$j)") }
+                    lines.push("$arm }")
+                }
+                lines.push("}")
+            }
+            b.push(std.text.join(lines, "\n    "))
+        },
+        .Unit | .Call | .Name => {},
+    }
+    g.helpers.push("priv fn $name(mut w: std.bytes.Bytes, v: ${spell_view(g.module, t)}) {\n    $b\n}\n")
+    name
+}
+
+/// As `encoder`, for values with objects in them: those go to the table, and their numbers to the bytes.
+priv fn giver(mut g: Glue, t: Type) -> str {
+    let name = "give_${label(g.module, t)}"
+    if !g.once(name) { return name }
+    let b = ""
+    match t.shape {
+        .List => b.push("w.push_u32_le(v.len().to_u32())\n    for x in move v { ${giver(mut g, t.args[0])}(mut w, mut o, move x) }"),
+        .Maybe => b.push("match move v {\n        .Some(x) => { w.push_byte(1); ${giver(mut g, t.args[0])}(mut w, mut o, move x) },\n        .None => w.push_byte(0),\n    }"),
+        .Tuple => {
+            b.push("let (${commas(["x$i" for i in 0..t.args.len()])}) = move v")
+            for i in 0..t.args.len() { b.push("\n    ${giver(mut g, t.args[i])}(mut w, mut o, move x$i)") }
+        },
+        _ if is_class(g.module, t) => b.push("w.push_u32_le(add(mut o[0].${slot(mut g, t)}, move v))"),
+        _ => b.push("${encoder(mut g, t)}(mut w, v)"),
+    }
+    g.helpers.push("priv fn $name(mut w: std.bytes.Bytes, mut o: Vec<Objects>, move v: ${spell(g.module, t)}) {\n    $b\n}\n")
+    name
+}
+
+/// The name of the function that reads a value of `t`; with `kind` "of", the one that makes a plain enum of its number.
+priv fn decoder(mut g: Glue, t: Type, kind: str = "dec") -> str {
+    let l = label(g.module, t)
+    let name = "${kind}_$l"
+    if !g.once(name) { return name }
+    if kind == "of" {
+        let arms: Vec<str> = []
+        let d = g.module.types[t.def].clone()
+        for i in 0..d.variants.len() { arms.push("${if i + 1 == d.variants.len() { "_" } else { "$i" }} => .${d.variants[i].name}") }
+        g.helpers.push("priv fn $name(i: u32) -> ${d.path} { match i { ${commas(arms)} } }\n")
+        return name
+    }
+    let type = spell(g.module, t)
+    let b = ""
+    match t.shape {
+        .Bool => b.push("${dec_number(mut g, .U8)}(d, mut at) != 0"),
+        .Number => match t.number {
+            .U8 => b.push("let v = d[at]\n    at += 1\n    v"),
+            .U16 | .U32 | .U64 => {
+                let bytes = match t.number { .U16 => "2", .U32 => "4", _ => "8" }
+                b.push("let v = std.bytes.load_${type}_le(d, at)\n    at += $bytes\n    v")
+            },
+            .I8 => b.push("${dec_number(mut g, .U8)}(d, mut at).to_i8()"),
+            .I16 => b.push("${dec_number(mut g, .U16)}(d, mut at).to_i16()"),
+            .I32 => b.push("${dec_number(mut g, .U32)}(d, mut at).to_i32()"),
+            .I64 => b.push("${dec_number(mut g, .U64)}(d, mut at).to_i64()"),
+            .F32 => b.push("f32.from_bits(${dec_number(mut g, .U32)}(d, mut at))"),
+            .F64 => b.push("f64.from_bits(${dec_number(mut g, .U64)}(d, mut at))"),
+        },
+        .Text => b.push("let n = ${dec_number(mut g, .U32)}(d, mut at).to_u64()\n    let v = std.text.from_utf8_lossy(d[at..at + n])\n    at += n\n    v"),
+        .Char => b.push("std.text.Char(${dec_number(mut g, .U32)}(d, mut at))"),
+        .Json => b.push("let text = ${decoder(mut g, Type { shape: .Text })}(d, mut at)\n    loop {\n        if (try std.json.Value.parse(text)) is .Ok(v) { return v }\n        assert false\n    }"),
+        .Bytes => b.push("let n = ${dec_number(mut g, .U32)}(d, mut at).to_u64()\n    let v = std.bytes.Bytes.from_vec(d[at..at + n].to_vec())\n    at += n\n    v"),
+        .List => {
+            b.push("let n = ${dec_number(mut g, .U32)}(d, mut at).to_u64()\n    ")
+            if is_numbers(t) && item_number(t) == .U8 { b.push("let v = d[at..at + n].to_vec()\n    at += n\n    v") }
+            else { b.push("let v: $type = Vec.with_capacity(n)\n    for _ in 0..n { v.push(${decoder(mut g, t.args[0])}(d, mut at)) }\n    v") }
+        },
+        .Array => {
+            let item = spell(g.module, t.args[0])
+            b.push("at += 4\n    let v: $type = [${zero(item)}; ${t.len}]\n    for i in 0..${t.len} { v[i] = ${decoder(mut g, t.args[0])}(d, mut at) }\n    v")
+        },
+        .Maybe => b.push("if ${dec_number(mut g, .U8)}(d, mut at) == 0 { return .None }\n    .Some(${decoder(mut g, t.args[0])}(d, mut at))"),
+        .Tuple => {
+            for i in 0..t.args.len() { b.push("let x$i = ${decoder(mut g, t.args[i])}(d, mut at)\n    ") }
+            b.push("(${commas(["x$i" for i in 0..t.args.len()])})")
+        },
+        .Map => b.push("let v: $type = Map.new()\n    for _ in 0..${dec_number(mut g, .U32)}(d, mut at) {\n        let key = ${decoder(mut g, t.args[0])}(d, mut at)\n        let value = ${decoder(mut g, t.args[1])}(d, mut at)\n        let _ = v.put(move key, move value)\n    }\n    v"),
+        .Set => b.push("let v: $type = Set.new()\n    for _ in 0..${dec_number(mut g, .U32)}(d, mut at) { let _ = v.insert(${decoder(mut g, t.args[0])}(d, mut at)) }\n    v"),
+        .Named => {
+            let d = g.module.types[t.def].clone()
+            if d.form == .Record {
+                let inits: Vec<str> = []
+                for i in 0..d.fields.len() {
+                    b.push("let f$i = ${decoder(mut g, d.fields[i].type)}(d, mut at)\n    ")
+                    inits.push("${d.fields[i].name}: f$i")
+                }
+                b.push("$type { ${commas(inits)} }")
+            } else if d.plain {
+                b.push("${decoder(mut g, t, "of")}(${dec_number(mut g, .U32)}(d, mut at))")
+            } else {
+                b.push("match ${dec_number(mut g, .U32)}(d, mut at) {")
+                for i in 0..d.variants.len() {
+                    let v = d.variants[i].clone()
+                    b.push("\n        ${if i + 1 == d.variants.len() { "_" } else { "$i" }} => {")
+                    for j in 0..v.fields.len() { b.push("\n            let f$j = ${decoder(mut g, v.fields[j].type)}(d, mut at)") }
+                    b.push("\n            .${v.name}${pattern(v)}\n        },")
+                }
+                b.push("\n    }")
+            }
+        },
+        .Unit | .Call | .Name => {},
+    }
+    g.helpers.push("priv fn $name(d: [u8], mut at: u64) -> $type {\n    $b\n}\n")
+    name
+}
+
+priv fn dec_number(mut g: Glue, number: Number) -> str { decoder(mut g, Type { shape: .Number, number }) }
+
+/// The field of the table that holds the objects of the class `t`.
+priv fn slot(mut g: Glue, t: Type) -> str {
+    for i in 0..g.classes.len() { if g.classes[i] == t.def { return "s$i" } }
+    g.classes.push(t.def)
+    "s${g.classes.len() - 1}"
+}
+
+priv fn index_of(mut types: Vec<Type>, m: Module, t: Type) -> u64 {
+    let wanted = "${label(m, t)}${t.args.any { a => a.big }}"
+    for i in 0..types.len() { if "${label(m, types[i])}${types[i].args.any { a => a.big }}" == wanted { return i } }
+    types.push(t.clone())
+    types.len() - 1
+}
+
+/// Declares `op` once, a function that JavaScript gives.
+priv fn Glue.extern_op(mut g: Glue, op: str, params: str, result: str = "") {
+    if g.once("Js.$op") {
+        g.externs.push("    fn $op($params)${if result.is_empty() { "" } else { " -> $result" }} = \"js_$op\";\n")
+    }
+}
+
+/// Lines that hand `value` of type `t` to JavaScript as the result.
+priv fn hand_over(mut g: Glue, t: Type, value: str) -> str {
+    if t.shape == .Unit { return value.clone() }
+    if t.shape == .Text {
+        g.extern_op("text", "data: [u8]")
+        return "Js.text($value)"
+    }
+    if is_numbers(t) {
+        let n = number_name(item_number(t))
+        g.extern_op("list_$n", "data: [$n]")
+        return "Js.list_$n($value)"
+    }
+    g.extern_op("result", "k: u32, data: [u8]")
+    let k = index_of(mut g.results, g.module, t)
+    "let w = std.bytes.Bytes.new()\n${encoder(mut g, t)}(mut w, $value)\nJs.result($k, w)"
+}
+
+/// The function that refuses with a failure of type `t`.
+priv fn refuser(mut g: Glue, t: Type) -> str {
+    g.extern_op("refuse", "k: u32, data: [u8]")
+    let k = index_of(mut g.failures, g.module, t) + 1
+    let name = "refuse_$k"
+    if g.once(name) {
+        let enc = encoder(mut g, t)
+        g.helpers.push("priv fn $name(e: ${spell(g.module, t)}) needs { Js } {\n    let w = std.bytes.Bytes.new()\n    $enc(mut w, e)\n    Js.refuse($k, w)\n}\n")
+    }
+    name
+}
+
+/// The arms of a `catch` that refuse with each of `fails` and leave `value`.
+priv fn arms(mut g: Glue, fails: Vec<Type>, value: str) -> str {
+    if fails.len() == 1 { return "e => { ${refuser(mut g, fails[0])}(e); $value }" }
+    let out: Vec<str> = []
+    for t in fails {
+        let d = g.module.types[t.def].clone()
+        let refuse = refuser(mut g, t)
+        if d.form == .Record {
+            let v = Variant { name: d.name.clone(), fields: d.fields.clone(), positional: false, doc: "" }
+            let whole = "${d.path}${if d.fields.is_empty() { " {}" } else { pattern(v) }}"
+            out.push("$whole => { $refuse($whole); $value }")
+        } else {
+            for v in d.variants { out.push("${d.path}.${v.name}${pattern(v)} => { $refuse(${d.path}.${v.name}${pattern(v)}); $value }") }
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Writes the function `ask_<id>` that calls one of JavaScript, with `lead` before its own parameters.
+priv fn asker(mut g: Glue, id: str, lead: str, params: Vec<Param>, result: Type, fails: Vec<Type>) {
+    let border_params: Vec<str> = []
+    let own: Vec<str> = []
+    let args: Vec<str> = []
+    let body = ""
+    let wired = false
+    if !lead.is_empty() {
+        border_params.push(lead.clone())
+        own.push(lead.clone())
+        args.push("f")
+    }
+    for i in 0..params.len() {
+        let t = params[i].type.clone()
+        own.push("a$i: ${spell_view(g.module, t)}")
+        let direct = border(g.module, t)
+        if !direct.is_empty() {
+            border_params.push("a$i: $direct")
+            args.push(outward(mut g, t, "a$i"))
+        } else if t.shape == .Text || is_numbers(t) {
+            border_params.push("a$i: [${if t.shape == .Text { "u8" } else { number_name(item_number(t)) }}]")
+            args.push("a$i")
+        } else {
+            if !wired { body.push("    let w = std.bytes.Bytes.new()\n") }
+            wired = true
+            body.push("    ${encoder(mut g, t)}(mut w, a$i)\n")
+        }
+    }
+    if wired {
+        border_params.push("w: [u8]")
+        args.push("w")
+    }
+    let direct = border(g.module, result)
+    let call = "Js.ask_$id(${commas(args)})"
+    let type = spell(g.module, result)
+    let fail_type = if fails.is_empty() { "" } else { spell(g.module, fails[0]) }
+    let back = ""
+    if fails.is_empty() && (result.shape == .Unit || !direct.is_empty()) {
+        back = direct.clone()
+        body.push("    ${if result.shape == .Unit { call } else { inward(mut g, result, call) }}\n")
+    } else {
+        back = if fails.is_empty() { "u32" } else { "i32" }
+        g.extern_op("fetch", "mut data: [u8]")
+        if g.once("fetch") {
+            g.helpers.push("priv fn fetch(n: u64) -> std.bytes.Bytes needs { Js } {\n    let d = std.bytes.Bytes.zeroed(n)\n    Js.fetch(mut d.slice_mut(0, n))\n    d\n}\n")
+        }
+        body.push("    let n = $call\n")
+        if !fails.is_empty() { body.push("    if n < 0 { fail $fail_type { message: std.text.from_utf8_lossy(fetch((-(n + 1)).to_u64())) } }\n") }
+        if result.shape == .Text { body.push("    std.text.from_utf8_lossy(fetch(n.to_u64()))\n") }
+        else if result.shape != .Unit { body.push("    let at: u64 = 0\n    ${decoder(mut g, result)}(fetch(n.to_u64()), mut at)\n") }
+    }
+    g.extern_op("ask_$id", commas(border_params), back)
+    g.helpers.push("priv fn ask_$id(${commas(own)})${if result.shape == .Unit { "" } else { " -> $type" }} needs { Js }${if fails.is_empty() { "" } else { " fails { $fail_type }" }} {\n$body}\n")
+}
+
+/// The part of the name of `f` that is unique in the file.
+priv fn id_of(f: Function) -> str { if f.owner.is_empty() { f.name.clone() } else { "${label_text(f.owner)}_${f.name}" } }
+priv fn label_text(name: str) -> str { std.text.replace(name, ".", "_") }
+
+priv fn indented(text: str, by: str) -> str {
+    let out = ""
+    for line in std.text.lines(text) { out.push("$by$line\n") }
+    out
+}
+
+/// Whether two objects of one class are only read by `f`: then one object may be given twice.
+priv fn twins(m: Module, f: Function) -> Option<(u64, u64)> {
+    let found: Vec<u64> = []
+    for i in 0..f.params.len() { if is_class(m, f.params[i].type) { found.push(i) } }
+    if found.len() != 2 { return .None }
+    let a = f.params[found[0]]
+    let b = f.params[found[1]]
+    if a.mode == .Read && b.mode == .Read && a.type.def == b.type.def { .Some((found[0], found[1])) } else { .None }
+}
+
+/// Writes the function that JavaScript calls for `f`; with `same`, for one object given as both twins.
+priv fn export(mut g: Glue, f: Function, same: bool) {
+    let m = g.module.clone()
+    let id = "${id_of(f)}${if same { "__same" } else { "" }}"
+    let twin: Option<(u64, u64)> = if same { twins(m, f) } else { .None }
+    let gives = holds_class(m, f.result)
+    let tabled = gives || f.params.any { p => is_class(m, p.type) }
+    let outer: Vec<str> = if tabled { ["bg: u64"] } else { [] }
+    let pass: Vec<str> = []
+    let args: Vec<str> = []
+    let objects: Vec<u64> = []
+    let body = ""
+    let wire = ""
+    for i in 0..f.params.len() {
+        let p = f.params[i]
+        let t = p.type.clone()
+        let name = "p$i"
+        let given = "v$i"
+        let direct = border(m, t)
+        if twin is .Some((first, second)) && i == second {
+            args.push("v$first")
+            continue
+        }
+        if !direct.is_empty() {
+            outer.push("$name: $direct")
+            args.push(inward(mut g, t, name))
+        } else if t.shape == .Text {
+            outer.push("$name: [u8]")
+            body.push("let $given = std.text.from_utf8_lossy($name)\n")
+            args.push("${if p.mode == .Move { "move " } else { "" }}$given")
+        } else if is_numbers(t) {
+            let n = number_name(item_number(t))
+            let change = p.mode == .Change
+            outer.push("${if change { "mut " } else { "" }}$name: [$n]")
+            if t.slice { args.push("${if change { "mut " } else { "" }}$name") }
+            else {
+                match t.shape {
+                    .Bytes => body.push("let $given = std.bytes.Bytes.from_vec($name.to_vec())\n"),
+                    .Array => body.push("let $given: ${spell(m, t)} = [${zero(n)}; ${t.len}]\nfor i in 0..${t.len} { $given[i] = $name[i] }\n"),
+                    _ => body.push("let $given: ${spell(m, t)} = $name.to_vec()\n"),
+                }
+                args.push("${if p.mode == .Move { "move " } else { "" }}$given")
+            }
+        } else if is_class(m, t) {
+            outer.push("$name: u32")
+            objects.push(i)
+            args.push("${match p.mode { .Move => "move ", .Change => "mut ", .Read => "" }}$given")
+        } else if t.shape == .Call {
+            outer.push("$name: u32")
+            let n = t.args.len() - 1
+            let own: Vec<Param> = []
+            for j in 0..n { own.push(Param { name: "", type: t.args[j].clone() }) }
+            if !same { asker(mut g, "${id}_${p.name}", "f: u32", own, t.args[n], []) }
+            let names = commas(["a$j" for j in 0..n])
+            args.push("{ $names${if n == 0 { "" } else { " " }}=> ask_${id_of(f)}_${p.name}($name${if n == 0 { "" } else { ", $names" }}) }")
+        } else {
+            wire.push("let $given = ${decoder(mut g, t)}(wire, mut at)\n")
+            args.push("${if p.mode == .Move { "move " } else { "" }}$given")
+        }
+    }
+    for p in outer {
+        let bare = if p.starts_with("mut ") { p[4..].clone() } else { p.clone() }
+        pass.push("${if p.starts_with("mut ") { "mut " } else { "" }}${bare[..bare.find(":") ?? 0]}")
+    }
+    if !wire.is_empty() {
+        outer.push("wire: [u8]")
+        pass.push("wire")
+        body.push("let at: u64 = 0\n$wire")
+    }
+    let direct = if is_class(m, f.result) { "u32" } else { border(m, f.result) }
+    let leave = if direct.is_empty() { "return" } else { "return ${zero(direct)}" }
+    let head = ""
+    if !objects.is_empty() {
+        g.extern_op("refuse", "k: u32, data: [u8]")
+        head.push("let (l, o) = lease(bg)\n")
+        for i in objects { head.push("let t$i = take(mut o[0].${slot(mut g, f.params[i].type)}, p$i)\n") }
+        head.push("if ${std.text.join(["t$i is .None" for i in objects], " || ")} {\n")
+        if objects.len() > 1 { for i in objects { head.push("    if move t$i is .Some(v) { put(mut o[0].${slot(mut g, f.params[i].type)}, p$i, move v) }\n") } }
+        head.push("    std.hot.box_restore(move l, move o)\n    Js.refuse(0, [])\n    $leave\n}\nstd.hot.box_restore(move l, move o)\n")
+        for i in objects { head.push("let .Some(v$i) = move t$i else { $leave }\n") }
+    }
+    let call = "${f.path}(${commas(args)})"
+    let failing = !f.fails.is_empty()
+    if failing { call.push("?") }
+    let type = spell(m, f.result)
+    let put_back = ""
+    for i in objects {
+        let s = slot(mut g, f.params[i].type)
+        put_back.push(if f.params[i].mode == .Move { "o[0].$s.free.push(p$i)\n" } else { "put(mut o[0].$s, p$i, move v$i)\n" })
+    }
+    if gives {
+        body.push(if failing { "let r: Option<$type> = try { .Some($call) } catch {\n${indented(arms(mut g, f.fails, ".None"), "    ")}}\n" } else { "let r = $call\n" })
+        body.push("let (l, o) = lease(bg)\n$put_back")
+        let give = if is_class(m, f.result) { "out = add(mut o[0].${slot(mut g, f.result)}, move r)" } else { "${giver(mut g, f.result)}(mut w, mut o, move r)" }
+        if is_class(m, f.result) { body.push("let out: u32 = 0\n") } else { body.push("let w = std.bytes.Bytes.new()\n") }
+        body.push(if failing { "if move r is .Some(r) { $give }\n" } else { "$give\n" })
+        body.push("std.hot.box_restore(move l, move o)\n")
+        if is_class(m, f.result) { body.push("out\n") } else {
+            g.extern_op("result", "k: u32, data: [u8]")
+            body.push("Js.result(${index_of(mut g.results, m, f.result)}, w)\n")
+        }
+    } else {
+        let done = if !direct.is_empty() { outward(mut g, f.result, "r") } else { hand_over(mut g, f.result, "r") }
+        if f.result.shape == .Unit { done = "" }
+        let lines = if f.result.shape == .Unit { "$call\n" } else { "let r = $call\n$done\n" }
+        let last = !put_back.is_empty() && !direct.is_empty()
+        if failing {
+            body.push("${if last { "let out: $direct = " } else { "" }}try {\n${indented(lines, "    ")}} catch {\n${indented(arms(mut g, f.fails, zero(direct)), "    ")}}\n")
+        } else {
+            body.push(if last { "let r = $call\nlet out: $direct = $done\n" } else { lines })
+        }
+        if !put_back.is_empty() { body.push("let (l, o) = lease(bg)\n${put_back}std.hot.box_restore(move l, move o)\n") }
+        if last { body.push("out\n") }
+    }
+    let signature = "(${commas(outer)})${if direct.is_empty() { "" } else { " -> $direct" }}"
+    let calls_js = !f.needs.is_empty() || ["Js.", "ask_", "refuse_"].any { x => body.contains(x) || head.contains(x) }
+    let layers: Vec<str> = if calls_js { ["Js"] } else { [] }
+    let needs: Vec<str> = if calls_js { ["Js"] } else { [] }
+    for need in f.needs {
+        if find_service(m, need) is .Some(i) {
+            layers.push("Js${m.services[i].name}")
+            needs.push(m.services[i].path.clone())
+        }
+    }
+    if !calls_js {
+        g.exports.push("\n@export(\"bg_$id\")\npub fn x_$id$signature {\n${indented("$head$body", "    ")}}\n")
+        return
+    }
+    g.exports.push("\nfn f_$id$signature needs { ${commas(needs)} } {\n${indented("$head$body", "    ")}}\n")
+    g.exports.push("@export(\"bg_$id\")\npub fn x_$id$signature { provide { ${commas(layers)} } { f_$id(${commas(pass)}) } }\n")
+}
+
+/// Writes the layer that answers for a service with what JavaScript gives.
+priv fn serve(mut g: Glue, s: Service) {
+    let m = g.module.clone()
+    let out = "\npriv layer Js${s.name}: ${s.path} needs { Js } {\n"
+    for op in s.ops {
+        let id = "${s.name}_${op.name}"
+        asker(mut g, id, "", op.params, op.result, op.fails)
+        let params: Vec<str> = []
+        for p in op.params { params.push("${if p.mode == .Move { "move " } else { "" }}${p.name}: ${if p.type.slice { spell_view(m, p.type) } else { spell(m, p.type) }}") }
+        let fails = if op.fails.is_empty() { "" } else { " fails { ${spell(m, op.fails[0])} }" }
+        out.push("    fn ${op.name}(${commas(params)})${if op.result.shape == .Unit { "" } else { " -> ${spell(m, op.result)}" }}$fails {\n")
+        out.push("        ask_$id(${commas([p.name.clone() for p in op.params])})${if op.fails.is_empty() { "" } else { "?" }}\n    }\n")
+    }
+    g.exports.push("$out}\n")
+}
+
+priv const OBJECTS: str = r#"
+// The objects that JavaScript holds, by number.
+priv struct Slots<T> { items: Vec<Option<T>>, free: Vec<u32> }
+// One table in a list, so that a lease moves only the head of the list.
+priv const KEY: std.hot.BoxKey<Vec<Objects>> = std.hot.box_key<Vec<Objects>>()
+
+priv fn slots<T>() -> Slots<T> { Slots { items: [], free: [] } }
+priv fn add<T>(mut s: Slots<T>, move value: T) -> u32 {
+    if s.free.is_empty() {
+        s.items.push(.Some(move value))
+        return (s.items.len() - 1).to_u32()
+    }
+    let id = s.free.pop() ?? 0
+    s.items[id.to_u64()] = .Some(move value)
+    id
+}
+// An object is out of the table while Blood uses it, so a call from inside can't use it as well.
+priv fn take<T: std.Storable>(mut s: Slots<T>, id: u32) -> Option<T> {
+    let i = id.to_u64()
+    if i < s.items.len() { std.mem.take(mut s.items[i]) } else { .None }
+}
+priv fn put<T>(mut s: Slots<T>, id: u32, move value: T) { s.items[id.to_u64()] = .Some(move value) }
+priv fn lease(bg: u64) -> (std.hot.BoxLease<Vec<Objects>>, Vec<Objects>) {
+    let claim = std.hot.try_box_lease<Vec<Objects>>(bg, KEY)
+    loop {
+        if move claim is .Claimed(pair) { return move pair }
+        assert false
+    }
+}
+"#
+
+/// The Blood of the package, from what the module declares.
+priv fn write_glue(mut g: Glue, package: str, from: str) -> str {
+    let functions = g.module.functions.clone()
+    let services = g.module.services.clone()
+    for s in services { serve(mut g, s) }
+    for f in functions {
+        export(mut g, f, false)
+        if twins(g.module, f) is .Some(_) { export(mut g, f, true) }
+    }
+    let out = "// Written by wasm_bind from $from. Changes are lost when it is written again.\nnamespace $package\n"
+    if !g.classes.is_empty() {
+        g.extern_op("refuse", "k: u32, data: [u8]")
+        out.push(OBJECTS)
+        let fields: Vec<str> = []
+        let empty: Vec<str> = []
+        for i in 0..g.classes.len() {
+            fields.push("s$i: Slots<${g.module.types[g.classes[i]].path}>")
+            empty.push("s$i: slots()")
+            g.exports.push("\n@export(\"bg__free_$i\")\npub fn x__free_$i(bg: u64, id: u32) {\n    let (l, o) = lease(bg)\n    let gone = take(mut o[0].s$i, id) is .Some(_)\n    if gone { o[0].s$i.free.push(id) }\n    std.hot.box_restore(move l, move o)\n    if !gone { provide { Js } { Js.refuse(0, []) } }\n}\n")
+        }
+        out.push("priv struct Objects { ${commas(fields)} }\n@export(\"bg__open\")\npub fn x__open() -> u64 { std.hot.box_new<Vec<Objects>>([Objects { ${commas(empty)} }]) }\n")
+    }
+    if !g.externs.is_empty() { out.push("\nextern service Js {\n${g.externs}}\n") }
+    out.push("\n${g.helpers}${g.exports}")
+    out
+}

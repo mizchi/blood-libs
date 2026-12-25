@@ -1,0 +1,501 @@
+namespace wasm_bind
+
+priv struct Refused { at: u64, reason: str }
+
+priv struct Parser {
+    text: str
+    tokens: Vec<Token>
+    i: u64 = 0
+    source: u64
+    space: str = ""
+}
+
+priv fn Parser.peek(p: Parser) -> Token { p.tokens[p.i] }
+priv fn Parser.ahead(p: Parser, n: u64) -> Token { p.tokens[std.num.min(p.i + n, p.tokens.len() - 1)] }
+priv fn Parser.step(mut p: Parser) { if p.i + 1 < p.tokens.len() { p.i += 1 } }
+priv fn Parser.word(p: Parser, t: Token) -> str { p.text[t.start..t.end].clone() }
+priv fn Parser.spells(p: Parser, t: Token, what: str) -> bool {
+    (t.kind == .Word || t.kind == .Mark) && t.end - t.start == what.len() && starts_at(p.text, t.start, what)
+}
+priv fn Parser.is(p: Parser, what: str) -> bool { p.spells(p.peek(), what) }
+priv fn Parser.next_is(p: Parser, n: u64, what: str) -> bool { p.spells(p.ahead(n), what) }
+
+priv fn Parser.eat(mut p: Parser, what: str) -> bool {
+    let found = p.is(what)
+    if found { p.step() }
+    found
+}
+
+priv fn Parser.expect(mut p: Parser, what: str) fails { Refused } {
+    if !p.eat(what) { fail p.surprise("expected `$what`") }
+}
+
+priv fn Parser.surprise(p: Parser, reason: str) -> Refused {
+    let t = p.peek()
+    let found = if t.kind == .End { "the end of the file" } else { "`${p.word(t)}`" }
+    Refused { at: t.start, reason: "$reason, found $found" }
+}
+
+priv fn Parser.name(mut p: Parser) -> str fails { Refused } {
+    let t = p.peek()
+    if t.kind != .Word { fail p.surprise("expected a name") }
+    p.step()
+    p.word(t)
+}
+
+/// A name with dots, as `std.bytes.Bytes`.
+priv fn Parser.path(mut p: Parser) -> str fails { Refused } {
+    let out = p.name()?
+    while p.is(".") && p.ahead(1).kind == .Word {
+        p.step()
+        out.push(".")
+        out.push(p.name()?)
+    }
+    out
+}
+
+/// Steps over what the bracket ahead opens.
+priv fn Parser.skip_group(mut p: Parser) {
+    let depth: u64 = 0
+    loop {
+        if p.peek().kind == .End { return }
+        if p.is("(") || p.is("[") || p.is("{") { depth += 1 }
+        let closes = p.is(")") || p.is("]") || p.is("}")
+        p.step()
+        if closes {
+            depth = if depth == 0 { 0 } else { depth - 1 }
+            if depth == 0 { return }
+        }
+    }
+}
+
+priv fn Parser.skip_attributes(mut p: Parser) {
+    while p.is("@") {
+        p.step()
+        let _ = p.path() ?? ""
+        if p.is("(") { p.skip_group() }
+    }
+}
+
+priv const STARTS: [str; 21] = [
+    "pub", "priv", "fn", "@", "struct", "enum", "const", "test", "impl", "trait", "service", "layer", "namespace", "extern", "type"
+    "linear", "copy", "bundle", "use", "scene", "default"
+]
+
+/// Steps to the next thing that a file can hold.
+priv fn Parser.skip_item(mut p: Parser) {
+    let start = p.i
+    loop {
+        let t = p.peek()
+        if t.kind == .End { return }
+        if p.i > start && t.first && (t.kind == .Doc || STARTS.any { s => p.is(s) }) { return }
+        if p.is("(") || p.is("[") || p.is("{") { p.skip_group() } else { p.step() }
+    }
+}
+
+/// The lines of the comment ahead, less those that say `@skip`, `@bigint`, `@object` or `@value`.
+priv struct Doc { text: str, skip: bool = false, big: bool = false, object: bool = false, value: bool = false }
+
+priv fn Parser.doc(mut p: Parser) -> Doc {
+    let out = Doc { text: "" }
+    while p.peek().kind == .Doc {
+        let t = p.peek()
+        p.step()
+        let line = p.text[t.start + 3..t.end]
+        let from: u64 = if line.starts_with(" ") { 1 } else { 0 }
+        let said = line.trim()
+        if said == "@skip" { out.skip = true; continue }
+        if said == "@bigint" { out.big = true; continue }
+        if said == "@object" { out.object = true; continue }
+        if said == "@value" { out.value = true; continue }
+        if !out.text.is_empty() { out.text.push("\n") }
+        out.text.push(line[from..])
+    }
+    out
+}
+
+/// A number, a text, a truth, an empty list or a name of an enum, written in JavaScript; `.None` for anything else.
+/// It must take up everything before the token at `end`.
+priv fn Parser.literal(mut p: Parser, end: u64) -> Option<str> {
+    let minus = p.eat("-")
+    let t = p.peek()
+    let said = p.word(t)
+    if p.i + 1 == end {
+        if t.kind == .Number { return .Some("${if minus { "-" } else { "" }}${plain_number(said)}") }
+        if minus { return .None }
+        if t.kind == .Text && said.starts_with("\"") && !said.starts_with("\"\"\"") && !said.contains("$$") { return .Some(said) }
+        if said == "true" || said == "false" { return .Some(said) }
+        return .None
+    }
+    if minus || p.i + 2 != end { return .None }
+    let last = p.ahead(1)
+    if said == "[" && p.next_is(1, "]") { return .Some("[]") }
+    if said == "." && last.kind == .Word {
+        let name = p.word(last)
+        return .Some(if name == "None" { "undefined" } else { "'$name'" })
+    }
+    .None
+}
+
+/// A number without the type that may follow it.
+priv fn plain_number(said: str) -> str {
+    for (name, _) in NUMBERS {
+        if said.ends_with(name) && !said.starts_with("0x") { return said[..said.len() - name.len()] }
+    }
+    said.clone()
+}
+
+/// The index of the token that ends a default value.
+priv fn Parser.value_end(p: Parser) -> u64 {
+    let depth: u64 = 0
+    let i = p.i
+    loop {
+        let t = p.tokens[i]
+        if t.kind == .End { return i }
+        if depth == 0 && (p.spells(t, ",") || p.spells(t, ")") || p.spells(t, "}") || (t.first && i > p.i)) { return i }
+        if p.spells(t, "(") || p.spells(t, "[") || p.spells(t, "{") { depth += 1 }
+        if p.spells(t, ")") || p.spells(t, "]") || p.spells(t, "}") { depth -= 1 }
+        i += 1
+    }
+}
+
+priv fn Parser.default(mut p: Parser) -> Option<str> {
+    if !p.eat("=") { return .None }
+    let end = p.value_end()
+    let out = p.literal(end)
+    p.i = end
+    out
+}
+
+priv fn of(shape: Shape, at: u64, move args: Vec<Type> = []) -> Type { Type { shape, at, args } }
+
+/// The types between brackets, up to `close`.
+priv fn Parser.types(mut p: Parser, close: str) -> Vec<Type> fails { Refused } {
+    let out: Vec<Type> = []
+    while !p.is(close) {
+        if p.is("mut") || p.is("move") { fail Refused { at: p.peek().start, reason: "a function given by JavaScript can't change or take what it's given" } }
+        out.push(p.type()?)
+        if !p.eat(",") { break }
+    }
+    p.expect(close)?
+    out
+}
+
+priv fn Parser.call(mut p: Parser, at: u64, move args: Vec<Type>) -> Type fails { Refused } {
+    p.expect("->")?
+    args.push(p.type()?)
+    if p.eat("from") { if p.is("{") { p.skip_group() } else { p.step() } }
+    if p.is("fails") { fail Refused { at: p.peek().start, reason: "a function given by JavaScript can't fail in Blood: leave `fails` out, or use a service" } }
+    of(.Call, at, move args)
+}
+
+priv fn Parser.type(mut p: Parser) -> Type fails { Refused } {
+    let view = p.eat("view")
+    let out = p.simple_type()?
+    out.view = view
+    if p.is("->") {
+        let at = out.at
+        return p.call(at, [move out])?
+    }
+    out
+}
+
+priv fn Parser.simple_type(mut p: Parser) -> Type fails { Refused } {
+    let at = p.peek().start
+    if p.eat("(") {
+        let args = p.types(")")?
+        if p.is("->") { return p.call(at, move args)? }
+        if args.is_empty() { return of(.Unit, at) }
+        if args.len() == 1 { return args[0].clone() }
+        return of(.Tuple, at, move args)
+    }
+    if p.eat("|") {
+        let args = p.types("|")?
+        return p.call(at, move args)?
+    }
+    if p.eat("[") {
+        let item = p.type()?
+        if p.eat(";") {
+            let n = p.peek()
+            let len = std.num.parse_u64(plain_number(p.word(n))) ?? 0
+            if n.kind != .Number || len == 0 { fail p.surprise("expected the length as a number") }
+            p.step()
+            p.expect("]")?
+            return Type { shape: .Array, args: [move item], len, at }
+        }
+        p.expect("]")?
+        return Type { shape: .List, args: [move item], slice: true, at }
+    }
+    if p.is("fn") || p.is("dyn") || p.is("simd") { fail Refused { at, reason: "a type `${p.word(p.peek())}` can't cross" } }
+    let name = p.path()?
+    let args: Vec<Type> = if p.eat("<") { p.types(">")? } else { [] }
+    named(name, at, move args)
+}
+
+priv fn named(name: str, at: u64, move args: Vec<Type>) -> Type {
+    if args.is_empty() {
+        for (known, number) in NUMBERS { if name == known { return Type { shape: .Number, number, at } } }
+        if name == "bool" { return of(.Bool, at) }
+        if name == "str" { return of(.Text, at) }
+        if name == "std.bytes.Bytes" { return of(.Bytes, at) }
+        if name == "std.text.Char" { return of(.Char, at) }
+        if name == "std.json.Value" { return of(.Json, at) }
+    }
+    let bare = if name.starts_with("std.") { name[4..].clone() } else { name.clone() }
+    let shape: Shape = match bare {
+        "Vec" => .List,
+        "Option" => .Maybe,
+        "Map" => .Map,
+        "Set" => .Set,
+        _ => .Name,
+    }
+    if shape != .Name && args.len() == (if shape == .Map { 2 } else { 1 }) { return of(shape, at, move args) }
+    Type { shape: .Name, name: if args.is_empty() { name.clone() } else { "$name<..>" }, at }
+}
+
+/// The fields up to `close`, one to a line or with commas.
+priv fn Parser.fields(mut p: Parser, close: str, mut hidden: bool) -> Vec<Param> fails { Refused } {
+    let out: Vec<Param> = []
+    while !p.is(close) {
+        let doc = p.doc()
+        p.skip_attributes()
+        if p.eat("priv") { hidden = true }
+        let _ = p.eat("pub")
+        let name = p.name()?
+        p.expect(":")?
+        let type = p.type()?
+        // 書き写せない既定値の欄は、いつも渡してもらう。
+        out.push(Param { name, type, default: p.default(), doc: doc.text.clone() })
+        let _ = p.eat(",")
+    }
+    p.expect(close)?
+    out
+}
+
+priv fn Parser.function(mut p: Parser, doc: Doc, spaced: bool) -> Function fails { Refused } {
+    let at = p.peek().start
+    p.expect("fn")?
+    let path = p.path()?
+    let dot = path.rfind(".") ?? 0
+    let full = ""
+    if spaced { full.push("${p.space}.") }
+    full.push(path)
+    let out = Function {
+        owner: if dot == 0 { "" } else { path[..dot].clone() }
+        name: if dot == 0 { path.clone() } else { path[dot + 1..].clone() }
+        path: full
+        params: []
+        result: of(.Unit, at)
+        fails: []
+        needs: []
+        doc: doc.text.clone()
+        source: p.source
+        at
+        big: doc.big
+    }
+    if p.is("<") { fail Refused { at, reason: "`$path` is generic: wrap it in a function with types" } }
+    p.expect("(")?
+    while !p.is(")") {
+        let _ = p.doc()
+        p.skip_attributes()
+        let mode: Mode = if p.eat("mut") { .Change } else if p.eat("move") { .Move } else { .Read }
+        let name = p.name()?
+        p.expect(":")?
+        let type = p.type()?
+        out.params.push(Param { name, type, mode, default: p.default() })
+        if !p.eat(",") { break }
+    }
+    p.expect(")")?
+    if p.eat("->") { out.result = p.type()? }
+    loop {
+        if p.eat("from") { if p.is("{") { p.skip_group() } else { p.step() } }
+        else if p.eat("needs") {
+            p.expect("{")?
+            while !p.is("}") {
+                out.needs.push(p.path()?)
+                if !p.eat(",") { break }
+            }
+            p.expect("}")?
+        } else if p.eat("fails") {
+            if p.eat("{") { out.fails = p.types("}")? } else { fail p.surprise("expected `{`") }
+        } else { break }
+    }
+    out
+}
+
+priv fn Parser.record(mut p: Parser, doc: Doc, linear: bool) -> Def fails { Refused } {
+    let at = p.peek().start
+    p.expect("struct")?
+    let name = p.path()?
+    if p.is("<") { fail Refused { at, reason: "`$name` is generic" } }
+    let hidden = linear
+    let why = ""
+    let borrows = p.is("{") && p.has_view()
+    let fields: Vec<Param> = if p.eat("{") {
+        // 番号で渡すなら中身は見せないので、欄の型が読めなくてもよい。
+        let from = p.i
+        try { p.fields("}", mut hidden)? } catch { e => {
+            p.i = from
+            if p.has_private() { hidden = true } else { why = e.reason.clone() }
+            []
+        } }
+    } else { [] }
+    p.settled(Def { name, path: "${p.space}.$name", doc: doc.text.clone(), form: .Record, fields, source: p.source, at, big: doc.big, borrows }, doc, linear, hidden, why)
+}
+
+/// `d` as an object, when something about how it is declared says so.
+priv fn Parser.settled(p: Parser, move d: Def, doc: Doc, linear: bool, hidden: bool, why: str) -> Def {
+    let _ = p
+    d.keep = doc.value
+    if linear { d.refused = "it is linear, and JavaScript can't be made to use it up" }
+    d.why = if hidden { "it has private parts" } else if doc.object { "it is marked `@object`" } else { why.clone() }
+    if d.why.is_empty() { return d }
+    if d.keep { d.refused = d.why.clone() } else { d.form = .Class }
+    d
+}
+
+/// Whether a type in the braces ahead is a `view` or a slice.
+priv fn Parser.has_view(p: Parser) -> bool {
+    let depth: u64 = 0
+    for i in p.i..p.tokens.len() {
+        let t = p.tokens[i]
+        if t.kind == .End { return false }
+        if p.spells(t, "{") { depth += 1 }
+        if p.spells(t, "}") {
+            depth -= 1
+            if depth == 0 { return false }
+        }
+        if p.spells(t, "view") && !p.spells(p.tokens[i + 1], ":") { return true }
+        if p.spells(t, "[") && (p.spells(p.tokens[i - 1], ":") || p.spells(p.tokens[i - 1], "<")) {
+            // `[T; 4]` は配列で、`[T]` は借りたもの。
+            let inside: u64 = 0
+            let array = false
+            for j in i..p.tokens.len() {
+                let u = p.tokens[j]
+                if p.spells(u, "[") { inside += 1 }
+                if p.spells(u, ";") && inside == 1 { array = true }
+                if p.spells(u, "]") {
+                    inside -= 1
+                    if inside == 0 { break }
+                }
+            }
+            if !array { return true }
+        }
+    }
+    false
+}
+
+/// Whether a private field stands in the braces that were just opened.
+priv fn Parser.has_private(p: Parser) -> bool {
+    let depth: u64 = 0
+    for t in p.tokens[p.i..] {
+        if t.kind == .End { return false }
+        if p.spells(t, "{") { depth += 1 }
+        if p.spells(t, "}") {
+            if depth == 0 { return false }
+            depth -= 1
+        }
+        if depth == 0 && p.spells(t, "priv") { return true }
+    }
+    false
+}
+
+priv fn Parser.choice(mut p: Parser, doc: Doc, linear: bool) -> Def fails { Refused } {
+    let at = p.peek().start
+    p.expect("enum")?
+    let name = p.path()?
+    if p.is("<") { fail Refused { at, reason: "`$name` is generic" } }
+    let borrows = p.is("{") && p.has_view()
+    p.expect("{")?
+    let variants: Vec<Variant> = []
+    let hidden = linear
+    while !p.is("}") {
+        let note = p.doc()
+        p.skip_attributes()
+        if p.eat("priv") { hidden = true }
+        let name = p.name()?
+        let positional = p.is("(")
+        let fields: Vec<Param> = if p.eat("{") { p.fields("}", mut hidden)? }
+            else if p.eat("(") { [Param { name: "", type: type.clone() } for type in p.types(")")?] }
+            else { [] }
+        variants.push(Variant { name, fields, positional, doc: note.text.clone() })
+        let _ = p.eat(",")
+    }
+    p.expect("}")?
+    let plain = variants.all { v => v.fields.is_empty() }
+    p.settled(Def { name, path: "${p.space}.$name", doc: doc.text.clone(), form: .Choice, variants, plain, source: p.source, at, big: doc.big, borrows }, doc, linear, hidden, "")
+}
+
+priv fn Parser.service(mut p: Parser, doc: Doc) -> Service fails { Refused } {
+    let at = p.peek().start
+    p.expect("service")?
+    let name = p.path()?
+    p.expect("{")?
+    let ops: Vec<Function> = []
+    while !p.is("}") {
+        let note = p.doc()
+        p.skip_attributes()
+        let _ = p.eat("pub")
+        if !p.is("fn") { fail p.surprise("a service that JavaScript gives holds functions only: expected `fn`") }
+        ops.push(p.function(note, false)?)
+        if p.is("{") { p.skip_group() }
+        let _ = p.eat(";")
+    }
+    p.expect("}")?
+    Service { name, path: "${p.space}.$name", doc: doc.text.clone(), ops, source: p.source, at }
+}
+
+/// Adds what the file holds to `out`.
+priv fn read(mut out: Module, text: str, source: u64) fails { Refused } {
+    let p = Parser { text: text.clone(), tokens: scan(text), source }
+    loop {
+        let doc = p.doc()
+        p.skip_attributes()
+        let start = p.i
+        let at = p.peek().start
+        if p.peek().kind == .End { break }
+        if p.eat("namespace") {
+            p.space = p.path()?
+            if out.space.is_empty() {
+                out.space = p.space.clone()
+                out.doc = doc.text.clone()
+            }
+            let _ = p.eat(";")
+            continue
+        }
+        let public = p.eat("pub")
+        let linear = p.eat("linear")
+        let _ = p.eat("copy")
+        if public && !doc.skip {
+            let from = p.i
+            p.step()
+            let name = p.path() ?? ""
+            p.i = from
+            if p.is("fn") {
+                if name != "main" {
+                    out.functions.push(try { p.function(doc, true)? } catch { e => Function {
+                        owner: "", name, path: "${p.space}.$name", params: [], result: of(.Unit, at), fails: [], needs: [], doc: ""
+                        source, at: e.at, refused: e.reason
+                    } })
+                }
+            } else if p.is("struct") || p.is("enum") {
+                let choice = p.is("enum")
+                out.types.push(try { if choice { p.choice(doc, linear)? } else { p.record(doc, linear)? } } catch { e => Def {
+                    name, path: "${p.space}.$name", doc: "", form: .Class, source, at: e.at, refused: e.reason
+                } })
+            } else if p.is("service") {
+                out.services.push(p.service(doc)?)
+            } else if p.is("const") {
+                p.step()
+                let name = p.path()?
+                let _ = p.eat(":")
+                let type = try { p.type()? } catch { Refused => of(.Name, at) }
+                if !type.big && p.default() is .Some(value) {
+                    let kind = match type.shape { .Number => "number", .Text => "string", .Bool => "boolean", _ => "" }
+                    if !kind.is_empty() { out.constants.push(Constant { name, value, type: kind, doc: doc.text.clone() }) }
+                }
+            }
+        }
+        if p.i == start || !(p.peek().first || p.peek().kind == .End) { p.skip_item() }
+    }
+}
