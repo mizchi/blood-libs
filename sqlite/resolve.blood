@@ -59,6 +59,8 @@ pub struct Scope {
     in_agg: bool
     /// WHERE か ON を解決している。
     where_: bool = false
+    /// 行を読む間に評価する所 (WHERE、ON、表値関数の引数) を解決している。集約の結果はまだない。
+    rows: bool = false
 }
 
 pub struct Comp {
@@ -118,6 +120,14 @@ pub fn Comp.parse_stmt(mut c: Comp, sql: str) -> Stmt fails { Error } {
     let s = p.command()?
     c.q = std.mem.replace(mut p.q, Ast.new())
     s
+}
+
+pub fn Comp.parse_select(mut c: Comp, sql: str) -> u32 fails { Error } {
+    let p = Parser.new(sql)
+    p.q = std.mem.replace(mut c.q, Ast.new())
+    let sel = p.select()?
+    c.q = std.mem.replace(mut p.q, Ast.new())
+    sel
 }
 
 pub fn Comp.parse_expr(mut c: Comp, sql: str) -> u32 fails { Error } {
@@ -606,10 +616,16 @@ pub fn Comp.lookup(mut c: Comp, db: Db, depth: u64, n: NameRef) -> Option<u32> f
                 let e = r.e
                 let alias = r.alias.clone()
                 c.expr(db, e)?
-                if !c.scopes[depth].agg && c.contains_agg(e) {
-                    fail sql_error("misuse of aliased aggregate $alias")
+                let last = last_node(c.q, e, 'a')
+                if last != NONE {
+                    if !c.scopes[depth].agg || c.scopes[depth].in_agg {
+                        fail sql_error("misuse of aliased aggregate $alias")
+                    }
+                    if c.scopes[depth].rows {
+                        c.q.cores[core].misused = last
+                    }
                 }
-                if !c.scopes[depth].win && c.contains_win(e) {
+                if (!c.scopes[depth].win || depth + 1 != c.scopes.len()) && c.contains_win(e) {
                     fail sql_error("misuse of aliased window function $alias")
                 }
                 if width_of(c.q, e) != 1 {
@@ -645,57 +661,69 @@ pub fn Comp.contains_win(c: Comp, e: u32) -> bool {
     find_node(c.q, e, 'w')
 }
 
-/// 式の中に、集約 'a' / ウィンドウ 'w' / 副問い合わせ 's' があるか。
+priv fn always_true(q: Ast, e: u32) -> bool {
+    q.expr(e) is .Lit(i) && truth(q.lits[i.to_u64()]) is .Some(true)
+}
+
+/// 式の中に、集約 'a' / ウィンドウ 'w' / 副問い合わせ 's' / 集約を含む関数 'f' があるか。
 priv fn find_node(q: Ast, e: u32, what: u8) -> bool {
+    last_node(q, e, what) != NONE
+}
+
+/// 式の中で最後に現れる、集約 'a' / ウィンドウ 'w' / 副問い合わせ 's' / 関数 'f' の番号。なければ NONE。
+priv fn last_node(q: Ast, e: u32, what: u8) -> u32 {
+    if e == NONE {
+        return NONE
+    }
     match q.expr(e) {
-        .Agg(_) => what == 'a'
+        .Agg(i) => if what == 'a' || what == 'f' { i } else { NONE }
         .Win(i) => {
             if what == 'w' {
-                return true
+                return i
             }
             let call = q.calls[i.to_u64()]
-            for a in call.args {
-                if find_node(q, a, what) {
-                    return true
-                }
-            }
+            let items = call.args.clone()
             if call.window != NONE {
                 let w = q.windows[call.window.to_u64()]
                 for p in w.partition {
-                    if find_node(q, p, what) {
-                        return true
-                    }
+                    items.push(p)
                 }
                 for o in w.order {
-                    if find_node(q, o.e, what) {
-                        return true
-                    }
+                    items.push(o.e)
                 }
             }
-            false
+            last_in_list(q, items, what)
         }
-        .Sub(_) | .Exists(_) | .Pick { .. } => what == 's'
-        .InSel { a, .. } => what == 's' || find_node(q, a, what)
-        .Un { a, .. } | .IsNull { a, .. } | .Truth { a, .. } | .Cast { a, .. } | .Collate { a, .. } | .Store { a, .. } | .Strict { a, .. } => find_node(q, a, what)
-        .Bin { a, b, .. } | .Cmp { a, b, .. } | .CmpRow { a, b, .. } | .Merge { a, b } => find_node(q, a, what) || find_node(q, b, what)
-        .Between { a, list, .. } | .InList { a, list, .. } => find_node(q, a, what) || find_in_list(q, q.lists[list.to_u64()], what)
+        .Sub(s) | .Exists(s) | .Pick { sel: s, .. } => if what == 's' { s } else { NONE }
+        .InSel { a, sel, .. } => if what == 's' { sel } else { last_node(q, a, what) }
+        .Un { a, .. } | .IsNull { a, .. } | .Truth { a, .. } | .Cast { a, .. } | .Collate { a, .. } | .Store { a, .. } | .Strict { a, .. } => last_node(q, a, what)
+        .Bin { a, b, .. } | .Cmp { a, b, .. } | .CmpRow { a, b, .. } | .Merge { a, b } => last_in_list(q, [a, b], what)
+        .Between { a, list, .. } | .InList { a, list, .. } => {
+            let n = last_in_list(q, q.lists[list.to_u64()], what)
+            if n != NONE { n } else { last_node(q, a, what) }
+        }
         .Case { base, list, last, .. } => {
-            (base != NONE && find_node(q, base, what)) || (last != NONE && find_node(q, last, what)) || find_in_list(q, q.lists[list.to_u64()], what)
+            let n = last_node(q, last, what)
+            if n == NONE {
+                n = last_in_list(q, q.lists[list.to_u64()], what)
+            }
+            if n != NONE { n } else { last_node(q, base, what) }
         }
-        .Row(list) => find_in_list(q, q.lists[list.to_u64()], what)
-        .Func(f) => find_in_list(q, q.calls[f.to_u64()].args, what)
-        .Raise { msg, .. } => msg != NONE && find_node(q, msg, what)
-        _ => false
+        .Row(list) => last_in_list(q, q.lists[list.to_u64()], what)
+        .Func(f) => if what == 'f' { f } else { last_in_list(q, q.calls[f.to_u64()].args, what) }
+        .Raise { msg, .. } => last_node(q, msg, what)
+        _ => NONE
     }
 }
 
-priv fn find_in_list(q: Ast, items: [u32], what: u8) -> bool {
-    for a in items {
-        if find_node(q, a, what) {
-            return true
+priv fn last_in_list(q: Ast, items: [u32], what: u8) -> u32 {
+    for i in 0..items.len() {
+        let n = last_node(q, items[items.len() - 1 - i], what)
+        if n != NONE {
+            return n
         }
     }
-    false
+    NONE
 }
 
 pub fn Comp.name(mut c: Comp, db: Db, e: u32, id: u32) fails { Error } {
@@ -790,9 +818,17 @@ pub fn Comp.expr(mut c: Comp, db: Db, e: u32) fails { Error } {
                 c.set(e, .Lit((c.q.lits.len() - 1).to_u32()))
             }
         }
-        .Bin { a, b, .. } => {
+        .Bin { op, a, b } => {
+            let core = if c.scopes.len() > 0 { c.scopes[c.scopes.len() - 1].core } else { NONE }
+            let before = if core == NONE { NONE } else { c.q.cores[core.to_u64()].misused }
             c.scalar(db, a)?
             c.scalar(db, b)?
+            // 片方が常に真の OR は計算しないので、置けない集約があってもよい。
+            if op is .Or && core != NONE && c.q.cores[core.to_u64()].misused != before && [a, b].any(|x| always_true(c.q, x)) {
+                c.q.cores[core.to_u64()].misused = before
+                c.q.lits.push(.Int(1))
+                c.set(e, .Lit((c.q.lits.len() - 1).to_u32()))
+            }
         }
         .Cmp { op, a, b, .. } => c.compare(db, e, op, a, b)?
         .Between { a, list, neg } => {
@@ -1068,7 +1104,7 @@ pub fn Comp.aggregate(mut c: Comp, db: Db, e: u32, id: u32, agg: Agg, over: bool
     if window_only(agg) && !over {
         fail sql_error("misuse of window function $name()")
     }
-    if !c.ban.is_empty() || here == 0 || c.scopes[here - 1].in_agg {
+    if !c.ban.is_empty() || here == 0 || c.scopes[here - 1].in_agg || !c.scopes[here - 1].agg {
         fail sql_error("misuse of ${if over { "window" } else { "aggregate" }} function $name()")
     }
     let args = c.q.calls[at].args.clone()
@@ -1125,13 +1161,13 @@ pub fn Comp.aggregate(mut c: Comp, db: Db, e: u32, id: u32, agg: Agg, over: bool
         }
     }
     let home = if owner < 0 { here - 1 } else { owner.to_u64() }
-    if !c.scopes[home].agg || c.scopes[home].core == NONE {
-        fail sql_error("misuse of aggregate function $name()")
-    }
-    if c.scopes[home].in_agg {
+    if c.scopes[home].in_agg || c.scopes[home].core == NONE {
         fail sql_error("misuse of aggregate: $name()")
     }
     let core = c.scopes[home].core.to_u64()
+    if c.scopes[home].rows {
+        c.q.cores[core].misused = id
+    }
     c.q.cores[core].aggs.push(id)
     c.q.cores[core].aggregate = true
     for k in home + 1..here {

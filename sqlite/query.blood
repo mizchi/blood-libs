@@ -564,7 +564,16 @@ priv fn emit(q: Ast, db: Db, mut x: Exec, mut out: Sink) -> bool fails { Error }
 }
 
 priv fn take_shot(x: Exec, c: Core) -> Shot {
-    Shot { rows: [x.cur[f.cur.to_u64()].clone() for f in c.from], slots: [] }
+    Shot { rows: [keep_row(x, f) for f in c.from], slots: [] }
+}
+
+/// 後から読み直せる形で行を写す。表値関数の行は次に呼ぶと消えるので、値ごと写す。
+priv fn keep_row(x: Exec, f: Source) -> Row {
+    let r = x.cur[f.cur.to_u64()]
+    if f.virtual is .None || r.kind != 3 {
+        return r.clone()
+    }
+    Row { kind: 2, rowid: r.index.to_i64(), vals: x.stores[r.store.to_u64()][r.index].clone(), ..Row.empty() }
 }
 
 priv fn restore(mut x: Exec, c: Core, s: Shot) {
@@ -703,6 +712,120 @@ priv fn bind_record(p: Pager, c: Cursor, mut x: Exec, cur: u64, table: u32, rowi
     x.cur[cur].parse()
 }
 
+/// OR の条件ごとに表値関数を呼ぶとき、同じ rowid の行を 2 度使わないための関門
+priv struct Gate { conds: Vec<u32>, old: Set<u64>, new: Vec<u64> }
+
+/// 表値関数を、OR の条件ごと、IN の値ごとに呼ぶ。
+priv fn scan_calls(q: Ast, db: Db, mut x: Exec, core: u32, depth: u64, v: Level, f: Source, args: [Probe], alts: [Alt], mut gates: Vec<Gate>, mut hit: bool, mut out: Sink) -> bool fails { Error } {
+    if alts.is_empty() {
+        // 値が 1 つずつに決まる引数は、先にまとめて求める。
+        let values: Vec<Value> = []
+        for p in args {
+            if p.how != '=' {
+                break
+            }
+            values.push(eval(q, db, mut x, p.e)?)
+        }
+        return scan_values(q, db, mut x, core, depth, v, f, args, values, mut gates, mut hit, mut out)?
+    }
+    let at = gates.len()
+    gates.push(Gate { conds: [], old: Set.new(), new: [] })
+    for a in alts {
+        gates[at].conds = a.conds.clone()
+        if scan_calls(q, db, mut x, core, depth, v, f, a.args, a.alts, mut gates, mut hit, mut out)? {
+            return true
+        }
+        for id in std.mem.replace(mut gates[at].new, []) {
+            let _ = gates[at].old.insert(id)
+        }
+    }
+    gates.truncate(at)
+    false
+}
+
+/// 残りの引数の値を順に決め、そろったら関数を呼んで行を読む。
+priv fn scan_values(q: Ast, db: Db, mut x: Exec, core: u32, depth: u64, v: Level, f: Source, args: [Probe], values: [Value], mut gates: Vec<Gate>, mut hit: bool, mut out: Sink) -> bool fails { Error } {
+    let at = values.len()
+    if at < args.len() {
+        for more in argument_values(q, db, mut x, args, at)? {
+            let next = values.to_vec()
+            for value in more {
+                next.push(value.clone())
+            }
+            if scan_values(q, db, mut x, core, depth, v, f, args, next, mut gates, mut hit, mut out)? {
+                return true
+            }
+        }
+        return false
+    }
+    let cur = v.cur.to_u64()
+    x.stores[cur] = virtual_rows(db, f, values, mut x.opened)?
+    x.cur[cur].store = v.cur
+    if !(f.virtual is .Pragma) {
+        let _ = x.marked.insert(v.cur)
+    }
+    for i in 0..x.stores[cur].len() {
+        x.cur[cur].kind = 3
+        x.cur[cur].index = i
+        if passes(q, db, mut x, i, mut gates)? && visit(q, db, mut x, core, depth, v, mut hit, mut out)? {
+            return true
+        }
+    }
+    false
+}
+
+/// at 番目の引数に渡す値を順に返す。行値の IN なら、続く引数の分も組にする。
+priv fn argument_values(q: Ast, db: Db, mut x: Exec, args: [Probe], at: u64) -> Vec<Vec<Value>> fails { Error } {
+    let p = args[at]
+    if p.how == '=' {
+        return [[eval(q, db, mut x, p.e)?]]
+    }
+    if p.how != 't' {
+        return [[value.clone()] for value in probe_values(q, db, mut x, p, false)?]
+    }
+    let group: Vec<Probe> = []
+    for a in args[at..] {
+        if a.how != 't' || a.list != p.list {
+            break
+        }
+        group.push(a)
+    }
+    let rows: Vec<Vec<Value>> = []
+    for row in run_select(q, db, mut x, p.list, std.u64.MAX)? {
+        let some = [apply_affinity(row[a.e.to_u64()].clone(), a.aff) for a in group]
+        if !some.any(|value| value.is_null()) {
+            rows.push(move some)
+        }
+    }
+    // 本家は引数の順に並べた索引から読む。
+    let keys: Vec<u64> = [i for i in 0..group.len()]
+    rows.sort_by(|a, b| compare_fields(a, b, group, keys))
+    rows.dedup_by(|a, b| compare_fields(a, b, group, keys) is .Equal)
+    rows
+}
+
+priv fn compare_fields(a: [Value], b: [Value], group: [Probe], keys: [u64]) -> Ordering {
+    for k in keys {
+        let c = compare_values(a[k], b[k], group[k].coll)
+        if !(c is .Equal) {
+            return c
+        }
+    }
+    .Equal
+}
+
+/// 内側の関門から順に、条件を満たし、前の条件で読んでいない行だけを通す。
+priv fn passes(q: Ast, db: Db, mut x: Exec, id: u64, mut gates: Vec<Gate>) -> bool fails { Error } {
+    for k in 0..gates.len() {
+        let at = gates.len() - 1 - k
+        if !holds(q, db, mut x, gates[at].conds)? || gates[at].old.contains(id) {
+            return false
+        }
+        gates[at].new.push(id)
+    }
+    true
+}
+
 priv fn scan(q: Ast, db: Db, mut x: Exec, core: u32, depth: u64, v: Level, mut hit: bool, mut out: Sink) -> bool fails { Error } {
     let cur = v.cur.to_u64()
     let f = q.cores[core.to_u64()].from[v.src.to_u64()]
@@ -727,15 +850,8 @@ priv fn scan(q: Ast, db: Db, mut x: Exec, core: u32, depth: u64, v: Level, mut h
         'a' => scan_auto(q, db, mut x, core, depth, v, f, mut hit, mut out)?
         _ => {
             if !(f.virtual is .None) {
-                let args: Vec<Value> = []
-                for i in 0..v.args.len() {
-                    args.push(eval(q, db, mut x, v.args[i])?)
-                }
-                x.stores[cur] = virtual_rows(db, f, args, mut x.opened)?
-                x.cur[cur].store = v.cur
-                if !(f.virtual is .Pragma) {
-                    let _ = x.marked.insert(v.cur)
-                }
+                let gates: Vec<Gate> = []
+                return scan_calls(q, db, mut x, core, depth, v, f, v.args, v.alts, mut gates, mut hit, mut out)?
             }
             let store = x.cur[cur].store.to_u64()
             let n = x.stores[store].len()
