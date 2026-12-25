@@ -32,6 +32,16 @@ CORE = """(module
       (br_if $digit (i64.ne (local.get $n) (i64.const 0))))
     (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))
 """
+# 標準入力が閉じるまで読み続ける。
+WAIT = """(module
+  (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "\\10\\00\\00\\00\\01\\00\\00\\00")
+  (func (export "_start")
+    (loop $more
+      (drop (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
+      (br_if $more (i32.load (i32.const 8))))))
+"""
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--wasm", required=True, type=pathlib.Path, help="ビルド済みの playground.wasm.main")
@@ -121,6 +131,23 @@ exec clang "$@"
             other.write_bytes(wasm.read_bytes() + b"\0\2\1x")
             check(f"{name} 別の入力の記録を渡す", [tool, "compile", other, out, counts], "")
             expect(f"{name} 別の入力の記録は使わない", not mark.exists())
+
+    # 動いている間にも、記録は時計の合図で保存される。その後の書き直しが途中で失敗したら、前の記録と混ざらないように空にする。
+    if platform.system() == "Linux" and not arm:
+        (work / "wait.wat").write_text(WAIT)
+        subprocess.run(["wasm-tools", "parse", work / "wait.wat", "-o", work / "wait.wasm"], check=True)
+        out, counts = work / "wait", work / "wait.counts"
+        check("待ち続ける実行ファイルを作る", [tool, "compile", work / "wait.wasm", out], "", tier="count")
+        running = subprocess.Popen([out], stdin=subprocess.PIPE, env={**os.environ, "WASM_COUNTS": str(counts)},
+                                   preexec_fn=lambda: signal.signal(signal.SIGXFSZ, signal.SIG_IGN))
+        limit = time.monotonic() + 60
+        while not (counts.exists() and counts.stat().st_size) and time.monotonic() < limit:
+            time.sleep(0.01)
+        saved = counts.exists() and counts.stat().st_size > 16
+        resource.prlimit(running.pid, resource.RLIMIT_FSIZE, (16, 16))
+        running.stdin.close()
+        expect("動いている間の記録の保存", saved)
+        expect("書き直しに失敗した記録", running.wait(timeout=60) == 0 and counts.stat().st_size == 0)
 
     # 一度読んだ入力は、読み直さずにファイルの番号と変更時刻から引く。書き換えた入力を、前の中身と取り違えてはいけない。
     # 2 つのモジュールは同じ大きさで、答えだけが違う。
