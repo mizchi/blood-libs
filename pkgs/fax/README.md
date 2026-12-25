@@ -5,7 +5,7 @@ Reads and writes the black and white images of fax machines (CCITT Group 3 and G
 A port of the Rust crate [`fax`](https://crates.io/crates/fax) 0.2.7. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@fax-v0.1.0 --path pkgs/fax
+blood pkg add github:mizchi/blood_libs@fax-v0.1.0 --path pkgs/fax
 ```
 
 ```blood

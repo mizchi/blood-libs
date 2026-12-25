@@ -91,7 +91,7 @@ def check_interop(directory, cli, flatc, schema, sample):
 
 def check_export(directory, cli):
     kv = directory / "kv"
-    run("blood", "build", "playground.kv.main", "-o", kv)
+    run("blood", "build", "blood_libs.kv.main", "-o", kv)
     wal = directory / "source.wal"
     run(kv, "--db", wal, "put", "z", "old")
     run(kv, "--db", wal, "put", "z", "new")
@@ -121,7 +121,7 @@ if __name__ == "__main__":
         root = Path(tmp)
         check_rejected_fields(root)
         snapshot = root / "snapshot"
-        run("blood", "build", "playground.snapshot.main", "-o", snapshot)
+        run("blood", "build", "blood_libs.snapshot.main", "-o", snapshot)
         schema = check_schema(root, snapshot)
         check_interop(root, snapshot, compiler, schema, json.loads(Path("examples/snapshot.json").read_bytes()))
         check_interop(root, snapshot, compiler, schema, {"entries": []})

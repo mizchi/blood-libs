@@ -5,7 +5,7 @@ Small templates with only branches and loops.
 A port of the Rust crate [`tinytemplate`](https://crates.io/crates/tinytemplate) 1.2.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@tinytemplate-v0.1.0 --path pkgs/tinytemplate
+blood pkg add github:mizchi/blood_libs@tinytemplate-v0.1.0 --path pkgs/tinytemplate
 ```
 
 ```blood

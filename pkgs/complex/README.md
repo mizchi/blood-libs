@@ -5,7 +5,7 @@ Complex numbers.
 A port of the Rust crate [`num-complex`](https://crates.io/crates/num-complex) 0.4.6. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@complex-v0.1.0 --path pkgs/complex
+blood pkg add github:mizchi/blood_libs@complex-v0.1.0 --path pkgs/complex
 ```
 
 ```blood

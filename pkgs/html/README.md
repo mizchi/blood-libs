@@ -5,7 +5,7 @@ Parses HTML into a tree by the same rules as browsers, and writes it back out.
 A port of the Rust crates [`markup5ever`](https://crates.io/crates/markup5ever) 0.39.0 and [`html5ever`](https://crates.io/crates/html5ever) 0.39.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@html-v0.1.0 --path pkgs/html
+blood pkg add github:mizchi/blood_libs@html-v0.1.0 --path pkgs/html
 ```
 
 ```blood

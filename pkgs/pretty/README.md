@@ -5,7 +5,7 @@ A pretty printer that chooses where to break lines to fit a width (Wadler's meth
 A port of the Rust crate [`pretty`](https://crates.io/crates/pretty) 0.12.5. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@pretty-v0.1.0 --path pkgs/pretty
+blood pkg add github:mizchi/blood_libs@pretty-v0.1.0 --path pkgs/pretty
 ```
 
 ```blood

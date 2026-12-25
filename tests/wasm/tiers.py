@@ -44,7 +44,7 @@ WAIT = """(module
 """
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--wasm", required=True, type=pathlib.Path, help="ビルド済みの playground.wasm.main")
+parser.add_argument("--wasm", required=True, type=pathlib.Path, help="ビルド済みの blood_libs.wasm.main")
 args = parser.parse_args()
 tool = args.wasm.resolve()
 arm = platform.machine() in ("aarch64", "arm64")

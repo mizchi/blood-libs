@@ -11,7 +11,7 @@ DEFAULT = ["testsuite/*.wast", "testsuite/proposals/wide-arithmetic/*.wast",
            "component-model/test/*/*.wast"]
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--tool", type=pathlib.Path, help="ビルド済みの playground.wasm.wast.main")
+parser.add_argument("--tool", type=pathlib.Path, help="ビルド済みの blood_libs.wasm.wast.main")
 parser.add_argument("--out", type=pathlib.Path, help="生成した C を残す場所")
 parser.add_argument("--opt", default="1")
 parser.add_argument("--ordered", action="store_true", help="定数の表を使う経路を試す")
@@ -36,7 +36,7 @@ scratch = tempfile.TemporaryDirectory()
 args.out = args.out or pathlib.Path(scratch.name)
 if not args.tool:
     args.tool = pathlib.Path(scratch.name) / "wast"
-    subprocess.run(["blood", "build", "playground.wasm.wast.main", "--release", "-o", args.tool], check=True,
+    subprocess.run(["blood", "build", "blood_libs.wasm.wast.main", "--release", "-o", args.tool], check=True,
                    cwd=pathlib.Path(__file__).resolve().parents[2], stdout=sys.stderr)
 
 FLAGS = ["-x", "c", "-std=gnu11", "-w", "-ffp-contract=off", "-fwrapv", "-fno-math-errno",

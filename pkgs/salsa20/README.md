@@ -5,7 +5,7 @@ Salsa20, XSalsa20 and the secretbox of NaCl.
 A port of the Rust crates [`salsa20`](https://crates.io/crates/salsa20) 0.11.0 and [`crypto_secretbox`](https://crates.io/crates/crypto_secretbox) 0.1.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@salsa20-v0.1.0 --path pkgs/salsa20
+blood pkg add github:mizchi/blood_libs@salsa20-v0.1.0 --path pkgs/salsa20
 ```
 
 ```blood

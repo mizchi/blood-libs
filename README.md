@@ -1,4 +1,4 @@
-# Blood Playground
+# Blood Libs
 
 Experiments with command line tools and libraries written in [Blood](https://blood-lang.org/) 0.0.22. There is also a model checker for the WAL that runs in the browser.
 
@@ -27,15 +27,18 @@ Every library is a package of its own in [`pkgs/`](pkgs). There are 151. Each ha
 To add one to your project, name its tag and its folder. The packages it needs from this repository come along.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@heck-v0.1.0 --path pkgs/heck
+blood pkg add github:mizchi/blood_libs@heck-v0.1.0 --path pkgs/heck
 ```
 
-**Use the same version for all packages from here.** Blood does not accept two packages that bring the same dependency from different commits, even if its contents are the same. So every release tags all packages at one commit.
+**Packages that depend on each other, directly or through another package, are released together with one version.** Blood does not accept two packages that bring the same dependency from different commits, even if its contents are the same. So when you use `css` and `html`, for example, take the same version of both. All other packages have versions of their own, and any versions of them can be mixed.
+
+Only packages that have changed since their last release get a new tag. Changes to nothing but a README or tests do not count, because they make no difference to the projects that use the package.
 
 ```sh
-just tags                # list the tags that a release would make
-just tags --push         # make them at the current commit, and push them
-just tags --set 0.2.0    # change the version of all packages, before the next release
+just tags                     # show what has changed since the last release
+just tags --bump patch        # raise the version of what has changed (0.1.0 → 0.1.1)
+just tags --bump minor css    # raise only css and the packages released with it (0.1.0 → 0.2.0)
+just tags --push              # when that is merged into main: tag the new versions there and push the tags
 ```
 
 What is not meant for other projects is outside `pkgs/`: [the command-line programs](cli), [the benchmarks](bench), [the comparison with the original crates](tests/crates), and [a model of the WAL that runs in the browser](web/model).

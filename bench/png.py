@@ -34,7 +34,7 @@ def build(tmp, bench):
     moon = build_moon(tmp)
     blood = tmp / "png"
     def compile_blood(entry, target):
-        sp.run(["blood", "build", f"playground.{entry}.main", "--release", "--opt", "3", "-o", target],
+        sp.run(["blood", "build", f"blood_libs.{entry}.main", "--release", "--opt", "3", "-o", target],
                check=True, cwd=ROOT)
     compile_blood("png", blood)
     if bench:

@@ -5,7 +5,7 @@ Expands `~`, `$NAME` and `${NAME:-default}`. The environment is passed as a func
 A port of the Rust crate [`shellexpand`](https://crates.io/crates/shellexpand) 3.1.2. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@shellexpand-v0.1.0 --path pkgs/shellexpand
+blood pkg add github:mizchi/blood_libs@shellexpand-v0.1.0 --path pkgs/shellexpand
 ```
 
 ```blood

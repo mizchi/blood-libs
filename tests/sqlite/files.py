@@ -777,7 +777,7 @@ def main():
     Blood.batch = args.batch
     binary = args.bin or str(ROOT / "dist/sqlite")
     if not args.bin:
-        subprocess.run(["blood", "build", "--release", "playground.sqlite.main", "-o", binary], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["blood", "build", "--release", "blood_libs.sqlite.main", "-o", binary], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
     start = time.time()
     with tempfile.TemporaryDirectory(prefix="blood-sqlite-") as tmp:
         folder = pathlib.Path(tmp)

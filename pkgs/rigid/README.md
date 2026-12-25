@@ -2,10 +2,10 @@
 
 Rigid bodies in 2D and 3D, and breakable voxels in 3D, with SIMD and threads. It needs only the standard library of Blood.
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood-playground).
+Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
 ```sh
-blood pkg add github:mizchi/blood-playground@rigid-v0.1.0 --path pkgs/rigid --caps Scheduler
+blood pkg add github:mizchi/blood_libs@rigid-v0.1.0 --path pkgs/rigid --caps Scheduler
 ```
 
 `--caps Scheduler` lets it use threads.

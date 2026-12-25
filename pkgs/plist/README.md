@@ -5,7 +5,7 @@ Reads and writes the settings files of Apple (plist), both as XML and in binary 
 A port of the Rust crate [`plist`](https://crates.io/crates/plist) 1.11.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@plist-v0.1.0 --path pkgs/plist
+blood pkg add github:mizchi/blood_libs@plist-v0.1.0 --path pkgs/plist
 ```
 
 ```blood

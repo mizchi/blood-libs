@@ -5,7 +5,7 @@ An encoding for the bodies of emails.
 A port of the Rust crate [`quoted_printable`](https://crates.io/crates/quoted_printable) 0.5.2. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@quoted_printable-v0.1.0 --path pkgs/quoted_printable
+blood pkg add github:mizchi/blood_libs@quoted_printable-v0.1.0 --path pkgs/quoted_printable
 ```
 
 ```blood

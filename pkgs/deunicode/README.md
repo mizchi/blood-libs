@@ -5,7 +5,7 @@ Turns any character into ASCII that reads much the same.
 A port of the Rust crate [`deunicode`](https://crates.io/crates/deunicode) 1.6.2. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@deunicode-v0.1.0 --path pkgs/deunicode
+blood pkg add github:mizchi/blood_libs@deunicode-v0.1.0 --path pkgs/deunicode
 ```
 
 ```blood

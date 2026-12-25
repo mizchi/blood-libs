@@ -2,10 +2,10 @@
 
 Counts and draws the pixels that differ between two RGBA8 images, with SIMD and threads. A port of the MoonBit library [mizchi/pixelmatch](https://github.com/mizchi/pixelmatch-mbt) 0.6.2, whose algorithm comes from [mapbox/pixelmatch](https://github.com/mapbox/pixelmatch).
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood-playground).
+Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
 ```sh
-blood pkg add github:mizchi/blood-playground@pixelmatch-v0.1.0 --path pkgs/pixelmatch --caps Scheduler
+blood pkg add github:mizchi/blood_libs@pixelmatch-v0.1.0 --path pkgs/pixelmatch --caps Scheduler
 ```
 
 `--caps Scheduler` lets it use threads.

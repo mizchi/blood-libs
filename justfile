@@ -4,13 +4,13 @@ run *args:
     blood run -- "$@"
 
 ripple:
-    blood run playground.ripple.main
+    blood run blood_libs.ripple.main
 
 pixelmatch *args:
-    blood run --release playground.pixelmatch.main -- "$@"
+    blood run --release blood_libs.pixelmatch.main -- "$@"
 
 png *args:
-    blood run --release playground.png.main -- "$@"
+    blood run --release blood_libs.png.main -- "$@"
 
 png-test:
     BLOOD_NO_VERDICT_CACHE=1 blood test -k PNG --engine native
@@ -20,7 +20,7 @@ png-bench *args:
     python3 bench/png.py --bench "$@"
 
 parquet *args:
-    blood run playground.parquet.main -- "$@"
+    blood run blood_libs.parquet.main -- "$@"
 
 ports-test:
     BLOOD_NO_VERDICT_CACHE=1 blood test -k Ripple --engine native
@@ -40,7 +40,7 @@ ports-bench *args:
     python3 bench/ports.py "$@"
 
 physics-demo *args:
-    blood run --release playground.physdemo.main -- "$@"
+    blood run --release blood_libs.physdemo.main -- "$@"
 
 physics-test:
     BLOOD_NO_VERDICT_CACHE=1 blood test pkgs/sand --engine native
@@ -50,7 +50,7 @@ physics-bench *args:
     python3 bench/physics.py "$@"
 
 sqlite *args:
-    blood run --release playground.sqlite.main -- "$@"
+    blood run --release blood_libs.sqlite.main -- "$@"
 
 # 本家 SQLite (Python の sqlite3) との差分テスト。差が 1 件でもあれば失敗する。
 sqlite-test:
@@ -75,19 +75,19 @@ sqlite-bench *args:
     python3 bench/sqlite.py "$@"
 
 plan *args:
-    blood run playground.plan.main -- "$@"
+    blood run blood_libs.plan.main -- "$@"
 
 kv *args:
-    blood run playground.kv.main -- "$@"
+    blood run blood_libs.kv.main -- "$@"
 
 flat *args:
-    blood run playground.snapshot.main -- "$@"
+    blood run blood_libs.snapshot.main -- "$@"
 
 flat-derive:
     blood show snapshot.Entry snapshot.Snapshot --expanded | sed -n '/^impl flatbuffers\.FlatBuffers /,/^}/p'
 
 flat-schema:
-    schema=$(blood run playground.snapshot.main -- schema) && printf '%s\n' "$schema" > examples/snapshot.fbs
+    schema=$(blood run blood_libs.snapshot.main -- schema) && printf '%s\n' "$schema" > examples/snapshot.fbs
 
 flat-test:
     BLOOD_NO_VERDICT_CACHE=1 blood test pkgs/snapshot/flat_snapshot_tests.blood --engine native
@@ -101,10 +101,10 @@ habits-bench *args:
     blood bench bench/habits.blood "$@"
 
 kv-diff *args:
-    blood run playground.kv.diff.main -- "$@"
+    blood run blood_libs.kv.diff.main -- "$@"
 
 kv-derive:
-    blood show playground.kv.diff.Diff --expanded
+    blood show blood_libs.kv.diff.Diff --expanded
 
 kv-linear:
     #!/usr/bin/env python3
@@ -166,7 +166,7 @@ _build-wasm name:
         blood build wal_model --emit cdylib --target wasm32-unknown-unknown --release --opt z -o web/checker.wasm
     else
         mkdir -p dist
-        blood build playground.kv.wasm.main --target wasm32-wasip1 --release --opt z -o dist/kv.wasm
+        blood build blood_libs.kv.wasm.main --target wasm32-wasip1 --release --opt z -o dist/kv.wasm
     fi
 
 wasm-demo: wasm
@@ -176,18 +176,18 @@ wasm-test: wasm
     #!/usr/bin/env bash
     set -eu
     wasm-tools validate dist/kv.wasm
-    native=$(blood run playground.kv.wasm.main < examples/kv.json)
+    native=$(blood run blood_libs.kv.wasm.main < examples/kv.json)
     wasm=$(wasmtime dist/kv.wasm < examples/kv.json)
     test "$native" = "$wasm"
     wal=$(mktemp)
     trap 'rm -f "$wal"' EXIT
-    blood run playground.kv.main -- --db "$wal" put language '日本語' >/dev/null
+    blood run blood_libs.kv.main -- --db "$wal" put language '日本語' >/dev/null
     test "$(wasmtime dist/kv.wasm < "$wal")" = '{"language":"日本語"}'
     echo "WASI とネイティブの出力が一致し、WAL の読み込みに成功しました"
 
 # Wasm ランタイム（pkgs/wasm/README.md）。
 wasm-rt *args:
-    blood run --release playground.wasm.main -- "$@"
+    blood run --release blood_libs.wasm.main -- "$@"
 
 wasm-rt-test:
     #!/usr/bin/env bash
@@ -195,8 +195,8 @@ wasm-rt-test:
     BLOOD_NO_VERDICT_CACHE=1 blood test -k Wasm --engine native
     tools=$(mktemp -d)
     trap 'rm -rf "$tools"' EXIT
-    blood build playground.wasm.wast.main --release -o "$tools/wast"
-    blood build playground.wasm.main --release -o "$tools/wasm"
+    blood build blood_libs.wasm.wast.main --release -o "$tools/wast"
+    blood build blood_libs.wasm.main --release -o "$tools/wasm"
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast"
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --strict
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --ordered
@@ -225,7 +225,7 @@ wasm-rt-test-arm:
     set -euo pipefail
     tools=$(mktemp -d)
     trap 'rm -rf "$tools"' EXIT
-    blood build playground.wasm.wast.main --release -o "$tools/wast"
+    blood build blood_libs.wasm.wast.main --release -o "$tools/wast"
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --arm --opt 0
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --arm --opt 0 --fast
     python3 tests/wasm/arithmetic.py --quiet --tool "$tools/wast" --arm --opt 0 --fast
@@ -239,7 +239,7 @@ wasm-rt-bench *args:
 wasm-rt-bench-async *args:
     python3 bench/wasm_async.py "$@"
 
-# 公開用のタグ。引数なしでは並べるだけで、--push で全パッケージにまとめて付ける。
+# 公開用のタグ。引数なしでは前の公開からの変化を示すだけで、--bump で版を上げ、--push でタグを付ける。
 tags *args:
     python3 tools/tags.py "$@"
 

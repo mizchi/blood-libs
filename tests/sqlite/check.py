@@ -346,7 +346,7 @@ def build():
     out = ROOT / "dist" / "sqlite"
     out.parent.mkdir(exist_ok=True)
     env = dict(os.environ, PATH=f"{Path.home()}/.blood/bin:{os.environ['PATH']}")
-    subprocess.run(["blood", "build", "--release", "playground.sqlite.main", "-o", str(out)], cwd=ROOT, env=env, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["blood", "build", "--release", "blood_libs.sqlite.main", "-o", str(out)], cwd=ROOT, env=env, check=True, stdout=subprocess.DEVNULL)
     return str(out)
 
 

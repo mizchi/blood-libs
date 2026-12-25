@@ -8,7 +8,7 @@
 Ports of the Rust crates [`ctr`](https://crates.io/crates/ctr) 0.10.1, [`cbc`](https://crates.io/crates/cbc) 0.2.1, [`ecb`](https://crates.io/crates/ecb) 0.2.1, [`ccm`](https://crates.io/crates/ccm) 0.6.1, [`cmac`](https://crates.io/crates/cmac) 0.8.0, [`aes-kw`](https://crates.io/crates/aes-kw) 0.3.1 and [`cfb-mode`](https://crates.io/crates/cfb-mode) 0.9.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@cipher-v0.1.0 --path pkgs/cipher
+blood pkg add github:mizchi/blood_libs@cipher-v0.1.0 --path pkgs/cipher
 ```
 
 ## ctr, cbc, ecb, cfb-mode

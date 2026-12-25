@@ -5,7 +5,7 @@ Short random identifiers that are safe in URLs.
 A port of the Rust crate [`nanoid`](https://crates.io/crates/nanoid) 0.5.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@nanoid-v0.1.0 --path pkgs/nanoid
+blood pkg add github:mizchi/blood_libs@nanoid-v0.1.0 --path pkgs/nanoid
 ```
 
 ```blood

@@ -5,7 +5,7 @@ How similar two strings are.
 A port of the Rust crate [`strsim`](https://crates.io/crates/strsim) 0.11.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@strsim-v0.1.0 --path pkgs/strsim
+blood pkg add github:mizchi/blood_libs@strsim-v0.1.0 --path pkgs/strsim
 ```
 
 ```blood

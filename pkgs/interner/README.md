@@ -5,7 +5,7 @@ Gives equal strings the same small number. The text is packed into one buffer.
 A port of the Rust crate [`string-interner`](https://crates.io/crates/string-interner) 0.20.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@interner-v0.1.0 --path pkgs/interner
+blood pkg add github:mizchi/blood_libs@interner-v0.1.0 --path pkgs/interner
 ```
 
 ```blood

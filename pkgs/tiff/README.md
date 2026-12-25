@@ -1,11 +1,11 @@
 # tiff
 
-Reads TIFF and BigTIFF images. The table of values is read by `playground.ifd`.
+Reads TIFF and BigTIFF images. The table of values is read by `ifd`.
 
 A port of the Rust crate [`tiff`](https://crates.io/crates/tiff) 0.11.3. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@tiff-v0.1.0 --path pkgs/tiff
+blood pkg add github:mizchi/blood_libs@tiff-v0.1.0 --path pkgs/tiff
 ```
 
 ```blood

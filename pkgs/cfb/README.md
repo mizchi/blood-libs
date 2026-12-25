@@ -5,7 +5,7 @@ Reads and writes compound files (the container of DOC, XLS, MSG and MSI).
 A port of the Rust crate [`cfb`](https://crates.io/crates/cfb) 0.17.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@cfb-v0.1.0 --path pkgs/cfb
+blood pkg add github:mizchi/blood_libs@cfb-v0.1.0 --path pkgs/cfb
 ```
 
 ```blood

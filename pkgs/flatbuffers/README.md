@@ -2,10 +2,10 @@
 
 Reads and writes [FlatBuffers](https://flatbuffers.dev/). The code and the `.fbs` schema are generated from Blood structs with `@derive`.
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood-playground).
+Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
 ```sh
-blood pkg add github:mizchi/blood-playground@flatbuffers-v0.1.0 --path pkgs/flatbuffers
+blood pkg add github:mizchi/blood_libs@flatbuffers-v0.1.0 --path pkgs/flatbuffers
 ```
 
 ```blood
@@ -30,7 +30,7 @@ let fbs = flatbuffers.FlatBuffers.schema<Entries>() // the .fbs, for flatc
 ```blood excerpt
 @derive(flatbuffers.FlatBuffers, std.Json, Eq)
 @std.Json(deny_unknown_fields)
-@flatbuffers.FlatBuffers(fbs_namespace: "Playground.KV", identifier: "BKVS", extension: "bkvs")
+@flatbuffers.FlatBuffers(fbs_namespace: "BloodLibs.KV", identifier: "BKVS", extension: "bkvs")
 pub struct Snapshot {
     pub revision: u64 = 0
     pub entries: Vec<Entry>

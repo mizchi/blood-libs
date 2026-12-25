@@ -5,7 +5,7 @@ Reorders lines that mix in text written from right to left.
 A port of the Rust crate [`unicode-bidi`](https://crates.io/crates/unicode-bidi) 0.3.18. Written for [Blood](https://blood-lang.org/) 0.0.22.
 
 ```sh
-blood pkg add github:mizchi/blood-playground@bidi-v0.1.0 --path pkgs/bidi
+blood pkg add github:mizchi/blood_libs@bidi-v0.1.0 --path pkgs/bidi
 ```
 
 ```blood
