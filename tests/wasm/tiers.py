@@ -5,6 +5,7 @@
 初回の変換に対応した環境では、Clang での作り直しに逃げていないことも確かめる。
 x86-64 では、初回の実行回数の記録が、最適化した版を作るのに使われることも確かめる。
 初回用の機械語を収めたファイルが壊れていれば、動かす前に断ることも確かめる。
+キャッシュの入ったディレクトリを --dir で渡すと、動かす前に断ることも確かめる。
 同じ入力を読み直さずに済ませる仕組みが、書き換えた入力を取り違えないことも確かめる。
 裏の作業が途中で止まっても、次の回に、記録に合わせた版ができることも確かめる。
 clang と wasm-tools を PATH に入れておく。
@@ -169,6 +170,27 @@ exec clang "$@"
             # 待ち時間を超えて失敗しても、残さない。
             running.kill()
             running.wait()
+
+    # キャッシュの中の機械語をゲストが書き換えられると、囲いの外に出てしまう。入ったディレクトリは、どう書いても断る。
+    wasm, want, side = work / "core.wasm", "479001600\n", work / "cache-side"
+    side.mkdir()
+    (side / "up").symlink_to(work)
+    (side / "in").symlink_to(cache)
+    fresh = work / "fresh"
+    for label, dirs, place in (("そのもの", [cache], cache), ("ゲストでの名前を付けた", [f"{cache}::/data"], cache), ("上の", [work], cache),
+                               ("相対パスの", ["."], cache), ("根の", ["/"], cache), ("末尾に / のある", [f"{work}/"], cache),
+                               ("リンクの先の", [side / "in"], cache), ("リンクの先の上の", [f"{side / 'up'}::/"], cache),
+                               ("2 つ目の", [side, work], cache), ("改行の後の", [f"{side}\n{work}"], cache),
+                               ("置き場所がリンクのときの", [work], side / "in"), ("置き場所がまだないときの", [fresh], fresh / "a" / "b")):
+        fresh.mkdir(exist_ok=True)
+        for tier in ("quick", "best", ""):
+            env = {**os.environ, "BLOOD_WASM_CACHE": str(place), "BLOOD_WASM_TIER": tier}
+            done = subprocess.run([str(tool), "run", *(str(x) for d in dirs for x in ("--dir", d)), str(wasm)], cwd=work, env=env, capture_output=True, text=True)
+            expect(f"キャッシュの入った、{label}ディレクトリ {tier}", (done.returncode, done.stdout) == (2, "") and "contains the cache" in done.stderr)
+    # 入っていなければ、名前が似ていても動く。
+    check("キャッシュの隣のディレクトリ", [tool, "run", "--dir", side, "--dir", f"{side}::/data", wasm], want, tier="quick")
+    done = subprocess.run([tool, "run", "--dir", work / "none", wasm], env={**os.environ, "BLOOD_WASM_CACHE": str(cache), "BLOOD_WASM_TIER": "quick"}, capture_output=True, text=True)
+    expect("ないディレクトリ", done.returncode == 70 and "cannot open directory" in done.stderr)
 
     # 一度読んだ入力は、読み直さずにファイルの番号と変更時刻から引く。書き換えた入力を、前の中身と取り違えてはいけない。
     # 2 つのモジュールは同じ大きさで、答えだけが違う。

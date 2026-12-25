@@ -6,8 +6,7 @@ priv const USAGE: str = """
     just wasm-rt emit FILE.wasm
     """
 
-@derive(Copy)
-priv enum Stop { Usage }
+priv enum Stop { Usage, Exposed { dir: str, cache: str } }
 
 priv fn hex(bytes: [u8]) -> str {
     let out = std.bytes.Bytes.new()
@@ -70,6 +69,33 @@ priv fn cache_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("BLOOD_WASM_CACHE") is .Some(dir) { return dir }
     let base = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "${std.sys.Env.var_non_empty("HOME") ?? "."}/.cache"
     "$base/blood-wasm"
+}
+
+/// ゲストに見せるディレクトリ（WASM_DIRS と同じ形）のどれかに置き場所が入っていれば、断る。
+/// 置き場所にあるのは機械語なので、書き換えられると、ゲストが囲いの外に出てしまう。
+/// リンクを通しても見つかるよう、名前ではなくファイルの番号で比べる。
+priv fn refuse_exposed(dirs: str) needs { std.sys.Fs, std.sys.Env } fails { Stop, std.sys.IoError } {
+    let shown: Vec<(std.sys.FileId, str)> = []
+    for line in std.text.split(dirs, "\n") {
+        let host = if (try std.text.split_once(line, "::")) is .Ok(pair) { pair.before.clone() } else { line.clone() }
+        // 開けないものは、起動するときに同じ名前で断られる。
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(host))) is .Ok(st) {
+            if st.file_id() is .Some(id) { shown.push((id, host)) }
+        }
+    }
+    if shown.len() == 0 { return }
+    std.sys.Fs.make_dir_all(cache_dir())?
+    let cache = std.sys.Fs.resolve(cache_dir())?
+    // 置き場所から根まで、上のディレクトリを順に調べる。
+    let end = cache.len
+    loop {
+        let id = std.sys.Fs.stat(if end == 0 { "/" } else { cache[..end] })?.file_id()
+        for (other, dir) in shown {
+            if id == .Some(other) { fail .Exposed { dir: dir.clone(), cache: cache.clone() } }
+        }
+        if end == 0 { return }
+        end = std.text.rfind(cache[..end], "/") ?? 0
+    }
 }
 
 /// 入力から決まる実行ファイルの置き場所と、入力の目印。data は、置き場所を決めるために読んだときだけ入る。
@@ -345,6 +371,7 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Proces
                 i += 2
             }
             if i >= args.len() { fail .Usage }
+            if dirs != "" { refuse_exposed(dirs)? }
             o.quick = tier != "best"
             let (program, counts) = ready(args[i], o, tier != "quick")?
             let argv: Vec<str> = []
@@ -366,6 +393,10 @@ priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Proces
 pub fn start(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks } {
     try { run(args)? } catch {
         Stop.Usage => { std.sys.Stdio.eprintln(USAGE); 2 }
+        Stop.Exposed { dir, cache } => {
+            std.sys.Stdio.eprintln("--dir $dir: contains the cache $cache, whose machine code the program could then overwrite. Give a directory without it, or move it with BLOOD_WASM_CACHE")
+            2
+        }
         wasm.Error.Malformed(reason) => { std.sys.Stdio.eprintln("malformed: $reason"); 2 }
         wasm.Error.Invalid(reason) => { std.sys.Stdio.eprintln("invalid: $reason"); 2 }
         wasm.Error.Unlinkable(reason) => { std.sys.Stdio.eprintln("unlinkable: $reason"); 2 }
