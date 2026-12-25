@@ -1,40 +1,69 @@
 /// Natural order: `file2` before `file10`, as a person would sort names.
 namespace natord
 
-priv fn key(c: std.text.Char, fold: bool) -> u32 { if fold { std.text.lower_char(c) } else { c } }
+@derive(Copy)
+priv struct Read { c: u32, len: u64 }
 
+@inline(always)
+priv fn char_at(s: str, at: u64) -> Read {
+    let b = s.byte(at)
+    if b < 128 { return Read { c: b.to_u32(), len: 1 } }
+    let c = std.text.decode_char(s, at)
+    Read { c: c.c, len: c.len }
+}
+
+priv fn key(c: u32, fold: bool) -> u32 { if fold { std.text.lower_char(std.text.Char(c)) } else { c } }
+
+@inline
 priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
 
-priv fn digits_end(s: str, from: u64) -> u64 { std.text.skip_bytes(s, from) { b => std.text.is_ascii_digit(b) } }
+@inline
+priv fn digit_at(s: str, at: u64) -> bool { at < s.len() && is_digit(s.byte(at).to_u32()) }
 
+@inline(always)
 priv fn skip_space(s: str, from: u64) -> u64 {
     let at = from
     while at < s.len() {
-        let c = std.text.decode_char(s, at)
-        if !std.text.is_whitespace(c.c) { break }
+        let c = char_at(s, at)
+        if (c.c > ' ' && c.c < 128) || !std.text.is_whitespace(std.text.Char(c.c)) { break }
         at += c.len
     }
     at
 }
 
+// 同じバイトが続く長さ。文字の途中と、数字の並びの途中では切らない。
+priv fn same_start(a: [u8], b: [u8]) -> u64 {
+    let at = std.bytes.common_prefix_len(a, b)
+    while at > 0 && (is_digit(a[at - 1].to_u32()) || (at < a.len() && a[at] & 0xc0 == 0x80)) { at -= 1 }
+    at
+}
+
 /// White space only separates numbers. A number that starts with `0` is read as decimals, so `1.05` goes before `1.5`.
 pub fn compare(a: str, b: str, ignore_case: bool = false) -> Ordering {
-    let i: u64 = 0
-    let j: u64 = 0
+    let i = same_start(a, b)
+    let j = i
     loop {
         i = skip_space(a, i)
         j = skip_space(b, j)
         if i == a.len() || j == b.len() { return (a.len() - i).cmp(b.len() - j) }
-        let x = std.text.decode_char(a, i)
-        let y = std.text.decode_char(b, j)
+        let x = char_at(a, i)
+        let y = char_at(b, j)
         let order: Ordering = if is_digit(x.c) && is_digit(y.c) {
-            let (m, n) = (digits_end(a, i), digits_end(b, j))
-            // 0 で始まらない数は、桁の多い方が大きい。
-            let longer = if x.c == '0' || y.c == '0' { Ordering.Equal } else { (m - i).cmp(n - j) }
-            let found = longer.then(std.text.cmp(a[i..m], b[j..n]))
-            i = m
-            j = n
-            found
+            // 0 で始まる数は左から比べ、そうでない数は、まず桁の多い方を大きいとする。
+            let decimals = x.c == '0' || y.c == '0'
+            let first: Ordering = .Equal
+            loop {
+                let (more_a, more_b) = (digit_at(a, i), digit_at(b, j))
+                if !more_a || !more_b {
+                    if more_a != more_b { return if more_a { .Greater } else { .Less } }
+                    break
+                }
+                if first == .Equal { first = a.byte(i).cmp(b.byte(j)) }
+                if decimals && first != .Equal { return first }
+                i += 1
+                j += 1
+            }
+            first
         } else {
             i += x.len
             j += y.len
