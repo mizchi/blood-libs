@@ -1,113 +1,112 @@
-# Wasm ランタイム
+# Wasm runtime
 
-WebAssembly のモジュールとコンポーネントを実行する AOT ランタイム。変換器は Blood で書いてある。初回は C を経ずに機械語へ直してすぐ動かし、次からは C に直して Clang で最適化した実行ファイルを使う。WASI は preview1 と 0.3、それに 0.3 のコンポーネントが実際に使う範囲の 0.2 に対応する。
+An ahead-of-time (AOT) runtime that runs WebAssembly modules and components. The translator is written in Blood. The first run goes straight to machine code without going through C, so the program starts at once. Later runs use an executable that was turned into C and optimised by Clang. For WASI, it supports preview1, 0.3, and the part of 0.2 that 0.3 components actually use.
 
 ```sh
-just wasm-rt run app.wasm one two                 # 引数を渡して実行
-just wasm-rt run --dir . --env LANG app.wasm      # カレントディレクトリと環境変数 LANG を見せる
+just wasm-rt run app.wasm one two                 # run with arguments
+just wasm-rt run --dir . --env LANG app.wasm      # show it the current directory and the environment variable LANG
 just wasm-rt run --dir data::/ --env MODE=fast app.wasm
-just wasm-rt compile app.wasm app                 # 単体で動く実行ファイルにする
-just wasm-rt emit app.wasm > app.c                # 生成した C を見る
+just wasm-rt compile app.wasm app                 # make a standalone executable
+just wasm-rt emit app.wasm > app.c                # look at the generated C
 
-wasm-tools parse examples/shout.wat -o shout.wasm # コンポーネント 2 つの例
+wasm-tools parse examples/shout.wat -o shout.wasm # an example with 2 components
 just wasm-rt run shout.wasm                       # HELLO, COMPONENT MODEL!
 ```
 
-実行には Clang が要る（18 で確認）。モジュールかコンポーネントかは中身で見分ける。
+Running needs Clang (confirmed with 18). Whether the input is a module or a component is told from its contents.
 
-`run` は、初めての入力では機械語へ直接変換してすぐに動かし、最適化した版を裏で作る。次からは最適化した版を使い、起動だけで済む。初回が長くかかるプログラムも最後まで初回用の版で走るので、最初から最速で動かしたいときは `BLOOD_WASM_TIER=best` を指定する。どちらも `~/.cache/blood-wasm` に置き、入力・Clang・設定が同じ間は使い回す。
+When `run` sees an input for the first time, it translates it straight to machine code, runs it at once, and builds the optimised version in the background. From then on it uses the optimised version and only has to start it. A program whose first run takes long also runs to the end in the first-run version, so set `BLOOD_WASM_TIER=best` if you want full speed from the start. Both versions are kept in `~/.cache/blood-wasm` and are reused as long as the input, Clang and the settings are the same.
 
-機械語への直接変換は、次の環境で使う。それ以外では初回も Clang（`-O0`）で作り、計測に使った機械では 0.2〜1.1 秒かかった。
+Translating straight to machine code is used in the environments below. Elsewhere the first run is also built with Clang (`-O0`), which took 0.2–1.1 seconds on the machine used for the measurements.
 
-| CPU | OS | 確かめ方 |
+| CPU | OS | How it was checked |
 | --- | --- | --- |
-| x86-64（AVX2 と BMI2 を持つ `x86-64-v3` 以上） | Linux | 実機で全テスト |
-| AArch64（内積命令を持つもの。Apple Silicon は全機種） | Linux | QEMU のエミュレーションで全テスト |
-| AArch64 | macOS | **未実行。** 生成した C が macOS のヘッダでコンパイルできることだけを確かめた |
+| x86-64 (`x86-64-v3` or later, with AVX2 and BMI2) | Linux | All tests on real hardware |
+| AArch64 (with dot product instructions, which every Apple silicon model has) | Linux | All tests under QEMU emulation |
+| AArch64 | macOS | **Not run.** It was only checked that the generated C compiles with the macOS headers |
 
-[計測結果](bench/WASM.md) に、Wasmtime、Wasmer、WasmEdge、WAMR、WAVM との比較をまとめた。
+[The measurements](bench/WASM.md) compare it with Wasmtime, Wasmer, WasmEdge, WAMR and WAVM.
 
-## 対応範囲
+## What is supported
 
-| 種類 | 対応 | 未対応 |
+| Kind | Supported | Not supported |
 | --- | --- | --- |
-| コア | Wasm 2.0（SIMD、一括メモリ操作、参照型、複数値）、末尾呼び出し、複数メモリ、拡張定数式、relaxed SIMD、wide arithmetic | GC、例外、スレッド、memory64、型付き関数参照、ページサイズの変更 |
-| Component Model | 値型の受け渡し、リソース、入れ子とエイリアス、複数の文字コード、post-return、`async`・`stream`・`future`（転送、キャンセル、バックプレッシャーを含む） | 協調スレッド（`thread.*`）、`error-context`、`map`、値の import/export と `start`、GC 型を使うもの |
-| WASI 0.3 | `cli`、`clocks`、`random`、`filesystem` | `sockets`、`http`、`clocks/timezone` |
-| WASI preview1 | 公式テストの全 72 本 | ソケットの作成（元の仕様にもない） |
-| WASI 0.2 | `cli`、`clocks`、`random`、`filesystem`、`io` | `sockets`、`http`。今後も広げない |
+| Core | Wasm 2.0 (SIMD, bulk memory operations, reference types, multi-value), tail calls, multiple memories, extended constant expressions, relaxed SIMD, wide arithmetic | GC, exceptions, threads, memory64, typed function references, custom page sizes |
+| Component Model | Passing value types, resources, nesting and aliases, several string encodings, post-return, `async`, `stream` and `future` (including transfer, cancellation and backpressure) | Cooperative threads (`thread.*`), `error-context`, `map`, importing and exporting values and `start`, anything that uses GC types |
+| WASI 0.3 | `cli`, `clocks`, `random`, `filesystem` | `sockets`, `http`, `clocks/timezone` |
+| WASI preview1 | All 72 official tests | Creating sockets (not in the original specification either) |
+| WASI 0.2 | `cli`, `clocks`, `random`, `filesystem`, `io` | `sockets`, `http`. There are no plans to extend it |
 
-Rust で WASI 0.3 のコンポーネントを作ると、標準ライブラリが 0.2 のインターフェースも読み込む。0.2 の層は、そのために残してある。
+When you build a WASI 0.3 component in Rust, the standard library also imports 0.2 interfaces. The 0.2 layer is kept for that.
 
-コンポーネントの型検査は、リンクと変換に必要な範囲だけを行う。仕様上は正しくないコンポーネントを受け入れることがあるので、信頼できない入力は `wasm-tools validate` に先に通す。コアモジュールの検証は仕様どおり行う。
+For components, types are checked only as far as linking and translating need. It may accept a component that is not valid under the specification, so pass input you do not trust through `wasm-tools validate` first. Core modules are validated as the specification says.
 
-## しくみ
+## How it works
 
 ```text
-.wasm ─ 解析と検証 ─ コンポーネントなら組み立て ─┬─ 機械語 ─ 台と組み合わせる ─ 初回の実行
-                                                  └─ C ─ clang -O3 ─────────── 次からの実行ファイル
+.wasm ─ parse and validate ─ assemble if a component ─┬─ machine code ─ combine with the base ─ first run
+                                                      └─ C ─ clang -O3 ──────────────────────── executable for later runs
 ```
 
-**メモリ。** 線形メモリ 1 つに 8 GiB のアドレス空間を割り当て、有効な範囲だけを読み書きできるようにする。32 ビットの番地と 32 ビットのオフセットの和はここに収まるため、範囲外への参照は MMU が検出し、境界を調べる命令は要らない。先頭番地は定数にしてあるので、メモリの基準をレジスタに持たずに済む。例外は AArch64 の初回用の機械語で、64 ビットの定数を 1 命令に書けないため、先頭番地をレジスタ 1 つに入れたままにする。
+**Memory.** Each linear memory gets 8 GiB of address space, and only the valid part of it can be read and written. The sum of a 32-bit address and a 32-bit offset always falls inside this, so the MMU catches references out of range and no instructions are needed to check bounds. The start address is a constant, so no register has to hold the base of the memory. The exception is the first-run machine code on AArch64: a 64-bit constant cannot be written in one instruction there, so the start address stays in a register.
 
-**初回の変換。** [関数本体を先頭から 1 回読みながら](wasm_fast.blood)、そのまま機械語を書く。スタックの値はレジスタ、定数、ローカル変数のどれかとして覚えておき、使うときに初めて命令にする。よく使うローカル変数は、先に関数を 1 度検証したときに数えておき、レジスタに置き続ける。比較の直後の分岐や、番地への定数の加算は 1 つの命令にまとめる。レジスタの割り当てまでは x86-64 と AArch64 で共通で、[命令を選ぶところから先](wasm_target.blood) だけを CPU ごとに書いた。
+**The first translation.** Machine code is written directly [while reading the function body once from the start](wasm_fast.blood). A value on the stack is remembered as a register, a constant or a local variable, and becomes an instruction only when it is used. Local variables that are used often are counted beforehand, when the function is validated in one pass, and stay in registers. A branch right after a comparison, and adding a constant to an address, are merged into a single instruction. Everything up to register allocation is shared between x86-64 and AArch64, and only [what comes after choosing instructions](wasm_target.blood) is written for each CPU.
 
-**台。** WASI などの実行環境は入力によらないので、[空の区画を固定番地に置いた実行ファイル](wasm_first.blood) として一度だけ Clang で作る。2 本目からは、台の写しに機械語を足して ELF のヘッダを書き換えるだけで済み、Clang もリンカーも動かさない。コンポーネントの台には WASI に加えて、ハンドルの表や待ち合わせを扱う関数も入れておく。
+**The base.** The environment a program runs in, such as WASI, does not depend on the input, so it is built with Clang only once, as [an executable with empty sections at fixed addresses](wasm_first.blood). From the second program on, it is enough to add machine code to a copy of the base and rewrite the ELF header, without running Clang or a linker. The base for components holds, besides WASI, the functions that deal with tables of handles and with waiting.
 
-AArch64 では台を写さず、機械語を別のファイルに置いて、台が起動時に読み込む。macOS では、署名した実行ファイルを書き換えると起動できなくなり、低い番地も使えないため。コードの番地は実行するまで決まらないので、コードの中は相対の分岐だけでつなぎ、関数を指す値には読み込むときに先頭の番地を足す。
+On AArch64 the base is not copied. The machine code is put in a separate file, which the base loads on start. This is because on macOS a signed executable no longer starts once it has been changed, and low addresses cannot be used. The address of the code is not known until it runs, so inside the code only relative branches are used, and the start address is added to values that point to functions when they are loaded.
 
-**最適化するコンパイル。** 1 つの C を、大きさがそろうように分けて全コアで同時にコンパイルする。短い関数は全員に見せ、分割をまたいで展開できるようにする。
+**The optimising compilation.** The C is split into parts of about equal size, which are compiled at the same time on all cores. Short functions are made visible to every part, so that they can be inlined across the split.
 
-**128 ビットの掛け算。** Wasm には積の上位 64 ビットを得る命令がなく、C や Rust のコンパイラは `__multi3` という関数を呼ぶ。[この関数を見つけて](wasm_wide.blood)、CPU の乗算命令 1 つを使う形に置き換える。名前や命令の並びには頼らず、書き込む値が 2^128 を法として積に等しいことを多項式の計算で確かめる。確かめられなければ、そのまま変換する。初回の変換では行わない。
+**128-bit multiplication.** Wasm has no instruction that gives the upper 64 bits of a product, so C and Rust compilers call a function named `__multi3`. The translator [finds this function](wasm_wide.blood) and replaces it with a form that uses a single multiply instruction of the CPU. It does not rely on the name or on the sequence of instructions: it computes with polynomials to confirm that the value written is equal to the product modulo 2^128. If that cannot be confirmed, the function is translated as it is. The first translation does not do this.
 
-**コンポーネント。** 組み立てには条件分岐がないため、どのインスタンスがどの関数を呼ぶかは変換時に決まる。[リンカー](wasm_component.blood) が定義列を順に評価して配置を済ませ、境界をまたぐ呼び出しごとに [専用の関数](wasm_adapter.blood) を作る。送る側のメモリから受ける側のメモリへ直接写し、間にホストの表現を挟まない。この関数は Wasm の命令で書き、[1 つのモジュールにまとめて](wasm_glue.blood) プログラムに加えるので、初回用の機械語にも、最適化する C にも、ゲストのコードと同じ変換器で直せる。数値だけの呼び出しは、最適化した版では Clang が展開し、呼び出し自体が消えることもある。
+**Components.** Assembling them involves no conditional branches, so which instance calls which function is decided at translation time. [The linker](wasm_component.blood) evaluates the definitions in order to settle the layout, and makes [a function of its own](wasm_adapter.blood) for each call that crosses a boundary. Data is copied straight from the memory of the sender to that of the receiver, with no host representation in between. These functions are written in Wasm instructions and [gathered into one module](wasm_glue.blood) that is added to the program, so the same translator as for guest code can turn them into both the first-run machine code and the C to be optimised. In the optimised version, Clang inlines calls that pass only numbers, and the call itself can disappear.
 
-**非同期。** 関数の途中で待つには、`waitable-set.wait` や同期で待つ `stream.read` のような組み込み関数が要る。これを 1 つも取り込んでいないコンポーネントの関数は必ず戻ってくるので、`async` でも呼び出し側のスタックの上でそのまま走らせる。途中で待てる関数は [専用のスタック](wasm_async.blood) で始める。どちらも、相手が待たずに終われば結果はその場で返り、待ち合わせの手続きは要らない。コールバック形式の関数は、待つ間スタックを返す。ストリームは両端がそろった時点で、書く側のメモリから読む側のメモリへ 1 回だけ写す。
+**Async.** To wait in the middle of a function, a built-in function such as `waitable-set.wait` or a `stream.read` that waits synchronously is needed. The functions of a component that imports none of these always return, so even if they are `async` they run directly on the stack of the caller. Functions that can wait on the way are started on [a stack of their own](wasm_async.blood). In both cases, if the callee finishes without waiting, the result is returned on the spot and nothing has to be arranged for waiting. Functions in the callback form give back their stack while they wait. A stream copies the data once, from the memory of the writer to that of the reader, as soon as both ends are ready.
 
-**WASI 0.3 のストリーム。** ファイルと標準入出力は、ゲストが用意した領域に OS から直接読み書きする。標準入力のストリームをそのまま標準出力に渡すような、ホスト同士をつなぐ場合だけ 64 KiB の緩衝を使う。待つのは読み取りとタイマーで、書き込みとファイル操作は終わるまで他のタスクも止まる。
+**Streams in WASI 0.3.** Files and standard input and output are read and written by the OS directly in the area the guest prepared. A 64 KiB buffer is used only when host ends are joined, such as when the standard input stream is passed on as standard output. What waits is reading and timers. While writing or a file operation is going on, the other tasks stop until it is finished.
 
-| ファイル | 役割 |
+| Files | What they do |
 | --- | --- |
-| [`wasm_reader`](wasm_reader.blood)、[`wasm_module`](wasm_module.blood)、[`wasm_layout`](wasm_layout.blood) | バイナリの解析と、プログラム全体での番号付け |
-| [`wasm_code`](wasm_code.blood)、[`wasm_simd`](wasm_simd.blood)、[`wasm_wide`](wasm_wide.blood) | 関数本体の検証と C への変換、128 ビットの積の検出 |
-| [`wasm_program`](wasm_program.blood)、[`wasm_runtime`](wasm_runtime.blood) | C 全体の組み立てと実行時の部品 |
-| [`wasm_check`](wasm_check.blood)、[`wasm_fast`](wasm_fast.blood)、[`wasm_target`](wasm_target.blood) | 初回の変換。関数本体の検証と集計、レジスタの割り当て、CPU の切り替え |
-| [`wasm_x64`](wasm_x64.blood)、[`wasm_x64_ops`](wasm_x64_ops.blood)、[`wasm_x64_simd`](wasm_x64_simd.blood) | x86-64 の命令の選択と符号化 |
-| [`wasm_a64`](wasm_a64.blood)、[`wasm_a64_ops`](wasm_a64_ops.blood)、[`wasm_a64_simd`](wasm_a64_simd.blood) | AArch64 の命令の選択と符号化 |
-| [`wasm_blob`](wasm_blob.blood)、[`wasm_first`](wasm_first.blood)、[`wasm_elf`](wasm_elf.blood) | 番地の割り当て、台、実行ファイルの組み立て |
-| [`wasm_component`](wasm_component.blood)、[`wasm_adapter`](wasm_adapter.blood)、[`wasm_glue`](wasm_glue.blood)、[`wasm_async`](wasm_async.blood) | コンポーネントのリンク、受け渡し、非同期 |
-| [`wasm_wasi`](wasm_wasi.blood)、[`wasm_host`](wasm_host.blood)、[`wasm_wasi2`](wasm_wasi2.blood)、[`wasm_wasi3`](wasm_wasi3.blood) | WASI のホスト |
-| [`wasm_engine`](wasm_engine.blood)、[`wasm_cli`](wasm_cli.blood) | Clang の起動とコマンド |
+| [`wasm_reader`](wasm_reader.blood), [`wasm_module`](wasm_module.blood), [`wasm_layout`](wasm_layout.blood) | Parsing the binary, and numbering things across the whole program |
+| [`wasm_code`](wasm_code.blood), [`wasm_simd`](wasm_simd.blood), [`wasm_wide`](wasm_wide.blood) | Validating function bodies and turning them into C, and finding 128-bit products |
+| [`wasm_program`](wasm_program.blood), [`wasm_runtime`](wasm_runtime.blood) | Putting the whole C program together, and the parts used at run time |
+| [`wasm_check`](wasm_check.blood), [`wasm_fast`](wasm_fast.blood), [`wasm_target`](wasm_target.blood) | The first translation: validating function bodies and counting, register allocation, switching between CPUs |
+| [`wasm_x64`](wasm_x64.blood), [`wasm_x64_ops`](wasm_x64_ops.blood), [`wasm_x64_simd`](wasm_x64_simd.blood) | Choosing and encoding instructions for x86-64 |
+| [`wasm_a64`](wasm_a64.blood), [`wasm_a64_ops`](wasm_a64_ops.blood), [`wasm_a64_simd`](wasm_a64_simd.blood) | Choosing and encoding instructions for AArch64 |
+| [`wasm_blob`](wasm_blob.blood), [`wasm_first`](wasm_first.blood), [`wasm_elf`](wasm_elf.blood) | Assigning addresses, the base, and putting the executable together |
+| [`wasm_component`](wasm_component.blood), [`wasm_adapter`](wasm_adapter.blood), [`wasm_glue`](wasm_glue.blood), [`wasm_async`](wasm_async.blood) | Linking components, passing values, async |
+| [`wasm_wasi`](wasm_wasi.blood), [`wasm_host`](wasm_host.blood), [`wasm_wasi2`](wasm_wasi2.blood), [`wasm_wasi3`](wasm_wasi3.blood) | The WASI host |
+| [`wasm_engine`](wasm_engine.blood), [`wasm_cli`](wasm_cli.blood) | Running Clang, and the commands |
 
-## 設定
+## Settings
 
-| 環境変数 | 既定 | 意味 |
+| Environment variable | Default | Meaning |
 | --- | --- | --- |
-| `BLOOD_CC` | `clang` | 使う Clang |
-| `BLOOD_WASM_CPU` | `native` | `-march`（AArch64 では `-mcpu`）の値。別の機械で動かす実行ファイルには `x86-64-v3` などを指定する |
-| `BLOOD_WASM_TIER` | なし | `best` なら、初回も最適化が終わるまで待ってから動かす。`quick` なら最適化した版を作らず、`compile` も初回用の版を出力する |
-| `BLOOD_WASM_OPT` | `3` | 最適化レベル。`1` ならコンパイルが速い |
-| `BLOOD_WASM_STRICT` | なし | 値があれば、結果を使わない読み込みも必ず行う |
-| `BLOOD_WASM_CHUNK` | `80000` | 並列にコンパイルする単位（生成した C のバイト数）。`0` なら分けない |
-| `BLOOD_WASM_CFLAGS` | なし | 最適化する Clang へ追加で渡す指定。初回用の台には使わない |
-| `BLOOD_WASM_CACHE` | `~/.cache/blood-wasm` | `run` の結果の置き場所 |
+| `BLOOD_CC` | `clang` | The Clang to use |
+| `BLOOD_WASM_CPU` | `native` | The value of `-march` (`-mcpu` on AArch64). For an executable to run on another machine, give `x86-64-v3` or the like |
+| `BLOOD_WASM_TIER` | None | With `best`, the first run also waits until optimising is done. With `quick`, no optimised version is made, and `compile` produces the first-run version too |
+| `BLOOD_WASM_OPT` | `3` | Optimisation level. `1` compiles faster |
+| `BLOOD_WASM_STRICT` | None | If set, loads whose result is unused are always carried out |
+| `BLOOD_WASM_CHUNK` | `80000` | Size of the parts compiled in parallel (in bytes of generated C). With `0` it is not split |
+| `BLOOD_WASM_CFLAGS` | None | Extra options for the optimising Clang. Not used for the first-run base |
+| `BLOOD_WASM_CACHE` | `~/.cache/blood-wasm` | Where the results of `run` are kept |
 
-初回用の版は、結果を使わない読み込みも省かない。最適化した版では、結果を使わない読み込みを Clang が消すことがある。消えた読み込みが範囲外だった場合、仕様なら停止するところを通り過ぎる。停止の有無まで仕様に合わせるには `BLOOD_WASM_STRICT=1` を使う。範囲外のメモリに触れないことは、どちらの設定でも変わらない。
+The first-run version does not leave out loads whose result is unused. In the optimised version, Clang may remove them. If a removed load was out of range, the program goes past a point where the specification says it should trap. To match the specification on whether it traps as well, use `BLOOD_WASM_STRICT=1`. With either setting, memory out of range is never touched.
 
-`compile` の出力は、起動時に `WASM_DIRS`（改行区切りの `ホスト側::ゲスト側`）と `WASM_ENV`（ゲストに見せる環境変数の名前をカンマで区切ったもの）を読む。
+What `compile` produces reads `WASM_DIRS` (`host::guest`, separated by newlines) and `WASM_ENV` (the names of the environment variables to show the guest, separated by commas) on start.
 
-## テスト
+## Tests
 
 ```sh
-just wasm-rt-test        # この機械の CPU で
-just wasm-rt-test-arm    # x86-64 の Linux で、AArch64 の機械語を QEMU で
+just wasm-rt-test        # on the CPU of this machine
+just wasm-rt-test-arm    # on x86-64 Linux, AArch64 machine code in QEMU
 ```
 
-`../webassembly` に [testsuite](https://github.com/WebAssembly/testsuite)、[component-model](https://github.com/WebAssembly/component-model)、[wasi-testsuite](https://github.com/WebAssembly/wasi-testsuite)（`prod/testsuite-base` ブランチ）を clone し、Clang、`wasm-tools`、Rust の `wasm32-wasip2` ターゲットを入れておく。`wasm-rt-test-arm` には `qemu-aarch64-static` と AArch64 用の libc（Ubuntu なら `qemu-user-static` と `libc6-dev-arm64-cross`）も要る。
+Clone [testsuite](https://github.com/WebAssembly/testsuite), [component-model](https://github.com/WebAssembly/component-model) and [wasi-testsuite](https://github.com/WebAssembly/wasi-testsuite) (the `prod/testsuite-base` branch) into `../webassembly`, and install Clang, `wasm-tools` and the `wasm32-wasip2` target of Rust. `wasm-rt-test-arm` also needs `qemu-aarch64-static` and a libc for AArch64 (on Ubuntu, `qemu-user-static` and `libc6-dev-arm64-cross`).
 
-macOS では、Wasm ランタイムに関わるファイルを変えた PR ごとに、[GitHub Actions の Apple Silicon の Mac](.github/workflows/wasm-macos.yml) で `wasm-rt-test` と同じ内容を実行する。
+For macOS, every PR that changes files of the Wasm runtime runs the same things as `wasm-rt-test` on [an Apple silicon Mac in GitHub Actions](.github/workflows/wasm-macos.yml).
 
-コアとコンポーネントの仕様テストは、x86-64 と AArch64、初回の変換と C を経る変換の 4 通りのどれでも 59,070 件が成功、失敗は 0 件。残る 5,905 件は、未対応の機能を使うなどの理由で実行しない。
+Of the specification tests for core and components, 59,070 pass and 0 fail in all 4 combinations: x86-64 and AArch64, the first translation and the one through C. The remaining 5,905 are not run, because they use features that are not supported or for similar reasons.
 
-このほかに、`wasm-tools smith` で作ったランダムなモジュールを両方の変換で動かし、戻り値と停止の理由を比べた。x86-64 で約 12 万回、AArch64 で約 6 万回呼び出し、食い違いはなかった。この比較で、C を経る変換が文法に合わない C を出す不具合が 2 件見つかり、直した。
-
+Besides these, random modules made with `wasm-tools smith` were run with both translations, and the return values and the reasons for traps were compared. There were about 120,000 calls on x86-64 and about 60,000 on AArch64, with no disagreement. This comparison found 2 bugs in which the translation through C produced invalid C, and both were fixed.
