@@ -2,6 +2,8 @@
 
 The AES-128, 192 and 256 block ciphers. The modes are in `cipher`.
 
+No memory is read at a place that depends on the key or the data, so timing shows nothing about them. Blood gives packages no AES instructions, so this is a software AES. It is fastest where 16 blocks can go at once: CTR, CBC decryption, CFB decryption and GCM-SIV.
+
 A port of the Rust crate [`aes`](https://crates.io/crates/aes) 0.9.4. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
