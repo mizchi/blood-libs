@@ -68,10 +68,8 @@ with tempfile.TemporaryDirectory() as scratch:
         else:
             failed += 1
             print(f"{name} 最適化した版: 120 秒待ってもできない")
-        # AArch64 では、コンポーネントの受け渡しをする関数を 1 つのファイルに収められない。
-        notice = "using Clang: adapters cannot be put in one file on AArch64" if arm and name == "component" else ""
         for tier, label in (("quick", "初回用の実行ファイル"), ("", "最適化した実行ファイル")):
             out = work / f"{name}{tier}"
-            check(f"{name} {label}を作る", [tool, "compile", wasm, out], "", notice if tier else "", tier)
+            check(f"{name} {label}を作る", [tool, "compile", wasm, out], "", "", tier)
             check(f"{name} {label}", [out], want)
 sys.exit(bool(failed))
