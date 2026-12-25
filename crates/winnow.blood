@@ -1,0 +1,202 @@
+/// Parser combinators over text. A parser is any function `(mut Input) -> T fails { Miss }`; the
+/// functions here take such parsers as closures, written `{ mut i => try number(mut i) }`.
+/// A parser that fails may leave the input anywhere: whoever retries rewinds it.
+namespace playground.winnow
+
+@derive(Copy)
+pub struct Input { src: view str, at: u64 = 0 }
+
+/// What was wanted and where. `cut` marks a failure that `opt`, `repeat` and `alt` must not retry.
+pub struct Miss { at: u64, expected: str, cut: bool = false }
+
+/// Runs a parser over the whole text; anything left over is a failure.
+pub fn parse<T>(src: str, p: |mut Input| -> Result<T, Miss>) -> T fails { Miss } {
+    let i = Input { src, at: 0 }
+    let out = settle(p(mut i))?
+    eof(mut i)?
+    out
+}
+
+/// `line 2, column 5: expected digit`, counting characters from 1.
+pub fn Miss.describe(m: Miss, src: str) -> str {
+    let line: u64 = 1
+    let column: u64 = 1
+    for c: u32 in src[..m.at].chars() { if c == '\n' { line += 1; column = 1 } else { column += 1 } }
+    "line $line, column $column: expected ${m.expected}"
+}
+
+// 開いた失敗の行(fails E)は受け止められないので、組み合わせ関数は Result を受けて失敗へ戻す。
+priv fn settle<T>(move r: Result<T, Miss>) -> T fails { Miss } {
+    match move r { .Ok(x) => x, .Err(e) => fail e }
+}
+
+pub fn Input.rest(i: Input) -> view str { i.src[i.at..] }
+pub fn Input.miss(i: Input, expected: str) -> Miss { Miss { at: i.at, expected: expected.clone() } }
+
+pub fn eof(mut i: Input) fails { Miss } { if i.at < i.src.len() { fail i.miss("end of input") } }
+
+/// Exactly this text.
+pub fn literal(mut i: Input, s: str) fails { Miss } {
+    if !i.src[i.at..].starts_with(s) { fail i.miss("`$s`") }
+    i.at += s.len()
+}
+
+/// One character that passes `ok`.
+pub fn one_of(mut i: Input, expected: str, ok: std.text.Char -> bool) -> std.text.Char fails { Miss } {
+    for c in i.src[i.at..].chars() {
+        if !ok(c) { break }
+        i.at += std.text.from_scalar(c).len()
+        return c
+    }
+    fail i.miss(expected)
+}
+
+/// The longest run of characters that pass `ok`, of at least `min` characters.
+pub fn take_while(mut i: Input, min: u64, expected: str, ok: std.text.Char -> bool) -> view str fails { Miss } {
+    let start = i.at
+    let end = i.src.len()
+    let n: u64 = 0
+    for (at, c) in i.src[start..].char_indices() {
+        if !ok(c) { end = start + at; break }
+        n += 1
+    }
+    if n < min { fail i.miss(expected) }
+    i.at = end
+    i.src[start..end]
+}
+
+/// The text before the next `stop`, which stays in the input.
+pub fn take_until(mut i: Input, stop: str) -> view str fails { Miss } {
+    let start = i.at
+    let found = i.src[start..].find(stop) ?? fail i.miss("text ended by `$stop`")
+    i.at += found
+    i.src[start..i.at]
+}
+
+/// Skips spaces, tabs and line breaks.
+pub fn space(mut i: Input) {
+    let text: [u8] = i.src
+    while i.at < text.len() && std.text.is_ascii_space(text[i.at]) { i.at += 1 }
+}
+
+/// An unsigned decimal number. As in winnow a leading `0` stands alone: `07` reads as 0 and leaves the 7.
+pub fn uint(mut i: Input) -> u64 fails { Miss } {
+    let here = i
+    let digits: [u8] = take_while(mut i, 1, "a number", { c => c >= '0' && c <= '9' })?
+    if digits[0] == '0' { i.at = here.at + 1; return 0 }
+    let n: u64 = 0
+    for d in digits {
+        n = n.checked_mul(10) ?? fail here.miss("a number below 2^64")
+        n = n.checked_add((d - '0').to_u64()) ?? fail here.miss("a number below 2^64")
+    }
+    n
+}
+
+/// The text that a parser consumed, in place of its result.
+pub fn taken<T>(mut i: Input, p: |mut Input| -> Result<T, Miss>) -> view str fails { Miss } {
+    let start = i.at
+    let _ = settle(p(mut i))?
+    i.src[start..i.at]
+}
+
+/// `.None`, with the input where it was, if the parser fails.
+pub fn opt<T>(mut i: Input, p: |mut Input| -> Result<T, Miss>) -> Option<T> fails { Miss } {
+    let start = i.at
+    match p(mut i) {
+        .Ok(x) => .Some(x)
+        .Err(e) => {
+            if e.cut { fail e }
+            i.at = start
+            .None
+        }
+    }
+}
+
+/// Runs a parser without moving the input.
+pub fn peek<T>(mut i: Input, p: |mut Input| -> Result<T, Miss>) -> T fails { Miss } {
+    let start = i.at
+    let out = settle(p(mut i))?
+    i.at = start
+    out
+}
+
+/// Makes a failure final: use it once the input can no longer be anything else, so that the error
+/// points here and not at the last alternative.
+pub fn cut<T>(mut i: Input, p: |mut Input| -> Result<T, Miss>) -> T fails { Miss } {
+    match p(mut i) {
+        .Ok(x) => x
+        .Err(e) => fail Miss { cut: true, ..e }
+    }
+}
+
+/// The first of `n` alternatives that succeeds: `alt(mut i, 2) { mut i, k => if k == 0 { .. } else { .. } }`.
+/// If none does, the failure that got furthest.
+pub fn alt<T>(mut i: Input, n: u64, p: |mut Input, u64| -> Result<T, Miss>) -> T fails { Miss } requires n > 0 {
+    let start = i.at
+    let best = Miss { at: 0, expected: "" }
+    for k in 0..n {
+        i.at = start
+        match p(mut i, k) {
+            .Ok(x) => return x
+            .Err(e) => {
+                if e.cut { fail e }
+                if k == 0 || e.at > best.at { best = e }
+            }
+        }
+    }
+    fail best
+}
+
+/// As many as there are, at least `min`. Stops at a parser that succeeds without consuming.
+pub fn repeat<T>(mut i: Input, min: u64, p: |mut Input| -> Result<T, Miss>) -> Vec<T> fails { Miss } {
+    let out: Vec<T> = []
+    loop {
+        let start = i.at
+        match p(mut i) {
+            .Ok(x) => out.push(x)
+            .Err(e) => {
+                if e.cut || out.len() < min { fail e }
+                i.at = start
+                return out
+            }
+        }
+        if i.at == start { return out }
+    }
+}
+
+/// Items with `sep` between them. A separator with no item after it is left in the input.
+pub fn separated<T>(mut i: Input, min: u64, p: |mut Input| -> Result<T, Miss>, sep: |mut Input| -> Result<(), Miss>) -> Vec<T> fails { Miss } {
+    let out: Vec<T> = []
+    loop {
+        let start = i.at
+        let between: Result<(), Miss> = if out.is_empty() { .Ok(()) } else { sep(mut i) }
+        let next: Result<T, Miss> = match between { .Ok(_) => p(mut i), .Err(e) => .Err(e) }
+        match next {
+            .Ok(x) => out.push(x)
+            .Err(e) => {
+                if e.cut || out.len() < min { fail e }
+                i.at = start
+                return out
+            }
+        }
+        if i.at == start { return out }
+    }
+}
+
+/// `operand (operator operand)*`, joined from the left as it is read: `1-2-3` is `(1-2)-3`.
+pub fn fold_left<T, O>(
+    mut i: Input
+    operand: |mut Input| -> Result<T, Miss>
+    operator: |mut Input| -> Result<O, Miss>
+    join: |T, O, T| -> T
+) -> T fails { Miss } {
+    let left = settle(operand(mut i))?
+    loop {
+        let start = i.at
+        let op = opt(mut i, operator)?
+        let .Some(o) = op else { return left }
+        let right = opt(mut i, operand)?
+        let .Some(r) = right else { i.at = start; return left }
+        left = join(left, o, r)
+    }
+}

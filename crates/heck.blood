@@ -1,0 +1,137 @@
+namespace playground.heck
+
+// 単語の切り方は heck と同じ。英数字以外は区切り、camelCase は小文字→大文字の間、
+// XMLHttp は最後の大文字の手前で切る。数字は直前の文字の扱いを引き継ぐ。
+// ª や 𝐚 のように大文字と小文字の対応を持たない文字は、どちらでもない文字として扱う。
+
+@derive(Copy, Eq)
+priv enum Case { None, Lower, Upper }
+
+priv fn case_of(c: std.text.Char) -> Case {
+    if c < 128 {
+        return if c >= 'a' && c <= 'z' { .Lower } else if c >= 'A' && c <= 'Z' { .Upper } else { .None }
+    }
+    let up = std.text.upper_char(c) != c
+    let down = std.text.lower_char(c) != c
+    // 両方に変わる文字（ǅ）と、小文字だけを持ち大文字は 2 文字になる文字（ᾈ）はタイトルケース。
+    if up { return if down { .None } else { .Lower } }
+    let long = expansion(c) is .Some(_)
+    if down { if long { .None } else { .Upper } } else if long { .Lower } else { .None }
+}
+
+/// The words of an identifier or a phrase, as views into `s`.
+pub fn words(s: view str) -> Vec<view str> {
+    let out: Vec<view str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    // 語の中で最後に現れた大文字・小文字の別。
+    let mode: Case = .None
+    while at < s.len() {
+        let char = std.text.decode_char(s, at)
+        let next = at + char.len
+        if !std.text.is_alphanumeric(char.c) {
+            start = next
+            mode = .None
+            at = next
+            continue
+        }
+        let now = case_of(char.c)
+        let kept = if now == .None { mode } else { now }
+        let ahead: Case = .None
+        let end = true
+        if next < s.len() {
+            let c = std.text.decode_char(s, next).c
+            end = !std.text.is_alphanumeric(c)
+            ahead = case_of(c)
+        }
+        if end || (kept == .Lower && ahead == .Upper) {
+            let word: view str = s[start..next]
+            out.push(word)
+            start = next
+            mode = .None
+        } else if mode == .Upper && now == .Upper && ahead == .Lower {
+            let word: view str = s[start..at]
+            out.push(word)
+            start = at
+            mode = .None
+        } else { mode = kept }
+        at = next
+    }
+    out
+}
+
+// std の大文字化は 1 文字を 1 文字に写す。2 文字以上になるものは SpecialCasing.txt から補う。
+priv const EXPANSIONS: [str; 8] = [
+    "ßSS ŉʼN ǰJ\u{30c} ΐΙ\u{308}\u{301} ΰΥ\u{308}\u{301} ևԵՒ ẖH\u{331} ẗT\u{308} ",
+    "ẘW\u{30a} ẙY\u{30a} ẚAʾ ὐΥ\u{313} ὒΥ\u{313}\u{300} ὔΥ\u{313}\u{301} ὖΥ\u{313}\u{342} ",
+    "ᾀἈΙ ᾁἉΙ ᾂἊΙ ᾃἋΙ ᾄἌΙ ᾅἍΙ ᾆἎΙ ᾇἏΙ ᾈἈΙ ᾉἉΙ ᾊἊΙ ᾋἋΙ ᾌἌΙ ᾍἍΙ ᾎἎΙ ᾏἏΙ ᾐἨΙ ᾑἩΙ ᾒἪΙ ᾓἫΙ ᾔἬΙ ",
+    "ᾕἭΙ ᾖἮΙ ᾗἯΙ ᾘἨΙ ᾙἩΙ ᾚἪΙ ᾛἫΙ ᾜἬΙ ᾝἭΙ ᾞἮΙ ᾟἯΙ ᾠὨΙ ᾡὩΙ ᾢὪΙ ᾣὫΙ ᾤὬΙ ᾥὭΙ ᾦὮΙ ᾧὯΙ ᾨὨΙ ᾩὩΙ ",
+    "ᾪὪΙ ᾫὫΙ ᾬὬΙ ᾭὭΙ ᾮὮΙ ᾯὯΙ ᾲᾺΙ ᾳΑΙ ᾴΆΙ ᾶΑ\u{342} ᾷΑ\u{342}Ι ᾼΑΙ ῂῊΙ ῃΗΙ ῄΉΙ ῆΗ\u{342} ",
+    "ῇΗ\u{342}Ι ῌΗΙ ῒΙ\u{308}\u{300} ΐΙ\u{308}\u{301} ῖΙ\u{342} ῗΙ\u{308}\u{342} ",
+    "ῢΥ\u{308}\u{300} ΰΥ\u{308}\u{301} ῤΡ\u{313} ῦΥ\u{342} ῧΥ\u{308}\u{342} ῲῺΙ ῳΩΙ ῴΏΙ ",
+    "ῶΩ\u{342} ῷΩ\u{342}Ι ῼΩΙ ﬀFF ﬁFI ﬂFL ﬃFFI ﬄFFL ﬅST ﬆST ﬓՄՆ ﬔՄԵ ﬕՄԻ ﬖՎՆ ﬗՄԽ "
+]
+
+priv fn expansion(c: std.text.Char) -> Option<str> {
+    let listed = c == 0xdf || c == 0x149 || c == 0x1f0 || c == 0x390 || c == 0x3b0 || c == 0x587
+        || (c >= 0x1e96 && c <= 0x1e9a) || (c >= 0x1f50 && c <= 0x1ffc) || (c >= 0xfb00 && c <= 0xfb17)
+    if !listed { return .None }
+    for row in EXPANSIONS {
+        for entry in std.text.split_views(row, " ") {
+            if entry.is_empty() { continue }
+            let head = std.text.decode_char(entry, 0)
+            if head.c == c { return .Some(entry[head.len..entry.len()].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn push_upper(mut out: str, c: std.text.Char) {
+    if c >= 128 {
+        if expansion(c) is .Some(long) { out.push(long); return }
+    }
+    out.push_char(std.text.upper_char(c))
+}
+
+priv fn push_lower(mut out: str, word: str) {
+    for (at, c) in word.char_indices() {
+        // 語末のシグマだけ形が変わる。
+        if c == 0x3a3 && at + 2 == word.len() { out.push("ς") }
+        else if c == 0x130 { out.push("i\u{307}") }
+        else { out.push_char(std.text.lower_char(c)) }
+    }
+}
+
+@derive(Copy)
+priv enum Style { Lower, Upper, Capital }
+
+priv fn push_word(mut out: str, word: str, style: Style) {
+    match style {
+        .Lower => push_lower(mut out, word)
+        .Upper => for c in word.chars() { push_upper(mut out, c) }
+        .Capital => {
+            let head = std.text.decode_char(word, 0)
+            push_upper(mut out, head.c)
+            push_lower(mut out, word[head.len..word.len()])
+        }
+    }
+}
+
+priv fn cased(s: str, sep: str, first: Style, rest: Style) -> str {
+    let out = std.text.with_capacity(s.len() + s.len() / 4)
+    let ws = words(s)
+    for i in 0..ws.len() {
+        if i > 0 { out.push(sep) }
+        push_word(mut out, ws[i], if i == 0 { first } else { rest })
+    }
+    out
+}
+
+pub fn snake_case(s: str) -> str { cased(s, "_", .Lower, .Lower) }
+pub fn shouty_snake_case(s: str) -> str { cased(s, "_", .Upper, .Upper) }
+pub fn kebab_case(s: str) -> str { cased(s, "-", .Lower, .Lower) }
+pub fn shouty_kebab_case(s: str) -> str { cased(s, "-", .Upper, .Upper) }
+pub fn lower_camel_case(s: str) -> str { cased(s, "", .Lower, .Capital) }
+pub fn upper_camel_case(s: str) -> str { cased(s, "", .Capital, .Capital) }
+pub fn title_case(s: str) -> str { cased(s, " ", .Capital, .Capital) }
+pub fn train_case(s: str) -> str { cased(s, "-", .Capital, .Capital) }

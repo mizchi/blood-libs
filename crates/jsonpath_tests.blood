@@ -1,0 +1,35 @@
+namespace playground.jsonpath
+
+priv fn picked(path: str, data: str) -> str fails { Error, std.json.Bad } {
+    let v = std.json.Value.parse(data)?
+    let all: Vec<str> = [x.encode() for x in parse(path)?.query(v)?]
+    std.text.join(all, " ")
+}
+
+test "the examples of RFC 9535" {
+    let store = "{\"book\":[{\"title\":\"A\",\"price\":8.95},{\"title\":\"B\",\"isbn\":\"1\",\"price\":22.99}],\"bicycle\":{\"price\":399}}"
+    assert picked("$.book[*].title", store)? == "\"A\" \"B\"" && picked("$..price", store)? == "8.95 22.99 399"
+    assert picked("$..book[-1:]['title', 'isbn']", store)? == "\"B\" \"1\""
+    assert picked("$..book[?@.price<10].title", store)? == "\"A\"" && picked("$..[?@.isbn].title", store)? == "\"B\""
+    let list = "[3, 5, 1, 2, 4, 6, {\"b\": \"j\"}, {\"b\": {}}, {\"b\": \"kilo\"}]"
+    assert picked("$[?@>1 && @<4]", list)? == "3 2" && picked("$[?match(@.b, 'k.*')]", list)? == "{\"b\":\"kilo\"}"
+    assert picked("$[5:1:-2]", list)? == "6 2" && picked("$[?@.b == $[6].b]", list)? == "{\"b\":\"j\"}"
+}
+
+test "counting, nested conditions and what is missing" {
+    assert picked("$[?count(@.*) == 0]", "[[], [1], 2]")? == "[] 2" && picked("$[?@[?@>1]]", "[[0], [0, 1], [0, 1, 2]]")? == "[0,1,2]"
+    assert picked("$[?@.a == @.b]", "[{}, {\"a\": null}, {\"a\": [1, 1.0], \"b\": [1.0, 1]}]")? == "{} {\"a\":[1,1.0],\"b\":[1.0,1]}"
+    let v = std.json.Value.parse("{\"it's\": [[0, \"\\u0001\\n\"]]}")?
+    assert parse("$..*")?.locate(v)? == ["$['it\\'s']", "$['it\\'s'][0]", "$['it\\'s'][0][0]", "$['it\\'s'][0][1]"]
+}
+
+test "paths that are refused" {
+    assert (try parse("$[?length(@.*) > 1]")) is .Err(.Unexpected { at: 10 }) && (try parse("$[?length(@.a)]")) is .Err(.Function { at: 3 })
+    assert (try parse("$[01]")) is .Err(.Unexpected { at: 3 }) && (try parse("$[-0]")) is .Err(.Number { at: 2 })
+    assert (try parse("$['\\ud800']")) is .Err(.Escape { at: 3 }) && (try parse("$.")) is .Err(.End)
+    assert (try parse("$[${"?@[".repeat(200)}")) is .Err(.TooDeep)
+    let deep = std.json.Value.parse("${"[".repeat(60)}${"]".repeat(60)}")?
+    assert (try parse("$..*..*..*..*..*..*..*..*..z")?.query(deep)) is .Err(.TooManyVisits)
+    let inner = "?$$${"[0]".repeat(50)}["
+    assert (try parse("$[${inner.repeat(30)}0${"]".repeat(31)}")?.query(deep)) is .Err(.TooDeep)
+}

@@ -1,0 +1,51 @@
+/// Z85, ZeroMQ's base 85: 4 bytes become 5 characters that are safe in source code and most config files.
+namespace playground.z85
+
+@derive(Copy)
+pub enum Error {
+    /// Not a multiple of five characters.
+    Length
+    Invalid { at: u64 }
+    /// Five characters that stand for more than 32 bits.
+    TooLarge { at: u64 }
+}
+
+priv const DIGITS: [u8; 85] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#"
+
+/// Data that is not a multiple of 4 bytes ends in a group that starts with one `#` per missing byte, as the Rust
+/// crate writes it; other implementations refuse such data.
+pub fn encode(data: [u8]) -> str {
+    let out: str = ""
+    for at in 0..(data.len() + 3) / 4 {
+        let end = std.num.min(4 * at + 4, data.len())
+        let n: u64 = 0
+        for i in 4 * at..end { n = n << 8 | data[i].to_u64() }
+        let missing = 4 * at + 4 - end
+        let scale: u64 = 52200625
+        for k in 0..5 {
+            out.push_char(std.text.Char(if k < missing { '#' } else { DIGITS[n / scale % 85].to_u32() }))
+            scale /= 85
+        }
+    }
+    out
+}
+
+pub fn decode(s: str) -> Vec<u8> fails { Error } {
+    let b: [u8] = s
+    if b.len() % 5 != 0 { fail .Length }
+    let out: Vec<u8> = []
+    for at in 0..b.len() / 5 {
+        let missing: u64 = 0
+        if 5 * at + 5 == b.len() { while missing < 4 && b[5 * at + missing] == '#' { missing += 1 } }
+        // # は 84 の桁でもある。'#' で始まる 5 文字は 32 ビットに収まらないので、端数の印と区別できる。
+        let n: u64 = 0
+        for i in 5 * at + missing..5 * at + 5 {
+            let v = std.bytes.find_byte(DIGITS, 0, 85, b[i])
+            if v == 85 { fail .Invalid { at: i } }
+            n = n * 85 + v
+        }
+        if missing > 3 || n >> 8 * (4 - missing) != 0 { fail .TooLarge { at: 5 * at } }
+        for k in missing..4 { out.push((n >> 24 - 8 * k & 255).to_u8()) }
+    }
+    out
+}

@@ -1,0 +1,181 @@
+namespace playground.strsim
+
+// 距離と類似度はどれも文字（Unicode スカラー値）単位で数える。
+// std.text.damerau_levenshtein は候補の絞り込み用で、バイト単位の OSA 距離を上限付きで返す。
+
+priv fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    for c: u32 in s.chars() { out.push(c) }
+    out
+}
+
+/// Positions that differ, or `None` when the lengths differ.
+pub fn hamming(a: str, b: str) -> Option<u64> {
+    let (xs, ys) = (scalars(a), scalars(b))
+    if xs.len() != ys.len() { return .None }
+    let n: u64 = 0
+    for i in 0..xs.len() { if xs[i] != ys[i] { n += 1 } }
+    .Some(n)
+}
+
+/// Insertions, deletions and substitutions needed to turn `a` into `b`.
+pub fn levenshtein(a: str, b: str) -> u64 { distance(scalars(a), scalars(b)) }
+
+// 共通の先頭と末尾は距離に影響しない。残りを 1 行分の表で計算する。
+priv fn distance(xs: [u32], ys: [u32]) -> u64 {
+    let lo: u64 = 0
+    let (m, n) = (xs.len(), ys.len())
+    while lo < m && lo < n && xs[lo] == ys[lo] { lo += 1 }
+    while m > lo && n > lo && xs[m-1] == ys[n-1] { m -= 1; n -= 1 }
+    let row: Vec<u64> = [j for j in 0..=n - lo]
+    for i in lo..m {
+        let corner = row[0]
+        row[0] = i - lo + 1
+        for j in 1..=n - lo {
+            let swap = corner + if xs[i] == ys[lo+j-1] { 0 } else { 1 }
+            corner = row[j]
+            row[j] = std.num.min(swap, std.num.min(corner, row[j-1]) + 1)
+        }
+    }
+    row[n-lo]
+}
+
+/// Optimal string alignment: Levenshtein plus swaps of neighbours, editing no substring twice.
+pub fn osa_distance(a: str, b: str) -> u64 {
+    let (xs, ys) = (scalars(a), scalars(b))
+    let n = ys.len()
+    let before: Vec<u64> = Vec.filled(n + 1, 0)
+    let prev: Vec<u64> = [j for j in 0..=n]
+    let row: Vec<u64> = Vec.filled(n + 1, 0)
+    for i in 1..=xs.len() {
+        row[0] = i
+        for j in 1..=n {
+            let same = xs[i-1] == ys[j-1]
+            let best = std.num.min(prev[j-1] + if same { 0 } else { 1 }, std.num.min(prev[j], row[j-1]) + 1)
+            if i > 1 && j > 1 && !same && xs[i-1] == ys[j-2] && xs[i-2] == ys[j-1] {
+                best = std.num.min(best, before[j-2] + 1)
+            }
+            row[j] = best
+        }
+        std.mem.swap(mut before, mut prev)
+        std.mem.swap(mut prev, mut row)
+    }
+    prev[n]
+}
+
+/// Damerau–Levenshtein distance: swaps count as one edit even when text was inserted between
+/// the two characters, so the triangle inequality holds.
+pub fn damerau_levenshtein(a: str, b: str) -> u64 { swap_distance(scalars(a), scalars(b)) }
+
+// Zhao と Sahni の線形領域版。swapped[j] は ys[j] と直前に一致した行の一つ左上の距離、
+// corner は現在の行で最後に一致した列の一つ左上の距離を持つ。
+priv fn swap_distance(xs: [u32], ys: [u32]) -> u64 {
+    let n = ys.len()
+    let far = std.num.max(xs.len(), n) + 1
+    let swapped: Vec<u64> = Vec.filled(n + 1, far)
+    let prev: Vec<u64> = Vec.filled(n + 1, far)
+    let row: Vec<u64> = [j for j in 0..=n]
+    let seen = Map.new<u32, u64>()
+    for i in 1..=xs.len() {
+        std.mem.swap(mut row, mut prev)
+        let above = row[0]
+        row[0] = i
+        let corner = far
+        let col: u64 = 0
+        for j in 1..=n {
+            let same = xs[i-1] == ys[j-1]
+            let best = std.num.min(prev[j-1] + if same { 0 } else { 1 }, std.num.min(prev[j], row[j-1]) + 1)
+            if same {
+                col = j
+                swapped[j] = if j > 1 { prev[j-2] } else { far }
+                corner = above
+            } else {
+                let last = seen.lookup(ys[j-1]) ?? 0
+                if col > 0 && j - col == 1 { best = std.num.min(best, swapped[j] + i - last) }
+                else if last > 0 && i - last == 1 { best = std.num.min(best, corner + j - col) }
+            }
+            above = row[j]
+            row[j] = best
+        }
+        seen.insert(xs[i-1], i)
+    }
+    row[n]
+}
+
+priv fn normalized(d: u64, longest: u64) -> f64 {
+    if longest == 0 { 1.0 } else { 1.0 - d.to_f64() / longest.to_f64() }
+}
+
+/// 1.0 for equal strings, 0.0 when every character has to change.
+pub fn normalized_levenshtein(a: str, b: str) -> f64 {
+    let (xs, ys) = (scalars(a), scalars(b))
+    normalized(distance(xs, ys), std.num.max(xs.len(), ys.len()))
+}
+
+pub fn normalized_damerau_levenshtein(a: str, b: str) -> f64 {
+    let (xs, ys) = (scalars(a), scalars(b))
+    normalized(swap_distance(xs, ys), std.num.max(xs.len(), ys.len()))
+}
+
+/// Jaro similarity: matching characters within half the longer length, penalised for reordering.
+pub fn jaro(a: str, b: str) -> f64 { jaro_scalars(scalars(a), scalars(b)) }
+
+priv fn jaro_scalars(xs: [u32], ys: [u32]) -> f64 {
+    if xs.len() == 0 && ys.len() == 0 { return 1.0 }
+    if xs.len() == 0 || ys.len() == 0 { return 0.0 }
+    let reach = std.num.max(std.num.max(xs.len(), ys.len()) / 2, 1) - 1
+    let used: Vec<bool> = Vec.filled(ys.len(), false)
+    let matched: Vec<u32> = []
+    for i in 0..xs.len() {
+        let end = std.num.min(ys.len(), i + reach + 1)
+        for j in i - std.num.min(i, reach)..end {
+            if !used[j] && xs[i] == ys[j] {
+                used[j] = true
+                matched.push(xs[i])
+                break
+            }
+        }
+    }
+    if matched.is_empty() { return 0.0 }
+    let (k, moved): (u64, u64) = (0, 0)
+    for j in 0..ys.len() {
+        if used[j] {
+            if ys[j] != matched[k] { moved += 1 }
+            k += 1
+        }
+    }
+    let m = k.to_f64()
+    (m / xs.len().to_f64() + m / ys.len().to_f64() + (k - moved / 2).to_f64() / m) / 3.0
+}
+
+/// Jaro with a bonus for up to four shared leading characters, applied above 0.7.
+pub fn jaro_winkler(a: str, b: str) -> f64 {
+    let (xs, ys) = (scalars(a), scalars(b))
+    let sim = jaro_scalars(xs, ys)
+    if sim <= 0.7 { return sim }
+    let same: u64 = 0
+    while same < 4 && same < xs.len() && same < ys.len() && xs[same] == ys[same] { same += 1 }
+    sim + 0.1 * same.to_f64() * (1.0 - sim)
+}
+
+/// Shared pairs of neighbouring characters, ignoring whitespace: `2 * shared / total`.
+pub fn sorensen_dice(a: str, b: str) -> f64 {
+    let xs = [c for c in scalars(a) if !std.text.is_whitespace(std.text.Char(c))]
+    let ys = [c for c in scalars(b) if !std.text.is_whitespace(std.text.Char(c))]
+    if xs == ys { return 1.0 }
+    if xs.len() < 2 || ys.len() < 2 { return 0.0 }
+    let pairs = Map.new<(u32, u32), u64>()
+    for i in 1..xs.len() {
+        let at = pairs.ensure((xs[i-1], xs[i]), 0)
+        let n = pairs.values_view_mut()
+        n[at] += 1
+    }
+    let shared: u64 = 0
+    for i in 1..ys.len() {
+        if pairs.index_of_opt((ys[i-1], ys[i])) is .Some(at) {
+            let n = pairs.values_view_mut()
+            if n[at] > 0 { n[at] -= 1; shared += 1 }
+        }
+    }
+    (2 * shared).to_f64() / (xs.len() + ys.len() - 2).to_f64()
+}

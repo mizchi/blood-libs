@@ -1,0 +1,148 @@
+/// `data:` URLs, read the way browsers read them (WHATWG Fetch).
+namespace playground.data_url
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    NotDataUrl
+    /// No `,` between the type and the data.
+    NoComma
+    Base64
+}
+
+/// A media type such as `text/plain;charset=utf-8`. The names are in lower case, the values as written.
+pub struct Mime { kind: str, subtype: str, params: Vec<(str, str)> }
+
+pub fn Mime.param(m: Mime, name: str) -> Option<view str> {
+    for i in 0..m.params.len() { if m.params[i].0 == name { return .Some(m.params[i].1) } }
+    .None
+}
+
+impl std.Show for Mime {
+    fn show(m: Self, mut out: str) {
+        out.push("${m.kind}/${m.subtype}")
+        for p in m.params {
+            out.push(";${p.0}=")
+            playground.http_text.push_value(mut out, p.1)
+        }
+    }
+}
+
+pub struct DataUrl {
+    /// `text/plain;charset=US-ASCII` when the URL names no type or one that makes no sense.
+    mime: Mime
+    data: Vec<u8>
+    /// What follows `#`, percent-encoded.
+    fragment: Option<str>
+}
+
+pub fn parse(url: str) -> DataUrl fails { Error } {
+    // URL の規則では、両端の制御文字と空白、途中のタブと改行は無いものとして読む。
+    let whole: [u8] = url
+    let (from, to) = (0u64, whole.len())
+    while from < to && whole[from] <= ' ' { from += 1 }
+    while to > from && whole[to - 1] <= ' ' { to -= 1 }
+    let b: Vec<u8> = [c for c in whole[from..to] if c != '\t' && c != '\n' && c != '\r']
+    if b.len() < 5 || !std.bytes.eq_ignore_ascii_case(b, 0, 5, "data:") { fail .NotDataUrl }
+    let hash = std.bytes.find_byte(b, 5, b.len(), '#')
+    let comma = std.bytes.find_byte(b, 5, hash, ',')
+    if comma == hash { fail .NoComma }
+    let (kind, base64) = split_marker(b[5..comma])
+    let data = playground.http_text.percent_decode(b[comma + 1..hash])
+    if base64 { data = forgiving_base64(data)? }
+    let fragment: Option<str> = .None
+    if hash < b.len() {
+        let s: str = ""
+        for c in b[hash + 1..b.len()] { push_byte(mut s, c, c <= 32 || c >= 127 || c == '"' || c == '<' || c == '>' || c == '`') }
+        fragment = .Some(s)
+    }
+    DataUrl { mime: parse_mime(kind) ?? Mime { kind: "text", subtype: "plain", params: [("charset", "US-ASCII")] }, data, fragment }
+}
+
+priv fn push_byte(mut out: str, c: u8, escape: bool) {
+    if escape { playground.http_text.push_percent(mut out, c) } else { out.push_char(std.text.Char(c.to_u32())) }
+}
+
+// 末尾の ;base64 を外す。残りは、URL の規則どおりに % で包んだ型の名前。
+priv fn split_marker(head: [u8]) -> (str, bool) {
+    let (from, to) = (0u64, head.len())
+    while from < to && head[from] == ' ' { from += 1 }
+    while to > from && head[to - 1] == ' ' { to -= 1 }
+    let base64 = false
+    if to >= from + 7 && std.bytes.eq_ignore_ascii_case(head, to - 6, to, "base64") {
+        let semi = to - 7
+        while semi > from && head[semi] == ' ' { semi -= 1 }
+        if head[semi] == ';' { to = semi; base64 = true }
+    }
+    let out: str = if from < to && head[from] == ';' { "text/plain" } else { "" }
+    let query = false
+    for c in head[from..to] {
+        if c == '?' { query = true }
+        push_byte(mut out, c, c < 32 || c >= 127 || query && (c == ' ' || c == '"' || c == '<' || c == '>'))
+    }
+    (out, base64)
+}
+
+// 空白を飛ばし、末尾の = は揃っていなくても省いてあってもよい。余ったビットは捨てる。
+priv fn forgiving_base64(s: [u8]) -> Vec<u8> fails { Error } {
+    let kept: Vec<u8> = [c for c in s if c != ' ' && (c < 9 || c > 13 || c == 11)]
+    let n = kept.len()
+    if n % 4 == 0 { for _ in 0..2 { if n > 0 && kept[n - 1] == '=' { n -= 1 } } }
+    playground.http_text.base64_decode(kept[..n]) ?? fail Error.Base64
+}
+
+/// Reads a media type as browsers do: parameters that make no sense and repeated ones are dropped.
+pub fn parse_mime(text: str) -> Option<Mime> {
+    let start: u64 = 0
+    while start < text.len() && is_blank(text.byte(start)) { start += 1 }
+    let s = trim_end(text[start..text.len()])
+    let slash = s.find("/") ?? return .None
+    let semi = s.find_from(";", slash) ?? s.len()
+    let subtype = trim_end(s[slash + 1..semi])
+    if !playground.http_text.is_token(s[0..slash]) || !playground.http_text.is_token(subtype) { return .None }
+    let m = Mime { kind: playground.http_text.lower(s[0..slash]), subtype: playground.http_text.lower(subtype), params: [] }
+    let at = semi + 1
+    while at < s.len() {
+        while at < s.len() && is_blank(s.byte(at)) { at += 1 }
+        let from = at
+        while at < s.len() && s.byte(at) != ';' && s.byte(at) != '=' { at += 1 }
+        let name = playground.http_text.lower(s[from..at])
+        if at >= s.len() || s.byte(at) == ';' { at += 1; continue }
+        at += 1
+        let value: str = ""
+        let quoted = at < s.len() && s.byte(at) == '"'
+        if quoted { value = quoted_value(s, mut at) }
+        let end = s.find_from(";", at) ?? s.len()
+        if !quoted { value = trim_end(s[at..end]).to_owned() }
+        at = end + 1
+        if (quoted || !value.is_empty()) && playground.http_text.is_token(name) && is_text(value) && m.param(name) is .None { m.params.push((name, value)) }
+    }
+    .Some(m)
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn trim_end(s: str) -> view str from { s } {
+    let to = s.len()
+    while to > 0 && is_blank(s.byte(to - 1)) { to -= 1 }
+    s[0..to]
+}
+
+// 閉じ引用符の次まで進む。閉じていなければ、終わりまでを値とする。
+priv fn quoted_value(s: str, mut at: u64) -> str {
+    let out: str = ""
+    at += 1
+    while at < s.len() {
+        let c = s.byte(at)
+        if c == '"' { at += 1; break }
+        if c == '\\' && at + 1 < s.len() { at += 1 }
+        let d = s.decode_char(at)
+        out.push_char(d.c)
+        at += d.len
+    }
+    out
+}
+
+priv fn is_text(s: str) -> bool {
+    for c: u32 in s.chars() { if c < 32 && c != '\t' || c == 127 || c > 255 { return false } }
+    true
+}

@@ -1,0 +1,343 @@
+/// The common probability distributions: density, shares below and above a point, and the point for a given share.
+///
+/// Parameters that make no sense give NaN everywhere. Random numbers from these distributions are in [[playground.distr]].
+namespace playground.stats
+
+@derive(Copy)
+pub enum Distribution {
+    Normal { mean: f64, deviation: f64 },
+    /// The logarithm is normal with this mean and deviation.
+    LogNormal { mean: f64, deviation: f64 },
+    Uniform { min: f64, max: f64 },
+    Triangular { min: f64, max: f64, mode: f64 },
+    Exponential { rate: f64 },
+    Gamma { shape: f64, scale: f64 },
+    InverseGamma { shape: f64, scale: f64 },
+    ChiSquared { freedom: f64 },
+    StudentT { location: f64, scale: f64, freedom: f64 },
+    FisherF { m: f64, n: f64 },
+    Beta { alpha: f64, beta: f64 },
+    Cauchy { median: f64, scale: f64 },
+    Laplace { location: f64, scale: f64 },
+    Gumbel { location: f64, scale: f64 },
+    Weibull { scale: f64, shape: f64 },
+    Pareto { scale: f64, shape: f64 },
+    Levy { location: f64, scale: f64 },
+    Poisson { mean: f64 },
+    /// Successes among `n` trials.
+    Binomial { n: u64, p: f64 },
+    /// Failures before the first success.
+    Geometric { p: f64 },
+    /// Failures before the given number of successes.
+    NegativeBinomial { successes: f64, p: f64 },
+    /// Marked ones among `draws` taken from a population without putting any back.
+    Hypergeometric { population: u64, marked: u64, draws: u64 },
+}
+
+priv const NAN: f64 = std.f64.NAN
+priv const INF: f64 = std.f64.INFINITY
+priv const ROOT2: f64 = 1.4142135623730951
+
+priv fn positive(x: f64) -> bool { x > 0.0 && x < INF }
+
+priv fn Distribution.sound(d: Distribution) -> bool {
+    match d {
+        .Normal { mean, deviation } | .LogNormal { mean, deviation } => mean.is_finite() && positive(deviation)
+        .Uniform { min, max } => min.is_finite() && max.is_finite() && min < max
+        .Triangular { min, max, mode } => min.is_finite() && max.is_finite() && min < max && min <= mode && mode <= max
+        .Exponential { rate } => positive(rate)
+        .Gamma { shape: a, scale } | .InverseGamma { shape: a, scale } => shape(a) && positive(scale)
+        .ChiSquared { freedom } => shape(freedom)
+        .StudentT { location, scale, freedom } => location.is_finite() && positive(scale) && shape(freedom)
+        .FisherF { m, n } => shape(m) && shape(n)
+        .Beta { alpha, beta } => shape(alpha) && shape(beta)
+        .Cauchy { median: at, scale } | .Laplace { location: at, scale } | .Gumbel { location: at, scale } | .Levy { location: at, scale } => at.is_finite() && positive(scale)
+        .Weibull { scale, shape } | .Pareto { scale, shape } => positive(scale) && positive(shape)
+        .Poisson { mean } => mean > 0.0 && mean <= MOST / 2.0
+        .Binomial { n, p } => n.to_f64() <= MOST && p >= 0.0 && p <= 1.0
+        .Geometric { p } => p > 0.0 && p <= 1.0
+        .NegativeBinomial { successes, p } => shape(successes) && p > 0.0 && p <= 1.0
+        .Hypergeometric { population, marked, draws } => population.to_f64() <= MOST && marked <= population && draws <= population
+    }
+}
+
+priv fn Distribution.discrete(d: Distribution) -> bool {
+    match d { .Poisson { .. } | .Binomial { .. } | .Geometric { .. } | .NegativeBinomial { .. } | .Hypergeometric { .. } => true, _ => false }
+}
+
+// 値の取りうる範囲。
+priv fn Distribution.support(d: Distribution) -> (f64, f64) {
+    match d {
+        .Normal { .. } | .StudentT { .. } | .Cauchy { .. } | .Laplace { .. } | .Gumbel { .. } => (-INF, INF)
+        .Uniform { min, max } | .Triangular { min, max, .. } => (min, max)
+        .Beta { .. } => (0.0, 1.0)
+        .Pareto { scale, .. } => (scale, INF)
+        .Levy { location, .. } => (location, INF)
+        .Binomial { n, .. } => (0.0, n.to_f64())
+        .Hypergeometric { population, marked, draws } => (if marked + draws > population { (marked + draws - population).to_f64() } else { 0.0 }, std.num.min(marked, draws).to_f64())
+        _ => (0.0, INF)
+    }
+}
+
+// 0 を何乗かするとき、0 乗なら 1 とする。
+priv fn power(x: f64, by: f64) -> f64 { if by == 0.0 { 0.0 } else { by * x.ln() } }
+
+priv fn Distribution.ln_inside(d: Distribution, x: f64) -> f64 {
+    match d {
+        .Normal { mean, deviation } => { let z = (x - mean) / deviation; -0.5 * z * z - deviation.ln() - HALF_LN_TAU }
+        .LogNormal { mean, deviation } => {
+            if x == 0.0 { return -INF }
+            let z = (x.ln() - mean) / deviation
+            -0.5 * z * z - x.ln() - deviation.ln() - HALF_LN_TAU
+        }
+        .Uniform { min, max } => -(max - min).ln()
+        .Triangular { min, max, mode } => {
+            let side = if x < mode { (x - min) / (mode - min) } else if x > mode { (max - x) / (max - mode) } else { 1.0 }
+            (2.0 * side / (max - min)).ln()
+        }
+        .Exponential { rate } => rate.ln() - rate * x
+        .Gamma { shape, scale } => if x == 0.0 { power(x, shape - 1.0) - scale.ln() } else { ln_poisson(shape, x / scale) + (shape / x).ln() }
+        .ChiSquared { freedom } => Distribution.Gamma { shape: freedom / 2.0, scale: 2.0 }.ln_inside(x)
+        .InverseGamma { shape, scale } => if x == 0.0 { -INF } else { ln_poisson(shape, scale / x) + (shape / x).ln() }
+        .StudentT { location, scale, freedom } => {
+            let z = (x - location) / scale
+            let (half, spread) = (freedom / 2.0, (z * z / freedom).log1p())
+            stirling(half + 0.5) - stirling(half) - deviance(half, half + 0.5) - (half + 0.5) * spread - HALF_LN_TAU - scale.ln()
+        }
+        .FisherF { m, n } => {
+            if x == 0.0 { return power(x, m / 2.0 - 1.0) }
+            let all = m * x + n
+            ln_binomial(m / 2.0, n / 2.0, m * x / all, n / all) + (m / x / (m + n) * n / 2.0).ln()
+        }
+        .Beta { alpha, beta } => {
+            if x == 0.0 { return power(x, alpha - 1.0) + if alpha == 1.0 { beta.ln() } else { 0.0 } }
+            if x == 1.0 { return power(0.0, beta - 1.0) + if beta == 1.0 { alpha.ln() } else { 0.0 } }
+            ln_binomial(alpha, beta, x, 1.0 - x) + (alpha / (alpha + beta) * beta / x / (1.0 - x)).ln()
+        }
+        .Cauchy { median, scale } => { let z = (x - median) / scale; -(PI * scale).ln() - (z * z).log1p() }
+        .Laplace { location, scale } => -((x - location) / scale).abs() - (2.0 * scale).ln()
+        .Gumbel { location, scale } => { let z = (x - location) / scale; -z - (-z).exp() - scale.ln() }
+        .Weibull { scale, shape } => { let z = x / scale; (shape / scale).ln() + power(z, shape - 1.0) - z.pow(shape) }
+        .Pareto { scale, shape } => shape.ln() + shape * (scale / x).ln() - x.ln()
+        .Levy { location, scale } => {
+            let from = x - location
+            if from == 0.0 { -INF } else { 0.5 * scale.ln() - HALF_LN_TAU - scale / (2.0 * from) - 1.5 * from.ln() }
+        }
+        .Poisson { mean } => ln_poisson(x, mean)
+        .Binomial { n, p } => ln_binomial(x, n.to_f64() - x, p, 1.0 - p)
+        .Geometric { p } => p.ln() + if x == 0.0 { 0.0 } else { x * (-p).log1p() }
+        .NegativeBinomial { successes, p } => ln_binomial(successes, x, p, 1.0 - p) + (successes / (successes + x)).ln()
+        .Hypergeometric { population, marked, draws } => {
+            let (all, some, taken) = (population.to_f64(), marked.to_f64(), draws.to_f64())
+            if all == 0.0 { return 0.0 }
+            // 三つの二項分布の比にすると、階乗の大きな値が打ち消し合う。
+            let (p, q) = (taken / all, (all - taken) / all)
+            ln_binomial(x, some - x, p, q) + ln_binomial(taken - x, all - some - (taken - x), p, q) - ln_binomial(taken, all - taken, p, q)
+        }
+    }
+}
+
+/// The logarithm of `density`, which stays exact where the density itself is too small to write down.
+pub fn Distribution.ln_density(d: Distribution, x: f64) -> f64 {
+    if !d.sound() || x.is_nan() { return NAN }
+    let (low, high) = d.support()
+    if x < low || x > high || x.is_infinite() || (d.discrete() && x != x.floor()) { -INF } else { d.ln_inside(x) }
+}
+
+/// The density at `x`, or the probability of exactly `x` where only whole numbers occur.
+pub fn Distribution.density(d: Distribution, x: f64) -> f64 { d.ln_density(x).exp() }
+
+priv fn swapped(pair: (f64, f64)) -> (f64, f64) { (pair.1, pair.0) }
+priv fn halves(z: f64) -> (f64, f64) { ((-z / ROOT2).erfc() / 2.0, (z / ROOT2).erfc() / 2.0) }
+// ln で表した、x より上の割合から、両側の割合を作る。
+priv fn beyond(ln: f64) -> (f64, f64) { (-ln.expm1(), ln.exp()) }
+
+// x 以下の割合と、x を超える割合。どちらも小さいときに桁を落とさない。
+priv fn Distribution.tails(d: Distribution, at: f64) -> (f64, f64) {
+    if !d.sound() || at.is_nan() { return (NAN, NAN) }
+    let (low, high) = d.support()
+    let discrete = d.discrete()
+    let x = if discrete { at.floor() } else { at }
+    if x < low || (x == low && !discrete) { return (0.0, 1.0) }
+    if x >= high { return (1.0, 0.0) }
+    match d {
+        .Normal { mean, deviation } => halves((x - mean) / deviation)
+        .LogNormal { mean, deviation } => halves((x.ln() - mean) / deviation)
+        .Uniform { min, max } => ((x - min) / (max - min), (max - x) / (max - min))
+        .Triangular { min, max, mode } => {
+            if x < mode { let p = (x - min) / (max - min) * ((x - min) / (mode - min)); return (p, 1.0 - p) }
+            let q = (max - x) / (max - min) * if x == mode { 1.0 } else { (max - x) / (max - mode) }
+            (1.0 - q, q)
+        }
+        .Exponential { rate } => beyond(-rate * x)
+        .Gamma { shape, scale } => gamma_tails(shape, x / scale)
+        .InverseGamma { shape, scale } => swapped(gamma_tails(shape, scale / x))
+        .ChiSquared { freedom } => gamma_tails(freedom / 2.0, x / 2.0)
+        .StudentT { location, scale, freedom } => {
+            let z = (x - location) / scale
+            let square = z * z / freedom
+            let (outside, _) = if square == INF { (0.0f64, 1.0f64) } else { beta_tails(freedom / 2.0, 0.5, 1.0 / (1.0 + square), square / (1.0 + square)) }
+            if z > 0.0 { (1.0 - outside / 2.0, outside / 2.0) } else { (outside / 2.0, 1.0 - outside / 2.0) }
+        }
+        .FisherF { m, n } => beta_tails(m / 2.0, n / 2.0, m * x / (m * x + n), n / (m * x + n))
+        .Beta { alpha, beta } => beta_tails(alpha, beta, x, 1.0 - x)
+        .Cauchy { median, scale } => { let z = (x - median) / scale; ((1.0f64).atan2(-z) / PI, (1.0f64).atan2(z) / PI) }
+        .Laplace { location, scale } => {
+            let p = (-((x - location) / scale).abs()).exp() / 2.0
+            if x < location { (p, 1.0 - p) } else { (1.0 - p, p) }
+        }
+        .Gumbel { location, scale } => swapped(beyond(-(-(x - location) / scale).exp()))
+        .Weibull { scale, shape } => beyond(-(x / scale).pow(shape))
+        .Pareto { scale, shape } => beyond(shape * (scale / x).ln())
+        .Levy { location, scale } => { let u = (scale / (2.0 * (x - location))).sqrt(); (u.erfc(), u.erf()) }
+        .Poisson { mean } => if x >= MOST { (1.0, 0.0) } else { swapped(gamma_tails(x + 1.0, mean)) }
+        .Binomial { n, p } => swapped(beta_tails(x + 1.0, n.to_f64() - x, p, 1.0 - p))
+        .Geometric { p } => beyond((x + 1.0) * (-p).log1p())
+        .NegativeBinomial { successes, p } => if x >= MOST { (1.0, 0.0) } else { beta_tails(successes, x + 1.0, p, 1.0 - p) }
+        .Hypergeometric { population, marked, draws } => {
+            let (some, taken) = (marked.to_f64(), draws.to_f64())
+            let rest = population.to_f64() - some - taken
+            // 平均から遠ざかる向きに足すと、項が減り続ける。
+            let down = x * population.to_f64() < some * taken
+            let k = if down { x } else { x + 1.0 }
+            let (sum, term) = (1.0f64, 1.0f64)
+            for step in 0..TERMS {
+                let i = if down { k - step.to_f64() } else { k + step.to_f64() }
+                term *= if down { i * (rest + i) / ((some - i + 1.0) * (taken - i + 1.0)) } else { (some - i) * (taken - i) / ((i + 1.0) * (rest + i + 1.0)) }
+                sum += term
+                if term <= sum * 0.00000000000000001 { break }
+            }
+            let share = (sum * d.ln_inside(k).exp()).min(1.0)
+            if down { (share, 1.0 - share) } else { (1.0 - share, share) }
+        }
+    }
+}
+
+/// The share of the distribution at or below `x`.
+pub fn Distribution.cdf(d: Distribution, x: f64) -> f64 { d.tails(x).0 }
+/// The share above `x`, exact even where it is tiny.
+pub fn Distribution.survival(d: Distribution, x: f64) -> f64 { d.tails(x).1 }
+
+// 自由度 freedom の t で、外側の片方が p になる所。p は 1/2 以下。
+priv fn student_inverse(p: f64, freedom: f64) -> f64 {
+    // t^2 / (freedom + t^2) と、1 からそれを引いた残りの、小さい方を解く。
+    let inner = beta_inverse(0.5, freedom / 2.0, 2.0 * p, false)
+    if inner < 0.5 { return (freedom * inner / (1.0 - inner)).sqrt() }
+    let outer = beta_inverse(freedom / 2.0, 0.5, 2.0 * p, true)
+    (freedom / outer * (1.0 - outer)).sqrt()
+}
+
+// cdf が share に届く最小の整数。
+priv fn Distribution.step(d: Distribution, share: f64) -> f64 {
+    let (low, high) = d.support()
+    let (below, above) = (low - 1.0, (d.mean() + 1.0).ceil())
+    // ちょうど届く所を、丸めの誤差で通り過ぎないようにする。
+    let p = share * (1.0 - 64.0 * std.f64.EPSILON)
+    while above < high && d.cdf(above) < p { below = above; above *= 2.0 }
+    above = above.min(high)
+    while above - below > 1.0 {
+        let middle = ((below + above) / 2.0).floor()
+        if d.cdf(middle) < p { below = middle } else { above = middle }
+    }
+    above
+}
+
+/// The smallest point that has at least the share `p` at or below it.
+pub fn Distribution.quantile(d: Distribution, p: f64) -> f64 {
+    if !d.sound() || !(p >= 0.0 && p <= 1.0) { return NAN }
+    let (low, high) = d.support()
+    if p == 0.0 { return low }
+    if p == 1.0 { return high }
+    match d {
+        .Normal { mean, deviation } => mean - deviation * ROOT2 * erfc_inv(2.0 * p)
+        .LogNormal { mean, deviation } => (mean - deviation * ROOT2 * erfc_inv(2.0 * p)).exp()
+        .Uniform { min, max } => min + p * (max - min)
+        .Triangular { min, max, mode } => {
+            let left = (mode - min) / (max - min)
+            if p < left { min + (p * (max - min) * (mode - min)).sqrt() } else { max - ((1.0 - p) * (max - min) * (max - mode)).sqrt() }
+        }
+        .Exponential { rate } => -(-p).log1p() / rate
+        .Gamma { shape, scale } => scale * gamma_p_inv(shape, p)
+        .InverseGamma { shape, scale } => scale / gamma_q_inv(shape, p)
+        .ChiSquared { freedom } => 2.0 * gamma_p_inv(freedom / 2.0, p)
+        .StudentT { location, scale, freedom } => if p < 0.5 { location - scale * student_inverse(p, freedom) } else { location + scale * student_inverse(1.0 - p, freedom) }
+        .FisherF { m, n } => {
+            let w = beta_reg_inv(m / 2.0, n / 2.0, p)
+            if w < 0.5 { return n / m * w / (1.0 - w) }
+            let rest = beta_inverse(n / 2.0, m / 2.0, p, false)
+            n / m / rest * (1.0 - rest)
+        }
+        .Beta { alpha, beta } => beta_reg_inv(alpha, beta, p)
+        // 端では p の桁を保ち、中央ではちょうど中央値になる方の式を使う。
+        .Cauchy { median, scale } => median + scale * if (p - 0.5).abs() < 0.25 { (PI * (p - 0.5)).tan() } else { -(PI * p).cos() / (PI * p).sin() }
+        .Laplace { location, scale } => if p < 0.5 { location + scale * (2.0 * p).ln() } else { location - scale * (2.0 * (1.0 - p)).ln() }
+        .Gumbel { location, scale } => location - scale * (-p.ln()).ln()
+        .Weibull { scale, shape } => scale * (-(-p).log1p()).pow(1.0 / shape)
+        .Pareto { scale, shape } => scale * (-(-p).log1p() / shape).exp()
+        .Levy { location, scale } => { let u = erfc_inv(p); location + scale / (2.0 * u * u) }
+        _ => d.step(p)
+    }
+}
+
+/// Infinite or NaN where the distribution has no mean.
+pub fn Distribution.mean(d: Distribution) -> f64 {
+    if !d.sound() { return NAN }
+    match d {
+        .Normal { mean, .. } | .Poisson { mean } => mean
+        .LogNormal { mean, deviation } => (mean + deviation * deviation / 2.0).exp()
+        .Uniform { min, max } => min / 2.0 + max / 2.0
+        .Triangular { min, max, mode } => min / 3.0 + max / 3.0 + mode / 3.0
+        .Exponential { rate } => 1.0 / rate
+        .Gamma { shape, scale } => shape * scale
+        .InverseGamma { shape, scale } => if shape > 1.0 { scale / (shape - 1.0) } else { INF }
+        .ChiSquared { freedom } => freedom
+        .StudentT { location, freedom, .. } => if freedom > 1.0 { location } else { NAN }
+        .FisherF { n, .. } => if n > 2.0 { n / (n - 2.0) } else { INF }
+        .Beta { alpha, beta } => alpha / (alpha + beta)
+        .Cauchy { .. } => NAN
+        .Laplace { location, .. } => location
+        .Gumbel { location, scale } => location + 0.5772156649015329 * scale
+        .Weibull { scale, shape } => scale * gamma(1.0 + 1.0 / shape)
+        .Pareto { scale, shape } => if shape > 1.0 { shape / (shape - 1.0) * scale } else { INF }
+        .Levy { .. } => INF
+        .Binomial { n, p } => n.to_f64() * p
+        .Geometric { p } => (1.0 - p) / p
+        .NegativeBinomial { successes, p } => successes * (1.0 - p) / p
+        .Hypergeometric { population, marked, draws } => if population == 0 { 0.0 } else { draws.to_f64() * (marked.to_f64() / population.to_f64()) }
+    }
+}
+
+pub fn Distribution.variance(d: Distribution) -> f64 {
+    if !d.sound() { return NAN }
+    match d {
+        .Normal { deviation, .. } => deviation * deviation
+        .LogNormal { mean, deviation } => { let s = deviation * deviation; s.expm1() * (2.0 * mean + s).exp() }
+        .Uniform { min, max } => (max - min) * (max - min) / 12.0
+        .Triangular { min, max, mode } => ((max - min) * (max - min) - (mode - min) * (max - mode)) / 18.0
+        .Exponential { rate } => 1.0 / rate / rate
+        .Gamma { shape, scale } => shape * scale * scale
+        .InverseGamma { shape, scale } => if shape > 2.0 { let m = scale / (shape - 1.0); m * m / (shape - 2.0) } else { INF }
+        .ChiSquared { freedom } => 2.0 * freedom
+        .StudentT { scale, freedom, .. } => if freedom > 2.0 { scale * scale * (freedom / (freedom - 2.0)) } else if freedom > 1.0 { INF } else { NAN }
+        .FisherF { m, n } => if n > 4.0 { let e = n / (n - 2.0); 2.0 * e * e * (m + n - 2.0) / (m * (n - 4.0)) } else { INF }
+        .Beta { alpha, beta } => { let n = alpha + beta; alpha / n * (beta / n) / (n + 1.0) }
+        .Cauchy { .. } => NAN
+        .Laplace { scale, .. } => 2.0 * scale * scale
+        .Gumbel { scale, .. } => PI * PI / 6.0 * scale * scale
+        .Weibull { scale, shape } => {
+            let (first, second) = (ln_gamma(1.0 + 1.0 / shape), ln_gamma(1.0 + 2.0 / shape))
+            -scale * scale * second.exp() * (2.0 * first - second).expm1()
+        }
+        .Pareto { scale, shape } => if shape > 2.0 { let m = scale / (shape - 1.0); m * m * (shape / (shape - 2.0)) } else { INF }
+        .Levy { .. } => INF
+        .Poisson { mean } => mean
+        .Binomial { n, p } => n.to_f64() * p * (1.0 - p)
+        .Geometric { p } => (1.0 - p) / p / p
+        .NegativeBinomial { successes, p } => successes * (1.0 - p) / p / p
+        .Hypergeometric { population, marked, draws } => {
+            if population < 2 { return 0.0 }
+            let (all, share) = (population.to_f64(), marked.to_f64() / population.to_f64())
+            draws.to_f64() * share * (1.0 - share) * ((all - draws.to_f64()) / (all - 1.0))
+        }
+    }
+}

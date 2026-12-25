@@ -1,0 +1,306 @@
+/// Terminal descriptions: reads compiled terminfo entries and fills in the control strings they hold.
+namespace playground.terminfo
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Not a compiled entry.
+    Magic
+    Truncated
+    Malformed { at: u64 }
+    /// The template takes a value that is not there, or a text for a number.
+    Stack { at: u64 }
+}
+
+@derive(Eq)
+pub enum Value { Flag, Number(i32), Text(Vec<u8>) }
+
+pub struct Entry {
+    name: str
+    aliases: Vec<str>
+    description: str
+    /// What the terminal has, by short names such as `colors` and `cup`; what is missing is not listed.
+    capabilities: Vec<(str, Value)>
+}
+
+pub fn Entry.get(e: Entry, name: str) -> Option<Value> {
+    for (n, v) in e.capabilities { if n == name { return .Some(v.clone()) } }
+    .None
+}
+
+priv struct Cursor { at: u64 }
+
+priv fn Cursor.take(mut c: Cursor, data: [u8], size: u64) -> u64 fails { Error } {
+    if size > data.len - c.at { fail .Truncated }
+    c.at += size
+    c.at - size
+}
+
+// 個数。-1 は「ない」を表す。
+priv fn Cursor.count(mut c: Cursor, data: [u8]) -> u64 fails { Error } {
+    let at = c.take(data, 2)?
+    let n = std.bytes.load_i16_le(data, at)
+    if n < -1 { fail .Malformed { at } }
+    std.num.max(n, 0).to_u64()
+}
+
+// 負の数は、-1 が「ない」、-2 が「取り消された」。
+priv fn Cursor.numbers(mut c: Cursor, data: [u8], count: u64, size: u64) -> Vec<i32> fails { Error } {
+    let from = c.take(data, count * size)?
+    let out: Vec<i32> = []
+    for i in 0..count {
+        let at = from + i * size
+        let n = if size == 2 { std.bytes.load_i16_le(data, at).to_i32() } else { std.bytes.load_i32_le(data, at) }
+        if n < -2 { fail .Malformed { at } }
+        out.push(n)
+    }
+    out
+}
+
+// 表の中の、0 で終わる文字列。
+priv fn text_at(data: [u8], from: u64, to: u64) -> Vec<u8> fails { Error } {
+    let end = std.bytes.find_byte(data, std.num.min(from, to), to, 0)
+    if end == to { fail .Malformed { at: from } }
+    data[from..end].to_vec()
+}
+
+priv fn name_at(data: [u8], from: u64, to: u64) -> str fails { Error } { std.bytes.to_str(text_at(data, from, to)?) ?? fail .Malformed { at: from } }
+
+priv struct Counts { flags: u64, numbers: u64, strings: u64, table: u64, wide: bool }
+
+priv fn Cursor.align(mut c: Cursor, data: [u8]) fails { Error } { if c.at % 2 == 1 { let _ = c.take(data, 1)? } }
+
+// 標準の部分と拡張の部分に共通の並び。値を旗・数・文字列の順に返す。拡張の部分では、その名前も返す。
+priv fn Cursor.block(mut c: Cursor, data: [u8], n: Counts, extended: bool) -> (Vec<Option<Value>>, Vec<str>) fails { Error } {
+    let flags_at = c.take(data, n.flags)?
+    c.align(data)?
+    let numbers = c.numbers(data, n.numbers, if n.wide { 4 } else { 2 })?
+    let strings = c.numbers(data, n.strings, 2)?
+    let named = c.numbers(data, if extended { n.flags + n.numbers + n.strings } else { 0 }, 2)?
+    let table = c.take(data, n.table)?
+
+    let values: Vec<Option<Value>> = []
+    for i in flags_at..flags_at + n.flags {
+        // 254 は「取り消された」。
+        if data[i] > 1 && data[i] != 254 { fail .Malformed { at: i } }
+        values.push(if data[i] == 1 { .Some(.Flag) } else { .None })
+    }
+    for x in numbers { values.push(if x < 0 { .None } else { .Some(.Number(x)) }) }
+    // 名前は、値の文字列の後ろに続く。
+    let names_at = table
+    for x in strings {
+        if x < 0 { values.push(.None); continue }
+        let text = text_at(data, table + x.to_u64(), c.at)?
+        names_at += text.len() + 1
+        values.push(.Some(.Text(text)))
+    }
+    let names: Vec<str> = []
+    for x in named { names.push(name_at(data, names_at + std.num.max(x, 0).to_u64(), c.at)?) }
+    (values, names)
+}
+
+/// Takes the content of a file such as `/usr/share/terminfo/x/xterm`.
+pub fn parse(data: [u8]) -> Entry fails { Error } {
+    if data.len < 2 || data[1] != 1 && data[1] != 2 || data[0] != (if data[1] == 1 { 0x1a } else { 0x1e }) { fail .Magic }
+    let c = Cursor { at: 2 }
+    let names_size = c.count(data)?
+    let n = Counts { flags: c.count(data)?, numbers: c.count(data)?, strings: c.count(data)?, table: c.count(data)?, wide: data[1] == 2 }
+    let names_at = c.take(data, names_size)?
+    let aliases: Vec<str> = [x.trim().clone() for x in name_at(data, names_at, c.at)?.split("|")]
+    let description = if aliases.len() > 1 { aliases.try_pop() ?? "" } else { "" }
+    let name = aliases.try_remove(0) ?? ""
+
+    let capabilities: Vec<(str, Value)> = []
+    let (values, _) = c.block(data, n, false)?
+    for i in 0..values.len() {
+        // 表より多い分は、知られていない能力。
+        let known = if i < n.flags { nth(FLAGS, i) } else if i < n.flags + n.numbers { nth(NUMBERS, i - n.flags) } else { nth(STRINGS, i - n.flags - n.numbers) }
+        if known is .Some(k) { if values[i] is .Some(v) { capabilities.push((k.clone(), v.clone())) } }
+    }
+    if data.len - c.at > 1 {
+        c.align(data)?
+        let (flags, numbers, strings) = (c.count(data)?, c.count(data)?, c.count(data)?)
+        c.take(data, 2)?
+        let more = Counts { flags, numbers, strings, table: c.count(data)?, wide: n.wide }
+        let (values, names) = c.block(data, more, true)?
+        for i in 0..values.len() { if values[i] is .Some(v) { capabilities.push((names[i].clone(), v.clone())) } }
+    }
+    Entry { name, aliases, description, capabilities }
+}
+
+priv fn nth(names: [str], i: u64) -> Option<str> { if i < names.len { .Some(names[i].clone()) } else { .None } }
+
+@derive(Eq)
+pub enum Param { Number(i32), Text(Vec<u8>) }
+
+/// Fills in a control string: `cup` with a row and a column gives the bytes that move the cursor there.
+pub fn expand(template: [u8], params: [Param]) -> Vec<u8> fails { Error } {
+    let t = template
+    let given: Vec<Param> = []
+    for i in 0..9 { given.push(if i < params.len { params[i].clone() } else { .Number(0) }) }
+    // 小文字の変数が 26 個、続いて大文字の変数が 26 個。
+    let vars: Vec<Param> = Vec.filled(52, .Number(0))
+    let stack: Vec<Param> = []
+    let out: Vec<u8> = []
+    let depth: u64 = 0
+    let at: u64 = 0
+    while at < t.len {
+        let start = at
+        if t[at] != '%' { out.push(t[at]); at += 1; continue }
+        let next = step(t, at)?
+        let c = t[at + 1]
+        at = next
+        match c {
+            '%' => out.push('%')
+            '\'' => stack.push(.Number(t[start + 2].to_i32()))
+            '{' => stack.push(.Number(digits(t, start + 2, next - 1)))
+            'p' => {
+                if t[start + 2] < '1' || t[start + 2] > '9' { fail .Malformed { at: start } }
+                stack.push(given[(t[start + 2] - '1').to_u64()].clone())
+            }
+            'P' => { let v = stack.try_pop() ?? fail .Stack { at: start }; vars[variable(t, start)?] = v }
+            'g' => stack.push(vars[variable(t, start)?].clone())
+            'l' => match stack.try_pop() { .Some(.Text(s)) => stack.push(.Number(s.len().to_i32())), _ => fail .Stack { at: start } }
+            'i' => for i in 0..2 {
+                match given[i].clone() { .Number(n) => { given[i] = .Number(n.wrapping_add(1)) }, .Text(_) => fail .Stack { at: start } }
+            }
+            '?' => { depth += 1 }
+            't' | 'e' | ';' => {
+                if depth == 0 { fail .Malformed { at: start } }
+                if c == ';' { depth -= 1 }
+                    else if c == 'e' { at = skip(t, at, false)? }
+                    else if number(mut stack, start)? == 0 { at = skip(t, at, true)? }
+            }
+            '!' => { let x = number(mut stack, start)?; stack.push(.Number(truth(x == 0))) }
+            '~' => { let x = number(mut stack, start)?; stack.push(.Number(~x)) }
+            '+' | '-' | '*' | '/' | 'm' | '&' | '|' | '^' | '=' | '<' | '>' | 'A' | 'O' => {
+                let y = number(mut stack, start)?
+                let x = number(mut stack, start)?
+                stack.push(.Number(combine(c, x, y)))
+            }
+            _ => { let v = stack.try_pop() ?? fail .Stack { at: start }; print(mut out, t, start, next, v)? }
+        }
+    }
+    out
+}
+
+// at の `%` から始まる命令の、次の位置。
+priv fn step(t: [u8], at: u64) -> u64 fails { Error } {
+    if at + 1 == t.len { fail .Malformed { at } }
+    let end = match t[at + 1] {
+        '\'' => at + 4
+        '{' => std.bytes.find_byte(t, at + 2, t.len, '}') + 1
+        'p' | 'P' | 'g' => at + 3
+        '%' | 'l' | 'i' | '?' | 't' | 'e' | ';' | '!' | '~' | '+' | '-' | '*' | '/' | 'm' | '&' | '|' | '^' | '=' | '<' | '>' | 'A' | 'O' => at + 2
+        _ => {
+            let i = at + 1
+            while i < t.len && (t[i] >= ' ' && t[i] <= '9' || t[i] == ':') { i += 1 }
+            if i < t.len && std.bytes.find_byte(b"doxXsc", 0, 6, t[i]) < 6 { i + 1 } else { fail .Malformed { at } }
+        }
+    }
+    if end > t.len || t[at + 1] == '\'' && t[at + 3] != '\'' { fail .Malformed { at } }
+    end
+}
+
+// 選ばれなかった枝の終わり。to_else なら、同じ深さの `%e` でも止まる。`%;` は飛ばさずに残す。
+priv fn skip(t: [u8], from: u64, to_else: bool) -> u64 fails { Error } {
+    let depth: u64 = 0
+    let at = from
+    while at < t.len {
+        if t[at] != '%' { at += 1; continue }
+        let next = step(t, at)?
+        match t[at + 1] {
+            '?' => { depth += 1 }
+            ';' => { if depth == 0 { return at }; depth -= 1 }
+            'e' => { if to_else && depth == 0 { return next } }
+            _ => {}
+        }
+        at = next
+    }
+    fail .Malformed { at: from }
+}
+
+priv fn digits(t: [u8], from: u64, to: u64) -> i32 {
+    let n: i64 = 0
+    for i in from..to { if std.text.is_ascii_digit(t[i]) { n = std.num.min(n * 10 + (t[i] - '0').to_i64(), 2147483647) } }
+    n.to_i32()
+}
+
+priv fn variable(t: [u8], at: u64) -> u64 fails { Error } {
+    let c = t[at + 2]
+    if c >= 'a' && c <= 'z' { (c - 'a').to_u64() } else if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() + 26 } else { fail .Malformed { at } }
+}
+
+priv fn number(mut stack: Vec<Param>, at: u64) -> i32 fails { Error } {
+    match stack.try_pop() { .Some(.Number(n)) => n, _ => fail .Stack { at } }
+}
+
+priv fn truth(b: bool) -> i32 { if b { 1 } else { 0 } }
+
+priv fn combine(c: u8, x: i32, y: i32) -> i32 {
+    match c {
+        '+' => x.wrapping_add(y)
+        '-' => x.wrapping_sub(y)
+        '*' => x.wrapping_mul(y)
+        '/' => if y == 0 { 0 } else if y == -1 { (0i32).wrapping_sub(x) } else { x / y }
+        'm' => if y == 0 || y == -1 { 0 } else { x % y }
+        '&' => x & y
+        '|' => x | y
+        '^' => x ^ y
+        '=' => truth(x == y)
+        '<' => truth(x < y)
+        '>' => truth(x > y)
+        'A' => truth(x != 0 && y != 0)
+        _ => truth(x != 0 || y != 0)
+    }
+}
+
+// C の printf と同じ書式: `[:]flags[width][.precision]` と、d o x X s c のどれか。
+priv fn print(mut out: Vec<u8>, t: [u8], start: u64, next: u64, v: Param) fails { Error } {
+    let kind = t[next - 1]
+    let flags = if t[start + 1] == ':' { start + 2 } else { start + 1 }
+    let at = flags
+    while std.bytes.find_byte(b"-+# 0", 0, 5, t[at]) < 5 { at += 1 }
+    let flags_end = at
+    let dot = std.bytes.find_byte(t, at, next, '.')
+    let exact = dot < next
+    while at < next - 1 { if !std.text.is_ascii_digit(t[at]) && at != dot { fail .Malformed { at: start } }; at += 1 }
+    let width = digits(t, flags_end, dot).to_u64()
+    let precision = digits(t, dot, next).to_u64()
+    // 端末の幅を大きく超える指定は、壊れた入力とみなす。
+    if width > 10000 || precision > 10000 { fail .Malformed { at: start } }
+
+    let sign = ""
+    let body: Vec<u8> = []
+    match v {
+        .Text(s) => {
+            if kind != 's' { fail .Stack { at: start } }
+            body.push_bytes(s[0..if exact { std.num.min(precision, s.len()) } else { s.len() }])
+        }
+        .Number(n) => {
+            if kind == 'c' { out.push((n & 255).to_u8()); return }
+            let base: u64 = match kind { 'd' => 10, 'o' => 8, 's' => fail .Stack { at: start }, _ => 16 }
+            let left = if n >= 0 { n.to_u64() } else if kind == 'd' { (-n.to_i64()).to_u64() } else { (n.to_i64() + 4294967296).to_u64() }
+            let marked = has(t, flags, flags_end, '#') && n != 0
+            if kind == 'd' { sign = if n < 0 { "-" } else if has(t, flags, flags_end, '+') { "+" } else if has(t, flags, flags_end, ' ') { " " } else { "" } }
+                else if marked && base == 16 { sign = if kind == 'x' { "0x" } else { "0X" } }
+            while left > 0 || body.len() < (if exact { precision } else { 1 }) {
+                let d = (left % base).to_u8()
+                body.push(if d < 10 { '0' + d } else if kind == 'X' { 'A' + d - 10 } else { 'a' + d - 10 })
+                left /= base
+            }
+            if marked && base == 8 && body[body.len() - 1] != '0' { body.push('0') }
+            body.reverse()
+        }
+    }
+    let used = sign.len() + body.len()
+    let pad = if width > used { width - used } else { 0 }
+    let to_left = has(t, flags, flags_end, '-')
+    let zeros = has(t, flags, flags_end, '0') && !to_left && !exact && kind != 's'
+    if !to_left && !zeros { for _ in 0..pad { out.push(' ') } }
+    out.push_str(sign)
+    if zeros { for _ in 0..pad { out.push('0') } }
+    out.push_bytes(body)
+    if to_left { for _ in 0..pad { out.push(' ') } }
+}
+
+priv fn has(t: [u8], from: u64, to: u64, flag: u8) -> bool { std.bytes.find_byte(t, from, to, flag) < to }

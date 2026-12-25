@@ -1,0 +1,172 @@
+/// Primality, factors and perfect powers of 64-bit numbers. Every answer is exact, not merely probable.
+namespace playground.primes
+
+// この 7 つの底で、64 ビットの範囲の強擬素数は残らない(Sinclair)。
+priv const BASES: [u64; 7] = [2, 325, 9375, 28178, 450775, 9780504, 1795265022]
+priv const SMALL: [u64; 15] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47]
+
+// 奇数の法での掛け算。値を 2^64 倍して持つと、割り算なしで余りが取れる(モンゴメリ乗算)。
+@derive(Copy)
+priv struct Field { n: u64, inverse: u64, one: u64, square: u64 }
+
+@overflow(wrap)
+priv fn Field.new(n: u64) -> Field {
+    // 1 回ごとに正しい桁が倍になる。奇数は最初から下 3 桁が合っている。
+    let inverse = n
+    for _ in 0..5 { inverse *= 2 - n * inverse }
+    let one = (0 - n) % n
+    let square = one
+    for _ in 0..64 { square = if square >= n - square { square - (n - square) } else { square * 2 } }
+    Field { n, inverse, one, square }
+}
+
+@inline @overflow(wrap)
+priv fn Field.mul(f: Field, a: u64, b: u64) -> u64 {
+    let high = a.mul_hi(b)
+    let carried = (a * b * f.inverse).mul_hi(f.n)
+    if high >= carried { high - carried } else { high - carried + f.n }
+}
+
+@overflow(wrap)
+priv fn Field.add(f: Field, a: u64, b: u64) -> u64 { if a >= f.n - b { a - (f.n - b) } else { a + b } }
+
+priv fn Field.enter(f: Field, a: u64) -> u64 { f.mul(a % f.n, f.square) }
+
+priv fn Field.pow(f: Field, base: u64, exponent: u64) -> u64 {
+    let out = f.one
+    let b = base
+    let e = exponent
+    while e > 0 {
+        if e & 1 == 1 { out = f.mul(out, b) }
+        b = f.mul(b, b)
+        e >>= 1
+    }
+    out
+}
+
+pub fn is_prime(n: u64) -> bool {
+    for p in SMALL { if n % p == 0 { return n == p } }
+    if n < 53 * 53 { return n > 1 }
+    let f = Field.new(n)
+    let twos = (n - 1).trailing_zeros()
+    for base in BASES {
+        let b = f.enter(base)
+        if b != 0 && !passes(f, b, twos) { return false }
+    }
+    true
+}
+
+priv fn passes(f: Field, base: u64, twos: u64) -> bool {
+    let x = f.pow(base, f.n - 1 >> twos)
+    let minus = f.n - f.one
+    if x == f.one || x == minus { return true }
+    for _ in 1..twos {
+        x = f.mul(x, x)
+        if x == minus { return true }
+    }
+    false
+}
+
+/// The prime factors in ascending order, each with its exponent. One has none.
+pub fn factor(n: u64) -> Vec<(u64, u64)> requires n > 0 {
+    let primes: Vec<u64> = []
+    let rest = n
+    for p in SMALL { while rest % p == 0 { primes.push(p); rest /= p } }
+    let parts: Vec<u64> = [rest]
+    while parts.try_pop() is .Some(m) {
+        if m == 1 { continue }
+        if is_prime(m) { primes.push(m); continue }
+        let d = divisor(m)
+        parts.push(d)
+        parts.push(m / d)
+    }
+    primes.sort()
+    let out: Vec<(u64, u64)> = []
+    for p in primes {
+        let last = out.len()
+        if last > 0 && out[last - 1].0 == p { out[last - 1].1 += 1 } else { out.push((p, 1)) }
+    }
+    out
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y > 0 { let r = x % y; x = y; y = r }
+    x
+}
+
+// 合成数の、1 でも自身でもない約数(ポラードのロー法、ブレントの改良)。
+priv fn divisor(n: u64) -> u64 {
+    // 素数の平方では周期が見つからないことがある。
+    let root = n.isqrt()
+    if root * root == n { return root }
+    let f = Field.new(n)
+    let c = f.one
+    loop {
+        let y = f.enter(2)
+        let product = f.one
+        let found: u64 = 1
+        let span: u64 = 1
+        let x = y
+        let saved = y
+        while found == 1 {
+            x = y
+            for _ in 0..span { y = f.add(f.mul(y, y), c) }
+            let done: u64 = 0
+            while done < span && found == 1 {
+                saved = y
+                // 最大公約数は高くつくので、差をまとめて掛けてから 1 回だけ求める。
+                for _ in 0..std.num.min(128, span - done) {
+                    y = f.add(f.mul(y, y), c)
+                    product = f.mul(product, if x > y { x - y } else { y - x })
+                }
+                found = gcd(product, n)
+                done += 128
+            }
+            span *= 2
+        }
+        if found == n {
+            // まとめた中で全ての因数がそろってしまった。1 歩ずつやり直す。
+            found = 1
+            while found == 1 {
+                saved = f.add(f.mul(saved, saved), c)
+                found = gcd(if x > saved { x - saved } else { saved - x }, n)
+            }
+        }
+        if found != n { return found }
+        c = f.add(c, f.one)
+    }
+}
+
+/// The smallest `root` and largest `exponent` with `root` to the `exponent` equal to `n`.
+pub fn perfect_power(n: u64) -> (u64, u64) {
+    if n < 4 { return (n, 1) }
+    let root = n
+    let exponent: u64 = 1
+    for p in SMALL {
+        // 根が残っていれば、同じ素数で何度でも開ける。
+        while exact_root(root, p) is .Some(r) {
+            root = r
+            exponent *= p
+        }
+    }
+    (root, exponent)
+}
+
+priv fn exact_root(n: u64, k: u64) -> Option<u64> {
+    if n >> k == 0 { return .None }
+    let near = n.to_f64().pow(1.0 / k.to_f64()).round().to_u64()
+    let x: u64 = 1
+    for _ in 0..k {
+        if x > n / near { return .None }
+        x *= near
+    }
+    if x == n { .Some(near) } else { .None }
+}
+
+/// The prime and the exponent, when `n` is a power of a single prime.
+pub fn prime_power(n: u64) -> Option<(u64, u64)> {
+    let (root, exponent) = perfect_power(n)
+    if is_prime(root) { .Some((root, exponent)) } else { .None }
+}

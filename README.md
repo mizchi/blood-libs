@@ -41,6 +41,36 @@ just wasm-rt-bench-async                    # 非同期の呼び出しとスト�
 
 [対応範囲としくみ](WASM.md) と [計測結果](bench/WASM.md) を分けて書いた。
 
+## crates.io の上位 crate を移植したライブラリ
+
+Blood の標準ライブラリーにも公式パッケージにもない 156 個を、上位 3000 位までから選んで移植した。暗号、文字コード、HTML と CSS、データ形式、画像やフォントなどがある。[移植した crate の一覧](CRATES.md) から、使い方と元の crate との違いをたどれる。
+
+```blood
+let page = playground.html.parse("<ul><li>1<li class=x>2</ul>")
+let found = playground.selectors.select(playground.selectors.parse("li.x")?, page, page.root() ?? 0)
+page.text(found[0]) // "2"
+```
+
+```sh
+just crates-test                     # テスト、文書の例、元の crate との照合
+python3 tests/crates/check.py html   # 選んだものだけ照合する
+just crates-tables                   # 文字の表などの *_data.blood を作り直す
+```
+
+## SQLite を Blood で書き直す
+
+[対応範囲、本家との照合結果、互換を直す手順](SQLITE.md)。SQLite 3.55.0 と同じファイルを読み書きし、同じ SQL に同じ値・列名・エラーを返すことを目標にする。
+
+```sh
+just sqlite :memory: "SELECT sqlite_version(), json('{ \"a\": 1 }')"
+just sqlite demo.db "CREATE TABLE t(id INTEGER PRIMARY KEY, name); INSERT INTO t(name) VALUES('りんご')"
+just sqlite --header demo.db "SELECT * FROM t"
+just sqlite demo.db < script.sql   # SQL を標準入力から読む
+just sqlite-test                   # 本家との差分テスト
+just sqlite-audit                  # 未対応の機能を含めた監査
+just sqlite-bench                  # 本家との速度比較
+```
+
 ## FlatBuffers で KV スナップショットを読み書きする
 
 ```sh

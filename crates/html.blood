@@ -1,0 +1,269 @@
+/// Reads HTML into a tree the way browsers do, whatever is wrong with it, and writes trees back.
+namespace playground.html
+
+@derive(Copy, Eq)
+pub enum Space { Html, Svg, MathMl }
+
+/// `prefix` is `xlink`, `xml` or `xmlns` for attributes inside SVG and MathML that belong there, else empty.
+@derive(Eq)
+pub struct Attribute { prefix: str, name: str, value: str }
+
+pub struct Element {
+    space: Space
+    name: str
+    attributes: Vec<Attribute>
+    /// For a `<template>`, the node that holds what is inside. The element itself then has no children.
+    contents: Option<u64>
+}
+
+pub enum Data {
+    Document
+    Doctype { name: str, public: str, system: str }
+    Element(Element)
+    Text(str)
+    Comment(str)
+    /// The top of what a `<template>` holds.
+    Contents
+}
+
+pub struct Node { data: Data, parent: Option<u64>, first: Option<u64>, last: Option<u64>, previous: Option<u64>, next: Option<u64> }
+
+/// How faithfully a page asks to be laid out, told from its doctype.
+@derive(Copy, Eq)
+pub enum Quirks { None, Limited, Full }
+
+/// Nodes name each other by their place in `nodes`. The document is node 0. Nodes that were moved out are left behind without a parent.
+pub struct Document { nodes: Vec<Node>, quirks: Quirks }
+
+/// Reads a whole page. There is always an `<html>` with a `<head>` and a `<body>` (or a `<frameset>`).
+/// With `scripting`, what is inside `<noscript>` is text, as it is where scripts can run.
+pub fn parse(text: str, scripting: bool = true) -> Document { build(text, scripting, .None) }
+
+/// Reads what could stand inside an element named `context`. The nodes read become children of node 0.
+pub fn parse_fragment(text: str, context: str = "div", space: Space = .Html, scripting: bool = true) -> Document {
+    build(text, scripting, .Some(Element.new(space, context, [])))
+}
+
+// ---- 木
+
+pub fn Element.new(space: Space, name: str, attributes: [Attribute]) -> Element {
+    Element { space, name: name.clone(), attributes: attributes.to_vec(), contents: .None }
+}
+
+/// Makes a node that is not yet anywhere in the tree.
+pub fn Document.add(mut d: Document, move data: Data) -> u64 {
+    if data is .Element(e) && e.space == .Html && e.name == "template" && e.contents is .None {
+        // 要素の番号は、中身の番号のすぐ次になる。
+        let whole = e.clone()
+        whole.contents = .Some(d.add(.Contents))
+        data = .Element(whole)
+    }
+    d.nodes.push(Node { data, parent: .None, first: .None, last: .None, previous: .None, next: .None })
+    d.nodes.len() - 1
+}
+
+/// Takes a node and all inside it out of the tree.
+pub fn Document.remove(mut d: Document, node: u64) {
+    let (parent, previous, next) = (d.nodes[node].parent, d.nodes[node].previous, d.nodes[node].next)
+    let up = match parent { .Some(p) => p, .None => return }
+    match previous { .Some(p) => { d.nodes[p].next = next }, .None => { d.nodes[up].first = next } }
+    match next { .Some(n) => { d.nodes[n].previous = previous }, .None => { d.nodes[up].last = previous } }
+    d.nodes[node].parent = .None
+    d.nodes[node].previous = .None
+    d.nodes[node].next = .None
+}
+
+/// Moves a node to the end of what `parent` holds.
+pub fn Document.append(mut d: Document, parent: u64, node: u64) {
+    d.remove(node)
+    let last = d.nodes[parent].last
+    d.nodes[node].parent = .Some(parent)
+    d.nodes[node].previous = last
+    match last { .Some(l) => { d.nodes[l].next = .Some(node) }, .None => { d.nodes[parent].first = .Some(node) } }
+    d.nodes[parent].last = .Some(node)
+}
+
+/// Moves a node to just before `sibling`, which must have a parent.
+pub fn Document.insert_before(mut d: Document, sibling: u64, node: u64) {
+    d.remove(node)
+    let previous = d.nodes[sibling].previous
+    let parent = d.nodes[sibling].parent
+    d.nodes[node].parent = parent
+    d.nodes[node].previous = previous
+    d.nodes[node].next = .Some(sibling)
+    d.nodes[sibling].previous = .Some(node)
+    match previous {
+        .Some(p) => { d.nodes[p].next = .Some(node) }
+        .None => if parent is .Some(p) { d.nodes[p].first = .Some(node) }
+    }
+}
+
+/// The nodes directly under a node, in order.
+pub fn Document.children(d: Document, node: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let next = d.nodes[node].first
+    while next is .Some(child) {
+        out.push(child)
+        next = d.nodes[child].next
+    }
+    out
+}
+
+/// The first element directly under the document: `<html>` for a whole page.
+pub fn Document.root(d: Document) -> Option<u64> { d.next_element(d.nodes[0].first) }
+
+priv fn Document.next_element(d: Document, from: Option<u64>) -> Option<u64> {
+    let at = from
+    while at is .Some(n) {
+        if d.nodes[n].data is .Element(_) { return at }
+        at = d.nodes[n].next
+    }
+    .None
+}
+
+// top の中を書かれた順に回るときの、node の次。中身は飛ばさない。
+priv fn Document.after(d: Document, node: u64, top: u64) -> Option<u64> {
+    if d.nodes[node].first is .Some(n) { return .Some(n) }
+    let at = node
+    while at != top {
+        if d.nodes[at].next is .Some(n) { return .Some(n) }
+        at = d.nodes[at].parent ?? return .None
+    }
+    .None
+}
+
+/// All text inside a node, joined.
+pub fn Document.text(d: Document, node: u64) -> str {
+    let out = ""
+    let at: Option<u64> = .Some(node)
+    while at is .Some(n) {
+        if d.nodes[n].data is .Text(s) { out.push(s) }
+        at = d.after(n, node)
+    }
+    out
+}
+
+/// The value of an attribute without a prefix.
+pub fn Document.attribute(d: Document, node: u64, name: str) -> Option<str> {
+    if d.nodes[node].data is .Element(e) {
+        for a in e.attributes { if a.prefix == "" && a.name == name { return .Some(a.value.clone()) } }
+    }
+    .None
+}
+
+impl playground.selectors.Tree for Document {
+    fn html(_: Document) -> bool { true }
+    fn name(t: Document, node: u64) -> str { match t.nodes[node].data { .Element(e) => e.name.clone(), _ => "" } }
+    fn attribute(t: Document, node: u64, name: str) -> Option<str> { t.attribute(node, name) }
+    fn parent(t: Document, node: u64) -> Option<u64> {
+        match t.nodes[node].parent { .Some(p) => if t.nodes[p].data is .Element(_) { .Some(p) } else { .None }, .None => .None }
+    }
+    fn first_child(t: Document, node: u64) -> Option<u64> { t.next_element(t.nodes[node].first) }
+    fn next(t: Document, node: u64) -> Option<u64> { t.next_element(t.nodes[node].next) }
+    fn previous(t: Document, node: u64) -> Option<u64> {
+        let at = t.nodes[node].previous
+        while at is .Some(n) {
+            if t.nodes[n].data is .Element(_) { return at }
+            at = t.nodes[n].previous
+        }
+        .None
+    }
+    fn has_text(t: Document, node: u64) -> bool {
+        for c in t.children(node) { if t.nodes[c].data is .Text(s) { if s != "" { return true } } }
+        false
+    }
+}
+
+// ---- 書き出し
+
+/// The HTML of a node and all inside it. For the document, that of all its children.
+/// `scripting` says how what is inside `<noscript>` was read.
+pub fn Document.to_html(d: Document, node: u64 = 0, scripting: bool = true) -> str {
+    let out = ""
+    let at = node
+    loop {
+        d.open_html(mut out, at, scripting)
+        let inside = match d.nodes[at].data { .Element(e) => e.contents ?? at, _ => at }
+        if d.nodes[inside].first is .Some(n) && !d.is_void(at) { at = n; continue }
+        // 中身が尽きたら、閉じながら次の兄弟のあるところまで上がる。
+        loop {
+            d.close_html(mut out, at)
+            if at == node { return out }
+            if d.nodes[at].next is .Some(n) { at = n; break }
+            at = d.owner(at) ?? return out
+        }
+    }
+}
+
+// 親。template の中身の頂上なら、その template。
+priv fn Document.owner(d: Document, node: u64) -> Option<u64> {
+    let up = d.nodes[node].parent ?? return .None
+    // 中身の頂上は、それを持つ要素のすぐ前に作ってある。
+    if d.nodes[up].data is .Contents { .Some(up + 1) } else { .Some(up) }
+}
+
+priv fn Document.is_void(d: Document, node: u64) -> bool {
+    match d.nodes[node].data {
+        .Element(e) => e.space == .Html && (match e.name {
+            "area" | "base" | "basefont" | "bgsound" | "br" | "col" | "embed" | "frame" | "hr" | "img" | "input" | "keygen" | "link" | "meta" | "param" | "source" | "track" | "wbr" => true
+            _ => false
+        })
+        _ => false
+    }
+}
+
+priv fn Document.open_html(d: Document, mut out: str, node: u64, scripting: bool) {
+    match d.nodes[node].data {
+        .Document | .Contents => {}
+        .Doctype { name, .. } => out.push("<!DOCTYPE $name>")
+        .Comment(s) => out.push("<!--$s-->")
+        .Text(s) => if d.is_raw(d.nodes[node].parent, scripting) { out.push(s) } else { escape(mut out, s, false) }
+        .Element(e) => {
+            out.push("<${e.name}")
+            for a in e.attributes {
+                out.push(" ")
+                if a.prefix != "" && !(a.prefix == "xmlns" && a.name == "xmlns") { out.push("${a.prefix}:") }
+                out.push("${a.name}=\"")
+                escape(mut out, a.value, true)
+                out.push("\"")
+            }
+            out.push(">")
+        }
+    }
+}
+
+priv fn Document.close_html(d: Document, mut out: str, node: u64) {
+    if d.nodes[node].data is .Element(e) && !d.is_void(node) { out.push("</${e.name}>") }
+}
+
+// 読むときに実体参照が解かれない要素の中か。
+priv fn Document.is_raw(d: Document, parent: Option<u64>, scripting: bool) -> bool {
+    let up = parent ?? return false
+    match d.nodes[up].data {
+        .Element(e) => e.space == .Html && (match e.name {
+            "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext" => true
+            "noscript" => scripting
+            _ => false
+        })
+        _ => false
+    }
+}
+
+priv fn escape(mut out: str, text: str, attribute: bool) {
+    let b: [u8] = text
+    let from: u64 = 0
+    for i in 0..b.len() {
+        let name = match b[i] {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => if attribute { "&quot;" } else { continue }
+            0xa0 => if i > 0 && b[i - 1] == 0xc2 { "&nbsp;" } else { continue }
+            _ => continue
+        }
+        out.push(text[from..if b[i] == 0xa0 { i - 1 } else { i }])
+        out.push(name)
+        from = i + 1
+    }
+    out.push(text[from..b.len()])
+}

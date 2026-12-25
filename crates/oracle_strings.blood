@@ -1,0 +1,246 @@
+namespace playground.crates.oracle
+
+priv fn put_order(mut out: str, o: Ordering) { out.push(match o { .Less => "<", .Equal => "=", .Greater => ">" }) }
+
+priv fn variable(name: str) -> Option<str> {
+    match name { "A" => .Some("x y"), "E" => .Some(""), "T" => .Some("~/$$A"), "日" => .Some("sun"), _ => .None }
+}
+
+priv fn strings_more(c: Case, mut out: str) -> bool {
+    match c.op {
+        "natord" => for fold in [false, true] { put_order(mut out, playground.natord.compare(c.a, c.b, fold)) }
+        "version" => {
+            let options = playground.version.Options { max_depth: if c.n > 1 { .Some(c.n / 2) } else { .None }, ignore_text: c.n & 1 == 1 }
+            match try playground.version.compare(c.a, c.b, options) { .Ok(o) => put_order(mut out, o), .Err(.NotVersion) => out.push("error") }
+        }
+        "wildmatch" => {
+            let r = if c.n & 2 == 0 { playground.wildmatch.matches(c.a, c.b, c.n & 1 == 1) } else { playground.wildmatch.matches(c.a, c.b, c.n & 1 == 1, '%', '_') }
+            out.push("$r")
+        }
+        "unescaper" => {
+            match try playground.unescaper.unescape(c.a) {
+                .Ok(s) => out.push(text(s))
+                .Err(.Incomplete { .. }) => out.push("incomplete")
+                .Err(.Invalid { .. }) => out.push("invalid")
+            }
+            out.push(text(playground.unescaper.unescape_lossy(c.a)))
+        }
+        "shellexpand" => {
+            let home: Option<str> = if c.n == 0 { .None } else { .Some("/home/$$A") }
+            match try playground.shellexpand.expand(c.a, home, { name => variable(name) }) {
+                .Ok(s) => out.push(text(s))
+                .Err(e) => out.push("unset ${text(e.name)}")
+            }
+            out.push(text(playground.shellexpand.expand_known(c.a, home, { name => variable(name) })))
+            out.push(text(playground.shellexpand.tilde(c.a, home)))
+        }
+        "slug" => {
+            out.push(text(playground.slug.slugify(c.a)))
+            out.push(text(playground.deunicode.ascii(c.a, c.b)))
+        }
+        "deunicode" => for x in c.xs { out.push(text(playground.deunicode.char(x.to_u32()) ?? "-")) }
+        "inflector.plural" => out.push(text(playground.inflector.plural(c.a)))
+        "inflector.singular" => out.push(text(playground.inflector.singular(c.a)))
+        "inflector" => {
+            show_words(mut out, [playground.inflector.table_case(c.a), playground.inflector.class_case(c.a), playground.inflector.foreign_key(c.a), playground.inflector.sentence_case(c.a)])
+            out.push(playground.inflector.ordinal(c.n))
+        }
+        "num_format" => match playground.num_format.locale(c.a) {
+            .Some(style) => {
+                out.push(text(playground.num_format.integer(c.xs[0].to_i64(), style)))
+                match try playground.num_format.format("${c.xs[0]}", style) { .Ok(s) => out.push(text(s)), .Err(_) => out.push("error") }
+                out.push(text(style.decimal))
+            }
+            .None => out.push("none")
+        }
+        "pretty_hex" => {
+            let options = playground.pretty_hex.Options {
+                title: c.n & 1 != 0, ascii: c.n & 2 != 0, skip_zeros: c.n & 4 != 0, width: c.xs[0], chunk: c.xs[1], group: c.xs[2], max_bytes: if c.n & 8 != 0 { .Some(c.xs[3]) } else { .None }, offset: c.xs[4]
+            }
+            out.push(text(playground.pretty_hex.dump(c.p, options)))
+            out.push(text(playground.pretty_hex.dump(c.p, .simple())))
+        }
+        "tree" => { let at: u64 = 0; out.push(text("${tree_at(c, mut at)}")) }
+        "roff" => out.push(text(page(c)))
+        "linkify" => {
+            for l in playground.linkify.links(c.a, playground.linkify.Options { urls: c.n & 1 == 0, emails: c.n & 2 == 0, needs_scheme: c.n & 4 == 0, needs_dot: c.n & 8 == 0, unicode: c.n & 16 == 0 }) {
+                out.push("${l.start}-${l.end}${if l.kind == .Url { "u" } else { "e" }} ")
+            }
+        }
+        "caseless" => {
+            out.push(text(playground.caseless.fold(c.a)))
+            out.push("${playground.caseless.matches(c.a, c.b)} ${playground.caseless.canonical_matches(c.a, c.b)} ${playground.caseless.compatibility_matches(c.a, c.b)}")
+        }
+        "security" => {
+            let all = playground.security.scripts(c.a)
+            out.push(text(playground.security.skeleton(c.a)))
+            out.push("${playground.security.looks_like(c.a, c.b)} ${all.is_mixed()}${all.chinese}${all.japanese}${all.korean} ${playground.security.level(c.a)}")
+            let codes = [" ${s.code()}" for s in all.single ?? []]
+            codes.sort()
+            for code in codes { out.push(code) }
+        }
+        "security.chars" => for x in c.xs {
+            let u = x.to_u32()
+            let kind = playground.security.identifier_type(u)
+            out.push(if kind is .Some(k) { "$k" } else { "-" })
+            out.push("${playground.security.is_allowed(u)}${playground.security.is_cross_script_confusable(u)} ")
+        }
+        "stemmer" => {
+            let language: playground.stemmer.Language = match c.n {
+                0 => .Danish, 1 => .English, 2 => .French, 3 => .German, 4 => .Italian, 5 => .Norwegian, 6 => .Portuguese, 7 => .Russian, 8 => .Spanish, _ => .Swedish
+            }
+            for w in c.ss { out.push(text(playground.stemmer.stem(w, language))) }
+        }
+        "tinytemplate" => match try tiny(c) {
+            .Ok(s) => out.push(text(s))
+            .Err(e) => out.push(match e.reason { .Syntax => "syntax", .TooDeep => "deep", _ => "error" })
+        }
+        "handlebars" => match try hands(c) {
+            .Ok(s) => out.push(text(s))
+            .Err(e) => out.push(if e.reason is .Syntax { "syntax" } else { "error" })
+        }
+        "pretty" => {
+            let (all, spans) = playground.pretty.render_marked(pretty_doc(c.ss), c.n)
+            if all != playground.pretty.render(pretty_doc(c.ss), c.n) { out.push("differs ") }
+            out.push(text(with_marks(all, spans)))
+        }
+        "diagnostic" => {
+            let style = playground.diagnostic.Style { unicode: c.n & 1 == 1, color: c.n & 2 == 2, width: c.xs[0] }
+            out.push(text(playground.diagnostic.render(report(c), style)))
+        }
+        _ => return false
+    }
+    true
+}
+
+// a の 1 文字ごとに、題、抜粋、印、注、場所を足す。中身は ss と xs に順に並ぶ。
+priv fn report(c: Case) -> Vec<playground.diagnostic.Group> {
+    let groups: Vec<playground.diagnostic.Group> = []
+    let levels: Vec<playground.diagnostic.Level> = [.Error, .Warning, .Info, .Note, .Help]
+    let (i, k): (u64, u64) = (0, 1)
+    let ops: [u8] = c.a
+    for op in ops {
+        let (s, x) = (c.ss[i].clone(), c.xs[k])
+        i += 1
+        k += 1
+        if op == 'g' {
+            groups.push(playground.diagnostic.Group { level: levels[x], title: s, code: c.ss[i].clone() })
+            i += 1
+            continue
+        }
+        let g = groups.len() - 1
+        match op {
+            'n' => groups[g].parts.push(.Note(levels[x], s))
+            '@' => { groups[g].parts.push(.At(s, x, c.xs[k])); k += 1 }
+            _ => {
+                let labels: Vec<playground.diagnostic.Label> = []
+                let whole = c.xs[k] == 1
+                let path = c.ss[i].clone()
+                let count = c.xs[k + 1]
+                i += 1
+                k += 2
+                for _ in 0..count {
+                    let kind: playground.diagnostic.Kind = match c.xs[k + 2] { 0 => .Primary, 1 => .Context, _ => .Shown }
+                    labels.push(playground.diagnostic.Label { start: c.xs[k], end: c.xs[k + 1], text: c.ss[i].clone(), kind: kind })
+                    i += 1
+                    k += 3
+                }
+                groups[g].parts.push(.Code(playground.diagnostic.Excerpt { source: s, labels: labels, path: path, line: x, whole: whole }))
+            }
+        }
+    }
+    groups
+}
+
+priv fn show_words(mut out: str, words: [str]) { for w in words { out.push(text(w)) } }
+
+// 節を深さ優先で並べたもの(ss)と、それぞれの深さ(xs)から木を組む。
+priv fn tree_at(c: Case, mut at: u64) -> playground.tree.Tree {
+    let depth = c.xs[at]
+    let t = playground.tree.Tree.new(c.ss[at])
+    at += 1
+    while at < c.xs.len() && c.xs[at] > depth { t.leaves.push(tree_at(c, mut at)) }
+    t
+}
+
+priv fn page(c: Case) -> str {
+    let r = playground.roff.Roff.new()
+    let line: Vec<playground.roff.Inline> = []
+    for i in 0..c.xs.len() {
+        let s = c.ss[i].clone()
+        match c.xs[i] {
+            0 => line.push(.Roman(s))
+            1 => line.push(.Bold(s))
+            2 => line.push(.Italic(s))
+            3 => line.push(.LineBreak)
+            4 => { r.text(line); line = [] }
+            _ => r.control("SH", [s, "x"])
+        }
+    }
+    r.text(line)
+    r.render()
+}
+
+priv fn json(s: str) -> std.json.Value { (try std.json.decode<std.json.Value>(s)).ok() ?? .Null }
+
+priv fn tiny(c: Case) -> str fails { playground.tinytemplate.Error } {
+    let t = playground.tinytemplate.Templates.new()
+    t.add("main", c.a)?
+    t.add("row", c.b)?
+    let data = json(c.ss[0])
+    if c.n == 0 { return t.render("main", data)? }
+    t.render_with("main", data, { name, v => match v { .Str { value } if name == "up" => .Some(std.text.ascii_upper_str(value)), _ => .None } })?
+}
+
+/// `ss` holds names and texts of templates in turn. The first is drawn.
+priv fn hands(c: Case) -> str fails { playground.handlebars.Error } {
+    let h = playground.handlebars.Handlebars.new(escape: c.n & 1 == 0, strict: c.n & 2 == 2)
+    for i in 0..c.ss.len() / 2 { h.add(c.ss[2 * i], c.ss[2 * i + 1])? }
+    if !c.ss[1].contains("up") && !c.ss[3].contains("up") { return h.render(c.ss[0], json(c.a))? }
+    h.render_with(c.ss[0], json(c.a), { name, args, _ => match (name, args) {
+        ("up", args) if args.len() == 1 => if args[0] is .Str { value } { .Some(.Str { value: std.text.ascii_upper_str(value) }) } else { .Some(.Str { value: "" }) }
+        _ => .None
+    } })?
+}
+
+/// `ss` builds a document on a stack: each entry adds a leaf, or wraps the last one or two.
+priv fn pretty_doc(ss: Vec<str>) -> playground.pretty.Doc {
+    let stack: Vec<Vec<playground.pretty.Doc>> = []
+    for op in ss {
+        let rest = op[1..op.len()].clone()
+        let number = (try std.num.parse_i64(rest)).ok() ?? 0
+        let last = if op.byte(0) is ('t' | 'l' | 'b' | 'h' | 'c') { [] } else { (try stack.pop()).ok() ?? [] }
+        let doc: playground.pretty.Doc = match op.byte(0) {
+            't' => .Text(rest), 'l' => .Line, 'b' => .Break, 'h' => .HardLine
+            'g' => .Group(last), 'n' => .Nest(number, last), 'a' => .Align(last), 'm' => .Mark(rest, last)
+            'e' => .Either((try stack.pop()).ok() ?? [], last)
+            'y' => .Try((try stack.pop()).ok() ?? [], last)
+            _ => {
+                let docs: Vec<playground.pretty.Doc> = []
+                let from = stack.len() - number.to_u64()
+                for i in from..stack.len() { docs.push(.Concat(stack[i].clone())) }
+                stack.truncate(from)
+                .Concat(if op.byte(0) == 'j' { playground.pretty.join(docs, .Concat(last)) } else { docs })
+            }
+        }
+        stack.push([doc])
+    }
+    .Concat((try stack.pop()).ok() ?? [])
+}
+
+priv fn with_marks(s: str, spans: Vec<playground.pretty.Span>) -> str {
+    let out = ""
+    let from: u64 = 0
+    for at in 0..s.len() + 1 {
+        if !spans.any({ x => x.start < x.end && (x.start == at || x.end == at) }) { continue }
+        out.push(s[from..at])
+        from = at
+        for x in spans { if x.start < x.end && x.end == at { out.push("›") } }
+        for i in 0..spans.len() {
+            let x: view playground.pretty.Span = spans[spans.len() - 1 - i]
+            if x.start < x.end && x.start == at { out.push("‹${x.mark}:") }
+        }
+    }
+    out.push(s[from..s.len()])
+    out
+}

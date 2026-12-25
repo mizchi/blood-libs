@@ -1,0 +1,474 @@
+namespace playground.sqlite
+
+// 集約関数。GROUP BY とウィンドウの両方で使う。
+
+pub struct AggState {
+    count: i64
+    isum: i64
+    sum: f64
+    err: f64
+    approx: bool
+    overflow: bool
+    /// min / max の現在値
+    best: Value
+    /// group_concat の (区切り, 本文)、json の要素、百分位数の値
+    parts: Vec<(Vec<u8>, Vec<u8>)>
+    head: u64
+    numbers: Vec<f64>
+    fraction: f64
+    has_fraction: bool
+    seen: Set<Vec<u8>>
+    /// 集約内の ORDER BY のために溜めた引数
+    held: Vec<Held>
+}
+
+pub struct Held { args: Vec<Value>, json: u64, key: Vec<Value> }
+
+pub fn AggState.new() -> AggState {
+    AggState {
+        count: 0, isum: 0, sum: 0.0, err: 0.0, approx: false, overflow: false, best: .Null, parts: [], head: 0, numbers: [], fraction: 0.0, has_fraction: false,
+        seen: Set.new(), held: [],
+    }
+}
+
+// ---- 誤差を補正する加算 (Kahan-Babuska-Neumaier) ----
+
+pub fn AggState.add_real(mut a: AggState, r: f64) {
+    let s = a.sum
+    let t = s + r
+    if s.abs() > r.abs() {
+        a.err += (s - t) + r
+    } else {
+        a.err += (r - t) + s
+    }
+    a.sum = t
+}
+
+pub fn AggState.add_int(mut a: AggState, i: i64) {
+    if i <= -4503599627370496 || i >= 4503599627370496 {
+        let small = i % 16384
+        a.add_real((i - small).to_f64())
+        a.add_real(small.to_f64())
+    } else {
+        a.add_real(i.to_f64())
+    }
+}
+
+pub fn AggState.to_approx(mut a: AggState) {
+    let i = a.isum
+    a.err = 0.0
+    if i <= -4503599627370496 || i >= 4503599627370496 {
+        let small = i % 16384
+        a.sum = (i - small).to_f64()
+        a.err = small.to_f64()
+    } else {
+        a.sum = i.to_f64()
+    }
+    a.approx = true
+}
+
+@overflow(wrap)
+pub fn AggState.sum_step(mut a: AggState, v: Value) {
+    let n = numeric_arg(v) ?? v.clone()
+    a.count += 1
+    match n {
+        .Int(i) => {
+            if !a.approx {
+                if (try a.isum.checked_add(i)).ok() is .Some(x) {
+                    a.isum = x
+                    return
+                }
+                a.overflow = true
+                a.to_approx()
+                a.add_int(i)
+                a.isum = a.isum + i
+                return
+            }
+            a.add_int(i)
+            if a.overflow {
+                a.isum = a.isum + i
+            }
+        }
+        _ => {
+            if !a.approx {
+                a.to_approx()
+            }
+            a.overflow = false
+            a.add_real(value_real(n))
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn AggState.sum_inverse(mut a: AggState, v: Value) {
+    let n = numeric_arg(v) ?? v.clone()
+    a.count -= 1
+    if !a.approx {
+        let less: Option<i64> = match n {
+            .Int(i) => (try a.isum.checked_sub(i)).ok()
+            _ => .None
+        }
+        if less is .Some(x) {
+            a.isum = x
+            return
+        }
+        a.overflow = true
+        a.to_approx()
+    }
+    match n {
+        .Int(i) => {
+            if i == std.i64.MIN {
+                a.add_int(std.i64.MAX)
+                a.add_int(1)
+            } else {
+                a.add_int(-i)
+            }
+            if a.overflow {
+                a.isum = a.isum - i
+                a.recover()
+            }
+        }
+        _ => a.add_real(-value_real(n))
+    }
+}
+
+/// あふれた合計が 64bit に収まる範囲へ戻ったら、整数の計算に戻す。
+pub fn AggState.recover(mut a: AggState) {
+    let d = (a.sum + a.err - a.isum.to_f64()) / 18446744073709551616.0
+    if d > -0.5 && d < 0.5 {
+        a.overflow = false
+        a.approx = false
+    }
+}
+
+pub fn AggState.real_sum(a: AggState) -> f64 {
+    if !a.approx {
+        return a.isum.to_f64()
+    }
+    if a.err.is_finite() { a.sum + a.err } else { a.sum }
+}
+
+// ---- 1 行の追加と取り消し ----
+
+priv fn agg_step(mut a: AggState, agg: Agg, name: str, args: [Value], json: u64, coll: u8) -> bool fails { Error } {
+    match agg {
+        .CountStar => { a.count += 1 }
+        .Count => if !args[0].is_null() { a.count += 1 }
+        .Sum | .Total | .Avg => if !args[0].is_null() { a.sum_step(args[0]) }
+        .Min | .Max => {
+            if args[0].is_null() {
+                return a.best.is_null()
+            }
+            if !a.best.is_null() {
+                let o = compare_values(a.best, args[0], coll)
+                if !(if agg is .Max { o is .Less } else { o is .Greater }) {
+                    return false
+                }
+            }
+            a.best = args[0].clone()
+        }
+        .GroupConcat => {
+            if args[0].is_null() {
+                return true
+            }
+            let sep: Vec<u8> = if args.len() == 1 { [','] } else { value_text(args[1]) }
+            a.parts.push((move sep, value_text(args[0])))
+        }
+        .JsonArray | .JsonbArray => {
+            let body: Vec<u8> = []
+            json_item(mut body, args[0], (json & 1) != 0)?
+            a.parts.push(([], move body))
+        }
+        .JsonObject | .JsonbObject => {
+            if args[0].is_null() {
+                return true
+            }
+            let body: Vec<u8> = []
+            json_label(mut body, c_text(value_text(args[0])))
+            json_item(mut body, args[1], (json & 2) != 0)?
+            a.parts.push(([], move body))
+        }
+        .Median | .Percentile | .PercentileCont | .PercentileDisc => {
+            let fraction: f64 = 0.5
+            if args.len() == 2 {
+                let most: f64 = if agg is .Percentile { 100.0 } else { 1.0 }
+                let ok = numeric_arg(args[1])
+                fraction = value_real(args[1]) / most
+                if ok is .None || fraction < 0.0 || fraction > 1.0 {
+                    fail sql_error("the fraction argument to $name() is not between 0.0 and ${if agg is .Percentile { "100.0" } else { "1.0" }}")
+                }
+            }
+            if !a.has_fraction {
+                a.fraction = fraction
+                a.has_fraction = true
+            } else if (a.fraction - fraction).abs() > 0.001 {
+                fail sql_error("the fraction argument to $name() is not the same for all input rows")
+            }
+            match args[0] {
+                .Null => {}
+                .Int(_) | .Real(_) => {
+                    let y = value_real(args[0])
+                    if y.is_infinite() {
+                        fail sql_error("Inf input to $name()")
+                    }
+                    a.numbers.push(y)
+                }
+                _ => fail sql_error("input to $name() is not numeric")
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// 枠から外れた行を取り消す。できない関数なら偽を返し、呼び出し側が計算し直す。
+priv fn agg_inverse(mut a: AggState, agg: Agg, args: [Value]) -> bool {
+    match agg {
+        .CountStar => { a.count -= 1 }
+        .Count => if !args[0].is_null() { a.count -= 1 }
+        .Sum | .Total | .Avg => if !args[0].is_null() { a.sum_inverse(args[0]) }
+        .GroupConcat => if !args[0].is_null() { a.head += 1 }
+        .JsonArray | .JsonbArray => { a.head += 1 }
+        .JsonObject | .JsonbObject => if !args[0].is_null() { a.head += 1 }
+        _ => { return false }
+    }
+    true
+}
+
+priv fn agg_value(mut a: AggState, agg: Agg) -> Value fails { Error } {
+    match agg {
+        .CountStar | .Count => .Int(a.count)
+        .Sum => {
+            if a.count == 0 {
+                return .Null
+            }
+            if !a.approx {
+                return .Int(a.isum)
+            }
+            if a.overflow {
+                fail sql_error("integer overflow")
+            }
+            real_value(a.real_sum())
+        }
+        .Total => real_value(a.real_sum())
+        .Avg => if a.count == 0 { .Null } else { real_value(a.real_sum() / a.count.to_f64()) }
+        .Min | .Max => a.best.clone()
+        .GroupConcat => {
+            if a.head >= a.parts.len() {
+                return .Null
+            }
+            let out: Vec<u8> = []
+            for i in a.head..a.parts.len() {
+                if i > a.head {
+                    out.push_bytes(a.parts[i].0)
+                }
+                out.push_bytes(a.parts[i].1)
+            }
+            .Text(move out)
+        }
+        .JsonArray | .JsonbArray | .JsonObject | .JsonbObject => {
+            let list = agg is .JsonArray | .JsonbArray
+            let out: Vec<u8> = [if list { '[' } else { '{' }]
+            for i in a.head..a.parts.len() {
+                if i > a.head {
+                    out.push(',')
+                }
+                out.push_bytes(a.parts[i].1)
+            }
+            out.push(if list { ']' } else { '}' })
+            if agg is .JsonbArray | .JsonbObject {
+                return .Blob(json_to_blob(out))
+            }
+            .Text(move out)
+        }
+        .Median | .Percentile | .PercentileCont | .PercentileDisc => {
+            let n = a.numbers.len()
+            if n == 0 {
+                return .Null
+            }
+            std.slice.sort_f64(mut a.numbers)
+            let at = a.fraction * (n - 1).to_f64()
+            let i = at.to_u64()
+            if agg is .PercentileDisc || at == i.to_f64() || i == n - 1 {
+                return .Real(a.numbers[i])
+            }
+            let part = at - i.to_f64()
+            .Real((1.0 - part) * a.numbers[i] + part * a.numbers[i + 1])
+        }
+        _ => .Null
+    }
+}
+
+// ---- GROUP BY ----
+
+/// 集約の 1 行分の引数を評価する。FILTER で外れたら None。
+priv fn agg_args(q: Ast, db: Db, mut x: Exec, id: u32) -> Option<Held> fails { Error } {
+    let c = q.calls[id.to_u64()]
+    if c.filter != NONE && !(truth(eval(q, db, mut x, c.filter)?) is .Some(true)) {
+        return .None
+    }
+    let args: Vec<Value> = Vec.with_capacity(c.args.len())
+    let json: u64 = 0
+    for i in 0..c.args.len() {
+        x.json = false
+        args.push(eval(q, db, mut x, c.args[i])?)
+        if x.json {
+            json = json | (1u64 << i)
+        }
+    }
+    let key: Vec<Value> = []
+    for i in 0..c.order.len() {
+        key.push(eval(q, db, mut x, c.order[i].e)?)
+    }
+    .Some(Held { args: move args, json, key: move key })
+}
+
+/// 引数を集約へ加える。min / max が行を選ばなかったら偽を返す。
+priv fn feed(q: Ast, mut a: AggState, id: u32, move h: Held, mut skipped: bool) -> bool fails { Error } {
+    let c = q.calls[id.to_u64()]
+    if c.distinct {
+        let key: Vec<u8> = []
+        push_key(mut key, h.args[0], c.coll)
+        if !a.seen.insert(move key) {
+            skipped = true
+            return false
+        }
+    }
+    if c.order.len() > 0 {
+        a.held.push(move h)
+        return true
+    }
+    agg_step(mut a, c.agg, c.name, h.args, h.json, c.coll)?
+}
+
+/// 溜めた行を並べ替えて流し、結果を求める。
+priv fn settle_agg(q: Ast, mut a: AggState, id: u32) -> Value fails { Error } {
+    let c = q.calls[id.to_u64()]
+    if c.order.len() > 0 {
+        let held = std.mem.replace(mut a.held, [])
+        held.sort_by(|m, n| compare_order(m.key, n.key, c.order))
+        for h in held {
+            let _ = agg_step(mut a, c.agg, c.name, h.args, h.json, c.coll)?
+        }
+    }
+    agg_value(mut a, c.agg)?
+}
+
+priv fn new_group(c: Core, move key: Vec<Value>, move shot: Shot) -> Group {
+    let states: Vec<AggState> = []
+    for a in c.aggs {
+        states.push(AggState.new())
+    }
+    Group { key: move key, states: move states, shot: move shot, any: false, took: true }
+}
+
+priv fn add_to_group(q: Ast, db: Db, mut x: Exec, mut out: Sink) -> bool fails { Error } {
+    let c = q.cores[out.core.to_u64()]
+    let at: u64 = 0
+    if c.group.len() > 0 {
+        let vals: Vec<Value> = Vec.with_capacity(c.group.len())
+        let key: Vec<u8> = []
+        for i in 0..c.group.len() {
+            let v = eval(q, db, mut x, c.group[i])?
+            push_key(mut key, v, q.collation(c.group[i]) ?? COLL_BINARY)
+            vals.push(move v)
+        }
+        if out.index.lookup(key) is .Some(n) {
+            at = n
+        } else {
+            at = out.groups.len()
+            out.index.insert(move key, at)
+            out.groups.push(new_group(c, move vals, take_shot(x, c)))
+        }
+    } else if out.groups.is_empty() {
+        out.groups.push(new_group(c, [], take_shot(x, c)))
+    }
+    // 最後の min / max が選んだ行が、集約されない列の値を決める。
+    let extreme = false
+    let plain = false
+    for id in c.aggs {
+        let a = q.calls[id.to_u64()]
+        if a.agg is .Min | .Max && a.order.is_empty() {
+            extreme = true
+            plain = plain || a.filter == NONE
+        }
+    }
+    // DISTINCT で飛ばした行では、本家は直前の行での判定をそのまま使う。
+    let take = out.groups[at].took
+    for i in 0..c.aggs.len() {
+        let id = c.aggs[i]
+        let picks = q.calls[id.to_u64()].agg is .Min | .Max && q.calls[id.to_u64()].order.is_empty()
+        if picks && q.calls[id.to_u64()].filter != NONE && (c.group.len() > 0 || !plain) {
+            take = false
+        }
+        if agg_args(q, db, mut x, id)? is .Some(h) {
+            let skipped = false
+            let hit = feed(q, mut out.groups[at].states[i], id, move h, mut skipped)?
+            if picks && !skipped {
+                take = hit
+            }
+        }
+    }
+    out.groups[at].took = take
+    if extreme && take && out.groups[at].any {
+        out.groups[at].shot = take_shot(x, c)
+    }
+    out.groups[at].any = true
+    // 索引の端から読んでいれば、NULL でない最初の行で終わる。
+    c.plan.extreme != 0 && c.group.is_empty() && !out.groups[0].states[0].best.is_null()
+}
+
+priv fn finish_groups(q: Ast, db: Db, mut x: Exec, mut out: Sink) fails { Error } {
+    let c = q.cores[out.core.to_u64()]
+    if c.group.is_empty() && out.groups.is_empty() {
+        let none = new_group(c, [], Shot { rows: [Row.empty() for f in c.from], slots: [] })
+        out.groups.push(move none)
+    }
+    let groups = std.mem.replace(mut out.groups, [])
+    if c.group.len() > 0 && !c.plan.ordered {
+        let s = q.selects[out.sel.to_u64()]
+        let order: Vec<Order> = []
+        for i in 0..c.group.len() {
+            order.push(Order { e: NONE, desc: false, coll: q.collation(c.group[i]) ?? COLL_BINARY })
+        }
+        // ORDER BY が GROUP BY と同じ項なら、向きも合わせて一度だけ並べ替える。
+        if s.order.len() == c.group.len() && s.cores.len() == 1 {
+            let same = true
+            for i in 0..order.len() {
+                let e = if s.order_cols[i] == NONE { s.order[i].e } else { c.cols[s.order_cols[i].to_u64()].e }
+                if !q.same(e, c.group[i]) {
+                    same = false
+                }
+            }
+            if same {
+                for i in 0..order.len() {
+                    order[i].desc = s.order[i].desc
+                }
+            }
+        }
+        groups.sort_by(|a, b| compare_order(a.key, b.key, order))
+    }
+    for g in move groups {
+        let Group { states, shot, .. } = move g
+        restore(mut x, c, shot)
+        for i in 0..c.aggs.len() {
+            let v = settle_agg(q, mut states[i], c.aggs[i])?
+            x.slots[q.calls[c.aggs[i].to_u64()].slot.to_u64()] = move v
+        }
+        if c.having != NONE && !(truth(eval(q, db, mut x, c.having)?) is .Some(true)) {
+            continue
+        }
+        if c.wins.len() > 0 {
+            let s = take_shot(x, c)
+            for id in c.aggs {
+                s.slots.push(x.slots[q.calls[id.to_u64()].slot.to_u64()].clone())
+            }
+            out.shots.push(move s)
+            continue
+        }
+        push_result(q, db, mut x, mut out)?
+        if out.items.len() >= out.stop {
+            return
+        }
+    }
+}

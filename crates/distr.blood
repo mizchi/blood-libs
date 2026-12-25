@@ -1,0 +1,501 @@
+/// Random numbers from the distributions of statistics, over any [[playground.rng.Source]].
+namespace playground.distr
+
+priv const PI: f64 = 3.141592653589793
+priv const SCALE: f64 = 0.00000000000000011102230246251565
+
+priv fn unit<R: playground.rng.Source>(mut r: R) -> f64 { playground.rng.unit(mut r) }
+
+// 0 も 1 も含まない。
+priv fn open<R: playground.rng.Source>(mut r: R) -> f64 { ((r.next() >> 12).to_f64() * 2.0 + 1.0) * SCALE }
+
+// 0 は含まず、1 は含む。
+priv fn positive<R: playground.rng.Source>(mut r: R) -> f64 { ((r.next() >> 11) + 1).to_f64() * SCALE }
+
+priv fn between<R: playground.rng.Source>(mut r: R, lo: f64, hi: f64) -> f64 { (r.next() >> 12).to_f64() * 2.0 * SCALE * (hi - lo) + lo }
+
+// Marsaglia と Tsang のジッグラト法。密度の下を面積の等しい 256 段に分け、ほとんどは段を選ぶだけで決まる。
+@derive(Copy)
+priv struct Ziggurat { x: [f64; 257], f: [f64; 257] }
+
+priv const NORMAL_EDGE: f64 = 3.654152885361009
+priv const EXPONENTIAL_EDGE: f64 = 7.69711747013105
+priv const NORMAL: Ziggurat = steps(NORMAL_EDGE, 0.00492867323399, { x => (0.0 - x * x / 2.0).exp() }, { y => (0.0 - 2.0 * y.ln()).sqrt() })
+priv const EXPONENTIAL: Ziggurat = steps(EXPONENTIAL_EDGE, 0.0039496598225815571993, { x => (0.0 - x).exp() }, { y => 0.0 - y.ln() })
+
+priv fn steps(edge: f64, area: f64, density: (f64) -> f64, inverse: (f64) -> f64) -> Ziggurat {
+    let x: [f64; 257] = [0.0; 257]
+    x[0] = area / density(edge)
+    x[1] = edge
+    for i in 2..256 { x[i] = inverse(area / x[i - 1] + density(x[i - 1])) }
+    let f: [f64; 257] = [0.0; 257]
+    for i in 0..257 { f[i] = density(x[i]) }
+    Ziggurat { x, f }
+}
+
+/// The standard normal distribution: mean 0, standard deviation 1.
+pub fn standard_normal<R: playground.rng.Source>(mut r: R) -> f64 {
+    loop {
+        let bits = r.next()
+        let i = bits & 255
+        let u = (bits >> 12).to_f64() * 4.0 * SCALE - 1.0
+        let x = u * NORMAL.x[i]
+        if x.abs() < NORMAL.x[i + 1] { return x }
+        if i == 0 {
+            // いちばん下の段は、右へ無限に続く裾を含む。
+            let a: f64 = 1.0
+            let b: f64 = 0.0
+            while 0.0 - 2.0 * b < a * a {
+                a = open(mut r).ln() / NORMAL_EDGE
+                b = open(mut r).ln()
+            }
+            return if u < 0.0 { a - NORMAL_EDGE } else { NORMAL_EDGE - a }
+        }
+        if NORMAL.f[i + 1] + (NORMAL.f[i] - NORMAL.f[i + 1]) * unit(mut r) < (0.0 - x * x / 2.0).exp() { return x }
+    }
+}
+
+/// The exponential distribution of rate 1.
+pub fn standard_exponential<R: playground.rng.Source>(mut r: R) -> f64 {
+    loop {
+        let bits = r.next()
+        let i = bits & 255
+        let u = ((bits >> 12).to_f64() * 2.0 + 1.0) * SCALE
+        let x = u * EXPONENTIAL.x[i]
+        if x < EXPONENTIAL.x[i + 1] { return x }
+        if i == 0 { return EXPONENTIAL_EDGE - unit(mut r).ln() }
+        if EXPONENTIAL.f[i + 1] + (EXPONENTIAL.f[i] - EXPONENTIAL.f[i + 1]) * unit(mut r) < (0.0 - x).exp() { return x }
+    }
+}
+
+pub fn normal<R: playground.rng.Source>(mut r: R, mean: f64, deviation: f64) -> f64 { mean + deviation * standard_normal(mut r) }
+
+/// A number whose logarithm is normal with this mean and deviation.
+pub fn log_normal<R: playground.rng.Source>(mut r: R, mean: f64, deviation: f64) -> f64 { normal(mut r, mean, deviation).exp() }
+
+pub fn exponential<R: playground.rng.Source>(mut r: R, rate: f64) -> f64 requires rate > 0.0 { standard_exponential(mut r) / rate }
+
+/// The gamma distribution, of mean `shape * scale`.
+pub fn gamma<R: playground.rng.Source>(mut r: R, shape: f64, scale: f64) -> f64 requires shape > 0.0 && scale > 0.0 {
+    if shape == 1.0 { return standard_exponential(mut r) * scale }
+    // Marsaglia と Tsang (2000)。形が 1 より小さいときは、1 を足した形から求めて縮める。
+    let boost: f64 = if shape < 1.0 { open(mut r).pow(1.0 / shape) } else { 1.0 }
+    let d = (if shape < 1.0 { shape + 1.0 } else { shape }) - 1.0 / 3.0
+    let c = 1.0 / (9.0 * d).sqrt()
+    loop {
+        let x = standard_normal(mut r)
+        let root = 1.0 + c * x
+        if root <= 0.0 { continue }
+        let v = root * root * root
+        let u = open(mut r)
+        let square = x * x
+        if u < 1.0 - 0.0331 * square * square || u.ln() < 0.5 * square + d * (1.0 - v + v.ln()) { return v * boost * d * scale }
+    }
+}
+
+pub fn chi_squared<R: playground.rng.Source>(mut r: R, freedom: f64) -> f64 requires freedom > 0.0 {
+    if freedom == 1.0 {
+        let x = standard_normal(mut r)
+        return x * x
+    }
+    gamma(mut r, 0.5 * freedom, 2.0)
+}
+
+/// Fisher's F: the ratio of two chi-squared variables, each over its degrees of freedom.
+pub fn fisher_f<R: playground.rng.Source>(mut r: R, m: f64, n: f64) -> f64 requires m > 0.0 && n > 0.0 {
+    let top = chi_squared(mut r, m)
+    top / chi_squared(mut r, n) * (n / m)
+}
+
+pub fn student_t<R: playground.rng.Source>(mut r: R, freedom: f64) -> f64 requires freedom > 0.0 {
+    let x = standard_normal(mut r)
+    x * (freedom / chi_squared(mut r, freedom)).sqrt()
+}
+
+/// The beta distribution, in `[0, 1]` with mean `alpha / (alpha + beta)`.
+pub fn beta<R: playground.rng.Source>(mut r: R, alpha: f64, beta: f64) -> f64 requires alpha > 0.0 && beta > 0.0 {
+    // Cheng (1978) の BB(両方が 1 より大きいとき)と BC。
+    let small = alpha.min(beta)
+    let large = alpha.max(beta)
+    let sum = small + large
+    if small > 1.0 {
+        let k = ((sum - 2.0) / (2.0 * small * large - sum)).sqrt()
+        let gamma = small + 1.0 / k
+        let w: f64 = 0.0
+        loop {
+            let u1 = open(mut r)
+            let u2 = open(mut r)
+            let v = k * (u1 / (1.0 - u1)).ln()
+            w = small * v.exp()
+            let z = u1 * u1 * u2
+            let q = gamma * v - FOUR
+            let s = small + q - w
+            if s + 1.0 + FIVE >= 5.0 * z || s >= z.ln() || q + sum * (sum / (large + w)).ln() >= z.ln() { break }
+        }
+        return if alpha < beta { share(w, large) } else { large / (large + w) }
+    }
+    let k = 1.0 / small
+    let delta = 1.0 + large - small
+    let low = delta * (1.0 / 18.0 / 4.0 + 3.0 / 18.0 / 4.0 * small) / (large * k - 14.0 / 18.0)
+    let high = 0.25 + (0.5 + 0.25 / delta) * small
+    let w: f64 = 0.0
+    loop {
+        let u1 = open(mut r)
+        let u2 = open(mut r)
+        let y = u1 * u2
+        let z = u1 * y
+        let v = k * (u1 / (1.0 - u1)).ln()
+        w = large * v.exp()
+        if u1 < 0.5 {
+            if 0.25 * u2 + z - y >= low { continue }
+        } else {
+            z = u1 * u1 * u2
+            if z <= 0.25 { break }
+            if z >= high { continue }
+        }
+        if sum * ((sum / (small + w)).ln() + v) - FOUR >= z.ln() { break }
+    }
+    if alpha < beta { small / (small + w) } else { share(w, small) }
+}
+
+priv const FOUR: f64 = 1.3862943611198906
+priv const FIVE: f64 = 1.6094379124341003
+
+priv fn share(w: f64, other: f64) -> f64 { if w.is_infinite() { 1.0 } else { w / (other + w) } }
+
+/// The PERT distribution: a smooth curve over `[min, max]` around `mode`. The usual `shape` is 4.
+pub fn pert<R: playground.rng.Source>(mut r: R, min: f64, max: f64, mode: f64, shape: f64) -> f64 requires min < max && mode >= min && mode <= max && shape >= 0.0 {
+    let range = max - min
+    beta(mut r, 1.0 + shape * (mode - min) / range, 1.0 + shape * (max - mode) / range) * range + min
+}
+
+pub fn triangular<R: playground.rng.Source>(mut r: R, min: f64, max: f64, mode: f64) -> f64 requires mode >= min && mode <= max {
+    let at = unit(mut r) * (max - min)
+    if at < mode - min { min + (at * (mode - min)).sqrt() } else { max - ((max - min - at) * (max - mode)).sqrt() }
+}
+
+pub fn cauchy<R: playground.rng.Source>(mut r: R, median: f64, scale: f64) -> f64 requires scale > 0.0 { median + scale * (PI * unit(mut r)).tan() }
+
+pub fn gumbel<R: playground.rng.Source>(mut r: R, location: f64, scale: f64) -> f64 requires scale > 0.0 { location - scale * (0.0 - positive(mut r).ln()).ln() }
+
+pub fn frechet<R: playground.rng.Source>(mut r: R, location: f64, scale: f64, shape: f64) -> f64 requires scale > 0.0 && shape > 0.0 {
+    location + scale * (0.0 - positive(mut r).ln()).pow(0.0 - 1.0 / shape)
+}
+
+pub fn weibull<R: playground.rng.Source>(mut r: R, scale: f64, shape: f64) -> f64 requires scale > 0.0 && shape > 0.0 {
+    scale * (0.0 - positive(mut r).ln()).pow(1.0 / shape)
+}
+
+pub fn pareto<R: playground.rng.Source>(mut r: R, scale: f64, shape: f64) -> f64 requires scale > 0.0 && shape > 0.0 {
+    scale * positive(mut r).pow(0.0 - 1.0 / shape)
+}
+
+pub fn inverse_gaussian<R: playground.rng.Source>(mut r: R, mean: f64, shape: f64) -> f64 requires mean > 0.0 && shape > 0.0 {
+    let v = standard_normal(mut r)
+    let y = mean * v * v
+    let x = mean + mean / (2.0 * shape) * (y - (4.0 * shape * y + y * y).sqrt())
+    if unit(mut r) <= mean / (mean + x) { x } else { mean * mean / x }
+}
+
+/// The normal distribution leaning to the right for a positive `shape`, to the left for a negative one.
+pub fn skew_normal<R: playground.rng.Source>(mut r: R, location: f64, scale: f64, shape: f64) -> f64 requires scale > 0.0 {
+    let a = standard_normal(mut r)
+    if shape == 0.0 { return a * scale + location }
+    let b = standard_normal(mut r)
+    let high = a.max(b)
+    let low = a.min(b)
+    ((1.0 + shape) * high + (1.0 - shape) * low) / ((1.0 + shape * shape) * 2.0).sqrt() * scale + location
+}
+
+/// How many events happen in a period that has `mean` of them on average.
+pub fn poisson<R: playground.rng.Source>(mut r: R, mean: f64) -> f64 requires mean > 0.0 && mean <= 1.844e19 {
+    if mean < 12.0 { return knuth(mut r, (0.0 - mean).exp()) }
+    // Ahrens と Dieter (1982) の PD。
+    let deviation = mean.sqrt()
+    let g = mean + deviation * standard_normal(mut r)
+    if g >= 0.0 {
+        let k = g.floor()
+        if k >= (mean - 1.1484).floor() { return k }
+        let u = unit(mut r)
+        let gap = mean - k
+        if 6.0 * mean * mean * u >= gap * gap * gap { return k }
+        let p = weigh(mean, k)
+        if p.fy * (1.0 - u) <= p.py * (p.px - p.fx).exp() { return k }
+    }
+    loop {
+        let e = standard_exponential(mut r)
+        let u = unit(mut r) * 2.0 - 1.0
+        let t = if u < 0.0 { 1.8 - e } else { 1.8 + e }
+        if t <= 0.0 - 0.6744 { continue }
+        let k = (mean + deviation * t).floor()
+        let p = weigh(mean, k)
+        if 0.1069 / mean * u.abs() <= p.py * (p.px + e).exp() - p.fy * (p.fx + e).exp() { return k }
+    }
+}
+
+priv fn knuth<R: playground.rng.Source>(mut r: R, floor: f64) -> f64 {
+    let n: f64 = 0.0
+    let p = unit(mut r)
+    while p > floor { p = p * unit(mut r); n += 1.0 }
+    n
+}
+
+@derive(Copy)
+priv struct Weights { px: f64, py: f64, fx: f64, fy: f64 }
+
+priv const FACTORIALS: [f64; 10] = [1.0, 1.0, 2.0, 6.0, 24.0, 120.0, 720.0, 5040.0, 40320.0, 362880.0]
+priv const SERIES: [f64; 10] = [
+    -0.5000000002, 0.3333333343, -0.2499998565, 0.1999997049, -0.1666848753, 0.1428833286, -0.1241963125, 0.1101687109, -0.1142650302, 0.1055093006,
+]
+
+priv fn weigh(mean: f64, k: f64) -> Weights {
+    let px = 0.0 - mean
+    let py: f64 = 0.0
+    if k < 10.0 {
+        py = mean.pow(k) / FACTORIALS[k.to_u64()]
+    } else {
+        let d = 1.0 / (12.0 * k)
+        let delta = d - 4.8 * d * d * d
+        let v = (mean - k) / k
+        if v.abs() <= 0.25 {
+            let sum: f64 = 0.0
+            for i in 0..10 { sum = sum * v + SERIES[9 - i] }
+            px = k * v * v * sum - delta
+        } else {
+            px = k * (1.0 + v).ln() - (mean - k) - delta
+        }
+        py = 1.0 / (2.0 * PI).sqrt() / k.sqrt()
+    }
+    let b1 = 1.0 / 24.0 / mean
+    let b2 = 0.3 * b1 * b1
+    let c3 = 1.0 / 7.0 * b1 * b2
+    let c2 = b2 - 15.0 * c3
+    let c1 = b1 - 6.0 * b2 + 45.0 * c3
+    let c0 = 1.0 - b1 + 3.0 * b2 - 15.0 * c3
+    let x = (k - mean + 0.5) / mean.sqrt()
+    let square = x * x
+    Weights { px, py, fx: 0.0 - 0.5 * square, fy: 1.0 / (2.0 * PI).sqrt() / mean.sqrt() * (((c3 * square + c2) * square + c1) * square + c0) }
+}
+
+/// How many of `n` trials succeed when each does with probability `p`.
+pub fn binomial<R: playground.rng.Source>(mut r: R, n: u64, p: f64) -> u64 requires p >= 0.0 && p <= 1.0 {
+    if p == 0.0 { return 0 }
+    if p == 1.0 { return n }
+    if p > 0.5 { n - rarely(mut r, n, 1.0 - p) } else { rarely(mut r, n, p) }
+}
+
+// Kachitvichyanukul と Schmeiser (1988)。p は 0.5 以下。
+priv fn rarely<R: playground.rng.Source>(mut r: R, n: u64, p: f64) -> u64 {
+    let size = n.to_f64()
+    let mean = size * p
+    let q = 1.0 - p
+    if mean < 10.0 {
+        if q == 1.0 { return knuth(mut r, (0.0 - mean).exp()).to_u64() }
+        return invert(mut r, q.pow(size), p / q, size)
+    }
+    let variance = mean * q
+    let center = mean + p
+    let m = center.to_u64()
+    let p1 = (2.195 * variance.sqrt() - 4.6 * q).floor() + 0.5
+    let middle = m.to_f64() + 0.5
+    let left = middle - p1
+    let right = middle + p1
+    let c = 0.134 + 20.5 / (15.3 + m.to_f64())
+    let p2 = p1 * (1.0 + 2.0 * c)
+    let a = (center - left) / (center - left * p)
+    let b = (right - center) / (right * q)
+    let slope_left = a * (1.0 + 0.5 * a)
+    let slope_right = b * (1.0 + 0.5 * b)
+    let p3 = p2 + c / slope_left
+    let p4 = p3 + c / slope_right
+    loop {
+        let u = between(mut r, 0.0, p4)
+        let v = between(mut r, 0.0, 1.0)
+        if u <= p1 { return (middle - p1 * v + u).to_u64() }
+        let y: u64 = 0
+        if u <= p2 {
+            let x = left + (u - p1) / c
+            v = v * c + 1.0 - (x - middle).abs() / p1
+            if v > 1.0 { continue }
+            y = x.to_u64()
+        } else if u <= p3 {
+            let x = left + v.ln() / slope_left
+            if x < 0.0 { continue }
+            y = x.to_u64()
+            v = v * (u - p2) * slope_left
+        } else {
+            y = (right - v.ln() / slope_right).to_u64()
+            if y > n { continue }
+            v = v * (u - p3) * slope_right
+        }
+        if accepts(n, p, m, y, v) { return y }
+    }
+}
+
+priv fn invert<R: playground.rng.Source>(mut r: R, start: f64, s: f64, size: f64) -> u64 {
+    let a = (size + 1.0) * s
+    loop {
+        let part = start
+        let u = unit(mut r)
+        let x: u64 = 0
+        while u > part && x <= 110 {
+            u -= part
+            x += 1
+            part = part * (a / x.to_f64() - s)
+        }
+        // 110 を超えるのは丸め誤差のときだけなので、引き直す。
+        if x <= 110 { return x }
+    }
+}
+
+priv fn accepts(n: u64, p: f64, m: u64, y: u64, v: f64) -> bool {
+    let q = 1.0 - p
+    let size = n.to_f64()
+    let variance = size * p * q
+    let gap = std.num.max(y, m) - std.num.min(y, m)
+    let k = gap.to_f64()
+    if gap <= 20 || k >= 0.5 * variance - 1.0 {
+        let s = p / q
+        let a = s * (size + 1.0)
+        let f: f64 = 1.0
+        for i in m + 1..std.num.max(y, m) + 1 { f = f * (a / i.to_f64() - s) }
+        for i in y + 1..std.num.max(y, m) + 1 { f = f / (a / i.to_f64() - s) }
+        return v <= f
+    }
+    let rho = k / variance * ((k * (k / 3.0 + 0.625) + 1.0 / 6.0) / variance + 0.5)
+    let t = 0.0 - 0.5 * k * k / variance
+    let alpha = v.ln()
+    if alpha < t - rho { return true }
+    if alpha > t + rho { return false }
+    let x1 = (y + 1).to_f64()
+    let f1 = (m + 1).to_f64()
+    let z = (n - m + 1).to_f64()
+    let w = (n - y + 1).to_f64()
+    let moved = if y > m { k } else { 0.0 - k }
+    alpha <= (m.to_f64() + 0.5) * (f1 / x1).ln() + ((n - m).to_f64() + 0.5) * (z / w).ln() + moved * (w * p / (x1 * q)).ln()
+        + stirling(f1) + stirling(z) - stirling(x1) - stirling(w)
+}
+
+priv fn stirling(a: f64) -> f64 {
+    let b = a * a
+    (13860.0 - (462.0 - (132.0 - (99.0 - 140.0 / b) / b) / b) / b) / a / 166320.0
+}
+
+/// How many trials fail before the first success, each succeeding with probability `p`.
+pub fn geometric<R: playground.rng.Source>(mut r: R, p: f64) -> u64 requires p > 0.0 && p <= 1.0 {
+    let failures: u64 = 0
+    if p >= 2.0 / 3.0 {
+        while unit(mut r) > p { failures += 1 }
+        return failures
+    }
+    // Bringmann と Friedrich (2013)。2^k 回まとめて失敗する回数を先に数える。
+    let miss = 1.0 - p
+    if miss == 1.0 { return std.u64.MAX }
+    let k: u64 = 1
+    let chunk = miss * miss
+    while chunk > 0.5 { k += 1; chunk = chunk * chunk }
+    while unit(mut r) < chunk { failures += 1 }
+    loop {
+        let m = r.next() & ((1 << k) - 1)
+        if unit(mut r) < miss.pow(m.to_f64()) { return (failures << k) + m }
+    }
+}
+
+/// Zipf's law: a rank in `1..=n`, where rank `k` is as likely as `k^-s`.
+pub fn zipf<R: playground.rng.Source>(mut r: R, n: u64, s: f64) -> f64 requires n >= 1 && s >= 0.0 {
+    let size = n.to_f64()
+    let q = if s == 1.0 { 0.0 } else { 1.0 / (1.0 - s) }
+    let t = if s == 1.0 { 1.0 + size.ln() } else { (size.pow(1.0 - s) - s) * q }
+    loop {
+        let at = unit(mut r) * t
+        let inverse = if at <= 1.0 { at } else if s == 1.0 { (at - 1.0).exp() } else { (at * (1.0 - s) + s).pow(q) }
+        let x = (inverse + 1.0).floor()
+        let ratio = x.pow(0.0 - s)
+        if x > 1.0 { ratio = ratio * inverse.pow(s) }
+        if unit(mut r) < ratio { return x }
+    }
+}
+
+/// Zipf's law without an upper end: rank `k` is as likely as `k^-s`.
+pub fn zeta<R: playground.rng.Source>(mut r: R, s: f64) -> f64 requires s > 1.0 {
+    let two: f64 = 2.0
+    let b = two.pow(s - 1.0)
+    loop {
+        let x = positive(mut r).pow(0.0 - 1.0 / (s - 1.0)).floor()
+        if x.is_infinite() { return x }
+        let t = (1.0 + 1.0 / x).pow(s - 1.0)
+        if unit(mut r) * x * (t - 1.0) * b <= t * (b - 1.0) { return x }
+    }
+}
+
+/// A point on the circle of radius 1.
+pub fn on_circle<R: playground.rng.Source>(mut r: R) -> [f64; 2] {
+    loop {
+        let x = between(mut r, -1.0, 1.0)
+        let y = between(mut r, -1.0, 1.0)
+        let sum = x * x + y * y
+        if sum < 1.0 { return [(x * x - y * y) / sum, 2.0 * x * y / sum] }
+    }
+}
+
+/// A point in the disc of radius 1.
+pub fn in_disc<R: playground.rng.Source>(mut r: R) -> [f64; 2] {
+    loop {
+        let x = between(mut r, -1.0, 1.0)
+        let y = between(mut r, -1.0, 1.0)
+        if x * x + y * y <= 1.0 { return [x, y] }
+    }
+}
+
+/// A point on the sphere of radius 1.
+pub fn on_sphere<R: playground.rng.Source>(mut r: R) -> [f64; 3] {
+    loop {
+        let x = between(mut r, -1.0, 1.0)
+        let y = between(mut r, -1.0, 1.0)
+        let sum = x * x + y * y
+        if sum >= 1.0 { continue }
+        let k = 2.0 * (1.0 - sum).sqrt()
+        return [x * k, y * k, 1.0 - 2.0 * sum]
+    }
+}
+
+/// A point in the ball of radius 1.
+pub fn in_ball<R: playground.rng.Source>(mut r: R) -> [f64; 3] {
+    loop {
+        let x = between(mut r, -1.0, 1.0)
+        let y = between(mut r, -1.0, 1.0)
+        let z = between(mut r, -1.0, 1.0)
+        if x * x + y * y + z * z <= 1.0 { return [x, y, z] }
+    }
+}
+
+/// Picks indices with the given weights in constant time, by Vose's alias method.
+pub struct Weighted { priv odds: Vec<f64>, priv other: Vec<u64> }
+
+/// The weights must not be negative, and one must be positive.
+pub fn Weighted.new(weights: [f64]) -> Weighted requires weights.len > 0 {
+    let sum: f64 = 0.0
+    for w in weights { sum += w }
+    let n = weights.len().to_f64()
+    let odds: Vec<f64> = [w * n / sum for w in weights]
+    let other: Vec<u64> = [i for i in 0..weights.len()]
+    let small: Vec<u64> = [i for i in 0..odds.len() if odds[i] < 1.0]
+    let large: Vec<u64> = [i for i in 0..odds.len() if odds[i] >= 1.0]
+    while !small.is_empty() && !large.is_empty() {
+        let s = small[small.len() - 1]
+        let l = large[large.len() - 1]
+        small.truncate(small.len() - 1)
+        other[s] = l
+        odds[l] = odds[l] - (1.0 - odds[s])
+        if odds[l] < 1.0 { large.truncate(large.len() - 1); small.push(l) }
+    }
+    // 残りは丸め誤差で 1 からずれただけのもの。
+    for i in small { odds[i] = 1.0 }
+    for i in large { odds[i] = 1.0 }
+    Weighted { odds, other }
+}
+
+pub fn Weighted.pick<R: playground.rng.Source>(w: Weighted, mut r: R) -> u64 {
+    let i = playground.rng.below(mut r, w.odds.len())
+    if unit(mut r) < w.odds[i] { i } else { w.other[i] }
+}

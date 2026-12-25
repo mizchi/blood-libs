@@ -1,0 +1,236 @@
+namespace playground.diagnostic
+
+/// `text` is cleaned; `from..to` are its bytes in the source and `next` begins the next line.
+priv struct Line { text: str, from: u64, to: u64, next: u64 }
+
+/// `column` counts characters of the source, `cell` columns on the screen.
+@derive(Copy, Eq)
+priv struct Place { line: u64, column: u64, cell: u64, byte: u64 }
+
+/// What a mark does on its line. The numbers are depths of ranges over several lines.
+@derive(Copy, Eq)
+priv enum Shape { Flat, Opens(u64), Closes(u64), Passes(u64) }
+
+priv struct Mark { from: Place, to: Place, main: bool, text: str, shape: Shape }
+
+/// A label over several lines. `twin` is set when another one covers the same range.
+priv struct Reach { from: Place, to: Place, main: bool, text: str, depth: u64, twin: bool }
+
+/// An excerpt with its labels put on the lines. A note has an empty one.
+priv struct Layout { lines: Vec<Line>, marks: Vec<Vec<Mark>>, shown: Vec<u64>, depth: u64, digits: u64 }
+
+/// The columns of an excerpt that fit in `width`.
+@derive(Copy)
+priv struct Cut { left: u64, right: u64, width: u64 }
+
+priv fn length(m: Mark) -> u64 { m.to.cell - m.from.cell }
+
+/// Whether it draws a line to the left margin.
+priv fn bends(m: Mark) -> bool { m.shape is (.Opens(_) | .Closes(_)) }
+
+priv fn lines_of(source: str) -> Vec<Line> {
+    let bytes: [u8] = source
+    let out: Vec<Line> = []
+    let from: u64 = 0
+    while from < source.len() || out.len() == 0 {
+        let feed = std.bytes.find_byte(source, from, source.len(), '\n')
+        let ended = feed < source.len()
+        let to = if ended && feed > from && bytes[feed - 1] == '\r' { feed - 1 } else { feed }
+        let next = if ended { feed + 1 } else { feed }
+        out.push(Line { text: clean(source[from..to]), from: from, to: to, next: next })
+        from = next
+    }
+    out
+}
+
+priv fn place(source: str, lines: Vec<Line>, byte: u64) -> Place {
+    let at: u64 = 0
+    while at + 1 < lines.len() && byte >= lines[at].next { at += 1 }
+    let before = source[lines[at].from..std.num.min(byte, lines[at].to)]
+    Place { line: at, column: std.text.char_count(before), cell: cells(clean(before)), byte: byte }
+}
+
+priv fn layout(part: Part) -> Layout {
+    let e = match part {
+        .Code(e) => e
+        _ => return Layout { lines: [], marks: [], shown: [], depth: 0, digits: 0 }
+    }
+    let lines = lines_of(e.source)
+    let marks: Vec<Vec<Mark>> = [[] for _ in lines]
+    let kept: Vec<bool> = [e.whole for _ in lines]
+    let reaches: Vec<Reach> = []
+    for label in e.labels {
+        let start = e.source.floor_char_boundary(std.num.min(label.start, e.source.len()))
+        let end = std.num.max(start, e.source.floor_char_boundary(std.num.min(label.end, e.source.len())))
+        let (from, to) = (place(e.source, lines, start), place(e.source, lines, end))
+        let (main, text) = (label.kind is .Primary, clean(label.text).replace("\n", "␊"))
+        // 行末の改行は、行の最後の文字の次にある 1 文字として数える。
+        if start > lines[from.line].to { from.column += 1 }
+        if start == end { to = from }
+        if from.line != to.line && end > lines[to.line].to { to.column += 1; to.cell += 1 }
+        if label.kind is .Shown { for i in from.line..to.line + 1 { kept[i] = true } }
+        else if from.line < to.line { reaches.push(Reach { from, to, main, text, depth: 1, twin: false }) }
+        else {
+            if from.cell == to.cell { to.cell += 1 }
+            marks[from.line].push(Mark { from, to, main, text, shape: .Flat })
+        }
+    }
+    let depth = nest(mut reaches)
+    for r in reaches { spread(mut marks, lines, r) }
+    let shown: Vec<u64> = [i for i in 0..lines.len() if kept[i] || marks[i].len() > 0]
+    let last = if shown.len() > 0 { shown[shown.len() - 1] } else { lines.len() - 1 }
+    Layout { lines, marks, shown, depth, digits: "${e.line + last}".len() }
+}
+
+priv fn meet(a: Reach, b: Reach) -> bool { a.from.line <= b.to.line && b.from.line <= a.to.line }
+
+/// Whether a later range would be drawn over range `j`.
+priv fn collides(reaches: Vec<Reach>, j: u64) -> bool {
+    for i in j + 1..reaches.len() {
+        if !reaches[i].twin && !reaches[j].twin && reaches[i].depth == reaches[j].depth && meet(reaches[i], reaches[j]) { return true }
+    }
+    false
+}
+
+/// Gives ranges that overlap different depths, and answers the largest.
+priv fn nest(mut reaches: Vec<Reach>) -> u64 {
+    reaches.sort_by({ a, b => a.from.line.cmp(b.from.line).then(b.to.line.cmp(a.to.line)) })
+    for i in 0..reaches.len() {
+        for j in 0..i {
+            if reaches[j].from != reaches[i].from || reaches[j].to != reaches[i].to { continue }
+            // 最後のものが線を引くので、どれかが主な印なら主な印にする。
+            reaches[j].twin = true
+            reaches[i].main = reaches[i].main || reaches[j].main
+        }
+        for j in 0..i {
+            if reaches[j].twin { continue }
+            if !meet(reaches[i], reaches[j]) { break }
+            reaches[j].depth += 1
+        }
+    }
+    // 上の数え方だけでは、重なる範囲が同じ深さになることがある。
+    for back in 0..reaches.len() {
+        let j = reaches.len() - 1 - back
+        while collides(reaches, j) { reaches[j].depth += 1 }
+    }
+    let depth = 0
+    for r in reaches { depth = std.num.max(depth, r.depth) }
+    for i in 0..reaches.len() { reaches[i].depth = depth - reaches[i].depth + 1 }
+    depth
+}
+
+/// Puts a range on its lines. Of a long one, only the first few and the last lines are shown.
+priv fn spread(mut marks: Vec<Vec<Mark>>, lines: Vec<Line>, r: Reach) {
+    let (first, last) = (r.from.line, r.to.line)
+    if !r.twin {
+        let next = Place { line: first, column: r.from.column + 1, cell: r.from.cell + 1, byte: r.from.byte + 1 }
+        marks[first].push(Mark { from: r.from, to: next, main: r.main, text: "", shape: .Opens(r.depth) })
+        let near = std.num.min(first + 4, last)
+        let until = near
+        while until > first && !tells(lines[until - 1].text) { until -= 1 }
+        let nowhere = Place { line: 0, column: 0, cell: 0, byte: 0 }
+        let through = Mark { from: nowhere, to: nowhere, main: r.main, text: "", shape: .Passes(r.depth) }
+        for i in first + 1..until { marks[i].push(through.clone()) }
+        if near < last - 1 && tells(lines[last - 1].text) { marks[last - 1].push(through) }
+    }
+    let end = r.to
+    let from = Place { line: last, column: end.column.saturating_sub(1), cell: end.cell.saturating_sub(1), byte: end.byte - 1 }
+    marks[last].push(Mark { from: from, to: end, main: r.main, text: r.text.clone(), shape: if r.twin { .Flat } else { .Closes(r.depth) } })
+}
+
+/// Whether a line inside a range is worth showing: not empty, a lone bracket or a comment.
+priv fn tells(line: str) -> bool {
+    let s = std.text.trim(line)
+    let comment = s.starts_with("//") && !s.starts_with("///") && !s.starts_with("//!")
+    !comment && !(s is ("" | "{" | "}" | "(" | ")" | "[" | "]"))
+}
+
+priv fn covers(a: Mark, b: Mark, room: u64) -> bool {
+    a.from.cell >= b.from.cell && a.from.cell < b.to.cell || b.from.cell >= a.from.cell && b.from.cell < a.to.cell + room
+}
+
+priv fn same_cells(a: Mark, b: Mark) -> bool {
+    a.from.cell == b.from.cell && a.from.column == b.from.column && a.to.cell == b.to.cell && a.to.column == b.to.column
+}
+
+/// How many rows each mark's text is moved down, for marks sorted from right to left, and the rows needed in all.
+priv fn rows_below(marks: Vec<Mark>) -> (Vec<u64>, u64) {
+    let rows: Vec<u64> = []
+    let (row, deepest): (u64, u64) = (0, 0)
+    for i in 0..marks.len() {
+        let m: view Mark = marks[i]
+        if row == 0 && m.text != "" {
+            for j in i + 1..marks.len() { if covers(marks[j], m, 0) && !(marks[j].text == "" && same_cells(marks[j], m)) { row = 1; break } }
+        }
+        rows.push(row)
+        for j in i + 1..marks.len() {
+            let next: view Mark = marks[j]
+            let close = covers(next, m, if next.text == "" { 0 } else { cells(next.text) + 2 })
+            let ends_before = next.to.cell < m.to.cell || next.to.cell == m.to.cell && next.to.column <= m.to.column
+            // 文どうしが重なるか、左の余白への線が文や線を横切るなら、行を分ける。
+            let crossed = (bends(m) || bends(next)) && (bends(m) || m.text != "") && (bends(next) || next.text != "")
+            if crossed || close && next.text != "" && (m.text != "" || row == 0 && ends_before) { row += 1; break }
+        }
+        deepest = std.num.max(deepest, row)
+    }
+    if deepest > 0 { deepest += 1 }
+    if marks.all({ m => m.shape is .Opens(_) }) {
+        let top = rows[rows.len() - 1]
+        for i in 0..rows.len() { rows[i] = top - rows[i] }
+        deepest = deepest.saturating_sub(1)
+    }
+    (rows, deepest)
+}
+
+/// The width of the blanks a line begins with.
+priv fn indent(line: str) -> u64 { cells(line) - cells(std.text.trim_start(line)) }
+
+/// `:line:column` of what the reader should look at first.
+priv fn first_place(l: Layout, first: u64, main: bool) -> str {
+    let marked: Vec<u64> = [i for i in l.shown if l.marks[i].len() > 0]
+    if marked.len() == 0 { return if main || l.shown.len() == 0 { "" } else { ":${first + l.shown[0]}" } }
+    let line = marked[0]
+    if main { for i in marked { if l.marks[i].any({ m => m.main }) { line = i; break } } }
+    let best: view Mark = l.marks[line][0]
+    if main {
+        for m in l.marks[line] {
+            if m.main && !best.main || m.main == best.main && m.from.column < best.from.column { best = m }
+        }
+    }
+    ":${first + line}:${best.from.column + 1}"
+}
+
+/// Chooses the columns to show so that the labels stay visible, in rustc's order of preference:
+/// from the indentation, around the labels with their texts, around the labels alone.
+priv fn cut(l: Layout, width: u64) -> Cut {
+    let (blank, longest): (Option<u64>, u64) = (.None, 0)
+    let (first, last, text_end): (Option<u64>, u64, u64) = (.None, 0, 0)
+    for i in l.shown {
+        let line = l.lines[i].text
+        longest = std.num.max(longest, cells(line))
+        if std.text.trim(line) != "" { blank = .Some(std.num.min(blank ?? std.u64.MAX, indent(line))) }
+        for m in l.marks[i] {
+            if m.shape is .Passes(_) { continue }
+            first = .Some(std.num.min(first ?? std.u64.MAX, m.from.cell))
+            last = std.num.max(last, m.to.cell)
+            text_end = std.num.max(text_end, m.to.cell + if m.text == "" { 0 } else { cells(m.text) + 1 })
+        }
+    }
+    let from = (first ?? 0).saturating_sub(6)
+    let indent = std.num.min(blank ?? 0, first ?? 0).saturating_sub(6)
+    let (to, end) = (last + 6, text_end + 6)
+    let left = if indent > 20 { indent - 16 } else { 0 }
+    let right = std.num.max(longest, left)
+    if right - left > width {
+        if end >= indent && end - indent <= width { left = indent; right = left + width }
+        else if end - from <= width { left = from.saturating_sub((width - (end - from)) / 2); right = left + width }
+        else if to - from <= width { left = from.saturating_sub((width - (to - from)) / 5 * 2); right = left + width }
+        else { left = from; right = to }
+    }
+    Cut { left, right, width }
+}
+
+/// The first and last column to show of a line this wide.
+priv fn ends(c: Cut, cells: u64) -> (u64, u64) {
+    (std.num.min(c.left, cells), if cells.saturating_sub(c.left) <= c.width { cells } else { std.num.min(cells, c.right) })
+}
