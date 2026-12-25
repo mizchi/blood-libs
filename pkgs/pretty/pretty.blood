@@ -35,11 +35,10 @@ pub fn render(doc: Doc, width: u64 = 80) -> str { render_marked(doc, width).0 }
 
 /// The marked parts come in the order they end.
 pub fn render_marked(doc: Doc, width: u64 = 80) -> (str, Vec<Span>) {
-    let plan = Plan { steps: [], texts: [] }
-    let whole: Vec<Step> = []
-    lower(doc, mut plan, mut whole)
+    let plan = Plan { steps: [], texts: [], open: [] }
+    lower(doc, mut plan)
     let s = State { width, stack: [], pos: 0, indent: 0, text: "", before: 0, spans: [], open: [] }
-    push(mut s, 0, false, whole)
+    push(mut s, 0, false, plan.open)
     lay(plan, mut s, 0)
     (s.text, s.spans)
 }
@@ -72,41 +71,42 @@ priv enum Step {
     End
 }
 
-priv struct Plan { steps: Vec<Step>, texts: Vec<str> }
+/// The steps of a node are gathered at the end of `open`, and move to `steps` once all of them are there.
+priv struct Plan { steps: Vec<Step>, texts: Vec<str>, open: Vec<Step> }
 
 priv fn lower_all(docs: Vec<Doc>, mut p: Plan) -> Range {
-    let own: Vec<Step> = []
-    for doc in docs { lower(doc, mut p, mut own) }
+    let start = p.open.len()
+    for i in 0..docs.len() { lower(docs[i], mut p) }
     let from = p.steps.len()
-    for step in own { p.steps.push(step) }
+    for i in start..p.open.len() { p.steps.push(p.open[i]) }
+    p.open.truncate(start)
     Range { from, to: p.steps.len() }
 }
 
-priv fn lower(doc: Doc, mut p: Plan, mut out: Vec<Step>) {
+// 空のまとまりを残すと、その直前の改行の字下げが変わってしまうので、捨てる。
+priv fn lower(doc: Doc, mut p: Plan) {
     match doc {
         .Text(s) => if !s.is_empty() {
+            p.open.push(.Text { index: p.texts.len(), width: std.text.str_width(s) })
             p.texts.push(s.clone())
-            out.push(.Text { index: p.texts.len() - 1, width: std.text.str_width(s) })
         }
-        .Line => out.push(.Line { flat: 1 })
-        .Break => out.push(.Line { flat: 0 })
-        .HardLine => out.push(.HardLine)
-        .Concat(docs) => for doc in docs { lower(doc, mut p, mut out) }
-        .Group(docs) => push_filled(mut out, lower_all(docs, mut p)) { r => .Group(r) }
-        .Nest(by, docs) => push_filled(mut out, lower_all(docs, mut p)) { r => .Nest(by, r) }
-        .Align(docs) => push_filled(mut out, lower_all(docs, mut p)) { r => .Align(r) }
-        .Either(broken, flat) => out.push(.Either(lower_all(broken, mut p), lower_all(flat, mut p)))
-        .Try(first, second) => out.push(.Try(lower_all(first, mut p), lower_all(second, mut p)))
+        .Line => p.open.push(.Line { flat: 1 })
+        .Break => p.open.push(.Line { flat: 0 })
+        .HardLine => p.open.push(.HardLine)
+        .Concat(docs) => for i in 0..docs.len() { lower(docs[i], mut p) }
+        .Group(docs) => { let r = lower_all(docs, mut p); if r.from < r.to { p.open.push(.Group(r)) } }
+        .Nest(by, docs) => { let r = lower_all(docs, mut p); if r.from < r.to { p.open.push(.Nest(by, r)) } }
+        .Align(docs) => { let r = lower_all(docs, mut p); if r.from < r.to { p.open.push(.Align(r)) } }
+        .Either(broken, flat) => { let step: Step = .Either(lower_all(broken, mut p), lower_all(flat, mut p)); p.open.push(step) }
+        .Try(first, second) => { let step: Step = .Try(lower_all(first, mut p), lower_all(second, mut p)); p.open.push(step) }
         .Mark(mark, docs) => {
+            let index = p.texts.len()
             p.texts.push(mark.clone())
-            let index = p.texts.len() - 1
-            push_filled(mut out, lower_all(docs, mut p)) { r => .Mark(index, r) }
+            let r = lower_all(docs, mut p)
+            if r.from < r.to { p.open.push(.Mark(index, r)) }
         }
     }
 }
-
-// 空のものを残すと、その直前の改行の字下げが変わってしまう。
-priv fn push_filled(mut out: Vec<Step>, range: Range, make: |Range| -> Step) { if range.from < range.to { out.push(make(range)) } }
 
 @derive(Copy)
 priv struct Task { indent: u64, flat: bool, step: Step }
