@@ -14,6 +14,17 @@ let back = bson.decode(bson.encode(doc)?)?
 back.get("n") is .Some(.Int32 { value: 7 }) // => true
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `decode` | 300 records | `bson` 3.1.0 | 1.95 |
+| `encode` | 300 records | `bson` 3.1.0 | 0.41 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 When a key appears twice, both are kept. A Decimal128 is passed as its 16 bytes (it is not turned into a decimal string). Nesting goes up to 128 levels. There is no Extended JSON.

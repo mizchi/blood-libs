@@ -1,6 +1,6 @@
 # kv_store
 
-A key-value store with a write-ahead log (WAL), for a single process. It is not called `kv` because Blood has an official package of that name, and a project cannot have both.
+A key-value store with a write-ahead log (WAL), for a single process. It is not called `kv` because Blood has an official package of that name, and a project cannot have both. It is not a port of a crate.
 
 Written for [Blood](https://blood-lang.org/) 0.0.23. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
@@ -148,6 +148,10 @@ compare(left, right)
 ```
 
 [diff_wals](../../cli/kv_diff.blood) reads and recovers both files concurrently on `PoolTasks`. The results come back in the order written. If one fails, the other is asked to cancel, and the error is passed on after it has finished. No child task is left once `all` has been left.
+
+## Speed
+
+Not measured.
 
 ## Licence
 

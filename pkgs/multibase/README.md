@@ -44,6 +44,19 @@ multibase.from_base62("G8")? // => 1000
 
 Differences: Up to `u64` (the crate goes up to `u128`).
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `base32` | Encode 64 KiB | `multibase` 0.9.3 | 0.13 |
+| `base32_decode` | Decode 102 KiB of text | `multibase` 0.9.3 | 0.08 |
+| `base62` | 1,000 numbers | `base62` 2.3.0 | 0.25 |
+| `varint` | Write and read 10,000 numbers | `unsigned-varint` 0.8.0 | 1.46 |
+<!-- /speed -->
+
 ## Licence
 
 MIT. The copyright notices of the originals are in [LICENSE](LICENSE).

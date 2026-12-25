@@ -15,6 +15,16 @@ let p99 = s.quantile(0.99) ?? 0.0
 (p99 - 990.0).abs() < 10.0 // => true
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `add` | Add 10,000 numbers, read 4 quantiles | `sketches-ddsketch` 0.4.2 | 0.49 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Decoding refuses data with broken counts or indexes.

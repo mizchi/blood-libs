@@ -13,6 +13,18 @@ normalization.nfc("e\u{301}") // => "é"
 normalization.nfkc("ﾊﾟ①") // => "パ1"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `nfc` | 64 KiB of text in many scripts | `unicode-normalization` 0.1.26 | 2.15 |
+| `nfd` | 64 KiB of text in many scripts | `unicode-normalization` 0.1.26 | 1.65 |
+| `nfkc_ascii` | 64 KiB of ASCII text | `unicode-normalization` 0.1.26 | 9.20 |
+<!-- /speed -->
+
 ## Differences from the crates
 
 The tables are Unicode 18 (the crates have 16 or 17). Only characters added in the newer versions give different results.

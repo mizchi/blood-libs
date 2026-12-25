@@ -15,6 +15,17 @@ rules.domain("a.b.c.kawasaki.jp") // => .Some("b.c.kawasaki.jp")
 rules.suffix("city.kawasaki.jp") // => .Some("kawasaki.jp")
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `domain` | 1,000 names | `publicsuffix` 2.3.0 | 0.38 |
+| `parse` | 1,700 rules | `publicsuffix` 2.3.0 | 1.65 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 The list of rules is not included: pass in the text of [publicsuffix.org](https://publicsuffix.org/list/). Upper and lower case are the same.

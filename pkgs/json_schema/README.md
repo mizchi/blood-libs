@@ -17,6 +17,16 @@ found[0].missing // => .Some("名")
 "${found[1].value} ${found[1].rule}" // => "/年 /properties/年/minimum"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `accepts` | 300 records | `jsonschema` 0.46.10 | 0.22 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Reads only draft 2020-12, and a reference out of the document is an error. `format` and `content…` are not checked (nor does the crate by default for 2020-12).

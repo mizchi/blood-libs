@@ -17,6 +17,16 @@ s.suggest(window, 800.0)?
 s.value(side) + s.value(main) // => 800.0
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `layout` | A row of 30 boxes, resized 20 times | `cassowary` 0.3.0 | 2.31 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 After refusing a constraint that cannot be met, the solution is as it was (the Rust version leaves traces that can upset later answers). When there are several solutions, the choice is always the same.

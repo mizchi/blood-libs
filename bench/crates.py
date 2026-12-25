@@ -4,7 +4,7 @@
     python3 bench/crates.py heck css      選んだパッケージだけ
     python3 bench/crates.py css.parse     場面を 1 つだけ
     python3 bench/crates.py --quick css   直しながら測る。つなぎ直しが速い代わりに、crate は少し遅くなることがある
-    python3 bench/crates.py --write       全部を測り、bench/CRATES.md と各パッケージの README を書き直す
+    python3 bench/crates.py --write       全部を測り、bench/CRATES.md と CRATES.md、各パッケージの README を書き直す
 
 出力が 1 つでも違えば失敗する。計測した値は dist/crates/bench.json に残す。
 """
@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import statistics
 import subprocess
 import sys
@@ -24,6 +25,8 @@ WORK = ROOT / "dist/crates"
 REPORT = ROOT / "dist/crates/bench.json"
 TABLE = Path(__file__).with_name("CRATES.md")
 START, END = "<!-- results -->", "<!-- /results -->"
+LIST = ROOT / "CRATES.md"
+SPEED, SPEED_END = "<!-- speed -->", "<!-- /speed -->"
 
 
 def build(profile):
@@ -106,9 +109,45 @@ def table(rows):
     return "\n".join(lines)
 
 
+def section(rows, crates):
+    """README に入れる、そのパッケージの速さ。"""
+    lines = [SPEED, "## Speed", "", "How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. "
+             "Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).",
+             "", "| | What is measured | Crate | Speed |", "| --- | --- | --- | ---: |"]
+    lines += [f"| `{row['name'].split('.')[1]}` | {row['what']} | {crates[row['crate'].replace('-', '_')]} | {ratio(row['speedup'])} |"
+              for row in sorted(rows, key=lambda r: r["name"])]
+    return "\n".join([*lines, SPEED_END, ""])
+
+
+def placed(text, new):
+    """前の節と置き換える。まだなければ、crate との違いかライセンスの前に入れる。"""
+    if SPEED in text:
+        head, rest = text.split(SPEED)
+        return head + new + rest.split(SPEED_END + "\n")[1]
+    at = re.search(r"^## (Differences|Licence)", text, re.M).start()
+    return f"{text[:at]}{new}\n{text[at:]}"
+
+
+def listed(text, packages):
+    """CRATES.md の一覧の列 Speed に、パッケージの場面の比の中央値を入れる。"""
+    def row(match):
+        rows = packages.get(match[2], [])
+        speed = ratio(statistics.median(r["speedup"] for r in rows)) if rows else "–"
+        return f"{match[1]} {speed} |"
+    return re.sub(r"^(\| \d+ \| \[[^]]*\]\(pkgs/(\w+)\) \| `\w+` \|) [\d.–]+ \|", row, text, flags=re.M)
+
+
 def write(rows):
     head, rest = TABLE.read_text().split(START)
     TABLE.write_text(f"{head}{START}\n{table(rows)}\n{END}{rest.split(END)[1]}")
+    crates = originals()
+    packages = {}
+    for row in rows:
+        packages.setdefault(row["name"].split(".")[0], []).append(row)
+    for name, own in packages.items():
+        readme = ROOT / "pkgs" / name / "README.md"
+        readme.write_text(placed(readme.read_text(), section(own, crates)))
+    LIST.write_text(listed(LIST.read_text(), packages))
 
 
 def main():
@@ -117,7 +156,7 @@ def main():
     parser.add_argument("--samples", type=int, default=10, help="1 周での計測の回数 (既定は 10)")
     parser.add_argument("--rounds", type=int, default=3, help="全体を測る周の数 (既定は 3)")
     parser.add_argument("--quick", action="store_true", help="つなぎ直しの速いビルドで測る")
-    parser.add_argument("--write", action="store_true", help="bench/CRATES.md と各パッケージの README を書き直す")
+    parser.add_argument("--write", action="store_true", help="bench/CRATES.md と CRATES.md、各パッケージの README を書き直す")
     args = parser.parse_args()
     if args.write and (args.names or args.quick):
         parser.error("--write は全部を、ふつうのビルドで測るときだけ使える")

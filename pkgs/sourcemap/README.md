@@ -16,6 +16,17 @@ m.names[0] // => "add"
 sourcemap.find_url("f()\n//# sourceMappingURL=out.js.map") // => .Some("out.js.map")
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `lookup` | 1,000 places among 3,000 mappings | `sourcemap` 9.3.2 | 0.73 |
+| `parse` | 3,000 mappings | `sourcemap` 9.3.2 | 1.00 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 A map divided into `sections` is merged into one when read. A `null` source is `.None`, not an empty name. A version other than 3, characters outside Base64, negative positions and numbers that do not fit in 32 bits are errors. There are no `rangeMappings`, no `debugId`, no extensions for Hermes and RAM bundles, no composing of two maps and no guessing of the original function names.

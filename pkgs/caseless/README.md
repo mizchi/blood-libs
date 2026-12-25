@@ -14,6 +14,17 @@ caseless.canonical_matches("É", "e\u{301}") // => true
 caseless.compatibility_matches("㎒ ﬁ", "mhz FI") // => true
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `compatibility` | Compare 8 KiB with its upper case | `caseless` 0.2.2 | 0.89 |
+| `fold` | 64 KiB in many scripts | `caseless` 0.2.2 | 0.66 |
+<!-- /speed -->
+
 ## Licence
 
 MIT. The copyright notice of the original is in [LICENSE](LICENSE).

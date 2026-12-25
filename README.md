@@ -6,7 +6,7 @@ Experiments with command line tools and libraries written in [Blood](https://blo
 
 ## Packages
 
-Every library is a package of its own in [`pkgs/`](pkgs). There are 151. Each has a README that says how to use it.
+Every library is a package of its own in [`pkgs/`](pkgs). There are 152. Each has a README that says how to use it, where it comes from and how fast it is next to the original.
 
 | Package | What it does |
 |---|---|
@@ -15,6 +15,7 @@ Every library is a package of its own in [`pkgs/`](pkgs). There are 151. Each ha
 | [`png`](pkgs/png) | Reads and writes PNG images (from MoonBit) |
 | [`parquet_columns`](pkgs/parquet_columns) | Reads and writes the integer columns of Parquet files (from MoonBit) |
 | [`wasm`](pkgs/wasm) | Turns WebAssembly modules and components into native executables, and runs them |
+| [`wasm_bind`](pkgs/wasm_bind) | Writes the JavaScript and TypeScript to call Blood from JavaScript and back, as `wasm-bindgen` does for Rust |
 | [`sqlite`](pkgs/sqlite) | SQLite rewritten in Blood |
 | [`rigid`](pkgs/rigid) | Rigid bodies in 2D and 3D, and breakable voxels |
 | [`sand`](pkgs/sand) | Falling particles in the style of Noita |
@@ -85,6 +86,16 @@ just wasm-rt-bench-async                    # compare async calls and streams wi
 ```
 
 [What it supports and how it works](pkgs/wasm/README.md), and [measurement results](bench/WASM.md).
+
+## Calling Blood from JavaScript
+
+[`wasm_bind`](pkgs/wasm_bind) reads the public functions, types and services of Blood files. It writes the code on both sides of the calls, and the TypeScript types. Text, lists, structs, enums and failures arrive as ordinary JavaScript values, and types with private parts as classes.
+
+```sh
+just wasm-bind app.blood --build   # app.wasm, app.js and app.d.ts
+just wasm-bind-test                # run the generated modules in Node.js
+just wasm-bind-bench               # compare with wasm-bindgen
+```
 
 ## Physics engines
 

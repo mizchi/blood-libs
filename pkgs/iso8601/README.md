@@ -32,6 +32,16 @@ m.timestamp().map({ move t => std.time.format_rfc3339(t) }) // => .Some("2024-05
 
 Differences: Unknown annotations go into `tags`, and are an error if marked with `!` (they cannot be handled by a function of your own as in the crate). `parse_time` takes even `1030`, which could also be a month and day, as a time. There are no forms with only a year and month or only a month and day. UTF-16 input is not supported.
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `parse` | 1,000 moments | `ixdtf` 0.6.7 | 0.63 |
+<!-- /speed -->
+
 ## Licence
 
 MIT and Unicode-3.0. The copyright notices of the originals are in [LICENSE](LICENSE).

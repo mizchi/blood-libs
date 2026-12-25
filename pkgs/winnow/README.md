@@ -20,6 +20,16 @@ let missed = match try winnow.parse("[1 2]", { mut i => try list(mut i) }) { .Ok
 missed // => "line 1, column 3: expected `]`"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `sum` | Evaluate 16 KiB of nested sums | `winnow` 1.0.5 | 0.06 |
+<!-- /speed -->
+
 ## Differences from the crates
 
 A failure is reported for the alternative that got furthest (winnow reports the last one). Partial input is not supported.

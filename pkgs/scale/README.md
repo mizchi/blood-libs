@@ -18,6 +18,17 @@ r.str()? // => "né"
 r.finish()?
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `read` | 1,000 records | `parity-scale-codec` 3.8.0 | 1.18 |
+| `write` | 1,000 records | `parity-scale-codec` 3.8.0 | 1.06 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Instead of deriving, values are written and read one at a time. Compact integers go up to 64 bits.

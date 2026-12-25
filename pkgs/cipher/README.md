@@ -49,6 +49,20 @@ wrapped.len() // => 24
 cipher.unwrap<aes.Aes>(outer, wrapped)? // => b"fedcba9876543210"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `cbc_decrypt` | AES-256-CBC of 64 KiB | `cbc` 0.2.1 | 0.0014 |
+| `cbc_encrypt` | AES-256-CBC of 64 KiB | `cbc` 0.2.1 | 0.0036 |
+| `ccm` | AES-128-CCM of 64 KiB | `ccm` 0.6.1 | 0.0025 |
+| `cmac` | AES-128-CMAC of 64 KiB | `cmac` 0.8.0 | 0.0033 |
+| `key_wrap` | Wrap 200 keys of 32 bytes | `aes-kw` 0.3.1 | 0.0057 |
+<!-- /speed -->
+
 ## Licence
 
 MIT. The copyright notices of the originals are in [LICENSE](LICENSE).

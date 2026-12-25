@@ -16,6 +16,16 @@ let tag = langid.parse("ZH_tw")?
 langid.parse("zh")?.matches(tag) // => true
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `parse` | Parse and maximise 1,000 tags | `unic-langid` 0.9.6 | 0.27 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Variants that the standard does not allow, such as those in `en-US-abcd` or `en-1$$$`, are refused, though the Rust version accepts them. When a tag cannot be made shorter, `minimize`

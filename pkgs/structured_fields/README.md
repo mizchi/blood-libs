@@ -14,6 +14,16 @@ priority[0].1 is .One { item } && item.value is .Integer { value: 2 } // => true
 structured_fields.dictionary_to_str(priority)? // => "u=2, i;q=0.5"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `dictionary` | 500 headers | `sfv` 0.17.0 | 1.40 |
+<!-- /speed -->
+
 ## Licence
 
 MIT. The copyright notice of the original is in [LICENSE](LICENSE).

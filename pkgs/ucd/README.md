@@ -14,6 +14,17 @@ ucd.script('あ').name() // => "Hiragana"
 ucd.is_xid_start('_') // => false
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `identifiers` | Which characters of 64 KiB can start or continue a name | `unicode-ident` 1.0.27 | 0.56 |
+| `script` | The script of each character in 64 KiB | `unicode-script` 0.5.9 | 5.24 |
+<!-- /speed -->
+
 ## Licence
 
 MIT and Unicode-3.0. The copyright notices of the originals are in [LICENSE](LICENSE).

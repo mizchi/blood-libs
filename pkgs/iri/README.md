@@ -16,6 +16,16 @@ i.host() // => .Some("例え.jp")
 "${iri.normalize(iri.parse("HTTP://A.com/%7Eb/./c")?)}" // => "http://a.com/~b/c"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `parse` | 500 addresses, normalized | `iri-string` 0.7.16 | 0.36 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 There are no URI Templates (RFC 6570). ASCII letters are lowercased even in a host that has other characters. For the addresses of web pages use `std.url`, which follows the WHATWG rules.

@@ -14,6 +14,17 @@ v.get("size") is .Some(.Tuple { items, .. }) && items[1].as_i64() == .Some(4) //
 ron.to_str(v) // => "Scene(name:\"家\",size:(3,4),color:Some(Red))"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `parse` | 300 records | `ron` 0.12.3 | 0.25 |
+| `print` | 300 records | `ron` 0.12.3 | 2.11 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Unlike `Value` in the crate, it keeps the names of structs and enums, the difference between tuples and lists, and the order. Ranges such as `1..5` are not read.

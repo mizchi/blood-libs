@@ -17,6 +17,16 @@ let (_, problems) = resolv_conf.read("nameserver x")
 problems[0].line // => 1
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `parse` | One file of 12 lines | `resolv-conf` 0.7.6 | 0.70 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Line numbers start at 1 (the crate starts at 0). Interface names with characters other than letters and digits are accepted, as in `fe80::1%br-lan`. There is nothing to derive the domain from the host name.

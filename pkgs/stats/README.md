@@ -16,6 +16,18 @@ coins.quantile(0.5) // => 5.0
 stats.gamma(5.0) // => 24.0
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `gamma_p` | 1,000 values | `statrs` 0.19.1 | 0.79 |
+| `normal_cdf` | 2,000 values | `statrs` 0.19.1 | 0.23 |
+| `student_quantile` | 200 values | `statrs` 0.19.1 | 0.24 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Distributions are one enum. Unsuitable arguments give NaN, not an error. Densities for large shape values (infinite or NaN in the Rust version) and

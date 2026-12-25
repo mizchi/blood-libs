@@ -14,6 +14,16 @@ a.domain() // => "example.com"
 email.parse_mailbox("Alice <alice@example.com>")?.0 // => "Alice"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `parse` | 1,000 addresses | `email_address` 0.2.10 | 0.77 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 The domain is lowercased. `uri` escapes characters as RFC 6068 says.

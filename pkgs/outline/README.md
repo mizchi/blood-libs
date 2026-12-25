@@ -8,6 +8,10 @@ Part of the port of the Rust crate [`ttf-parser`](https://crates.io/crates/ttf-p
 blood pkg add github:mizchi/blood_libs@outline-v0.1.0 --path pkgs/outline
 ```
 
+## Speed
+
+Measured as part of [`ttf`](../ttf#speed).
+
 ## Licence
 
 MIT. The copyright notice of the original is in [LICENSE](LICENSE).

@@ -16,6 +16,16 @@ flaw.severity() // => .Critical
 flaw.get("UI") // => .Some("R")
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `score` | 500 vectors | `cvss` 3.0.0 | 0.24 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 A missing base metric is an error in version 3 too. Lowercase values are not accepted. `score` uses all the metrics given (for versions 2 and 3 the crate gives only the base score).

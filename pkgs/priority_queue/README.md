@@ -16,6 +16,16 @@ q.change("backup", 10) // => .Some(1)
 q.pop() // => .Some(("backup", 10))
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `push_pop` | Push 5,000 items, raise each, pop them all | `priority-queue` 2.7.0 | 0.98 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 There is no `DoublePriorityQueue`, which takes from both ends.

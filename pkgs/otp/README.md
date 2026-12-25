@@ -14,6 +14,16 @@ t.code(1000) // => otp.hotp(b"12345678901234567890", 33)
 t.check(t.code(1000), 1040) // => .Some(33)
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `totp` | 500 codes with SHA-1 | `totp-rs` 6.0.0 | 1.37 |
+<!-- /speed -->
+
 ## Licence
 
 MIT. The copyright notice of the original is in [LICENSE](LICENSE).

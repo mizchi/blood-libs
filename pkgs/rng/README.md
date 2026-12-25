@@ -13,6 +13,17 @@ let r = rng.Pcg32.new(42, 54)
 r.next_u32() // => 0xA15C02B7
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `pcg64` | 10,000 numbers | `rand_pcg` 0.10.3 | 0.92 |
+| `xoshiro256` | 10,000 numbers | `rand_xoshiro` 0.8.2 | 0.99 |
+<!-- /speed -->
+
 ## Licence
 
 MIT. The copyright notices of the originals are in [LICENSE](LICENSE).

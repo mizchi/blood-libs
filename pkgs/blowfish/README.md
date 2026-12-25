@@ -28,6 +28,17 @@ blowfish.bcrypt_verify(b"Password", hash)? // => false
 
 Differences: Refuses passwords that contain a zero byte. Anything after 72 bytes is ignored, as with `hash` in the crate.
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `bcrypt` | bcrypt with cost 5 | `bcrypt` 0.19.3 | 0.95 |
+| `cbc` | Blowfish-CBC of 64 KiB | `blowfish` 0.10.0 | 0.94 |
+<!-- /speed -->
+
 ## Licence
 
 MIT. The copyright notices of the originals are in [LICENSE](LICENSE).

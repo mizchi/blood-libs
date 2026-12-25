@@ -16,6 +16,16 @@ packed.len() // => 30
 std.compress.deflate.inflate_raw(packed, 1000)?.len() // => 1000
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `deflate` | 8 KiB of text, 5 iterations | `zopfli` 0.8.4 | 0.63 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 The output is the same as that of the crate, to the byte. The search for matches is done once per block and reused. There is no writing bit by bit: all goes in and all comes out. Nor is there a setting to force a single block type (`BlockType`).

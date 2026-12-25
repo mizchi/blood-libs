@@ -18,6 +18,16 @@ key.decrypt(mut block)
 block // => b"sixteen byte msg"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `ctr` | AES-128-CTR of 64 KiB | `aes` 0.9.4 | 0.0010 |
+<!-- /speed -->
+
 ## Licence
 
 MIT. The copyright notices of the original are in [LICENSE](LICENSE).

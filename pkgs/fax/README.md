@@ -15,6 +15,17 @@ std.text.to_hex(packed) // => "31d3f6a0020020"
 fax.decode_g4(packed, 8, 100)? == pixels // => true
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `decode` | 512 x 400 pixels, Group 4 | `fax` 0.2.7 | 0.24 |
+| `encode` | 512 x 400 pixels, Group 4 | `fax` 0.2.7 | 0.67 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Takes and returns images packed at one bit per pixel, instead of the positions in each row where the colour changes. A row that does not fit the width, and an end mark in the middle of a row, are errors. It does not make a TIFF around Group 4 data (`tiff` reads those). Group 3 is one-dimensional rows only, as in the crate, and read only.

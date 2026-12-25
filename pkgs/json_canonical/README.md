@@ -13,6 +13,16 @@ let v = std.json.Value.parse("{\"b\": 1.0, \"a\": 1E30}")?
 json_canonical.to_str(v)? // => "{\"a\":1e+30,\"b\":1}"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `print` | 300 records | `serde_json_canonicalizer` 0.4.1 | 3.20 |
+<!-- /speed -->
+
 ## Licence
 
 MIT. The copyright notice of the original is in [LICENSE](LICENSE).

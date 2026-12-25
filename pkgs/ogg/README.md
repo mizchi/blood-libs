@@ -17,6 +17,17 @@ let .Some(head) = r.next()? else { assert false; return }
 std.bytes.to_str(head.data)? // => "OpusHead"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `read` | 200 packets, 120 KiB | `ogg` 0.9.2 | 0.99 |
+| `write` | 200 packets, 120 KiB | `ogg` 0.9.2 | 1.02 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Only the last packet that ends in a page has a `position`. A file cut off inside a page header is an error (the crate ends silently). `finish` also writes what is left of streams that were not marked as ended (the crate loses it).

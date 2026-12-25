@@ -14,6 +14,17 @@ security.scripts("pаypal").is_mixed() // => true
 security.level("Tokyo東京") // => .HighlyRestrictive
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `level` | 500 names | `unicode-security` 0.1.3 | 0.95 |
+| `skeleton` | 32 KiB in many scripts | `unicode-security` 0.1.3 | 1.83 |
+<!-- /speed -->
+
 ## Licence
 
 MIT. The copyright notice of the original is in [LICENSE](LICENSE).

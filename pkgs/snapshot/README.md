@@ -1,6 +1,6 @@
 # snapshot
 
-Writes the contents of [`kv_store`](../kv_store) as a FlatBuffers file, and looks keys up without restoring the rest.
+Writes the contents of [`kv_store`](../kv_store) as a FlatBuffers file, and looks keys up without restoring the rest. It is not a port of a crate.
 
 Written for [Blood](https://blood-lang.org/) 0.0.23. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
@@ -68,6 +68,18 @@ let language = sorted.lookup("言語")?
 `export` recovers a copy of a WAL that is no longer being written, in memory, and writes the keys that have not been deleted in byte order. It neither locks nor changes the original file. A WAL has no revision number, so `revision` is the default, 0.
 
 `just flat-test` runs the Blood tests and [interoperability tests with the official compiler](../../tests/flat_interop.py). The latter need Python 3 and [flatc](https://flatbuffers.dev/flatc/), which `brew install flatbuffers` installs on macOS. It is looked for in `FLATC`, then `PATH`, then `.blood/tools/flatc`. Ordinary reading and writing needs only Blood.
+
+## Speed
+
+With the official C++ version of FlatBuffers as 1, on 1,000 to 10,000 entries of 64 bytes (Apple M5). Above 1, this package is faster.
+
+| What is measured | Speed |
+| --- | ---: |
+| Write | 2.3–2.6 |
+| Check, and restore everything | 1.1–1.2 |
+| Check, and look 64 keys up by binary search | 1.3–1.6 |
+
+[How it was measured](../../bench/README.md).
 
 ## Licence
 

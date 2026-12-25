@@ -16,6 +16,16 @@ font.advance(glyph)? // => 512
 font.outline(glyph)?[1] // => outline.Segment.Line { x: 200.0, y: 0.0 }
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `outline` | Outlines of 200 characters | `ttf-parser` 0.25.1 | 0.43 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 It reads cmap, glyf, CFF, kern, name and the metrics tables. Variable fonts are read in their default form, and CFF2 is not read. There is no GSUB or GPOS, and there are no colour or bitmap glyphs, glyph names or vertical metrics. The outline of a blank glyph is empty, not an error. Broken tables are used as far as they can be read. A glyph that swells by using its parts over and over ends in an error. All glyphs of 114 fonts at hand (TrueType and CFF, up to 50,000 glyphs) gave the same outlines as the crate. The outline type is in `outline`, and `cff` reads just the CFF table.

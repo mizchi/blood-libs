@@ -15,6 +15,18 @@ bytes // => [0x93u8, 0xFA, 0x96, 0x7B]
 encoding.decode(bytes, sjis).text // => "日本"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `latin_decode` | 64 KiB of windows-1252 | `encoding_rs` 0.8.44 | 0.09 |
+| `sjis_decode` | 48 KiB of Japanese in Shift_JIS | `encoding_rs` 0.8.44 | 0.51 |
+| `sjis_encode` | 64 KiB of Japanese to Shift_JIS | `encoding_rs` 0.8.44 | 3.95 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 The whole text is passed at once. There is no API for passing it in pieces.

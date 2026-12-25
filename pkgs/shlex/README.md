@@ -13,6 +13,17 @@ shlex.split("cp 'my file' b\\ c # note")? // => ["cp", "my file", "b c"]
 shlex.join(["echo", "it's"])? // => "echo \"it's\""
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `join` | Quote and join 1,000 words | `shlex` 1.3.0 | 0.64 |
+| `split` | Split 1,000 quoted words | `shlex` 1.3.0 | 1.54 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 A `\` followed by a newline at the start of a word leaves nothing behind, as in the shell (the crate makes an empty word). Errors carry the line number.

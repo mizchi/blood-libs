@@ -14,6 +14,16 @@ let sealed = cipher.cbc_encrypt<twofish.Twofish>(key, [0u8; 16], b"hello")?
 cipher.cbc_decrypt<twofish.Twofish>(key, [0u8; 16], sealed)? // => b"hello"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `cbc` | Twofish-256-CBC of 64 KiB | `twofish` 0.8.0 | 58.00 |
+<!-- /speed -->
+
 ## Licence
 
 MIT. The copyright notices of the original are in [LICENSE](LICENSE).

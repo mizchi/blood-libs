@@ -14,6 +14,18 @@ strsim.osa_distance("ab", "ba") // => 1
 strsim.jaro_winkler("cheeseburger", "cheese fries") > 0.86 // => true
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `damerau` | Damerau-Levenshtein, 200 pairs of names | `strsim` 0.11.1 | 0.40 |
+| `jaro_winkler` | 200 pairs of names | `strsim` 0.11.1 | 0.80 |
+| `levenshtein` | 200 pairs of names | `strsim` 0.11.1 | 0.98 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 `sorensen_dice` counts pairs of adjacent characters, not of adjacent bytes.

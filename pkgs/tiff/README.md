@@ -17,6 +17,16 @@ let image = file.image(0, 1000)?
 image.samples // => [7, 0, 0, 0, 0, 9]
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `read` | 200 x 200 pixels in RGB, LZW | `tiff` 0.11.3 | 0.77 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Pixels of less than 8 bits, which the crate returns packed, and colours stored in planes come out as one number per sample, pixel by pixel. Palette images are turned into colours too (the crate refuses them). It reads integers of up to 16 bits in greyscale, RGB, palette and CMYK, compressed with PackBits, LZW, Deflate or CCITT Group 4. There is no JPEG, ZSTD or WebP compression, no floating point, no YCbCr or Lab, and no writing. If a tag appears twice, the first one counts, not the last.

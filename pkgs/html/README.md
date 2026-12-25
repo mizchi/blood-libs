@@ -17,6 +17,16 @@ let found = selectors.select(list, page, page.root() ?? 0)
 html.parse_fragment("<td>1<td>2", "tr").to_html() // => "<td>1</td><td>2</td>"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `parse` | A page of 40 KiB | `html5ever` 0.39.0 | 1.97 |
+<!-- /speed -->
+
 ## Differences from the crates
 
 The tree type is fixed and cannot be replaced. The input is taken all at once. No list of errors is produced. The contents of `<template>` are written out too.

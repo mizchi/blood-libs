@@ -14,6 +14,16 @@ t.add("hi", "Hi {{ for n in names }}{n}{{ if not @last }}, {{ endif }}{{ endfor 
 t.render("hi", std.json.decode<std.json.Value>("{\"names\":[\"Mio\",\"<Rei>\"]}")?)? // => "Hi Mio, &lt;Rei&gt;!"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `render` | A table of 200 rows | `tinytemplate` 1.2.1 | 1.14 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 `{{ if not }}` and a trailing `\`, which make the crate panic, are refused or treated as text. `@root` can be passed to `with` and `call` too, and `@index` and the like can have a formatter.

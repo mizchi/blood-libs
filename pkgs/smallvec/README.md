@@ -17,6 +17,17 @@ v.spilled() // => true
 v.view_of()[4] // => 4
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `push` | Fill 2,000 lists of 4 numbers without the heap | `smallvec` 1.16.7 | 0.75 |
+| `spill` | Fill 1,000 lists of 8 numbers, 4 of them without the heap | `smallvec` 1.16.7 | 0.79 |
+<!-- /speed -->
+
 ## Differences from the crates
 
 The capacity is one of 2, 4, 8, 16 and 32. Once emptied, the array goes back from the heap to its inline storage.

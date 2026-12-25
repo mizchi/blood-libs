@@ -14,6 +14,16 @@ let id = nanoid.generate(21, nanoid.URL, { mut b => for i in 0..b.len() { b[i] =
 id.len() // => 21
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `generate` | 1,000 identifiers of 21 letters | `nanoid` 0.5.0 | 0.17 |
+<!-- /speed -->
+
 ## Licence
 
 MIT. The copyright notice of the original is in [LICENSE](LICENSE).

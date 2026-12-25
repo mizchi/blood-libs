@@ -13,6 +13,18 @@ segmentation.words("Can't stop, won't.") // => ["Can't", "stop", "won't"]
 segmentation.split_sentences("Hi. It is 3.5 km.") // => ["Hi. ", "It is 3.5 km."]
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `sentences` | 64 KiB of text in many scripts | `unicode-segmentation` 1.14.0 | 0.84 |
+| `words` | 64 KiB of text in many scripts | `unicode-segmentation` 1.14.0 | 0.36 |
+| `words_ascii` | 64 KiB of ASCII text | `unicode-segmentation` 1.14.0 | 0.22 |
+<!-- /speed -->
+
 ## Licence
 
 MIT. The copyright notice of the original is in [LICENSE](LICENSE).

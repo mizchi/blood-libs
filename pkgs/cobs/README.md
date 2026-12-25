@@ -12,6 +12,17 @@ blood pkg add github:mizchi/blood_libs@cobs-v0.1.0 --path pkgs/cobs
 cobs.encode([1u8, 0, 2]) // => [2u8, 1, 2, 2]
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `decode` | 64 KiB | `cobs` 0.5.1 | 2.05 |
+| `encode` | 64 KiB | `cobs` 0.5.1 | 0.51 |
+<!-- /speed -->
+
 ## Licence
 
 MIT. The copyright notice of the original is in [LICENSE](LICENSE).

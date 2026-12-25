@@ -14,6 +14,16 @@ files.sort_by { (a: str, b: str) -> Ordering => natord.compare(a, b, true) }
 files // => ["img2.png", "IMG3.png", "img10.png", "img12.png"]
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `sort` | Sort 1,000 file names | `natord` 1.0.9 | 0.33 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Ignoring case uses the one-to-one mapping of characters (only `İ` can come out differently).

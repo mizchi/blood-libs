@@ -16,6 +16,16 @@ let .Some(isc) = spdx.license("isc") else { assert false; return }
 isc.name // => "ISC License"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `allows` | Parse and decide 500 expressions | `spdx` 0.13.8 | 0.31 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Upper and lower case in names are the same (as in the standard). An empty name after `LicenseRef-` is an error. `GNU GPL v2` in lenient reading is GPL-2.0 (GPL-3.0 in the crate). There are no licence texts, and no detection from a text.

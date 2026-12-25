@@ -13,6 +13,17 @@ let packed = bzip2.compress(b"hello hello hello", 9)
 bzip2.decompress(packed, 1000)? // => b"hello hello hello"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `compress` | 128 KiB of English text, level 9 | `bzip2` 0.6.1 | 0.91 |
+| `decompress` | 128 KiB of English text | `bzip2` 0.6.1 | 0.93 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 The randomized blocks of the 1990s are not read. Extra data at the end is an error.

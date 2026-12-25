@@ -27,6 +27,17 @@ let doc = std.json.decode<std.json.Value>("{\"a\": [1, {\"b/c\": 2}]}")?
 "${json_patch.find(doc, "/a/1/b~1c")? ?? .Null}" // => "2"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `apply` | 600 changes to 200 records | `json-patch` 4.2.0 | 1.15 |
+| `merge` | One object of 200 members onto another | `json-patch` 4.2.0 | 0.16 |
+<!-- /speed -->
+
 ## Licence
 
 MIT. The copyright notices of the originals are in [LICENSE](LICENSE).

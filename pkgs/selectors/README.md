@@ -26,6 +26,16 @@ impl selectors.Tree for Items {
 }
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `select` | Four selectors on a page of 40 KiB | `scraper` 0.27.0 | 0.77 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Of namespaces, only `*|` is read. States such as `:hover` and pseudo-elements are not read (the same as scraper). Mismatched kinds of brackets inside `:is` make the whole selector invalid, as the specification says.

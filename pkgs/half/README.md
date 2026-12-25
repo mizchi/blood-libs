@@ -12,6 +12,17 @@ blood pkg add github:mizchi/blood_libs@half-v0.1.0 --path pkgs/half
 half.F16.from_f32(0.1).to_f64() // => 0.0999755859375
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `from_f32` | 10,000 numbers to binary16 | `half` 2.7.1 | 0.31 |
+| `to_f32` | 10,000 numbers from binary16 | `half` 2.7.1 | 0.96 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Converting `f64` to `bf16` rounds correctly in one step (the crate rounds twice, so the last digit can be off).

@@ -14,6 +14,17 @@ a.version // => 0
 a.program.len() // => 20
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `decode` | 200 keys of 32 bytes | `bech32` 0.12.0 | 0.94 |
+| `encode` | 200 keys of 32 bytes | `bech32` 0.12.0 | 0.39 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Refuses data whose leftover bits are not 0.

@@ -16,6 +16,18 @@ let (id, _) = towns.nearest([11.0, 57.0])[0]
 assert towns.value(id) is .Some("Copenhagen")
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `bulk` | Build a tree of 5,000 points | `rstar` 0.14.0 | 0.38 |
+| `insert` | Insert 1,000 points one by one | `rstar` 0.14.0 | 0.08 |
+| `search` | 200 rectangles and 200 nearest points among 5,000 | `rstar` 0.14.0 | 0.46 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Items are referred to by number, also for removal. There is no joining of two trees, and there are no shapes such as segments or circles.

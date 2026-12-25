@@ -13,6 +13,16 @@ blood pkg add github:mizchi/blood_libs@stemmer-v0.1.0 --path pkgs/stemmer
 stemmer.stem("häuser", .German) // => "haus"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `english` | 5,000 words | `rust-stemmers` 1.2.0 | 0.14 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 The input has to be lowercase. Arabic, Dutch, Finnish, Greek, Hungarian, Romanian, Tamil and Turkish are not there.

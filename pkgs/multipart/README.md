@@ -16,6 +16,16 @@ field.file_name // => .Some("a.txt")
 field.text() // => "こんにちは"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `parse` | 10 files, 64 KiB in all | `multer` 3.1.0 | 1.59 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Reads everything at once (there is no API for reading bit by bit). The first boundary counts only at the start of a line, and `filename=` inside quotes is not picked up.

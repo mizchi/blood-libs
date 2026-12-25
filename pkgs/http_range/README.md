@@ -13,6 +13,16 @@ let parts = http_range.resolve(http_range.parse("bytes=0-499, 1000-")?, 1200)?
 [(p.start, p.end) for p in parts] // => [(0, 500), (1000, 1200)]
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `parse` | 1,000 headers | `http-range-header` 0.4.2 | 0.95 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 An empty file has no range that can be answered (the crate returns 0..=0). Blanks around commas, leading zeros and the spelling `Bytes` are accepted, as in RFC 9110.

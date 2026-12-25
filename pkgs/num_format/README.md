@@ -14,6 +14,16 @@ let german = num_format.locale("de") ?? num_format.Style {}
 num_format.format("1234567.5", german)? // => "1.234.567,5"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `integer` | 2,000 numbers | `num-format` 0.4.4 | 0.27 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 The crate takes only integers. `format` here takes any number of digits, and numbers with a fraction too.

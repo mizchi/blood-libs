@@ -25,6 +25,17 @@ heck.words("XMLHttpRequest2").len() // => 3
 
 Words end at anything that is not a letter or a digit, between a lower-case and an upper-case letter (`camel|Case`), and before the last capital of a run (`XML|Http`). Digits stay with the letters before them.
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `camel` | 1,000 names to UpperCamelCase | `heck` 0.5.0 | 0.96 |
+| `snake` | 1,000 names to snake_case | `heck` 0.5.0 | 0.98 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 - The styles are functions, not traits, and there are no `As…` wrappers for formatting.

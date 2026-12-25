@@ -16,6 +16,17 @@ inflector.foreign_key("shop::LineItem") // => "line_item_id"
 inflector.ordinal(22) // => "22nd"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `plural` | 1,000 words | `Inflector` 0.11.4 | 0.76 |
+| `table_case` | 1,000 names | `Inflector` 0.11.4 | 0.67 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Singulars in the crate are broken by mistakes in copying the rules (heroes → her, wolves → wof, data → daum). The plural of mouse also becomes mouseice.

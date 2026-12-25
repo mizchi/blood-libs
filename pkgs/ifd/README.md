@@ -8,6 +8,10 @@ Part of the port of the Rust crate [`tiff`](https://crates.io/crates/tiff) 0.11.
 blood pkg add github:mizchi/blood_libs@ifd-v0.1.0 --path pkgs/ifd
 ```
 
+## Speed
+
+Measured as part of [`tiff`](../tiff#speed).
+
 ## Licence
 
 MIT. The copyright notice of the original is in [LICENSE](LICENSE).

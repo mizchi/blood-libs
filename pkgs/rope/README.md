@@ -16,6 +16,17 @@ r.convert(2, .Line, .Char)? // => 9
 r.slice(5, 8)? // => "two"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `edit` | 1,000 insertions and removals in 64 KiB | `ropey` 1.6.1 | 0.0073 |
+| `lines` | Read 500 lines and their positions in 64 KiB | `ropey` 1.6.1 | 0.06 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 All position conversions are in one function, `convert`. Parts are returned as `str`; there is no borrowed `RopeSlice`. Cloning copies the whole text.

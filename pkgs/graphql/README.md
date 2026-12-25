@@ -14,6 +14,17 @@ graphql.print(document) // => "query Q($$id: ID!) {\n  user(id: $$id) {\n    nam
 graphql.minify("{ user { name, age } }")? // => "{user{name age}}"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `parse` | 150 queries, 30 KiB | `graphql-parser` 0.4.1 | 3.01 |
+| `print` | 150 queries, 30 KiB | `graphql-parser` 0.4.1 | 0.47 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Numbers keep the spelling they had. Reads forms that are in the specification but that the crate does not read (`extend schema`, directives on variables and so on), and refuses a fragment named `on`. Nesting goes up to 100 levels.

@@ -13,6 +13,17 @@ let packed = lzw.encode(b"aaaaaaaaaa", lzw.TIFF)?
 lzw.decode(packed, lzw.TIFF, 100)? // => b"aaaaaaaaaa"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `decode` | 256 x 256 pixels in 16 colours, GIF order | `weezl` 0.1.12 | 1.14 |
+| `encode` | 256 x 256 pixels in 16 colours, GIF order | `weezl` 0.1.12 | 1.93 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 The crate drops the 17th branch when compressing, so its output is slightly longer. Each side can read the other's output.

@@ -14,6 +14,17 @@ z.norm() // => 5.0
 "${z.mul(z)}" // => "-7.0+24.0i"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `arithmetic` | 10,000 steps of z * w + c, then a division | `num-complex` 0.4.6 | 0.97 |
+| `exp` | exp and ln of 1,000 numbers | `num-complex` 0.4.6 | 0.56 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 `f64` only. At the ends of the range, `acosh` and `atanh` return infinity where the crate gives NaN.

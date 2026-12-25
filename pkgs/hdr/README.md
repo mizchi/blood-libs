@@ -16,6 +16,17 @@ let back = hdr.decode(h.encode_compressed())?
 back.quantile(0.99) // => 990207
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `encode` | Write a histogram of 10,000 values | `hdrhistogram` 7.6.0 | 1.34 |
+| `record` | Record 10,000 values, read 4 quantiles | `hdrhistogram` 7.6.0 | 1.45 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Counts are `u64` only. The upper end of the buckets that use bit 63 is right (it is 1 too small in the Rust version). A failed `subtract` changes nothing (the Rust version subtracts part of it).

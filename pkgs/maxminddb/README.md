@@ -18,6 +18,16 @@ let .Some(place) = found.value else { assert false; return }
 (place.get("iso_code") is .Some(.Text("JP"))) // => true
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `lookup` | 1,000 addresses, 200 networks | `maxminddb` 0.34.1 | 0.31 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Values are returned as `Value`, without a type chosen beforehand. There is no check of the file (`verify`).
