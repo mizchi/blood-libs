@@ -24,13 +24,12 @@ pub struct Atlas {
     priv used: u64,
 }
 
-// spans は左から順に、棚の幅を隙間なく覆う。空きが隣り合うことはない。
-priv struct Shelf { x: u64, y: u64, height: u64, spans: Vec<Span> }
-// 空きには、後で空いたものほど大きい番号が付く。新しい空きから使うと、古い空きが隣とまとまりやすい。
+// gaps は空きだけを、空いた順に持つ。隣り合うことはない。
+priv struct Shelf { x: u64, y: u64, height: u64, gaps: Vec<Gap> }
 @derive(Copy)
-priv struct Span { x: u64, width: u64, taken: bool, turn: u64 }
+priv struct Gap { x: u64, width: u64 }
 @derive(Copy)
-priv struct Spot { x: u64, y: u64 }
+priv struct Spot { x: u64, y: u64, width: u64 }
 
 @derive(Copy, Eq)
 pub struct Rect { x: u64, y: u64, width: u64, height: u64 }
@@ -65,7 +64,7 @@ pub fn Atlas.clear(mut a: Atlas) {
 }
 
 priv fn empty_shelf(x: u64, y: u64, height: u64, width: u64) -> Shelf {
-    Shelf { x, y, height, spans: [Span { x, width, taken: false, turn: 0 }] }
+    Shelf { x, y, height, gaps: [Gap { x, width }] }
 }
 
 pub fn Atlas.is_empty(a: Atlas) -> bool { a.spots.is_empty() }
@@ -88,52 +87,50 @@ pub fn Atlas.allocate(mut a: Atlas, width: u64, height: u64) -> Option<Allocatio
     if across > a.column || down > a.height { return .None }
     let tall = shelf_height(down, a.height)
     let .Some((i, k)) = a.find(across, tall) else { return .None }
-    if a.shelves[i].is_free() && a.shelves[i].height > tall + SLIVER {
+    if a.whole(i) && a.shelves[i].height > tall + SLIVER {
         let s = empty_shelf(a.shelves[i].x, a.shelves[i].y + tall, a.shelves[i].height - tall, a.column)
         a.shelves[i].height = tall
         let _ = try a.shelves.insert(i + 1, s)
     }
-    let span = a.shelves[i].spans[k]
-    let taken = if span.width - across > SLIVER { across } else { span.width }
-    a.shelves[i].spans[k] = Span { x: span.x, width: taken, taken: true, turn: 0 }
-    if taken < span.width {
-        let _ = try a.shelves[i].spans.insert(k + 1, Span { x: span.x + taken, width: span.width - taken, taken: false, turn: span.turn })
+    let gap = a.shelves[i].gaps[k]
+    let taken = if gap.width - across > SLIVER { across } else { gap.width }
+    if taken < gap.width {
+        a.shelves[i].gaps[k] = Gap { x: gap.x + taken, width: gap.width - taken }
+    } else {
+        let _ = a.shelves[i].gaps.try_remove(k)
     }
     let id = a.next
     a.next += 1
     let y = a.shelves[i].y
     let deep = a.shelves[i].height
-    a.spots.insert(id, Spot { x: span.x, y })
+    a.spots.insert(id, Spot { x: gap.x, y, width: taken })
     a.used += taken * deep
-    let (left, top) = turned(a.options.vertical, span.x, y)
+    let (left, top) = turned(a.options.vertical, gap.x, y)
     let (wide, high) = turned(a.options.vertical, taken, deep)
     .Some(Allocation { id, rect: Rect { x: left, y: top, width: wide, height: high } })
 }
 
 priv fn turned(flip: bool, x: u64, y: u64) -> (u64, u64) { if flip { (y, x) } else { (x, y) } }
 
-priv fn Shelf.is_free(s: Shelf) -> bool { s.spans.len() == 1 && !s.spans[0].taken }
+priv fn Atlas.whole(a: Atlas, i: u64) -> bool { a.shelves[i].gaps.len() == 1 && a.shelves[i].gaps[0].width == a.column }
 
 // 高さの無駄が最も小さい棚と、その中の空き。
 priv fn Atlas.find(a: Atlas, width: u64, height: u64) -> Option<(u64, u64)> {
     let best: Option<(u64, u64)> = .None
     let least = std.u64.MAX
     for i in 0..a.shelves.len() {
-        let s = a.shelves[i]
-        if s.height < height || s.height >= least { continue }
+        let tall = a.shelves[i].height
+        if tall < height || tall >= least { continue }
         // 使用中の高すぎる棚は、ほかに何もないときだけ使う。
-        let wasteful = !s.is_free() && s.height > height + height / 2
+        let wasteful = tall > height + height / 2 && !a.whole(i)
         if wasteful && best.is_some() { continue }
-        let found: Option<u64> = .None
-        let newest: u64 = 0
-        for k in 0..s.spans.len() {
-            let span = s.spans[k]
-            if !span.taken && span.width >= width && (found.is_none() || span.turn > newest) { found = .Some(k); newest = span.turn }
-        }
-        if found is .Some(k) {
-            best = .Some((i, k))
-            if !wasteful { least = s.height }
-            if s.height == height { break }
+        // 新しい空きから使うと、古い空きが隣とまとまりやすい。
+        let k = a.shelves[i].gaps.len()
+        while k > 0 && a.shelves[i].gaps[k - 1].width < width { k -= 1 }
+        if k > 0 {
+            best = .Some((i, k - 1))
+            if !wasteful { least = tall }
+            if tall == height { break }
         }
     }
     best
@@ -143,16 +140,19 @@ priv fn Atlas.find(a: Atlas, width: u64, height: u64) -> Option<(u64, u64)> {
 pub fn Atlas.free(mut a: Atlas, id: u64) -> bool {
     let .Some(spot) = a.spots.remove(id) else { return false }
     let i = a.shelves.view_of().partition_point { s => s.x + a.column <= spot.x || (s.x <= spot.x && s.y < spot.y) }
-    let k = a.shelves[i].spans.view_of().partition_point { s => s.x < spot.x }
-    a.used -= a.shelves[i].spans[k].width * a.shelves[i].height
-    let spans = std.mem.take(mut a.shelves[i].spans)
+    a.used -= spot.width * a.shelves[i].height
     // 後ろの空きは飲み込み、前に空きがあればそちらへ入る。
-    let gap = Span { x: spot.x, width: spans[k].width, taken: false, turn: a.next }
-    a.next += 1
-    if k + 1 < spans.len() && !spans[k + 1].taken { gap.width += spans[k + 1].width; let _ = spans.try_remove(k + 1) }
-    if k > 0 && !spans[k - 1].taken { spans[k - 1].width += gap.width; let _ = spans.try_remove(k) } else { spans[k] = gap }
-    a.shelves[i].spans = move spans
-    if !a.shelves[i].is_free() { return true }
+    let width = spot.width
+    if a.shelves[i].gaps.view_of().find_index({ g => g.x == spot.x + spot.width }) is .Some(k) {
+        width += a.shelves[i].gaps[k].width
+        let _ = a.shelves[i].gaps.try_remove(k)
+    }
+    if a.shelves[i].gaps.view_of().find_index({ g => g.x + g.width == spot.x }) is .Some(k) {
+        a.shelves[i].gaps[k].width += width
+    } else {
+        a.shelves[i].gaps.push(Gap { x: spot.x, width })
+    }
+    if !a.whole(i) { return true }
     if i + 1 < a.shelves.len() { a.join(i) }
     if i > 0 { a.join(i - 1) }
     true
@@ -160,7 +160,7 @@ pub fn Atlas.free(mut a: Atlas, id: u64) -> bool {
 
 // 空の棚が上下に並んでいれば 1 つにする。
 priv fn Atlas.join(mut a: Atlas, i: u64) {
-    if a.shelves[i].x != a.shelves[i + 1].x || !a.shelves[i].is_free() || !a.shelves[i + 1].is_free() { return }
+    if a.shelves[i].x != a.shelves[i + 1].x || !a.whole(i) || !a.whole(i + 1) { return }
     a.shelves[i].height += a.shelves[i + 1].height
     let _ = a.shelves.try_remove(i + 1)
 }
