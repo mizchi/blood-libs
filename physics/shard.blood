@@ -1,0 +1,268 @@
+// ボクセル物体の形。x 方向の 1 列を u64 の 1 語で持ち、数える・塗る・切り出すを列ごとのビット演算で行う。
+namespace playground.rigid
+
+@derive(Copy)
+priv struct Point {
+    x: f32
+    y: f32
+    z: f32
+}
+@inline(always) priv fn point(x: f32, y: f32, z: f32) -> Point { Point { x, y, z } }
+@inline(always) priv fn plus(a: Point, b: Point) -> Point { Point { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline(always) priv fn minus(a: Point, b: Point) -> Point { Point { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline(always) priv fn times(k: f32, a: Point) -> Point { Point { x: k * a.x, y: k * a.y, z: k * a.z } }
+@inline(always) priv fn inner(a: Point, b: Point) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline(always) priv fn outer(a: Point, b: Point) -> Point { Point { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+@inline(always) priv fn length(a: Point) -> f32 { inner(a, a).sqrt() }
+
+// 1 列に入るボクセル数。両端 1 マスずつを空けておくので 64 より 2 少ない。
+pub const WIDTH: u64 = 62
+
+// ボクセルの集まり。外から見える座標は 0 始まり、中では周囲に空きマスを 1 つずつ足して持つ。
+pub struct Model {
+    priv nx: u64
+    priv ny: u64
+    priv nz: u64
+    // (z * ny + y) 番目の語の x ビット目。
+    priv solid: Vec<u64>
+}
+
+pub fn Model.new(width: u64, height: u64, depth: u64) -> Model requires width >= 1 && width <= WIDTH && height >= 1 && depth >= 1 {
+    Model { nx: width + 2, ny: height + 2, nz: depth + 2, solid: std.Vec.filled<u64>((height + 2) * (depth + 2), 0) }
+}
+// すべて詰まった直方体。
+pub fn Model.block(width: u64, height: u64, depth: u64) -> Model requires width >= 1 && width <= WIDTH && height >= 1 && depth >= 1 {
+    let m = Model.new(width, height, depth)
+    m.fill((0, 0, 0), (width, height, depth), true)
+    m
+}
+// from 以上 to 未満の範囲を埋めるか空ける。はみ出した分は無視する。
+pub fn Model.fill(mut m: Model, from: (u64, u64, u64), to: (u64, u64, u64), solid: bool) {
+    let x1 = std.num.min(to.0, m.nx - 2)
+    if from.0 >= x1 { return }
+    let bits = ((1u64 << (x1 - from.0)) - 1) << (from.0 + 1)
+    for z in from.2..std.num.min(to.2, m.nz - 2) {
+        for y in from.1..std.num.min(to.1, m.ny - 2) {
+            let k = (z + 1) * m.ny + y + 1
+            m.solid[k] = if solid { m.solid[k] | bits } else { m.solid[k] & (bits ^ std.u64.MAX) }
+        }
+    }
+}
+pub fn Model.get(m: Model, x: u64, y: u64, z: u64) -> bool {
+    x < m.nx - 2 && y < m.ny - 2 && z < m.nz - 2 && (m.solid[(z + 1) * m.ny + y + 1] >> (x + 1)) & 1 == 1
+}
+// 幅・高さ・奥行き。
+pub fn Model.size(m: Model) -> (u64, u64, u64) { (m.nx - 2, m.ny - 2, m.nz - 2) }
+pub fn Model.count(m: Model) -> u64 {
+    let n: u64 = 0
+    for w in m.solid { n += w.popcount() }
+    n
+}
+
+// 重さの偏り。長さはボクセル単位、座標は空きマス込みの格子で測る。
+priv struct Heft {
+    count: u64
+    mid: Point
+    // 慣性主軸の向き。
+    main: [Point; 3]
+    // 主軸まわりの回転半径の 2 乗。
+    gyration: Point
+}
+
+// 0 から n - 1 までの 2 乗の和。
+@inline(always) priv fn squares(n: u64) -> u64 { (n - 1) * n * (2 * n - 1) / 6 }
+
+@overflow(wrap)
+priv fn weigh(m: Model) -> Heft {
+    let count: u64 = 0
+    // 1 次と 2 次のモーメント。順に x, y, z, xx, yy, zz, xy, xz, yz。
+    let s: [u64; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for z in 1..m.nz - 1 {
+        for y in 1..m.ny - 1 {
+            let w = m.solid[z * m.ny + y]
+            let n: u64 = 0
+            let sx: u64 = 0
+            // 続いている部分ごとに和の公式で足す。たいてい 1 列に 1 つか 2 つしかない。
+            while w != 0 {
+                let a = w.trailing_zeros()
+                let long = ((w >> a) ^ std.u64.MAX).trailing_zeros()
+                n += long
+                sx += (2 * a + long - 1) * long / 2
+                s[3] += squares(a + long) - squares(a)
+                w = w & (w + (1u64 << a))
+            }
+            count += n
+            s[0] += sx
+            s[1] += y * n
+            s[2] += z * n
+            s[4] += y * y * n
+            s[5] += z * z * n
+            s[6] += y * sx
+            s[7] += z * sx
+            s[8] += y * z * n
+        }
+    }
+    if count == 0 { return Heft { count, mid: point(0.0, 0.0, 0.0), main: [point(1.0, 0.0, 0.0), point(0.0, 1.0, 0.0), point(0.0, 0.0, 1.0)], gyration: point(1.0, 1.0, 1.0) } }
+    let n = count.to_f64()
+    let cx = s[0].to_f64() / n
+    let cy = s[1].to_f64() / n
+    let cz = s[2].to_f64() / n
+    let spread: [[f64; 3]; 3] = [
+        [s[3].to_f64() / n - cx * cx, s[6].to_f64() / n - cx * cy, s[7].to_f64() / n - cx * cz]
+        [s[6].to_f64() / n - cx * cy, s[4].to_f64() / n - cy * cy, s[8].to_f64() / n - cy * cz]
+        [s[7].to_f64() / n - cx * cz, s[8].to_f64() / n - cy * cz, s[5].to_f64() / n - cz * cz]
+    ]
+    let axes: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    diagonalize(mut spread, mut axes)
+    // ボクセル 1 個の中での広がり 1/12 を軸ごとに足す。
+    let ex = spread[0][0]
+    let ey = spread[1][1]
+    let ez = spread[2][2]
+    let own = 1.0f64 / 6.0
+    Heft {
+        count, mid: point((cx + 0.5).to_f32(), (cy + 0.5).to_f32(), (cz + 0.5).to_f32())
+        main: [narrow(axes[0]), narrow(axes[1]), narrow(axes[2])]
+        gyration: point((ey + ez + own).to_f32(), (ex + ez + own).to_f32(), (ex + ey + own).to_f32())
+    }
+}
+priv fn narrow(v: [f64; 3]) -> Point { point(v[0].to_f32(), v[1].to_f32(), v[2].to_f32()) }
+
+// ヤコビ法。対称行列 a を対角にし、固有ベクトルを axes の各行に残す。回転だけを重ねるので右手系のまま。
+priv fn diagonalize(mut a: [[f64; 3]; 3], mut axes: [[f64; 3]; 3]) {
+    for _ in 0..8 {
+        let off = a[0][1] * a[0][1] + a[0][2] * a[0][2] + a[1][2] * a[1][2]
+        let trace = a[0][0] + a[1][1] + a[2][2]
+        if off <= 1.0e-18 * trace * trace { return }
+        for pq in [(0u64, 1u64), (0u64, 2u64), (1u64, 2u64)] {
+            let p = pq.0
+            let q = pq.1
+            if a[p][q] == 0.0 { continue }
+            let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q])
+            let sign: f64 = if theta < 0.0 { -1.0 } else { 1.0 }
+            let t = sign / (theta.abs() + (theta * theta + 1.0).sqrt())
+            let c = 1.0 / (t * t + 1.0).sqrt()
+            let s = t * c
+            for k in 0..3u64 {
+                let u = a[k][p]
+                let v = a[k][q]
+                a[k][p] = c * u - s * v
+                a[k][q] = s * u + c * v
+            }
+            for k in 0..3u64 {
+                let u = a[p][k]
+                let v = a[q][k]
+                a[p][k] = c * u - s * v
+                a[q][k] = s * u + c * v
+                let u = axes[p][k]
+                let v = axes[q][k]
+                axes[p][k] = c * u - s * v
+                axes[q][k] = s * u + c * v
+            }
+        }
+    }
+}
+
+// 2 方向以上で外に面したボクセル。面の内側のボクセルは、相手のこうしたボクセルが当たるので調べなくてよい。
+priv fn rims(m: Model) -> Vec<u64> {
+    let out = std.Vec.filled<u64>(m.solid.len(), 0)
+    for z in 1..m.nz - 1 {
+        for y in 1..m.ny - 1 {
+            let k = z * m.ny + y
+            let s = m.solid[k]
+            if s == 0 { continue }
+            let x_in = (s << 1) & (s >> 1)
+            let y_in = m.solid[k - 1] & m.solid[k + 1]
+            let z_in = m.solid[k - m.ny] & m.solid[k + m.ny]
+            // 3 方向のうち 2 方向以上で両隣が埋まっていれば、稜ではない。
+            let inside = (x_in & y_in) | (y_in & z_in) | (x_in & z_in)
+            out[k] = s & (inside ^ std.u64.MAX)
+        }
+    }
+    out
+}
+
+// seed から、mask の中を x 方向に届くだけ広げる。seed は mask に含まれること。
+@inline(always)
+priv fn run_fill(seed: u64, mask: u64) -> u64 {
+    let up = seed
+    let down = seed
+    let p = mask
+    let q = mask
+    for k in [1u64, 2u64, 4u64, 8u64, 16u64, 32u64] {
+        up = up | (p & (up << k))
+        p = p & (p << k)
+        down = down | (q & (down >> k))
+        q = q & (q >> k)
+    }
+    up | down
+}
+
+// 連結成分を取り出すための作業場所。使っていない間はすべて 0。
+priv struct Flood {
+    // まだ取り出していないボクセル。
+    left: Vec<u64>
+    reach: Vec<u64>
+    pending: Vec<u64>
+    stack: Vec<u64>
+    touched: Vec<u64>
+}
+priv fn new_flood() -> Flood { Flood { left: [], reach: [], pending: [], stack: [], touched: [] } }
+priv fn fit_flood(mut f: Flood, rows: u64) {
+    while f.left.len() < rows {
+        f.left.push(0)
+        f.reach.push(0)
+        f.pending.push(0)
+    }
+}
+
+// start 列の最初のボクセルとつながる部分を left から reach へ移す。
+priv fn flood(mut f: Flood, ny: u64, start: u64) {
+    f.touched.truncate(0)
+    f.stack.truncate(0)
+    f.stack.push(start)
+    let first = f.left[start] & ((f.left[start] ^ std.u64.MAX) + 1)
+    f.pending[start] = first
+    f.left[start] = f.left[start] ^ first
+    while f.stack.len() > 0 {
+        let k = f.stack[f.stack.len() - 1]
+        f.stack.truncate(f.stack.len() - 1)
+        let seed = f.pending[k]
+        f.pending[k] = 0
+        // 隣の列が端まで塗れていれば、たいてい広げる余地は残っていない。
+        let full = if ((seed << 1) | (seed >> 1)) & f.left[k] == 0 { seed } else { run_fill(seed, seed | f.left[k]) }
+        f.left[k] = f.left[k] & (full ^ std.u64.MAX)
+        if f.reach[k] == 0 { f.touched.push(k) }
+        f.reach[k] = f.reach[k] | full
+        for n in [k - 1, k + 1, k - ny, k + ny] {
+            let more = full & f.left[n]
+            if more == 0 { continue }
+            f.left[n] = f.left[n] ^ more
+            if f.pending[n] == 0 { f.stack.push(n) }
+            f.pending[n] = f.pending[n] | more
+        }
+    }
+}
+
+// flood が塗った部分を、ちょうど入る大きさの Model にして返す。2 つ目は元の格子での位置のずれ。
+priv fn cut_out(mut f: Flood, ny: u64) -> (Model, [u64; 3]) {
+    let all: u64 = 0
+    let y0 = ny
+    let y1: u64 = 0
+    let z0 = std.u64.MAX
+    let z1: u64 = 0
+    for k in f.touched {
+        all = all | f.reach[k]
+        y0 = std.num.min(y0, k % ny)
+        y1 = std.num.max(y1, k % ny)
+        z0 = std.num.min(z0, k / ny)
+        z1 = std.num.max(z1, k / ny)
+    }
+    let x0 = all.trailing_zeros()
+    let x1 = 63 - all.leading_zeros()
+    let m = Model.new(x1 - x0 + 1, y1 - y0 + 1, z1 - z0 + 1)
+    for k in f.touched {
+        m.solid[(k / ny - z0 + 1) * m.ny + k % ny - y0 + 1] = (f.reach[k] >> x0) << 1
+        f.reach[k] = 0
+    }
+    (m, [x0 - 1, y0 - 1, z0 - 1])
+}

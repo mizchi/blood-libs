@@ -1,0 +1,289 @@
+namespace playground.rigid.voxel_tests
+
+priv const DT: f32 = 0.016666667
+priv const SIZE: f32 = 0.1
+
+priv fn ground() -> playground.rigid.VoxelWorld {
+    let w = playground.rigid.VoxelWorld.new(SIZE, 0.0, -10.0, 0.0)
+    let _ = w.add_body(playground.rigid.Body3.fixed(0.0, -1.0, 0.0, 100.0, 1.0, 100.0))
+    w
+}
+priv fn space() -> playground.rigid.VoxelWorld { playground.rigid.VoxelWorld.new(SIZE, 0.0, 0.0, 0.0) }
+priv fn run(mut w: playground.rigid.VoxelWorld, steps: u64) { for _ in 0..steps { w.step(DT) } }
+priv fn near(a: f32, b: f32, tolerance: f32) -> bool { (a - b).abs() <= tolerance }
+priv fn size(v: (f32, f32, f32)) -> f32 { (v.0 * v.0 + v.1 * v.1 + v.2 * v.2).sqrt() }
+priv fn total(w: playground.rigid.VoxelWorld) -> u64 {
+    let n: u64 = 0
+    for i in 1..w.len() + 1 { n += w.voxels(i) }
+    n
+}
+
+test "Model: filling and carving clip to the grid" {
+    let m = playground.rigid.Model.new(62, 3, 2)
+    m.fill((0, 0, 0), (100, 100, 1), true)
+    assert m.count() == 62 * 3
+    m.fill((10, 1, 0), (20, 2, 9), false)
+    assert m.count() == 62 * 3 - 10
+    assert m.get(9, 1, 0) && !m.get(10, 1, 0) && !m.get(19, 1, 0) && m.get(20, 1, 0) && !m.get(0, 0, 1) && !m.get(62, 0, 0)
+}
+
+test "Voxel: a block rests at the height of its half size, on the floor and on other blocks" {
+    let w = ground()
+    let ids: Vec<u64> = []
+    for i in 0..5u64 { ids.push(w.add(playground.rigid.Model.block(8, 8, 8), playground.rigid.Voxels { x: 0.0, y: 0.4 + 0.8 * i.to_f32(), z: 0.0 })) }
+    let plate = w.add(playground.rigid.Model.block(8, 1, 8), playground.rigid.Voxels { x: 3.0, y: 0.3, z: 0.0 })
+    let rod = w.add(playground.rigid.Model.block(1, 1, 1), playground.rigid.Voxels { x: 5.0, y: 0.3, z: 0.0 })
+    run(mut w, 300)
+    for i in 0..5u64 {
+        let p = w.position(ids[i])
+        assert near(p.1, 0.4 + 0.8 * i.to_f32(), 0.01) && near(p.0, 0.0, 0.01) && near(p.2, 0.0, 0.01)
+        assert size(w.velocity(ids[i])) < 0.01
+    }
+    assert near(w.position(plate).1, 0.05, 0.005) && near(w.position(rod).1, 0.05, 0.01)
+    // 置いただけでは壊れない。
+    assert w.stats().breaks == 0
+}
+
+test "Voxel: boxes and balls rest on voxels" {
+    let w = ground()
+    let _ = w.add(playground.rigid.Model.block(20, 5, 20), playground.rigid.Voxels { x: 0.0, y: 0.25, z: 0.0 })
+    let box = w.add_body(playground.rigid.Body3.box(-0.5, 0.75, 0.0, 0.2, 0.2, 0.2))
+    let ball = w.add_body(playground.rigid.Body3.ball(0.5, 0.75, 0.05, 0.2))
+    run(mut w, 200)
+    assert near(w.position(box).1, 0.7, 0.01) && near(w.position(ball).1, 0.7, 0.01)
+}
+
+test "Voxel: the center of mass and the balance of a lopsided shape are right" {
+    let w = ground()
+    // 足 1 本の上に、片側だけへ張り出した L 字。重心が足の外にあるので倒れる。
+    let m = playground.rigid.Model.new(12, 8, 4)
+    m.fill((0, 0, 0), (3, 8, 4), true)
+    m.fill((3, 5, 0), (12, 8, 4), true)
+    let falls = w.add(m, playground.rigid.Voxels { x: 0.0, y: 0.4, z: 0.0, strength: 0.0 })
+    // 高さの重心は (4 * 24 + 6.5 * 27) / 51 マス = 0.53 m。
+    assert near(w.position(falls).1, 0.5323, 1.0e-3)
+    // 重心の x は (1.5 * 24 + 7.5 * 27) / 51。
+    assert near(w.position(falls).0, (1.5 * 24.0 + 7.5 * 27.0) / 510.0 - 0.6, 1.0e-4)
+    // 両側へ同じだけ張り出した T 字は立ったまま。
+    let t = playground.rigid.Model.new(15, 8, 4)
+    t.fill((6, 0, 0), (9, 8, 4), true)
+    t.fill((0, 5, 0), (15, 8, 4), true)
+    let stands = w.add(t, playground.rigid.Voxels { x: 4.0, y: 0.4, z: 0.0, strength: 0.0 })
+    let before = w.position(stands)
+    run(mut w, 300)
+    assert near(w.position(stands).1, before.1, 0.01) && w.position(falls).1 < 0.45
+}
+
+test "Voxel: a spinning block keeps its angular momentum axis and speed" {
+    let w = space()
+    let i = w.add(playground.rigid.Model.block(10, 4, 4), playground.rigid.Voxels { x: 0.0, y: 0.0, z: 0.0, vx: 1.0, wx: 5.0 })
+    run(mut w, 60)
+    assert near(w.position(i).0, 1.0, 1.0e-3) && near(w.spin(i).0, 5.0, 0.01) && near(w.spin(i).1, 0.0, 0.01)
+}
+
+test "Voxel: a cut frees the part it separates and keeps the rooted part in place" {
+    let w = ground()
+    let m = playground.rigid.Model.block(6, 30, 6)
+    // 真ん中を 1 マス残して切り、残りは爆発で断つ。
+    m.fill((0, 14, 0), (6, 16, 6), false)
+    m.fill((2, 14, 2), (4, 16, 4), true)
+    let column = w.add(m, playground.rigid.Voxels { x: 0.0, y: 1.5, z: 0.0, rooted: true })
+    run(mut w, 30)
+    assert w.is_fixed(column) && w.stats().bodies == 1
+    w.explode(0.0, 1.5, 0.0, 0.15, 0.0)
+    assert w.is_fixed(column) && w.voxels(column) < 6 * 6 * 15 && w.stats().bodies >= 2
+    let top = w.len()
+    for i in 1..w.len() + 1 { if i != column && w.voxels(i) > 300 { top = i } }
+    assert !w.is_fixed(top)
+    let start = w.position(top).1
+    run(mut w, 20)
+    assert w.position(top).1 < start - 0.05
+}
+
+test "Voxel: an explosion clears the radius it was given" {
+    let w = ground()
+    let block = w.add(playground.rigid.Model.block(60, 40, 60), playground.rigid.Voxels { x: 0.0, y: 2.0, z: 0.0, rooted: true })
+    w.explode(0.0, 2.0, 0.0, 1.5, 0.0)
+    // 縁は半径の 0.8〜1.2 倍で乱れる。
+    let shape = w.model(block)
+    let o = w.lattice(block)[0]
+    let left: u64 = 0
+    let lost: u64 = 0
+    for x in 0..60u64 {
+        for y in 0..40u64 {
+            for z in 0..60u64 {
+                let d = (o.0 + x.to_f32() * 0.1 + 0.05, o.1 + y.to_f32() * 0.1 - 1.95, o.2 + z.to_f32() * 0.1 + 0.05)
+                let far = (d.0 * d.0 + d.1 * d.1 + d.2 * d.2).sqrt()
+                if far < 1.19 && shape.get(x, y, z) { left += 1 }
+                if far > 1.81 && !shape.get(x, y, z) { lost += 1 }
+            }
+        }
+    }
+    assert left == 0 && lost == 0
+}
+
+test "Voxel: a heavy fast ball punches through a wall, a slow one bounces off without a mark" {
+    // この壁を抜けるかどうかの境目は 30m/s あたりにある。
+    for case in [(40.0f32, true), (2.0f32, false)] {
+        let w = ground()
+        let wall = w.add(playground.rigid.Model.block(40, 30, 4), playground.rigid.Voxels { x: 0.0, y: 1.5, z: 0.0, rooted: true })
+        let ball = w.add_body(playground.rigid.Body3 { vz: case.0, density: 4.0, ..playground.rigid.Body3.ball(0.0, 1.5, -1.5, 0.4) })
+        run(mut w, 60)
+        if case.1 {
+            assert w.position(ball).2 > 1.0 && w.velocity(ball).2 < 20.0
+            assert w.voxels(wall) < 4700 && w.voxels(wall) > 2000 && w.is_fixed(wall)
+            assert w.stats().bodies > 3
+        } else { assert w.position(ball).2 < 0.0 && w.voxels(wall) == 4800 && w.stats().breaks == 0 }
+        // ボクセルは破片になるか粉になるかのどちらか。
+        assert total(w) + w.stats().dust == 4800
+    }
+}
+
+test "Voxel: fast small bodies hit a one voxel thick wall instead of skipping it" {
+    let w = space()
+    let wall = w.add(playground.rigid.Model.block(60, 60, 1), playground.rigid.Voxels { x: 0.0, y: 0.0, z: 0.0, rooted: true, strength: 0.0 })
+    let ids: Vec<u64> = []
+    for i in 0..6u64 {
+        let x = i.to_f32() * 0.8 - 2.0
+        let vz = 50.0 + i.to_f32() * 40.0
+        ids.push(w.add_body(playground.rigid.Body3 { vz, ..playground.rigid.Body3.ball(x, 1.0, -3.0, 0.05) }))
+        ids.push(w.add_body(playground.rigid.Body3 { vz, ..playground.rigid.Body3.box(x, 0.0, -3.0, 0.05, 0.05, 0.05) }))
+        ids.push(w.add(playground.rigid.Model.block(2, 2, 2), playground.rigid.Voxels { x, y: -1.0, z: -3.0, vz, strength: 0.0 }))
+    }
+    run(mut w, 60)
+    for i in ids { assert w.position(i).2 < 0.0 }
+    assert w.voxels(wall) == 3600
+}
+
+test "Voxel: breaking in mid air conserves momentum" {
+    let w = space()
+    let _ = w.add(playground.rigid.Model.block(12, 12, 12), playground.rigid.Voxels { x: -1.0, y: 0.1, z: 0.0, vx: 20.0, strength: 15.0 })
+    let _ = w.add(playground.rigid.Model.block(12, 12, 12), playground.rigid.Voxels { x: 1.0, y: 0.0, z: 0.1, vx: -5.0, strength: 15.0 })
+    let voxel = SIZE * SIZE * SIZE
+    let before = 1728.0 * (20.0 - 5.0) * voxel
+    // 砕けた直後までに、粉になって消える分を除いて運動量が保たれる。
+    let steps: u64 = 0
+    while w.stats().breaks == 0 {
+        w.step(DT)
+        steps += 1
+        assert steps < 60
+    }
+    let sum: f32 = 0.0
+    for i in 1..w.len() + 1 { sum += w.velocity(i).0 * w.voxels(i).to_f32() * voxel }
+    assert total(w) + w.stats().dust == 3456
+    assert near(sum, before, w.stats().dust.to_f32() * voxel * 25.0 + 1.0e-3)
+    assert w.stats().bodies > 2
+}
+
+test "Voxel: a dropped block shatters only when it falls from high enough" {
+    for case in [(0.6f32, false), (8.0f32, true)] {
+        let w = ground()
+        let _ = w.add(playground.rigid.Model.block(10, 10, 10), playground.rigid.Voxels { x: 0.0, y: case.0, z: 0.0, strength: 10.0 })
+        run(mut w, 240)
+        assert (w.stats().breaks > 0) == case.1
+        assert total(w) + w.stats().dust == 1000
+    }
+}
+
+test "Voxel: material too weak for its load is crushed" {
+    let w = ground()
+    let soft = w.add(playground.rigid.Model.block(4, 6, 4), playground.rigid.Voxels { x: 0.0, y: 0.3, z: 0.0, strength: 1.0 })
+    let load = w.add_body(playground.rigid.Body3 { density: 50.0, ..playground.rigid.Body3.box(0.0, 1.1, 0.0, 0.5, 0.5, 0.5) })
+    run(mut w, 120)
+    assert w.voxels(soft) < 96 && w.position(load).1 < 0.3 + 0.5
+}
+
+test "Voxel: the same input gives the same rubble" {
+    let a = collapse()
+    let b = collapse()
+    assert a.len() == b.len() && a.stats().breaks > 5
+    for i in 1..a.len() + 1 {
+        assert a.voxels(i) == b.voxels(i) && a.position(i).0 == b.position(i).0 && a.position(i).1 == b.position(i).1 && a.position(i).2 == b.position(i).2
+    }
+    // がれきは床に載っていて、落ち着いている。
+    for i in 2..a.len() + 1 {
+        if a.voxels(i) == 0 { continue }
+        assert a.position(i).1 > -0.05 && size(a.velocity(i)) < 1.0
+    }
+}
+priv fn collapse() -> playground.rigid.VoxelWorld {
+    let w = ground()
+    // 4 本の柱で支えた床 2 枚の建物。
+    let m = playground.rigid.Model.new(30, 34, 30)
+    for x in [0u64, 26u64] { for z in [0u64, 26u64] { m.fill((x, 0, z), (x + 4, 34, z + 4), true) } }
+    m.fill((0, 15, 0), (30, 17, 30), true)
+    m.fill((0, 32, 0), (30, 34, 30), true)
+    let _ = w.add(m, playground.rigid.Voxels { x: 0.0, y: 1.7, z: 0.0, rooted: true })
+    for x in [-1.3f32, 1.3f32] {
+        let _ = w.add_body(playground.rigid.Body3 { vz: 25.0, density: 6.0, ..playground.rigid.Body3.ball(x, 0.6, -4.0, 0.4) })
+    }
+    // 転がりやすい小さな破片が止まるまで待つ。
+    run(mut w, 600)
+    w
+}
+
+test "Voxel: a ball at the very center of a solid block is pushed out cleanly" {
+    let w = space()
+    let _ = w.add(playground.rigid.Model.block(8, 8, 8), playground.rigid.Voxels { x: 0.0, y: 0.0, z: 0.0 })
+    let b = w.add_body(playground.rigid.Body3.ball(0.0, 0.0, 0.0, 0.05))
+    for _ in 0..240 {
+        w.step(DT)
+        let p = w.position(b)
+        assert size(p) < 100.0
+    }
+}
+
+test "Voxel: a tiny ball crossing hundreds of voxels per step still hits a thin wall" {
+    let w = playground.rigid.VoxelWorld.new(0.01, 0.0, 0.0, 0.0)
+    let _ = w.add(playground.rigid.Model.block(60, 60, 1), playground.rigid.Voxels { x: 0.0, y: 0.0, z: 0.0, density: 0.0 })
+    // 質量のない壁は固定物で、壊れもしない。
+    let b = w.add_body(playground.rigid.Body3 { vz: 600.0, ..playground.rigid.Body3.ball(0.0, 0.0, -0.3, 0.001) })
+    w.step(DT)
+    assert w.position(b).2 < 0.0
+}
+
+test "Voxel: a body without voxels has an empty model" {
+    let w = ground()
+    let b = w.add_body(playground.rigid.Body3.ball(0.0, 3.0, 0.0, 0.5))
+    assert w.model(b).size() == (0, 0, 0) && w.model(b).count() == 0 && !w.model(b).get(0, 0, 0)
+}
+
+test "Voxel: a wall stops a body that an explosion or a new velocity suddenly speeds up" {
+    let w = space()
+    let _ = w.add_body(playground.rigid.Body3.fixed(0.0, 0.0, 0.0, 0.02, 5.0, 5.0))
+    let b = w.add_body(playground.rigid.Body3.ball(-10.0, 0.0, 0.0, 0.1))
+    w.step(DT)
+    w.explode(-11.0, 0.0, 0.0, 1.0, 2400.0)
+    assert w.velocity(b).0 > 700.0
+    for _ in 0..4 { w.step(DT) }
+    assert w.position(b).0 < 0.0
+}
+
+test "Voxel: gravity over a long step does not carry a body through a thin floor" {
+    for height in [0.25f32, 1.0f32, 3.0f32] {
+        for solid in [false, true] {
+            for dt in [0.1f32, 0.25f32, 0.5f32] {
+                let w = playground.rigid.VoxelWorld.new(SIZE, 0.0, -10.0, 0.0)
+                let _ = w.add(playground.rigid.Model.block(40, 1, 40), playground.rigid.Voxels { x: 0.0, y: 0.0, z: 0.0, density: 0.0 })
+                let b = if solid { w.add(playground.rigid.Model.block(3, 3, 3), playground.rigid.Voxels { x: 0.0, y: height, z: 0.0 }) } else { w.add_body(playground.rigid.Body3.ball(0.0, height, 0.0, 0.1)) }
+                for _ in 0..12 {
+                    w.step(dt)
+                    assert w.position(b).1 > 0.0
+                }
+            }
+        }
+    }
+}
+
+test "Voxel: an explosion that throws a ball at a wall right beside it does not push it through" {
+    let w = space()
+    let _ = w.add_body(playground.rigid.Body3.fixed(0.0, 0.0, 0.0, 0.02, 5.0, 5.0))
+    let b = w.add_body(playground.rigid.Body3.ball(-0.16, 0.0, 0.0, 0.1))
+    w.step(DT)
+    w.explode(-1.16, 0.0, 0.0, 1.0, 100.0)
+    assert w.velocity(b).0 > 40.0
+    for _ in 0..4 {
+        w.step(DT)
+        assert w.position(b).0 < 0.0
+    }
+}

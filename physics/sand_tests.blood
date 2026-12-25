@@ -1,0 +1,225 @@
+namespace playground.sand
+
+priv fn total(c: [u64; 16]) -> u64 {
+    let n: u64 = 0
+    for x in c { n += x }
+    n
+}
+
+// 反応しない物質だけを混ぜ、交換規則が 1 セルも増減させないことを調べる。
+priv fn mixture(w: u64, h: u64, seed: u64) -> World {
+    let world = World.new(w, h, seed)
+    let kinds: [u8; 8] = [AIR, SAND, WATER, OIL, POWDER, STONE, AIR, WATER]
+    let state = seed
+    for y in 0..h {
+        for x in 0..w {
+            state = mix(state, x + y * w + 1)
+            world.set(x, y, kinds[(state >> 40) % 8])
+        }
+    }
+    world
+}
+
+test "Sand: swaps conserve every material" {
+    provide { std.tasks.PoolTasks } {
+        for seed in 1..5u64 {
+            // チャンクの端数、バンド境界、壁際をまたぐ大きさ。
+            let w = mixture(150 + seed * 7, 170, seed)
+            let before = w.census()
+            for _ in 0..120 { w.step() }
+            assert w.census() == before
+            assert total(before) == w.width * w.height
+        }
+    }
+}
+
+test "Sand: a grain falls one cell per tick and stops on the floor" {
+    provide { std.tasks.PoolTasks } {
+        let w = World.new(40, 200, 7)
+        w.set(20, 0, SAND)
+        for _ in 0..100 { w.step() }
+        let at: u64 = 0
+        for y in 0..200u64 { if w.get(20, y) == SAND { at = y } }
+        assert at >= 100 && at <= 104
+        for _ in 0..200 { w.step() }
+        assert w.get(20, 199) == SAND
+        assert w.active_chunks() == 0
+    }
+}
+
+test "Sand: a falling block stays in one piece" {
+    provide { std.tasks.PoolTasks } {
+        // 並列処理の境目を何度もまたぐ高さの塊。
+        let w = World.new(128, 640, 5)
+        w.fill_rect(40, 10, 80, 160, SAND)
+        for i in 1..101u64 {
+            w.step()
+            if i % 25 != 0 { continue }
+            // 境目を越えるときは、1 tick に 2 段落ちることがある。列ごとのむらをならして、平均の高さで見る。
+            let tops: u64 = 0
+            let holes: u64 = 0
+            for x in 50..70u64 {
+                let top: u64 = 0
+                while w.get(x, top) == AIR { top += 1 }
+                tops += top
+                for y in top..top + 140 { if w.get(x, y) != SAND { holes += 1 } }
+            }
+            assert tops >= 20 * (10 + i) && tops <= 20 * (10 + i) + 20 * i / 14
+            assert holes * 10 < 20 * 140
+        }
+    }
+}
+
+test "Sand: heavier liquids end up below lighter ones" {
+    provide { std.tasks.PoolTasks } {
+        let w = World.new(64, 96, 3)
+        w.fill_rect(0, 60, 64, 78, WATER)
+        w.fill_rect(0, 78, 64, 96, OIL)
+        for _ in 0..600 { w.step() }
+        let oil_top: u64 = 0
+        let oil_low: u64 = 0
+        for y in 60..96u64 {
+            for x in 0..64u64 {
+                if w.get(x, y) == OIL { if y < 78 { oil_top += 1 } else { oil_low += 1 } }
+            }
+        }
+        assert oil_top == 64 * 18
+        assert oil_low == 0
+    }
+}
+
+test "Sand: water levels out and falls asleep" {
+    provide { std.tasks.PoolTasks } {
+        let w = World.new(128, 96, 5)
+        w.fill_rect(0, 32, 32, 96, WATER)
+        for _ in 0..4000 { w.step() }
+        // 32×64 の水柱を 128 幅に広げると深さ 16 になる。
+        for x in 0..128u64 {
+            assert w.get(x, 79) == AIR
+            assert w.get(x, 80) == WATER
+        }
+        assert w.active_chunks() == 0
+    }
+}
+
+test "Sand: result does not depend on the thread count" {
+    let serial = mixture(700, 400, 11)
+    let threaded = mixture(700, 400, 11)
+    serial.fill_circle(300, 100, 40, LAVA)
+    threaded.fill_circle(300, 100, 40, LAVA)
+    provide { std.tasks.Tasks.Deterministic } { for _ in 0..90 { serial.step() } }
+    provide { std.tasks.PoolTasks } { for _ in 0..90 { threaded.step() } }
+    assert serial.cells == threaded.cells
+}
+
+test "Sand: reactions" {
+    provide { std.tasks.PoolTasks } {
+        // 溶岩に触れた水は蒸気になり、溶岩は石になる。
+        let w = World.new(64, 64, 9)
+        w.fill_rect(0, 56, 64, 64, LAVA)
+        w.fill_rect(0, 40, 64, 48, WATER)
+        for _ in 0..60 { w.step() }
+        let c = w.census()
+        assert c[STONE.to_u64()] > 0 && c[WATER.to_u64()] < 64 * 8
+
+        // 油は火から燃え広がって尽きる。
+        let oil = World.new(64, 64, 9)
+        oil.fill_rect(0, 56, 64, 64, OIL)
+        oil.set(10, 55, FIRE)
+        oil.fill_rect(8, 54, 14, 56, FIRE)
+        for _ in 0..1500 { oil.step() }
+        assert oil.census()[OIL.to_u64()] == 0
+
+        // 酸は石を溶かすが、金属は溶かせない。
+        let acid = World.new(64, 64, 9)
+        acid.fill_rect(0, 60, 64, 62, STONE)
+        acid.fill_rect(0, 62, 64, 64, METAL)
+        acid.fill_rect(0, 40, 64, 60, ACID)
+        for _ in 0..900 { acid.step() }
+        assert acid.census()[STONE.to_u64()] < 64
+        assert acid.census()[METAL.to_u64()] == 128
+    }
+}
+
+test "Sand: explosions throw debris that lands again" {
+    provide { std.tasks.PoolTasks } {
+        let w = World.new(256, 256, 21)
+        w.fill_rect(0, 200, 256, 256, SAND)
+        w.fill_rect(100, 210, 156, 216, STONE)
+        let before = w.census()
+        w.explode(128, 205, 40, 1.0)
+        assert w.debris_count() > 1000
+        assert w.census()[SAND.to_u64()] == before[SAND.to_u64()]
+        assert w.census()[STONE.to_u64()] == before[STONE.to_u64()]
+        for _ in 0..600 { w.step() }
+        assert w.debris_count() == 0
+        assert w.census() == before
+        // 穴の中心にあった石は吹き飛んでいる。
+        assert w.get(128, 212) != STONE
+    }
+}
+
+test "Sand: settled worlds cost nothing" {
+    provide { std.tasks.PoolTasks } {
+        let w = World.new(320, 320, 2)
+        w.fill_rect(0, 160, 320, 320, STONE)
+        w.fill_rect(0, 100, 320, 160, SAND)
+        for _ in 0..200 { w.step() }
+        assert w.active_chunks() == 0
+        w.set(5, 5, SAND)
+        assert w.active_chunks() > 0 && w.active_chunks() <= 9
+    }
+}
+
+test "Sand: lava and water always become one stone and one steam, whichever is processed first" {
+    provide { std.tasks.PoolTasks } {
+        // 4 方向と、チャンクの境目をまたぐ並び。y = 31 と 32 の間は 1 tick 目の帯の内側にある。
+        for at in [(10u64, 10u64), (31, 10), (32, 10), (10, 31), (10, 32)] {
+            for d in [(0u64, 1u64), (1, 0)] {
+                for flip in [false, true] {
+                    let w = World.new(96, 128, 3)
+                    w.set(at.0, at.1, if flip { WATER } else { LAVA })
+                    w.set(at.0 + d.0, at.1 + d.1, if flip { LAVA } else { WATER })
+                    // 境目の位置を固定するため、1 tick だけ進めて数える。
+                    w.step()
+                    let c = w.census()
+                    if (at.1 == 32 || at.1 + d.1 == 32) && d.1 == 1 && c[LAVA.to_u64()] == 1 { w.step(); c = w.census() }
+                    assert c[STONE.to_u64()] == 1 && c[STEAM.to_u64()] == 1
+                }
+            }
+        }
+    }
+}
+
+test "Sand: a grain or a drop on the seam between bands keeps moving" {
+    provide { std.tasks.PoolTasks } {
+        for seed in 0..8u64 {
+            // 1 tick 目に帯の境目になるのは、行 31 と 32 の間。
+            let grain = World.new(64, 64, seed)
+            grain.set(10, 31, SAND)
+            grain.set(10, 32, STONE)
+            grain.set(if seed % 2 == 0 { 11 } else { 9 }, 32, STONE)
+            for _ in 0..80 { grain.step() }
+            assert grain.get(10, 31) == AIR
+
+            let drop = World.new(64, 64, seed)
+            drop.fill_rect(0, 32, 40, 33, STONE)
+            drop.set(10, 31, WATER)
+            for _ in 0..400 { drop.step() }
+            assert drop.get(10, 31) == AIR || drop.active_chunks() > 0
+        }
+    }
+}
+
+test "Sand: debris that settles in mid-air falls on" {
+    provide { std.tasks.PoolTasks } {
+        let w = World.new(64, 64, 1)
+        w.set(1, 32, SAND)
+        w.explode(3, 32, 4, 1.0)
+        for _ in 0..200 { w.step() }
+        assert w.debris_count() == 0 && w.census()[SAND.to_u64()] == 1
+        let floor = false
+        for x in 0..64u64 { floor = floor || w.get(x, 63) == SAND }
+        assert floor
+    }
+}

@@ -1,0 +1,868 @@
+// 2D の世界を帯に分け、複数のスレッドで進める。
+// 帯ごとに World2 を 1 つずつ持ち、隣り合う帯の間の接触は「継ぎ目」の World2 が、両側の物体の写しを使って解く。
+// 帯の数は物体の数だけで決めるので、スレッド数を変えても結果は同じ。
+namespace playground.rigid
+
+// 分けた世界の 1 つ分。
+priv struct Part2 {
+    w: World2
+    // 中の番号から、物体の番号を引く表。
+    who: Vec<u32>
+    // 写しと持ち主の対応。継ぎ目では左の帯・右の帯の順、残りでは帯ごと。帯は写しを持ち主から移さないので空。
+    pulls: Vec<Vec<Pull>>
+    // 新しく近づいた組。中の番号で持つ。
+    news: Vec<(u32, u32)>
+}
+
+pub struct Bands2 {
+    pub gravity_x: f32
+    pub gravity_y: f32
+    pub substeps: u64
+    pub rest: bool
+    // 使うスレッドの数の上限。0 なら Tasks.width() まで使う。結果には影響しない。
+    pub threads: u64
+    // 分ける前の世界。分けた後は、物体の番号で引く AABB の表だけを使う。
+    priv whole: World2
+    // 帯が bands 個、継ぎ目が bands - 1 個、離れた帯どうしの接触が 1 個の順。分けていなければ空。
+    priv parts: Vec<Part2>
+    priv bands: u64
+    // 動く物体の数と、1 帯に入れる数の目安。帯の数はこの 2 つだけで決める。
+    priv movers: u64
+    priv size: u64
+    // 物体の番号から、持ち主の帯と、ほかの場所にある写しを引く表。
+    priv home: Vec<Seat>
+    priv copies: Vec<Vec<Seat>>
+    // 分けたときの写しの数。大きく増えたら分け直す。
+    priv ghosts: u64
+    // 分けた軸 (0 = x, 1 = y) と、帯の境の座標。
+    priv axis: u64
+    priv cuts: Vec<f32>
+    priv crew: Crew
+    priv finds: Vec<Find>
+}
+
+// size の初期値と、帯の数の上限。
+priv const SIZE2: u64 = 400
+priv const LIMIT2: u64 = 8
+// 帯に分けている間の、表の余白。探索は手分けできるが作り直しはできないので、作り直しを減らす方に寄せる。
+priv const WIDE_STRAYS: u64 = 256
+
+pub fn Bands2.new(gravity_x: f32, gravity_y: f32) -> Bands2 { Bands2.of(World2.new(gravity_x, gravity_y)) }
+// 今ある世界を引き継ぐ。物体の番号は変わらない。
+pub fn Bands2.of(move w: World2) -> Bands2 {
+    let movers: u64 = 0
+    for i in 1..w.count { if moves2(w, i) { movers += 1 } }
+    Bands2 {
+        gravity_x: w.gravity_x, gravity_y: w.gravity_y, substeps: w.substeps, rest: w.rest, threads: 0
+        whole: move w, parts: [], bands: 0, movers, size: SIZE2, home: [], copies: [], ghosts: 0, axis: 0, cuts: [], crew: crew_of(1), finds: []
+    }
+}
+// 1 つの世界に戻す。
+pub fn Bands2.into_world(move b: Bands2) -> World2 {
+    b.merge()
+    b.whole.gravity_x = b.gravity_x
+    b.whole.gravity_y = b.gravity_y
+    b.whole.substeps = b.substeps
+    b.whole.rest = b.rest
+    let Bands2 { whole, .. } = move b
+    whole
+}
+
+// 物体 1 個の状態。
+@derive(Copy)
+priv struct Soul2 {
+    vel: simd<f32, 4>
+    base: simd<f32, 4>
+    pose: simd<f32, 4>
+    shape: simd<f32, 4>
+    fat: simd<f32, 4>
+    hold: simd<f32, 4>
+    kept: simd<f32, 4>
+    trace: simd<f32, 4>
+    friction: f32
+    restitution: f32
+    bear: f32
+    awake: u8
+    quiet: u8
+}
+priv fn soul_of(w: World2, i: u64) -> Soul2 {
+    Soul2 {
+        vel: w.vel[i], base: w.base[i], pose: w.pose[i], shape: w.shape[i], fat: w.fat[i], hold: w.hold[i], kept: w.kept[i], trace: w.trace[i]
+        friction: w.friction[i], restitution: w.restitution[i], bear: w.bear[i], awake: w.awake[i], quiet: w.quiet[i]
+    }
+}
+priv fn embody(mut w: World2, i: u64, s: Soul2) {
+    w.vel[i] = s.vel
+    w.base[i] = s.base
+    w.pose[i] = s.pose
+    w.shape[i] = s.shape
+    w.fat[i] = s.fat
+    w.hold[i] = s.hold
+    w.kept[i] = s.kept
+    w.trace[i] = s.trace
+    w.friction[i] = s.friction
+    w.restitution[i] = s.restitution
+    w.bear[i] = s.bear
+    w.awake[i] = s.awake
+    w.quiet[i] = s.quiet
+}
+
+// from の接触 1 つを to へ写す。色は to の空き具合で選び直す。
+priv fn take_lane2(mut to: World2, ia: u32, ib: u32, list: u64, rows: [f32], extra: [f32], lane: u64, live: u8) {
+    let a = ia.to_u64()
+    let b = ib.to_u64()
+    let color = if list == WAITING { WAITING } else { choose_color(to.used[a], to.used[b], moves2(to, a), moves2(to, b)) }
+    if color < SPILL {
+        if moves2(to, a) { to.used[a] = to.used[a] | (1u64 << color) }
+        if moves2(to, b) { to.used[b] = to.used[b] | (1u64 << color) }
+    }
+    let at = open_lane(mut to.colors[color], ia, ib)
+    let stride = to.colors[color].stride
+    for k in 0..stride / 8 { to.colors[color].rows[at / 8 * stride + k * 8 + at % 8] = rows[k * 8 + lane] }
+    let stride = to.colors[color].extra_stride
+    for k in 0..stride / 8 { to.colors[color].extra[at / 8 * stride + k * 8 + at % 8] = extra[k * 8 + lane] }
+    if live != 0 { to.colors[color].live[at / 8] = 1 }
+    remember2(mut to, color, at)
+}
+// 休んでいる接触を、どの一覧でも後ろへ集める。
+priv fn sort_lists2(mut w: World2) {
+    for c in 0..SPILL { sort_list2(mut w, c) }
+    sort_waiting(mut w.colors[WAITING], w.awake, true, false)
+}
+
+priv fn Bands2.split(mut b: Bands2, bands: u64) {
+    let n = b.whole.count
+    b.bands = bands
+    // 動く物体が長く広がっている軸で切る。
+    let sum: [f64; 2] = [0.0, 0.0]
+    let square: [f64; 2] = [0.0, 0.0]
+    let keys: Vec<(f32, u32)> = []
+    for i in 1..n {
+        if !moves2(b.whole, i) { continue }
+        for k in 0..2u64 {
+            let x = b.whole.pose[i].lane(k).to_f64()
+            sum[k] += x
+            square[k] += x * x
+        }
+        keys.push((0.0, i.to_u32()))
+    }
+    let total = std.num.max(keys.len(), 1)
+    b.axis = if square[1] - sum[1] * sum[1] / total.to_f64() > square[0] - sum[0] * sum[0] / total.to_f64() { 1 } else { 0 }
+    for k in mut keys { k = (b.whole.pose[k.1.to_u64()].lane(b.axis), k.1) }
+    keys.sort_by() { (p: (f32, u32), q: (f32, u32)) -> std.Ordering => if p.0 < q.0 { .Less } else if p.0 > q.0 { .Greater } else { p.1.cmp(q.1) } }
+
+    b.parts = []
+    b.cuts = []
+    b.crew = crew_of(bands)
+    for q in 0..bands * 2 {
+        let w = World2.new(b.gravity_x, b.gravity_y)
+        w.part = true
+        w.bouncy = b.whole.bouncy
+        w.holding = b.whole.holding
+        w.steps = b.whole.steps
+        w.last = b.whole.last
+        w.fall = b.whole.fall
+        w.felt = b.whole.felt
+        let pulls: Vec<Vec<Pull>> = []
+        for _ in 0..(if q < bands { 0 } else if q < bands * 2 - 1 { 2 } else { bands }) { pulls.push([]) }
+        b.parts.push(Part2 { w: move w, who: [0], pulls: move pulls, news: [] })
+    }
+    b.home = std.Vec.filled<Seat>(n, Seat { part: 0, at: 0 })
+    b.copies = []
+    for _ in 0..n { b.copies.push([]) }
+    // 起きている物体の数がそろうように切る。
+    let load: u64 = 0
+    for k in keys { load += b.burden(k.1.to_u64()) }
+    let sum: u64 = 0
+    let q: u64 = 0
+    for k in 0..keys.len() {
+        while q + 1 < bands && sum * bands >= (q + 1) * load {
+            q += 1
+            b.cuts.push((keys[k].0 + keys[k - 1].0) * 0.5)
+        }
+        sum += b.burden(keys[k].1.to_u64())
+        b.settle_in(keys[k].1.to_u64(), q)
+        if b.whole.awake[keys[k].1.to_u64()] == 0 { b.parts[q].w.resting += 1 }
+    }
+    for i in 1..n { if !moves2(b.whole, i) { b.settle_in(i, b.band_at(b.whole.pose[i].lane(b.axis))) } }
+    for list in 0..LISTS {
+        for at in 0..b.whole.colors[list].live.len() * 8 {
+            let ia = b.whole.colors[list].ids[at / 8 * 16 + at % 8]
+            let ib = b.whole.colors[list].ids[at / 8 * 16 + at % 8 + 8]
+            if ib == 0 { continue }
+            let q = b.meeting(ia.to_u64(), ib.to_u64())
+            let la = b.locate(q, ia.to_u64())
+            let lb = b.locate(q, ib.to_u64())
+            let stride = b.whole.colors[list].stride
+            let extra = b.whole.colors[list].extra_stride
+            take_lane2(
+                mut b.parts[q].w, la, lb, list, b.whole.colors[list].rows[at / 8 * stride..(at / 8 + 1) * stride], b.whole.colors[list].extra[at / 8 * extra..(at / 8 + 1) * extra]
+                at % 8, b.whole.colors[list].live[at / 8]
+            )
+        }
+    }
+    for k in 0..b.whole.pins.len() {
+        let p = b.whole.pins[k]
+        let q = b.meeting(p.a.to_u64(), p.b.to_u64())
+        let la = b.locate(q, p.a.to_u64())
+        let lb = b.locate(q, p.b.to_u64())
+        b.parts[q].w.pins.push(Pin2 { a: la, b: lb, ..p })
+    }
+    for i in b.whole.stirred {
+        let s = b.home[i.to_u64()]
+        b.parts[s.part.to_u64()].w.stirred.push(s.at)
+    }
+    for p in mut b.parts { sort_lists2(mut p.w) }
+    b.empty_whole()
+    b.whole.grid.strays = WIDE_STRAYS
+    b.ghosts = b.ghost_count()
+}
+// 座標 x のある帯。
+priv fn Bands2.band_at(b: Bands2, x: f32) -> u64 {
+    let q: u64 = 0
+    while q < b.cuts.len() && x > b.cuts[q] { q += 1 }
+    q
+}
+// 物体 i を受け持つ手間の目安。接触の数は積み上がる途中で大きく変わり、切り直しが追いつかないので、数えない。
+priv fn Bands2.burden(b: Bands2, i: u64) -> u64 { if b.whole.awake[i] == 0 { 1 } else { 4 } }
+// 分ける前の世界から、接触だけを捨てる。
+priv fn Bands2.empty_whole(mut b: Bands2) {
+    b.whole.colors = color_list(ROWS2, EXTRA2, WAIT2, 1)
+    for u in mut b.whole.used { u = 0 }
+    b.whole.pins = []
+    b.whole.stirred = []
+    b.whole.events = []
+    b.whole.knocks = []
+    b.whole.resting = 0
+}
+priv fn Bands2.ghost_count(b: Bands2) -> u64 {
+    let n: u64 = 0
+    for p in b.parts { for l in p.pulls { n += l.len() } }
+    n
+}
+
+// 物体 i を帯 q に住まわせる。
+priv fn Bands2.settle_in(mut b: Bands2, i: u64, q: u64) {
+    let at = room2(mut b.parts[q].w)
+    embody(mut b.parts[q].w, at, soul_of(b.whole, i))
+    b.parts[q].who.push(i.to_u32())
+    b.home[i] = Seat { part: q.to_u32(), at: at.to_u32() }
+}
+priv fn Bands2.meeting(b: Bands2, i: u64, j: u64) -> u64 { meeting(b.home[i], b.home[j], moves2(b.whole, i), moves2(b.whole, j), b.bands) }
+// q 番目の世界での、物体 i の番号。なければ写しを作る。
+priv fn Bands2.locate(mut b: Bands2, q: u64, i: u64) -> u32 {
+    let h = b.home[i]
+    let at = spot(b.copies[i], h, q)
+    if at != 0 { return at }
+    let soul = soul_of(b.parts[h.part.to_u64()].w, h.at.to_u64())
+    add_copy2(mut b.parts[q], mut b.copies[i], soul, h, q, i, b.bands)
+}
+// q 番目の世界 p に、物体 i の写しを作る。
+priv fn add_copy2(mut p: Part2, mut copies: Vec<Seat>, soul: Soul2, h: Seat, q: u64, i: u64, bands: u64) -> u32 {
+    let at = room2(mut p.w)
+    embody(mut p.w, at, soul)
+    p.who.push(i.to_u32())
+    copies.push(Seat { part: q.to_u32(), at: at.to_u32() })
+    if q >= bands { p.pulls[channel(q, h.part.to_u64(), bands)].push(Pull { here: at.to_u32(), there: h.at }) }
+    at.to_u32()
+}
+
+// 分けた世界を 1 つに戻す。
+priv fn Bands2.merge(mut b: Bands2) {
+    if b.parts.len() == 0 { return }
+    b.empty_whole()
+    for i in 1..b.whole.count {
+        let h = b.home[i]
+        embody(mut b.whole, i, soul_of(b.parts[h.part.to_u64()].w, h.at.to_u64()))
+    }
+    for q in 0..b.parts.len() {
+        for list in 0..LISTS {
+            for at in 0..b.parts[q].w.colors[list].live.len() * 8 {
+                let ia = b.parts[q].w.colors[list].ids[at / 8 * 16 + at % 8].to_u64()
+                let ib = b.parts[q].w.colors[list].ids[at / 8 * 16 + at % 8 + 8].to_u64()
+                if ib == 0 { continue }
+                let stride = b.parts[q].w.colors[list].stride
+                let extra = b.parts[q].w.colors[list].extra_stride
+                take_lane2(
+                    mut b.whole, b.parts[q].who[ia], b.parts[q].who[ib], list, b.parts[q].w.colors[list].rows[at / 8 * stride..(at / 8 + 1) * stride]
+                    b.parts[q].w.colors[list].extra[at / 8 * extra..(at / 8 + 1) * extra], at % 8, b.parts[q].w.colors[list].live[at / 8]
+                )
+            }
+        }
+        for p in b.parts[q].w.pins { b.whole.pins.push(Pin2 { a: b.parts[q].who[p.a.to_u64()], b: b.parts[q].who[p.b.to_u64()], ..p }) }
+        if q >= b.bands { continue }
+        for i in b.parts[q].w.stirred { b.whole.stirred.push(b.parts[q].who[i.to_u64()]) }
+        for i in b.parts[q].w.moved { b.whole.moved.push(b.parts[q].who[i.to_u64()]) }
+        b.whole.resting += b.parts[q].w.resting
+    }
+    b.whole.holding = b.parts[0].w.holding
+    b.whole.steps = b.parts[0].w.steps
+    b.whole.last = b.parts[0].w.last
+    b.whole.fall = b.parts[0].w.fall
+    b.whole.felt = b.parts[0].w.felt
+    b.whole.still = false
+    b.whole.grid.strays = STRAYS
+    sort_lists2(mut b.whole)
+    b.parts = []
+    b.home = []
+    b.copies = []
+}
+
+// 1 step の間変わらない値。
+@derive(Copy)
+priv struct Beat2 {
+    dt: f32
+    h: f32
+    inv_h: f32
+    soft: Soft
+    firm: Soft
+    fall: f32
+    gravity: simd<f32, 4>
+    scene: Scene2
+    substeps: u64
+    refitted: bool
+    // 最初の工程が、1 step 全体の何番目か。
+    from: u64
+}
+
+// 接触を作る。前半の工程で 1 度だけ呼ぶ。
+priv fn find_contacts2(mut w: World2, t: Beat2) {
+    wake2(mut w.colors[WAITING], w.trace, w.base, w.pose, w.shape, w.fat, w.fresh, t.dt, t.fall, w.moved.len() * 8 > w.count, t.refitted, mut w.doubt, mut w.events)
+    for k in 0..w.moved.len() { w.fresh[w.moved[k].to_u64()] = 0 }
+    w.moved.truncate(0)
+    settle_events2(mut w)
+    for c in 0..SPILL + 1 { if w.colors[c].count > 0 { collide_color2(mut w.colors[c], c, mut w.vel.view_of_mut(), w.trace, w.base, w.pose, w.shape, w.fat, t.scene, mut w.events, mut w.knocks) } }
+    settle_events2(mut w)
+}
+priv fn push_all2(mut w: World2, t: Beat2, k: u64) {
+    if k == 0 {
+        list_all2(mut w)
+        prepare_pins2(mut w)
+    }
+    solve_pins2(mut w, soften(60.0, 2.0, t.h))
+    for c in w.lit { push_color2(mut w.colors[c], mut w.vel.view_of_mut(), if c < MOVING_COLORS { t.soft } else { t.firm }, t.inv_h, k % 2 == 1) }
+}
+priv fn settle_all2(mut w: World2, t: Beat2, k: u64) {
+    solve_pins2(mut w, Soft { bias: 0.0, scale: 1.0 })
+    for c in w.lit { settle_color2(mut w.colors[c], mut w.vel.view_of_mut(), w.shift, t.inv_h, w.bouncy, k % 2 == 1) }
+}
+priv fn bounce_all2(mut w: World2) { for c in 0..SPILL + 1 { bounce_color2(mut w.colors[c], mut w.vel.view_of_mut()) } }
+
+// 帯の仕事。工程は、接触を作る 1 回、substep ごとに 2 回、跳ね返り、仕上げの順。
+priv fn band_job2(mut p: Part2, t: Beat2, pass: u64) {
+    if pass == 0 { enlist2(mut p) }
+    move_band2(mut p.w, t, pass)
+}
+priv fn move_band2(mut w: World2, t: Beat2, pass: u64) {
+    if pass == 0 {
+        plan2(mut w)
+        begin(w.hot, w.awake, mut w.vel.view_of_mut(), mut w.base.view_of_mut(), mut w.shift.view_of_mut(), mut w.force.view_of_mut(), w.hold, t.gravity, w.holding)
+        find_contacts2(mut w, t)
+        return
+    }
+    let k = (pass - 1) / 2
+    if k < t.substeps {
+        if pass % 2 == 1 {
+            if k > 0 { carry(w.hot, mut w.vel.view_of_mut(), mut w.base.view_of_mut(), w.force) }
+            push_all2(mut w, t, k)
+        } else {
+            drift(w.hot, w.vel, mut w.shift.view_of_mut(), t.h)
+            if k + 1 == t.substeps && w.resting > 0 { hold_still(w.hot, w.awake, mut w.shift.view_of_mut()) }
+            settle_all2(mut w, t, k)
+        }
+        return
+    }
+    if w.bouncy && pass == t.substeps * 2 + 1 {
+        bounce_all2(mut w)
+        return
+    }
+    let asleep = finish2(
+        w.hot, mut w.awake.view_of_mut(), mut w.quiet.view_of_mut(), mut w.stirred, mut w.pose.view_of_mut(), w.shape, w.shift, mut w.vel.view_of_mut(), w.base
+        mut w.hold.view_of_mut(), mut w.kept.view_of_mut(), w.bear, w.fat, mut w.trace.view_of_mut(), mut w.moved, w.rest, t.dt, t.fall
+    )
+    w.holding = true
+    w.resting = (w.resting.to_i64() + asleep).to_u64()
+}
+
+// 写しを、持ち主の今の状態に合わせる。
+priv fn pull_all2(mut w: World2, from: World2, pulls: [Pull]) {
+    for p in pulls {
+        let g = p.here.to_u64()
+        let i = p.there.to_u64()
+        w.vel[g] = from.vel[i]
+        // 触る予定のない塊の base は古いままなので、速度で代える。
+        w.base[g] = if from.hot[i / 8] != 0 { from.base[i] } else { from.vel[i] }
+        w.shift[g] = std.simd.f32x4.splat(0.0)
+        w.pose[g] = from.pose[i]
+        w.trace[g] = from.trace[i]
+    }
+}
+priv fn pull_vel2(mut w: World2, from: World2, pulls: [Pull]) { for p in pulls { w.vel[p.here.to_u64()] = from.vel[p.there.to_u64()] } }
+priv fn pull_move2(mut w: World2, from: World2, pulls: [Pull]) {
+    for p in pulls {
+        w.vel[p.here.to_u64()] = from.vel[p.there.to_u64()]
+        w.shift[p.here.to_u64()] = if from.hot[p.there.to_u64() / 8] != 0 { from.shift[p.there.to_u64()] } else { std.simd.f32x4.splat(0.0) }
+    }
+}
+// 写しの速度を持ち主に返す。
+priv fn give_vel2(w: World2, mut to: World2, pulls: [Pull]) {
+    for p in pulls {
+        let v = w.vel[p.here.to_u64()]
+        let i = p.there.to_u64()
+        if to.hot[i / 8] == 0 {
+            if (v == to.vel[i]).all() { continue }
+            warm2(mut to, i)
+        }
+        to.vel[i] = v
+    }
+}
+
+// 写しだけを持つ世界の仕事。先に pull_job2 で写しを新しくし、後で give_vel2 で返す。
+priv fn pull_job2(mut w: World2, from: World2, pulls: [Pull], pass: u64) {
+    if pass == 0 { pull_all2(mut w, from, pulls) } else if pass % 2 == 1 { pull_vel2(mut w, from, pulls) } else { pull_move2(mut w, from, pulls) }
+}
+priv fn copy_job2(mut w: World2, t: Beat2, pass: u64) {
+    if pass == 0 {
+        plan2(mut w)
+        // 写しの速度はもう新しいので、あとから warm2 で書き換えさせない。
+        for h in mut w.hot { h = 1 }
+        find_contacts2(mut w, t)
+        return
+    }
+    let k = (pass - 1) / 2
+    if k == t.substeps { bounce_all2(mut w) } else if pass % 2 == 1 { push_all2(mut w, t, k) } else { settle_all2(mut w, t, k) }
+}
+priv fn seam_job2(mut p: Part2, mut left: World2, mut right: World2, t: Beat2, pass: u64) {
+    if pass == 0 { enlist2(mut p) }
+    pull_job2(mut p.w, left, p.pulls[0], pass)
+    pull_job2(mut p.w, right, p.pulls[1], pass)
+    copy_job2(mut p.w, t, pass)
+    give_vel2(p.w, mut left, p.pulls[0])
+    give_vel2(p.w, mut right, p.pulls[1])
+}
+
+// 以下はスレッドから呼ぶ。鍵は、順番札のおかげで取り合いにならない。
+priv fn lock_seam2(m: std.sync.Mutex<Part2>, l: std.sync.Mutex<Part2>, r: std.sync.Mutex<Part2>, t: Beat2, pass: u64) { m.with { mut p => lock_left2(mut p, l, r, t, pass) } }
+priv fn lock_left2(mut p: Part2, l: std.sync.Mutex<Part2>, r: std.sync.Mutex<Part2>, t: Beat2, pass: u64) { l.with { mut left => lock_right2(mut p, mut left.w, r, t, pass) } }
+priv fn lock_right2(mut p: Part2, mut left: World2, r: std.sync.Mutex<Part2>, t: Beat2, pass: u64) { r.with { mut right => seam_job2(mut p, mut left, mut right.w, t, pass) } }
+priv fn far_job2(mut p: Part2, locks: [std.sync.Mutex<Part2>], t: Beat2, pass: u64) {
+    if pass == 0 { enlist2(mut p) }
+    for q in 0..p.pulls.len() { locks[q].with { from => pull_job2(mut p.w, from.w, p.pulls[q], pass) } }
+    copy_job2(mut p.w, t, pass)
+    for q in 0..p.pulls.len() { locks[q].with { mut to => give_vel2(p.w, mut to.w, p.pulls[q]) } }
+}
+priv fn job2(locks: [std.sync.Mutex<Part2>], bands: u64, t: Beat2, k: u64, pass: u64) {
+    let at = pass + t.from
+    if k < bands { locks[k].with { mut p => band_job2(mut p, t, at) } } else if k < bands * 2 - 1 { lock_seam2(locks[k], locks[k - bands], locks[k - bands + 1], t, at) } else {
+        locks[k].with { mut p => far_job2(mut p, locks, t, at) }
+    }
+}
+
+// 取り直した AABB と新しく重なった組を探す。World2.find_pairs の後半と同じ。
+priv fn scout2(b: Bands2, mut f: Find, n: u64) {
+    let w = b.whole
+    f.near.truncate(0)
+    f.across.truncate(0)
+    for k in n * SCOUT_SIZE..std.num.min((n + 1) * SCOUT_SIZE, w.moved.len()) {
+        let i = w.moved[k]
+        let at = i.to_u64()
+        f.hits.truncate(0)
+        query_grid2(w.grid, w.fat[at], w.was[at], mut f.hits)
+        for j in f.hits {
+            // 両方とも動いた組は 2 回見つかるので、番号の大きい方で作る。
+            if i == j || (w.fresh[j.to_u64()] != 0 && j > i) || !(moves2(w, at) || moves2(w, j.to_u64())) { continue }
+            if has_pair(w.pairs, pair_key(i, j)) { continue }
+            let p = b.home[std.num.min(i, j).to_u64()]
+            let q = b.home[std.num.max(i, j).to_u64()]
+            if p.part == q.part { f.near.push((p.part, p.at, q.at)) } else { f.across.push((std.num.min(i, j), std.num.max(i, j))) }
+        }
+    }
+}
+// 見つかった組を、受け持つ場所に渡す。必要なら写しを作る。
+priv fn gather2(b: Bands2, locks: [std.sync.Mutex<Part2>], finds: [std.sync.Mutex<Find>], copies: std.sync.Mutex<Vec<Vec<Seat>>>) {
+    let mail: Vec<Vec<(u32, u32)>> = []
+    for _ in 0..b.bands * 2 { mail.push([]) }
+    for n in 0..b.crew.scouts {
+        finds[n].with { f => for (q, a, c) in f.near { mail[q.to_u64()].push((a, c)) } }
+        let across = finds[n].with { f => f.across.clone() }
+        for (i, j) in across {
+            let q = b.meeting(i.to_u64(), j.to_u64())
+            mail[q].push((locate2(b, locks, copies, q, i.to_u64()), locate2(b, locks, copies, q, j.to_u64())))
+        }
+    }
+    for q in 0..b.bands * 2 { if mail[q].len() > 0 { locks[q].with { mut p => p.news = mail[q].clone() } } }
+    need2(locks, b.crew)
+}
+// Bands2.locate と同じ。
+priv fn locate2(b: Bands2, locks: [std.sync.Mutex<Part2>], copies: std.sync.Mutex<Vec<Vec<Seat>>>, q: u64, i: u64) -> u32 {
+    let h = b.home[i]
+    let at = copies.with { list => spot(list[i], h, q) }
+    if at != 0 { return at }
+    let soul = locks[h.part.to_u64()].with { p => soul_of(p.w, h.at.to_u64()) }
+    copies.with { mut list => lock_copy2(locks[q], mut list[i], soul, h, q, i, b.bands) }
+}
+priv fn lock_copy2(m: std.sync.Mutex<Part2>, mut list: Vec<Seat>, soul: Soul2, h: Seat, q: u64, i: u64, bands: u64) -> u32 { m.with { mut p => add_copy2(mut p, mut list, soul, h, q, i, bands) } }
+// 渡された組を待ち行列に入れる。
+priv fn enlist2(mut p: Part2) {
+    for (a, b) in p.news { if !joined2(p.w, a, b) { let _ = open_lane(mut p.w.colors[WAITING], a, b) } }
+    p.news.truncate(0)
+}
+// 継ぎ目と残りに、する仕事があるかを書き出す。
+priv fn need2(locks: [std.sync.Mutex<Part2>], crew: Crew) {
+    for q in crew.bands..crew.bands * 2 { note(crew.needed, q - crew.bands, locks[q].with { p => if p.news.len() > 0 || has_contacts2(p.w) { 1u64 } else { 0u64 } }) }
+}
+
+// passes 回の工程を、複数のスレッドで進める。last なら、帯の仕上げも行う。scout なら、先に新しい組を探す。
+priv fn Bands2.work(mut b: Bands2, t: Beat2, passes: u64, last: bool, scout: bool) needs { std.tasks.Tasks } {
+    let scouts = if scout { (b.whole.moved.len() + SCOUT_SIZE - 1) / SCOUT_SIZE } else { 0 }
+    while b.finds.len() < scouts { b.finds.push(Find { hits: [], near: [], across: [] }) }
+    let parts = std.Vec.new_linear<std.sync.Mutex<Part2>>()
+    for p in move std.mem.take(mut b.parts) { parts.push_linear(std.sync.Mutex.new(move p)) }
+    let finds = std.Vec.new_linear<std.sync.Mutex<Find>>()
+    for f in move std.mem.take(mut b.finds) { finds.push_linear(std.sync.Mutex.new(move f)) }
+    let copies = std.sync.Mutex.new(std.mem.take(mut b.copies))
+    if scouts == 0 { need2(parts.view_of(), b.crew) }
+    ready_for(mut b.crew, passes, last, scouts)
+    let most = if b.threads == 0 { b.bands } else { std.num.min(b.threads, b.bands) }
+    let workers = std.num.min(std.tasks.Tasks.width(), most)
+    fork2(b, parts.view_of(), finds.view_of(), copies, t, workers)
+    parts.drain_with() { move m => b.parts.push(std.sync.Mutex.into_inner(move m)) }
+    finds.drain_with() { move m => b.finds.push(std.sync.Mutex.into_inner(move m)) }
+    b.copies = std.sync.Mutex.into_inner(move copies)
+}
+priv fn fork2(b: Bands2, parts: [std.sync.Mutex<Part2>], finds: [std.sync.Mutex<Find>], copies: std.sync.Mutex<Vec<Vec<Seat>>>, t: Beat2, workers: u64) needs { std.tasks.Tasks } {
+    if workers == 1 {
+        toil(b.crew, 0, 1, |k: u64, pass: u64| -> () { errand2(b, parts, finds, copies, t, k, pass) })
+        return
+    }
+    std.tasks.parallel_for(workers, |_: u64| -> () { toil(b.crew, take_post(b.crew.owner, b.crew.filled, 0, workers), workers, |k: u64, pass: u64| -> () { errand2(b, parts, finds, copies, t, k, pass) }) })
+}
+priv fn errand2(b: Bands2, parts: [std.sync.Mutex<Part2>], finds: [std.sync.Mutex<Find>], copies: std.sync.Mutex<Vec<Vec<Seat>>>, t: Beat2, k: u64, pass: u64) {
+    if k < SCOUT { job2(parts, b.bands, t, k, pass) } else if k == GATHER { gather2(b, parts, finds, copies) } else { finds[pass].with { mut f => scout2(b, mut f, pass) } }
+}
+priv fn has_contacts2(w: World2) -> bool {
+    for c in w.colors { if c.count > 0 { return true } }
+    w.pins.len() > 0
+}
+
+// 帯で起きたか休んだ物体を、写しにも伝える。
+priv fn Bands2.mirror(mut b: Bands2) {
+    for q in 0..b.bands {
+        for n in 0..b.parts[q].w.stirred.len() {
+            let at = b.parts[q].w.stirred[n].to_u64()
+            let i = b.parts[q].who[at].to_u64()
+            // 固定物の写しは、それぞれの帯が自分で進める。
+            if b.copies[i].len() == 0 || !moves2(b.whole, i) { continue }
+            let lean: f32 = 0.0
+            for k in 0..b.copies[i].len() {
+                let s = b.copies[i][k]
+                let p = s.part.to_u64()
+                lean += load_on2(b.parts[p].w, s.at.to_u64())
+                b.parts[p].w.awake[s.at.to_u64()] = b.parts[q].w.awake[at]
+                b.parts[p].w.vel[s.at.to_u64()] = b.parts[q].w.vel[at]
+                b.parts[p].w.stirred.push(s.at)
+            }
+            b.parts[q].w.lean[at] = lean
+        }
+    }
+}
+// 物体 i が接触から受けている力積の合計。
+priv fn load_on2(w: World2, i: u64) -> f32 {
+    let load: f32 = 0.0
+    let left = w.used[i]
+    while left != 0 {
+        let c = left.trailing_zeros()
+        left = left & (left - 1)
+        let at = w.slot[i * SLOTS + c].to_u64()
+        load += w.colors[c].rows[(at / 8 * ROWS2 + L1) * 8 + at % 8] + w.colors[c].rows[(at / 8 * ROWS2 + L2) * 8 + at % 8]
+    }
+    load
+}
+
+// 動いた物体の AABB を取り直し、表に入れる。World2.find_pairs の前半と同じ。
+priv fn Bands2.refit(mut b: Bands2, dt: f32) {
+    let fits = true
+    let n: u64 = 0
+    for k in 0..b.whole.moved.len() {
+        let i = b.whole.moved[k].to_u64()
+        if b.whole.fresh[i] != 0 { continue }
+        b.whole.fresh[i] = 1
+        b.whole.moved[n] = i.to_u32()
+        n += 1
+        let h = b.home[i]
+        refit2(mut b.parts[h.part.to_u64()].w, h.at.to_u64(), dt)
+        let fat = b.parts[h.part.to_u64()].w.fat[h.at.to_u64()]
+        b.whole.fat[i] = fat
+        fits = fits && move_grid2(mut b.whole.grid, i, fat, b.whole.was[i])
+        b.freshen(h, fat)
+        for c in 0..b.copies[i].len() { b.freshen(b.copies[i][c], fat) }
+    }
+    b.whole.moved.truncate(n)
+    if !fits { rebuild_grid2(mut b.whole.grid, b.whole.fat, b.whole.was) }
+}
+// 取り直す前の AABB を、次の step のために覚えておく。
+priv fn Bands2.settle_boxes(mut b: Bands2) {
+    for k in 0..b.whole.moved.len() {
+        let i = b.whole.moved[k].to_u64()
+        b.whole.was[i] = b.whole.fat[i]
+        write_grid2(mut b.whole.grid, b.whole.grid.place[i].to_u64(), 4, b.whole.fat[i])
+        b.whole.fresh[i] = 0
+    }
+    b.whole.moved.truncate(0)
+}
+priv fn Bands2.freshen(mut b: Bands2, s: Seat, fat: simd<f32, 4>) {
+    let q = s.part.to_u64()
+    b.parts[q].w.fat[s.at.to_u64()] = fat
+    b.parts[q].w.fresh[s.at.to_u64()] = 1
+    b.parts[q].w.moved.push(s.at)
+}
+
+// どこにも接触が残っていない物体から、引き継いだ力積の丸め残りを消す。World2.let_go と同じ目的。
+priv fn Bands2.let_go(mut b: Bands2) {
+    for q in 0..b.parts.len() {
+        for n in 0..b.parts[q].w.loose.len() {
+            let i = b.parts[q].who[b.parts[q].w.loose[n].to_u64()].to_u64()
+            let h = b.home[i]
+            let p = h.part.to_u64()
+            let free = b.parts[p].w.awake[h.at.to_u64()] != 0 && is_free2(b.parts[p].w, h.at.to_u64())
+            for s in b.copies[i] { free = free && is_free2(b.parts[s.part.to_u64()].w, s.at.to_u64()) }
+            if free { b.parts[p].w.hold[h.at.to_u64()] = std.simd.f32x4.splat(0.0) }
+        }
+        b.parts[q].w.loose.truncate(0)
+    }
+}
+priv fn is_free2(w: World2, i: u64) -> bool { w.used[i] == 0 && w.colors[SPILL].count == 0 && w.pins.len() == 0 }
+
+// 物体 i を、写しも含めて起こす。
+priv fn Bands2.wake(mut b: Bands2, i: u64) {
+    let h = b.home[i]
+    wake_up2(mut b.parts[h.part.to_u64()].w, h.at.to_u64())
+    let vel = b.parts[h.part.to_u64()].w.vel[h.at.to_u64()]
+    for n in 0..b.copies[i].len() {
+        let s = b.copies[i][n]
+        let q = s.part.to_u64()
+        b.parts[q].w.awake[s.at.to_u64()] = 1
+        b.parts[q].w.vel[s.at.to_u64()] = vel
+        b.parts[q].w.stirred.push(s.at)
+    }
+}
+priv fn Bands2.asleep(b: Bands2, i: u64) -> bool {
+    let h = b.home[i]
+    b.parts[h.part.to_u64()].w.awake[h.at.to_u64()] == 0 && moves2(b.whole, i)
+}
+
+// 強い衝突を受けた物体から、つながった物体を順に起こす。World2.spread_knocks と同じ手順を、帯をまたいで行う。
+priv fn Bands2.spread_knocks(mut b: Bands2, t: Beat2) {
+    let any = false
+    for p in b.parts { any = any || p.w.knocks.len() > 0 }
+    if !any { return }
+    for q in 0..b.bands { absorb2(mut b.parts[q].w) }
+    let queue: Vec<u32> = []
+    let woke = false
+    for q in 0..b.parts.len() {
+        for k in 0..b.parts[q].w.knocks.len() {
+            let e = b.parts[q].w.knocks[k]
+            let i = b.parts[q].who[e >> 1].to_u64()
+            if !b.asleep(i) { continue }
+            b.wake(i)
+            woke = true
+            if e & 1 == 1 { queue.push(i.to_u32()) }
+        }
+        b.parts[q].w.knocks.truncate(0)
+    }
+    if !woke { return }
+    let from: u64 = 0
+    for _ in 0..KNOCK_DEPTH {
+        let to = queue.len()
+        for n in from..to {
+            let i = queue[n].to_u64()
+            let spots = b.copies[i].clone()
+            spots.push(b.home[i])
+            for s in spots {
+                let q = s.part.to_u64()
+                let left = b.parts[q].w.used[s.at.to_u64()]
+                while left != 0 {
+                    let c = left.trailing_zeros()
+                    left = left & (left - 1)
+                    let at = b.parts[q].w.slot[s.at.to_u64() * SLOTS + c].to_u64()
+                    for side in [0u64, 8u64] {
+                        let j = b.parts[q].who[b.parts[q].w.colors[c].ids[at / 8 * 16 + at % 8 + side].to_u64()].to_u64()
+                        if !b.asleep(j) { continue }
+                        b.wake(j)
+                        queue.push(j.to_u32())
+                    }
+                }
+            }
+        }
+        from = to
+    }
+    b.mirror()
+    for q in 0..b.bands {
+        if b.parts[q].w.stirred.len() == 0 { continue }
+        lift2(mut b.parts[q].w, t.gravity)
+        join_in2(mut b.parts[q].w, t.scene)
+    }
+    for q in b.bands..b.parts.len() {
+        if b.parts[q].w.stirred.len() == 0 { continue }
+        for p in 0..b.bands { if b.linked(q, p) { b.with_two(q, p, true) } }
+        join_in2(mut b.parts[q].w, t.scene)
+        for p in 0..b.bands { if b.linked(q, p) { b.with_two(q, p, false) } }
+    }
+}
+// 帯でない q が、帯 p の写しを持ちうるか。
+priv fn Bands2.linked(b: Bands2, q: u64, p: u64) -> bool { q == b.bands * 2 - 1 || q - b.bands == p || q - b.bands + 1 == p }
+// 帯 p と q の間で、写しを新しくするか、速度を返す。
+priv fn Bands2.with_two(mut b: Bands2, q: u64, p: u64, pull: bool) {
+    let list = channel(q, p, b.bands)
+    let held = std.mem.replace(mut b.parts[q], Part2 { w: World2.new(0.0, 0.0), who: [], pulls: [], news: [] })
+    if pull { pull_all2(mut held.w, b.parts[p].w, held.pulls[list]) } else { give_vel2(held.w, mut b.parts[p].w, held.pulls[list]) }
+    b.parts[q] = move held
+}
+
+pub fn Bands2.step(mut b: Bands2, dt: f32) needs { std.tasks.Tasks } requires dt > 0.0 {
+    let bands = band_count(b.movers, b.size, LIMIT2)
+    if b.parts.len() > 0 && b.parts[0].w.steps % 32 == 0 && (bands != b.bands || b.ghost_count() > b.ghosts * 2 + bands * 32) { b.merge() }
+    if b.parts.len() == 0 {
+        b.whole.gravity_x = b.gravity_x
+        b.whole.gravity_y = b.gravity_y
+        b.whole.substeps = b.substeps
+        b.whole.rest = b.rest
+        if bands < 2 {
+            b.whole.step(dt)
+            return
+        }
+        b.split(bands)
+    }
+    if !b.prepare(dt) { return }
+    let resting: u64 = 0
+    for q in 0..b.bands { resting += b.parts[q].w.resting }
+    // 写しだけの世界は休んだ数を数えないので、休んでいる物体があるかどうかだけを伝える。
+    for q in b.bands..b.parts.len() { b.parts[q].w.resting = resting }
+    let refitted = b.whole.moved.len() > 0
+    if refitted { b.refit(dt) }
+
+    let h = dt / b.substeps.to_f32()
+    let hertz = std.num.min(30.0, 0.125 / h)
+    let fall = b.parts[0].w.fall
+    let bouncy = b.whole.bouncy
+    let scene = Scene2 { dt, margin: SLOP * 4.0 + fall, bouncy, whole: !b.parts[0].w.holding, partial: resting > 0 }
+    let t = Beat2 {
+        dt, h, inv_h: 1.0 / h, soft: soften(hertz, 10.0, h), firm: soften(hertz * 2.0, 10.0, h), fall, gravity: quad(b.gravity_x * h, b.gravity_y * h, 0.0, 0.0)
+        scene, substeps: b.substeps, refitted, from: 0
+    }
+    let passes = b.substeps * 2 + (if bouncy { 2 } else { 1 })
+    if resting == 0 { b.work(t, passes, true, refitted) } else {
+        // 休んでいる物体を起こす処理は帯をまたぐので、いったん全員を止める。
+        b.work(t, 1, false, refitted)
+        b.spread_knocks(t)
+        b.work(Beat2 { from: 1, ..t }, passes - 1, true, false)
+    }
+    b.settle_boxes()
+    b.let_go()
+    for q in b.bands..b.parts.len() {
+        b.parts[q].w.holding = true
+        // 接触が 1 つもない継ぎ目は工程を飛ばしたので、渡した知らせがそのまま残っている。
+        if seen(b.crew.needed, q - b.bands) == 0 { hush2(mut b.parts[q].w) }
+    }
+}
+
+priv fn hush2(mut w: World2) {
+    for k in 0..w.moved.len() { w.fresh[w.moved[k].to_u64()] = 0 }
+    w.moved.truncate(0)
+    w.stirred.truncate(0)
+}
+
+// 並列に進める前の準備。動くものが 1 つもなければ false。
+priv fn Bands2.prepare(mut b: Bands2, dt: f32) -> bool {
+    let fall = plunge(b.gravity_x, b.gravity_y, 0.0, dt)
+    let deeper = fall > b.parts[0].w.fall
+    let longer = dt > b.parts[0].w.last
+    let changed = !b.rest || b.parts[0].w.felt.0 != b.gravity_x || b.parts[0].w.felt.1 != b.gravity_y
+    let still = b.whole.moved.len() == 0
+    for q in 0..b.bands {
+        if changed && b.parts[q].w.resting > 0 { rouse2(mut b.parts[q].w) }
+        still = still && b.parts[q].w.still && b.parts[q].w.stirred.len() == 0 && b.parts[q].w.moved.len() == 0
+    }
+    if still { return false }
+    let forget = deeper
+    for q in 0..b.parts.len() {
+        b.parts[q].w.rest = b.rest
+        b.parts[q].w.felt = (b.gravity_x, b.gravity_y)
+        b.parts[q].w.fall = fall
+        if q < b.bands && (longer || deeper) { foresee2(mut b.parts[q].w, dt) }
+        b.parts[q].w.last = dt
+        b.parts[q].w.steps += 1
+        forget = forget || b.parts[q].w.steps % 4096 == 0
+    }
+    if forget {
+        let resting: u64 = 0
+        for q in 0..b.bands { resting += b.parts[q].w.resting }
+        for q in 0..b.parts.len() {
+            forget2(mut b.parts[q].w)
+            b.parts[q].w.holding = resting > 0
+        }
+    }
+    b.mirror()
+    for q in 0..b.bands {
+        for n in 0..b.parts[q].w.moved.len() { b.whole.moved.push(b.parts[q].who[b.parts[q].w.moved[n].to_u64()]) }
+        b.parts[q].w.moved.truncate(0)
+    }
+    true
+}
+
+// 追加した物体の番号を返す。
+pub fn Bands2.add(mut b: Bands2, body: Body2) -> u64 {
+    let i = b.whole.add(body)
+    if moves2(b.whole, i) { b.movers += 1 }
+    if b.parts.len() == 0 { return i }
+    b.home.push(Seat { part: 0, at: 0 })
+    b.copies.push([])
+    b.settle_in(i, b.band_at(b.whole.pose[i].lane(b.axis)))
+    if b.whole.bouncy { for p in mut b.parts { p.w.bouncy = true } }
+    i
+}
+// a と b を世界座標 (x, y) で留める。留めた 2 物体は互いに衝突しない。
+pub fn Bands2.pin(mut b: Bands2, i: u64, j: u64, x: f32, y: f32) {
+    b.merge()
+    b.whole.pin(i, j, x, y)
+}
+// 番兵を含まない物体数。
+pub fn Bands2.len(b: Bands2) -> u64 { b.whole.len() }
+pub fn Bands2.position(b: Bands2, i: u64) -> (f32, f32) {
+    if b.parts.len() == 0 { return b.whole.position(i) }
+    b.parts[b.home[i].part.to_u64()].w.position(b.home[i].at.to_u64())
+}
+pub fn Bands2.angle(b: Bands2, i: u64) -> f32 {
+    if b.parts.len() == 0 { return b.whole.angle(i) }
+    b.parts[b.home[i].part.to_u64()].w.angle(b.home[i].at.to_u64())
+}
+// vx, vy, 角速度。
+pub fn Bands2.velocity(b: Bands2, i: u64) -> (f32, f32, f32) {
+    if b.parts.len() == 0 { return b.whole.velocity(i) }
+    b.parts[b.home[i].part.to_u64()].w.velocity(b.home[i].at.to_u64())
+}
+pub fn Bands2.set_velocity(mut b: Bands2, i: u64, vx: f32, vy: f32, spin: f32) {
+    if b.parts.len() == 0 {
+        b.whole.set_velocity(i, vx, vy, spin)
+        return
+    }
+    let h = b.home[i]
+    b.parts[h.part.to_u64()].w.set_velocity(h.at.to_u64(), vx, vy, spin)
+    if moves2(b.whole, i) { return }
+    // 固定物の写しは、それぞれの帯が自分で進める。
+    for n in 0..b.copies[i].len() { b.parts[b.copies[i][n].part.to_u64()].w.set_velocity(b.copies[i][n].at.to_u64(), vx, vy, spin) }
+}
+// 休んでいる物体の数。
+pub fn Bands2.resting(b: Bands2) -> u64 {
+    let n = b.whole.resting
+    for q in 0..b.bands { if q < b.parts.len() { n += b.parts[q].w.resting } }
+    n
+}
+pub fn Bands2.stats(b: Bands2) -> Stats {
+    let s = b.whole.stats()
+    for part in b.parts {
+        let p = part.w.stats()
+        s = Stats { pairs: s.pairs + p.pairs, points: s.points + p.points, depth: std.num.max(s.depth, p.depth), colors: std.num.max(s.colors, p.colors), batches: s.batches + p.batches }
+    }
+    s
+}

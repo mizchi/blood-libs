@@ -1,49 +1,63 @@
 # Blood Playground
 
-[Blood](https://blood-lang.org/) 0.0.22 を使った CLI とライブラリの実験集。ブラウザで動く WAL のモデル検査器もある。
+Experiments with command line tools and libraries written in [Blood](https://blood-lang.org/) 0.0.22. There is also a model checker for the WAL that runs in the browser.
 
-[Blood で速くする方法](PERFORMANCE.md) に、どこを測り、どの処理をループの外に出し、いつ `@inline(always)` を試すかをまとめた。
+[How to make Blood code fast](PERFORMANCE.md) covers what to measure, which work to move out of loops, and when to try `@inline(always)`.
 
-## MoonBit から移植したライブラリ
+## Libraries ported from MoonBit
 
-[`ripple`、`pixelmatch`、`image` の PNG 処理、`parquet` の使い方と対応範囲](PORTS.md) に、Blood の API と元実装との比較手順をまとめた。
+[How to use `ripple`, `pixelmatch`, the PNG part of `image`, and `parquet`, and what they cover](PORTS.md) describes the Blood APIs and how to compare them with the original implementations.
 
 ```sh
-just ripple           # 入力を 7 回更新し、クエリの結果と累積実行回数を表示
-just pixelmatch       # 2 画素を比較するデモ
-just png count a.png b.png       # PNG 2 枚の差分画素数
+just ripple           # update the inputs 7 times; show query results and how often queries ran in total
+just pixelmatch       # demo that compares two pixels
+just png count a.png b.png       # number of pixels that differ between two PNG files
 just png diff a.png b.png > diff.png
-just png diff a.png b.png --fast > fast.png  # 速度優先の可逆圧縮
-just png-test          # MoonBit、libpng との相互運用テスト
-just png-bench         # PNG 読み書きとフィルタの計測
-just ports-bench      # pixelmatch の SIMD と並列化、ripple と parquet の計測
-just ports-bench --moonbit  # MoonBit ネイティブ版と同じ入力で比較
-just ports-bench --moonbit-byte  # pixelmatch の Int32 版・Byte 版と Blood 版を比較
+just png diff a.png b.png --fast > fast.png  # lossless compression that favours speed
+just png-test          # interoperability tests with MoonBit and libpng
+just png-bench         # measure PNG reading, writing and filters
+just ports-bench      # measure SIMD and threads in pixelmatch, and ripple and parquet
+just ports-bench --moonbit  # compare with the native MoonBit versions on the same input
+just ports-bench --moonbit-byte  # compare the Int32 and Byte versions of pixelmatch with the Blood version
 sample=$(mktemp)
 just parquet encode examples/columns.json > "$sample"
-just parquet "$sample" amount id  # NULL を含む整数列を指定順に読み出す
-just ports-test       # 3 ライブラリのテストと MoonBit 版との照合
+just parquet "$sample" amount id  # read integer columns with NULLs, in the order given
+just ports-test       # tests of the 3 libraries, and comparison with the MoonBit versions
 ```
 
-[計測条件と結果](bench/PORTS.md) に、画像の差分密度、アンチエイリアス判定、スレッド数による速度差をまとめた。
+[Measurement conditions and results](bench/PORTS.md) shows how speed changes with the share of differing pixels, with anti-aliasing detection and with the number of threads.
 
-## Wasm ランタイム
+## Wasm runtime
 
-WebAssembly のモジュールとコンポーネントをネイティブの実行ファイルにして動かす。初回は機械語へ直接変換してすぐに始め、次からは C を経て Clang で最適化した版を使う。Component Model の `async` と WASI 0.3（`cli`、`clocks`、`random`、`filesystem`）に対応する。
+Runs WebAssembly modules and components by turning them into native executables. The first run translates straight to machine code so the program starts at once; later runs use a version that goes through C and is optimised by Clang. It supports `async` in the Component Model, and WASI 0.3 (`cli`, `clocks`, `random` and `filesystem`).
 
 ```sh
-just wasm-rt run --dir . app.wasm one two   # 実行
-just wasm-rt compile app.wasm app           # 単体の実行ファイルにする
-just wasm-rt-test                           # 公式の仕様テストと WASI のテスト
-just wasm-rt-bench                          # PATH にある他のランタイムと比較
-just wasm-rt-bench-async                    # 非同期の呼び出しとストリームを Wasmtime と比較
+just wasm-rt run --dir . app.wasm one two   # run
+just wasm-rt compile app.wasm app           # make a standalone executable
+just wasm-rt-test                           # the official specification tests and the WASI tests
+just wasm-rt-bench                          # compare with the other runtimes on PATH
+just wasm-rt-bench-async                    # compare async calls and streams with Wasmtime
 ```
 
-[対応範囲としくみ](WASM.md) と [計測結果](bench/WASM.md) を分けて書いた。
+[What it supports and how it works](WASM.md), and [measurement results](bench/WASM.md).
 
-## crates.io の上位 crate を移植したライブラリ
+## Physics engines
 
-Blood の標準ライブラリーにも公式パッケージにもない 156 個を、上位 3000 位までから選んで移植した。暗号、文字コード、HTML と CSS、データ形式、画像やフォントなどがある。[移植した crate の一覧](CRATES.md) から、使い方と元の crate との違いをたどれる。
+[2D and 3D rigid bodies, falling particles in the style of Noita, and breakable 3D voxels](PHYSICS.md), written with only the standard library of Blood.
+
+![A building is hit by a wrecking ball and blown up at its base](physics/images/voxel.png)
+
+```sh
+just physics-demo voxel > voxel.png  # sand and rigid2 are there too
+just physics-test                    # 4 kinds of tests
+just physics-bench                   # measure; arguments add Box2D, Box3D, Rapier and others to the comparison
+```
+
+[Measurement conditions and results](bench/PHYSICS.md) compares the speed with existing engines, and says what reached 10 times their speed and what did not.
+
+## Libraries ported from the top crates of crates.io
+
+156 crates that neither the standard library nor the official packages of Blood provide, picked from the top 3000 and ported. They cover cryptography, character encodings, HTML and CSS, data formats, images, fonts and more. [The list of ported crates](CRATES.md) leads to how to use each one and how it differs from the original.
 
 ```blood
 let page = playground.html.parse("<ul><li>1<li class=x>2</ul>")
@@ -52,48 +66,48 @@ page.text(found[0]) // "2"
 ```
 
 ```sh
-just crates-test                     # テスト、文書の例、元の crate との照合
-python3 tests/crates/check.py html   # 選んだものだけ照合する
-just crates-tables                   # 文字の表などの *_data.blood を作り直す
+just crates-test                     # tests, the examples in the notes, and comparison with the original crates
+python3 tests/crates/check.py html   # compare only the ones you pick
+just crates-tables                   # regenerate the *_data.blood files, such as character tables
 ```
 
-## SQLite を Blood で書き直す
+## SQLite rewritten in Blood
 
-[対応範囲、本家との照合結果、互換を直す手順](SQLITE.md)。SQLite 3.55.0 と同じファイルを読み書きし、同じ SQL に同じ値・列名・エラーを返すことを目標にする。
+[What is covered, how it compares with the original, and how to fix incompatibilities](SQLITE.md). The goal is to read and write the same files as SQLite 3.55.0, and to return the same values, column names and errors for the same SQL.
 
 ```sh
 just sqlite :memory: "SELECT sqlite_version(), json('{ \"a\": 1 }')"
 just sqlite demo.db "CREATE TABLE t(id INTEGER PRIMARY KEY, name); INSERT INTO t(name) VALUES('りんご')"
 just sqlite --header demo.db "SELECT * FROM t"
-just sqlite demo.db < script.sql   # SQL を標準入力から読む
-just sqlite-test                   # 本家との差分テスト
-just sqlite-audit                  # 未対応の機能を含めた監査
-just sqlite-bench                  # 本家との速度比較
+just sqlite demo.db < script.sql   # read SQL from standard input
+just sqlite-test                   # differential tests against the original
+just sqlite-audit                  # audit that includes features not supported yet
+just sqlite-bench                  # compare speed with the original
 ```
 
-## FlatBuffers で KV スナップショットを読み書きする
+## Reading and writing KV snapshots with FlatBuffers
 
 ```sh
-just flat                                      # メモリ上で書いて読み戻す
-just flat-derive                               # Entry と Snapshot の生成コードを表示
-just flat schema                               # 生成した .fbs を標準出力に表示
-just flat-schema                               # examples/snapshot.fbs を更新
-just flat-test                                 # 生成物の一致と flatc との相互運用を確認
-just flat-bench                                # Blood の JSON、FlatBuffers、公式 C++ 版を実測
+just flat                                      # write in memory and read back
+just flat-derive                               # show the generated code of Entry and Snapshot
+just flat schema                               # print the generated .fbs to standard output
+just flat-schema                               # update examples/snapshot.fbs
+just flat-test                                 # check that the generated files match, and interoperability with flatc
+just flat-bench                                # measure JSON and FlatBuffers in Blood, and the official C++ version
 just flat encode examples/snapshot.json > demo.bkvs
 just flat get demo.bkvs 言語                    # 日本語 🩸
-just flat decode demo.bkvs                     # 全件を JSON で表示
-just flat export playground.wal > export.bkvs  # 既存の WAL から最新の値を取り出す
-just flat get-sorted export.bkvs name 言語      # 整列を一度検査し、指定順に二分探索
+just flat decode demo.bkvs                     # show all entries as JSON
+just flat export playground.wal > export.bkvs  # take the latest values out of an existing WAL
+just flat get-sorted export.bkvs name 言語      # check the order once, then binary search in the order given
 ```
 
-[スキーマ](examples/snapshot.fbs) は識別子が `BKVS` で、`Snapshot` に 64 ビットの `revision` と `Entry` のベクタを持つ。各 `Entry` の `key` と `value` は必須の UTF-8 文字列。空文字列も使える。`encode` と `export` はバイナリを標準出力に書く。出力先には入力と異なるファイルを使う。
+[The schema](examples/snapshot.fbs) has the identifier `BKVS`. `Snapshot` holds a 64-bit `revision` and a vector of `Entry`. The `key` and `value` of each `Entry` are required UTF-8 strings, and may be empty. `encode` and `export` write binary data to standard output. Send it to a file other than the input.
 
-[ベンチマークの結果と再現手順](bench/README.md) に、書き込み・全件復元・先頭と末尾の検索・出力サイズをまとめた。
+[Benchmark results and how to reproduce them](bench/README.md) covers writing, restoring everything, looking up the first and last entries, and output size.
 
-### 構造体から .fbs と読み書きを生成する
+### Generating the .fbs, reading and writing from structs
 
-[`Entry` と `Snapshot`](flat_snapshot.blood) がスキーマの定義元。`@derive` を付けると、[Blood で書いた deriver](flat_derive.blood) がコンパイル時に型と既定値を読み、`read_table`、`write_table` と同じ情報から [.fbs の文字列](flat_schema.blood) を生成する。
+[`Entry` and `Snapshot`](flat_snapshot.blood) are where the schema is defined. With `@derive`, [a deriver written in Blood](flat_derive.blood) reads the types and defaults at compile time, and generates [the text of the .fbs](flat_schema.blood) from the same information as `read_table` and `write_table`.
 
 ```blood
 @derive(playground.flatbuffers.FlatBuffers, std.Json, Eq)
@@ -105,7 +119,7 @@ pub struct Snapshot {
 }
 ```
 
-ルート型を指定すると、その型が参照するテーブルも 1 回ずつ出力される。名前空間、4 バイトの識別子、拡張子はルート型の属性を使う。`Snapshot` のバイナリ読み書きも同じ属性から識別子を取得する。
+Given a root type, the tables it refers to are also written, once each. The namespace, the 4-byte identifier and the extension come from the attributes of the root type. Reading and writing `Snapshot` as binary data takes the identifier from the same attributes.
 
 ```blood
 let fbs = playground.flatbuffers.FlatBuffers.schema<Snapshot>()
@@ -114,34 +128,34 @@ let bytes = playground.flatbuffers.encode(value, id)?
 let restored = playground.flatbuffers.decode<Snapshot>(bytes.view_of(), id)?
 ```
 
-| Blood のフィールド | .fbs の対応 | 読み書きの規則 |
+| Field in Blood | In the .fbs | Rules for reading and writing |
 |---|---|---|
-| `u64` | `ulong` | 整数リテラルの既定値を利用。未指定なら 0。既定値と等しい値は書き込まない |
-| `str` | `string (required)` | 必須。空文字列も保存する |
-| `Vec<T>` | `[T] (required)` | 必須。要素の型にも `FlatBuffers` が必要 |
+| `u64` | `ulong` | Uses a default given as an integer literal, or 0 if there is none. A value equal to the default is not written |
+| `str` | `string (required)` | Required. Empty strings are stored too |
+| `Vec<T>` | `[T] (required)` | Required. The element type needs `FlatBuffers` too |
 
-型を変更したら `just flat-schema` で [配布用スキーマ](examples/snapshot.fbs) を再生成する。生成には Blood だけを使う。`just flat-test` は保存済みのファイルと生成結果が違えば失敗し、一致したら生成結果を `flatc` に渡す。
+After changing a type, regenerate [the schema to distribute](examples/snapshot.fbs) with `just flat-schema`. Generating it needs only Blood. `just flat-test` fails if the saved file differs from the generated text, and passes the generated text to `flatc` if they match.
 
-フィールド番号は宣言順で 0 から始まる。[スキーマの変更規則](https://flatbuffers.dev/evolution/) に沿って、既存フィールドの位置を変えずに末尾へ `epoch: u64 = 7` を追加する例を [テスト](flat_snapshot_tests.blood) に入れた。新しい型で旧データを読むと `epoch` は 7 になる。旧型で新しいデータを読むと追加フィールドを読み飛ばす。
+Fields are numbered from 0 in the order they are declared. Following [the rules for changing a schema](https://flatbuffers.dev/evolution/), [the tests](flat_snapshot_tests.blood) include an example that adds `epoch: u64 = 7` at the end without moving the existing fields. Reading old data with the new type gives an `epoch` of 7. Reading new data with the old type skips the added field.
 
-### コンパイル時のレイアウト特殊化
+### Layout specialised at compile time
 
-[`emit_header`](flat_derive.blood) がフィールドの型から vtable の長さ、本体の固定部分の長さ、各参照の位置を計算し、リトルエンディアンの 64 ビット定数と末尾の 32 ビット定数にまとめる。`Entry` の場合は 16 ビットの値 `[8, 12, 4, 8]` が 1 個の定数になり、ベクタの先頭要素でだけ書き込む。`just flat-derive` で展開結果を確認できる。
+[`emit_header`](flat_derive.blood) computes the length of the vtable, the length of the fixed part of the body and the position of each reference from the field types, and packs them into little-endian 64-bit constants and a final 32-bit constant. For `Entry`, the 16-bit values `[8, 12, 4, 8]` become one constant, which is written only for the first element of the vector. `just flat-derive` shows the expanded code.
 
-[`Snapshot` の書き込み](flat_writer.blood) では、既定値で省略できる `revision` の位置を最初は 0 とし、値がある場合にだけ本体のサイズとフィールド位置を補う。文字列などの相対オフセットは子要素の位置が決まった時点で埋める。[読み込み処理](flatbuffers.blood) は [FlatBuffers のバイナリ形式](https://flatbuffers.dev/internals/) に従い、入力の vtable から位置を調べる。
+When [writing `Snapshot`](flat_writer.blood), the position of `revision`, which can be left out when it has its default value, starts as 0. The body size and the field position are filled in only when there is a value. Relative offsets, such as those of strings, are filled in once the positions of the children are known. [Reading](flatbuffers.blood) follows [the binary format of FlatBuffers](https://flatbuffers.dev/internals/) and finds positions from the vtable of the input.
 
-### バッファから直接値を読む
+### Reading values straight from the buffer
 
-キー検索用の `SnapshotView` は手書きで、必要な範囲だけを借りる。
+`SnapshotView`, for looking up keys, is written by hand and borrows only the range it needs.
 
 ```blood
 let view = playground.snapshot.open(bytes.view_of())?
-let value = view.lookup("言語")?  // Option<[u8]>。元のバッファを借りる
+let value = view.lookup("言語")?  // Option<[u8]>, borrowed from the original buffer
 ```
 
-`get` はファイルを一度メモリに読み込み、先頭からキーを調べ、最初に一致した値だけを読む。到達したフィールドの境界や UTF-8 を検査する。全件を検査して復元するには `decode` を使う。[テスト](flat_snapshot_tests.blood) では 64 KiB の値を探す `open` と `lookup` に、ヒープ確保とバッファコピーの上限をそれぞれ 0 回とする `@budget` を付けている。
+`get` reads the file into memory once, checks the keys from the start, and reads only the first value whose key matches. It checks the bounds and the UTF-8 of the fields it reaches. To check and restore every entry, use `decode`. In [the tests](flat_snapshot_tests.blood), the `open` and `lookup` that find a 64 KiB value have a `@budget` that allows 0 heap allocations and 0 buffer copies.
 
-### ソート済みキーを二分探索する
+### Binary search over sorted keys
 
 ```blood
 let sorted = playground.snapshot.open(bytes.view_of())?.sorted()?
@@ -149,26 +163,26 @@ let name = sorted.lookup("name")?
 let language = sorted.lookup("言語")?
 ```
 
-[`sorted()`](flat_snapshot.blood) は全キーの参照先・長さ・終端・UTF-8 と、バイト順の整列を一度確認する。降順になった箇所で `NotSorted { index }` を返す。全行でキーの位置が共通なら、その相対位置をビューに保存する。行ごとに違う場合は各行の vtable を参照する。
+[`sorted()`](flat_snapshot.blood) checks once, for every key, where it points, its length, its terminator and its UTF-8, and that the keys are in byte order. Where the order goes down, it returns `NotSorted { index }`. If the key is at the same position in every row, that relative position is kept in the view. If it varies by row, the vtable of each row is consulted.
 
-`SortedSnapshotView` は同じ不変バッファを借り続けるため、検索時にキーの形式を再検査せず、O(log n) 回の比較で探せる。重複時は先頭の値を返す。値の検査は一致した要素だけに行う。初回の全キー検査とビュー再利用時の時間は [ベンチマーク](bench/README.md) で分けて測っている。
+`SortedSnapshotView` keeps borrowing the same immutable buffer, so a lookup does not check the form of the keys again and takes O(log n) comparisons. With duplicate keys it returns the first value. Only the value of the matching element is checked. [The benchmark](bench/README.md) measures the first check of all keys separately from reusing the view.
 
-`get-sorted FILE KEY...` は 1 回の起動で整列を 1 回検査し、キーの指定順に値を改行区切りで出力する。見つからないキーで終了コード 1、未整列や不正な入力で 2 を返す。単発の読み取りや、入力の並びを保存する `encode` の結果には従来の `get` も使える。
+`get-sorted FILE KEY...` checks the order once per run and prints the values one per line, in the order of the keys given. The exit code is 1 if a key is not found, and 2 if the input is unsorted or invalid. For single reads, and for the output of `encode`, which keeps the order of its input, plain `get` works too.
 
-`export` は書き込みを終えた WAL のコピーをメモリ上で復旧し、削除済みのキーを除いてキーのバイト順に出力する。元のファイルはロックも変更もしない。WAL にはリビジョン番号がないため、`revision` は既定値の 0 を使う。
+`export` recovers a copy of a WAL that is no longer being written, in memory, and writes the keys that have not been deleted in byte order. It neither locks nor changes the original file. A WAL has no revision number, so `revision` is the default, 0.
 
-`just flat-test` は Blood のテストと [公式コンパイラとの相互運用テスト](tests/flat_interop.py) を実行する。後者には Python 3 と [flatc](https://flatbuffers.dev/flatc/) が必要。macOS では `brew install flatbuffers` で導入できる。`FLATC`、`PATH`、`.blood/tools/flatc` の順に探す。通常の読み書きは Blood だけで動く。
+`just flat-test` runs the Blood tests and [interoperability tests with the official compiler](tests/flat_interop.py). The latter need Python 3 and [flatc](https://flatbuffers.dev/flatc/), which `brew install flatbuffers` installs on macOS. It is looked for in `FLATC`, then `PATH`, then `.blood/tools/flatc`. Ordinary reading and writing needs only Blood.
 
-## WAL の差分で 3 つの言語機能を試す
+## Three language features, tried on the difference between WALs
 
 ```sh
-just kv-diff                         # メモリ上のサンプルを比較
-just kv-diff before.wal after.wal    # 保存済みの WAL を比較
-just kv-derive                       # コンパイラが生成した render を表示
-just kv-linear                       # 一時パッケージで 3 件のコンパイルエラーを確認
+just kv-diff                         # compare samples in memory
+just kv-diff before.wal after.wal    # compare saved WALs
+just kv-derive                       # show the render that the compiler generated
+just kv-linear                       # check for 3 compile errors in a temporary package
 ```
 
-サンプルでは `message` を上書きし、`tmp` を削除して `language` を追加した後にコンパクションする。出力は変更のあったキーだけで、各行のキーはソートされる。
+The sample overwrites `message`, deletes `tmp`, adds `language` and then compacts. Only keys that changed are printed, and the keys on each line are sorted.
 
 ```text
 added (1) ["language"]
@@ -176,17 +190,17 @@ changed (1) ["message"]
 removed (1) ["tmp"]
 ```
 
-比較には書き込みが完了した 2 ファイルを使う。読み取り時に元ファイルをロックしない。それぞれをメモリに読み込み、タスクごとの `MemFs` で復旧するため、書きかけの末尾が見つかっても元ファイルは変わらない。片方が読めない場合や破損が見つかった場合は、差分を出さずにファイル名とエラーを標準エラーに出力する。
+Compare two files that are no longer being written: the original files are not locked while reading. Each is read into memory and recovered in a `MemFs` of its own task, so the original files do not change even if a half-written tail is found. If either cannot be read or is found to be corrupt, no difference is printed, and the file name and the error go to standard error.
 
 ### Linear Types
 
-[Store](kv.blood) は `linear struct` で、所有者は終了までにちょうど 1 回、値を消費する。[snapshot_from_wal](kv.blood) は `Store.open` の直後に `defer db.close()` を登録する。`close(move db)` が所有権を受け取るので、もう一度閉じようとするとコンパイルエラーになる。
+[Store](kv.blood) is a `linear struct`: its owner consumes the value exactly once before the end. [snapshot_from_wal](kv.blood) registers `defer db.close()` right after `Store.open`. `close(move db)` takes ownership, so trying to close it again is a compile error.
 
-[失敗例](examples/linear.blood.fail) では閉じ忘れが `linear_not_consumed`、二重クローズが `use_after_move` になる。`fork` の戻り値も linear なので、受け取ったまま放置すると拒否される。`just kv-linear` はこの 3 件が揃った場合に成功する。実行には Python 3 を使う。
+In [the failing examples](examples/linear.blood.fail), forgetting to close gives `linear_not_consumed` and closing twice gives `use_after_move`. What `fork` returns is linear too, so receiving it and leaving it alone is refused. `just kv-linear` succeeds when all 3 errors appear. It needs Python 3.
 
 ### Metaprogramming
 
-[KeyGroups](kv_diff.blood) は自作のトレイト。`@derive(KeyGroups)` を付けると、コンパイル時に Blood で書いた `derive_key_groups` が `Diff` のフィールドを読み、各フィールドに対する `print_group` 呼び出しを生成する。`Diff` のフィールド順を変えて `just kv-derive` を実行すると、生成される呼び出しの順番も変わる。
+[KeyGroups](kv_diff.blood) is a trait defined here. With `@derive(KeyGroups)`, `derive_key_groups`, which is written in Blood, reads the fields of `Diff` at compile time and generates a call to `print_group` for each. If you reorder the fields of `Diff` and run `just kv-derive`, the order of the generated calls changes too.
 
 ### Structured Concurrency
 
@@ -195,29 +209,29 @@ let (left, right) = all { load(before)?, load(after)? }
 compare(left, right)
 ```
 
-[diff_wals](kv_diff.blood) は `PoolTasks` で両方の読み込みと復旧を並行に実行する。戻り値の順番は記述順。片方が失敗すると、もう片方にキャンセルを要求し、終了を待ってからエラーを伝える。`all` を抜けた後に子タスクは残らない。
+[diff_wals](kv_diff.blood) reads and recovers both files concurrently on `PoolTasks`. The results come back in the order written. If one fails, the other is asked to cancel, and the error is passed on after it has finished. No child task is left once `all` has been left.
 
-## ブラウザで WAL の復旧を比較する
+## Comparing WAL recovery in the browser
 
 ```sh
-just model-web          # ビルドして http://127.0.0.1:8765/ で起動
-just model-web 9000     # 別のポートを使う場合
+just model-web          # build and serve at http://127.0.0.1:8765/
+just model-web 9000     # use another port
 ```
 
-最初は同期を省いたモデルの反例を表示する。「再生」で初期状態から 5 手を追える。「同期あり」に切り替えると、同じ手順で親ディレクトリを同期した場合と比較できる。手順の途中でも切り替えられる。
+The page is in Japanese. It first shows the counterexample of a model that leaves out a sync. 「再生」 (Play) walks through 5 steps from the initial state. Switching to 「同期あり」 (With sync) compares it with the same steps when the parent directory is synced. You can switch in the middle of the steps too.
 
-| 親ディレクトリの同期 | 検査結果 | 記録された状態と遷移 | 最後に成功した値 | 電源断後 |
+| Sync of the parent directory | Result | States and transitions recorded | Last value that succeeded | After power loss |
 |---|---|---|---|---|
-| なし（意図的な変更） | Violated、最短の反例で停止 | 24 状態・84 遷移 | new | old |
-| あり（現行手順） | Proved、有限モデルの探索完了 | 12 状態・42 遷移 | new | new |
+| No (changed on purpose) | Violated, stopped at the shortest counterexample | 24 states, 84 transitions | new | old |
+| Yes (the current procedure) | Proved, the finite model was fully explored | 12 states, 42 transitions | new | new |
 
-「全状態」でノードを選ぶと、値とその状態からの遷移を調べられる。番号は各探索で発見した順番。同じ状態を再訪すると同じ番号になる。矢印キーで前後に移動できる。
+Under 「全状態」 (All states), choosing a node shows its values and the transitions from that state. Numbers are in the order each search found the states, and a state that is visited again keeps its number. The arrow keys move back and forth.
 
-[ブラウザ版の入口](kv_checker.blood) はテストと同じ [1 キーの状態機械](kv_protocol.blood) を Blood の `verify` で探索し、判定・状態・遷移・経路を JSON で返す。[画面](web/app.js) は結果を描画する。実際のストアの検査は `just kv-model` で行う。
+[The entry point of the browser version](kv_checker.blood) explores the same [state machine with 1 key](kv_protocol.blood) as the tests, using `verify` of Blood, and returns the verdict, states, transitions and path as JSON. [The page](web/app.js) draws the result. The actual store is checked with `just kv-model`.
 
-ブラウザ版のビルドには WebAssembly 対応の Clang と `wasm-ld`、ローカル配信には Python 3 を使う。`just model-wasm` は `wasm32-unknown-unknown` 向けの `web/checker.wasm` だけを生成する。画面は `web/` 内の静的ファイルで動く。
+Building the browser version needs Clang with WebAssembly support and `wasm-ld`, and serving it locally needs Python 3. `just model-wasm` only generates `web/checker.wasm` for `wasm32-unknown-unknown`. The page runs from the static files in `web/`.
 
-ブラウザテストには Node.js 24 以降、pnpm、Playwright と `wasm-tools` を使う。Blood のソース探索と pnpm のシンボリックリンクが干渉しないよう、テスト環境は `.e2e/` に分けている。
+The browser tests use Node.js 24 or later, pnpm, Playwright and `wasm-tools`. The test environment is kept apart in `.e2e/`, so that the symbolic links of pnpm do not get in the way when Blood looks for sources.
 
 ```sh
 pnpm --dir .e2e install --frozen-lockfile
@@ -225,37 +239,37 @@ pnpm --dir .e2e exec playwright install chromium
 just model-test
 ```
 
-## WAL 付き KV ストア
+## A KV store with a WAL
 
-キーも値も UTF-8 文字列。次のコマンドはそれぞれ別プロセスで動く。起動するたびに `playground.wal` を先頭から再生して、キーごとの最新値とレコードのサイズを復元する。
+Keys and values are UTF-8 strings. Each command below runs in its own process. On every start, `playground.wal` is replayed from the beginning to restore the latest value of each key and the sizes of the records.
 
 ```sh
 just kv put name mizchi
 just kv get name                 # mizchi
-just kv put name 'Blood KV'      # 同じキーを更新
+just kv put name 'Blood KV'      # update the same key
 just kv list                     # {"name":"Blood KV"}
 just kv delete name
 just kv list                     # {}
-just kv --db demo.wal put x 42   # 保存先を指定
+just kv --db demo.wal put x 42   # choose where to store
 just kv --db demo.wal get x      # 42
 ```
 
-`get` でキーがなければ終了コードは 1。空文字列は値として保存できる。`delete` は存在しないキーにも使える。引数の誤り、ロック競合、I/O エラー、ログ破損では CLI は 2 を返す。
+The exit code of `get` is 1 if there is no such key. An empty string can be stored as a value. `delete` also works on keys that do not exist. For wrong arguments, a lock held by another process, I/O errors and a corrupt log, the CLI returns 2.
 
-### WebAssembly で実行する
+### Running as WebAssembly
 
 ```sh
-just wasm-demo    # dist/kv.wasm をビルドし、Wasmtime で examples/kv.json を実行
-just wasm-test    # Wasm の検証、ネイティブ版との出力比較、WAL の読み込み
-just wasm         # ビルドだけ
+just wasm-demo    # build dist/kv.wasm and run examples/kv.json in Wasmtime
+just wasm-test    # validate the Wasm, compare its output with the native version, and read a WAL
+just wasm         # only build
 ```
 
-ターゲットは `wasm32-wasip1`（WASI Preview 1）。ビルドには WebAssembly 対応の Clang と `wasm-ld`、実行には Wasmtime、検証には `wasm-tools` を使う。macOS では Homebrew LLVM と LLD を探し、`wasm-ld` がなければ rustup の stable に含まれるものも探す。`BLOOD_CC` と `BLOOD_WASM_LD` で指定することもできる。
+The target is `wasm32-wasip1` (WASI Preview 1). Building needs Clang with WebAssembly support and `wasm-ld`, running needs Wasmtime, and validating needs `wasm-tools`. On macOS, LLVM and LLD from Homebrew are looked for, and if there is no `wasm-ld`, the one that comes with stable in rustup is tried too. You can also set them with `BLOOD_CC` and `BLOOD_WASM_LD`.
 
-[Blood 0.0.22 の WASI 対応](https://github.com/anomalyco/blood/blob/v0.0.22/docs/guide/ffi.md#webassembly) は標準入出力に限られる。[Wasm 版の入口](kv_wasm.blood) では `MemFs` を使い、ネイティブ版と同じ KV ストアを動かす。入力は標準入力から EOF までまとめて読む。
+[WASI support in Blood 0.0.22](https://github.com/anomalyco/blood/blob/v0.0.22/docs/guide/ffi.md#webassembly) is limited to standard input and output. [The entry point of the Wasm version](kv_wasm.blood) uses `MemFs` to run the same KV store as the native version. Input is read from standard input all at once, up to EOF.
 
-- [JSON のコマンド配列](examples/kv.json) を渡すと、同じメモリ上の WAL で順に実行する。各コマンドは CLI の引数を文字列で並べた配列。最初のエラーで停止する。`--db` のパスもメモリ内にあり、終了すると消える。
-- ネイティブ版で作成した WAL を渡すと、コピーを復元して最新のキーと値を JSON で出力する。元のファイルは変更しない。
+- Given [an array of commands in JSON](examples/kv.json), it runs them in order on the same WAL in memory. Each command is an array of strings, the arguments of the CLI. It stops at the first error. Paths given to `--db` are in memory too and disappear at the end.
+- Given a WAL made by the native version, it restores a copy and prints the latest keys and values as JSON. The original file is not changed.
 
 ```sh
 echo '[["put","x","42"],["get","x"]]' | wasmtime dist/kv.wasm
@@ -263,93 +277,93 @@ just kv --db demo.wal put x 42
 wasmtime dist/kv.wasm < demo.wal    # {"x":"42"}
 ```
 
-### コンパクション
+### Compaction
 
-`put` と `delete` の確定後、次の両方を満たすと自動で WAL を書き直し、現在のキーごとに最新の `Put` だけを残す。
+After a `put` or `delete` is committed, the WAL is rewritten automatically if both of these hold, leaving only the latest `Put` of each current key.
 
-- 上書き・削除された `Put` と `Delete` レコードの合計が **64 KiB 以上**
-- それらが全レコードの合計バイト数の **50% 以上**（ファイル先頭の 8 バイトを除く）
+- Overwritten or deleted `Put` records and `Delete` records add up to **64 KiB or more**
+- They make up **50% or more** of the bytes of all records (not counting the first 8 bytes of the file)
 
-判定は書き込みごとに行い、条件を満たした書き込みは整理の完了を待つ。`get` と `list` では自動実行しない。`--compact-bytes N` でそのコマンドの最低バイト数を変更できる。0 は自動実行を無効にする。手動の `compact` はどちらの条件にも関係なく実行できる。
+This is checked on every write, and a write that meets the conditions waits until compaction is done. `get` and `list` never start it. `--compact-bytes N` changes the minimum number of bytes for that command, and 0 turns automatic compaction off. `compact` can be run by hand whether or not the conditions hold.
 
 ```sh
 just kv --db auto.wal put x old
-just kv --db auto.wal --compact-bytes 1 put x new  # 同じ長さの値で上書きすると不要分がちょうど半分
+just kv --db auto.wal --compact-bytes 1 put x new  # overwriting with a value of the same length makes exactly half unneeded
 just kv --db auto.wal get x                        # new
 just kv --db demo.wal --compact-bytes 0 put x 43
-just kv --db demo.wal compact    # キー数と処理前後のバイト数を表示
+just kv --db demo.wal compact    # show the number of keys and the bytes before and after
 just kv --db demo.wal get x      # 43
 ```
 
-自動コンパクションだけが失敗した場合、更新は確定済みなので CLI は標準出力に `OK`、標準エラーに警告を出し、終了コード 0 を返す。次に条件を満たす書き込みで再試行する。Blood のコードからは `Store.open(path, 1024)` のように最低バイト数を指定し、`db.last_auto_compaction()` で直前の書き込みに伴う整理の結果を確認できる。
+If only the automatic compaction fails, the update is already committed, so the CLI prints `OK` to standard output and a warning to standard error, and exits with 0. The next write that meets the conditions tries again. From Blood code, give the minimum number of bytes as in `Store.open(path, 1024)`, and use `db.last_auto_compaction()` to see how the compaction that came with the last write went.
 
-[Store.compact](kv_compact.blood) は同じディレクトリに新しい WAL を作り、同期後に `rename` で一括置換する。処理中は新旧のファイルを排他ロックし、置換後は新しいファイルにロックを引き継ぐ。そのまま同じ `Store` で追記できる。
+[Store.compact](kv_compact.blood) makes a new WAL in the same directory, syncs it, and replaces the old one in one step with `rename`. Both files are locked exclusively meanwhile, and after the replacement the lock carries over to the new file. You can go on appending with the same `Store`.
 
-新しい WAL を置く空き容量が必要。置換前に書き出しが失敗すれば元の WAL が残る。置換後に親ディレクトリの同期が失敗した場合は、再オープンするまで追記と再コンパクションを拒否する。複数のハードリンクを持つ WAL は、リンクごとに内容が分かれてしまうため対象外。
+There has to be enough free space for the new WAL. If writing it fails before the replacement, the original WAL remains. If syncing the parent directory fails after the replacement, appending and compacting again are refused until the store is reopened. A WAL with several hard links is not supported, because the contents would then differ from link to link.
 
-### ディスクに書いてからメモリを更新する
+### Writing to disk before updating memory
 
-1. [Store.open](kv.blood) は WAL を排他ロックし、確定済みのレコードを順に `apply` する。読み取りコマンドでもファイルの作成や末尾の修復が起こり得る。
-2. `Store.write` はログ末尾の 1 バイトを空けて本体を書き、`Fs.sync(fd, .Stable)` で同期する。空けた部分はゼロとして読める。
-3. その 1 バイトに確定印 `!` を書き、もう一度同期してから `apply` でメモリに反映する。CLI はここまで成功すると `OK` を返す。
+1. [Store.open](kv.blood) locks the WAL exclusively and passes the committed records to `apply` in order. Even commands that only read may create the file or repair its tail.
+2. `Store.write` leaves 1 byte free at the end of the log, writes the body, and syncs with `Fs.sync(fd, .Stable)`. The byte left free reads as zero.
+3. It writes the commit mark `!` into that byte, syncs again, and then updates memory with `apply`. The CLI prints `OK` once all of this has succeeded.
 
-[WAL の読み書き](kv_wal.blood) ではファイル先頭に `BKV-WAL1` を置く。各レコードは確定印、16 バイトのヘッダー、`@derive(std.Json)` が生成する更新内容の JSON からなる。ヘッダーの各整数はリトルエンディアンの u32。
+[Reading and writing the WAL](kv_wal.blood) puts `BKV-WAL1` at the start of the file. Each record is a commit mark, a 16-byte header, and the update as JSON generated by `@derive(std.Json)`. The integers in the header are little-endian u32.
 
 ```text
-! | BKV1 | JSON の長さ | JSON の CRC32 | ヘッダー先頭 12 バイトの CRC32 | JSON
+! | BKV1 | length of JSON | CRC32 of JSON | CRC32 of the first 12 bytes of the header | JSON
 ```
 
-未確定の末尾や途中で切れた最終レコードは、直前の境界まで切り詰める。確定済みの完全なレコードで CRC が合わない場合は、ファイルを変更せずに停止する。確定印の同期中にエラーが起きると、新旧どちらの値が残ったかは再オープンまでわからない。書き込み失敗後の同じ `Store` への追記は禁止している。
+An uncommitted tail, or a last record that was cut off, is truncated to the boundary before it. If the CRC of a complete, committed record does not match, it stops without changing the file. If an error occurs while syncing the commit mark, whether the old or the new value survived is not known until the store is reopened. After a failed write, appending to the same `Store` is not allowed.
 
-### 復旧を試す
+### Trying out recovery
 
 ```sh
-just kv-crash                       # 6 種類の障害シナリオを各 256 シードで実行し、置換中の中断も検査
-blood test kv_tests.blood           # 末尾切断、破損、排他制御など
-blood test kv_compact_tests.blood   # コンパクション後の追記、容量不足など
-blood test kv_auto_tests.blood      # 自動実行の境界、失敗後の再試行など
+just kv-crash                       # run 6 kinds of failure with 256 seeds each, and check interruptions during replacement
+blood test kv_tests.blood           # cut tails, corruption, exclusive locking and so on
+blood test kv_compact_tests.blood   # appending after compaction, running out of space and so on
+blood test kv_auto_tests.blood      # the thresholds of automatic compaction, retrying after a failure and so on
 ```
 
-[テスト](kv_tests.blood) では `provide` でファイルシステムを `MemFs` や `SimFs` に差し替える。`SimDisk` では書き込みや同期が失敗するタイミングを指定し、電源断後の値を検証する。手元の WAL には触れない。
+[The tests](kv_tests.blood) replace the file system with `MemFs` or `SimFs` through `provide`. With `SimDisk` they choose when a write or a sync fails, and check the values after a power loss. They do not touch the WALs you have.
 
-[コンパクションのテスト](kv_compact_tests.blood) では `sim_fs_cut_sweep` を使い、各ファイル操作の前後で電源断を再現する。復旧後にキーと値が変わらず、WAL の末尾を修復せずに読めることを検査する。
+[The compaction tests](kv_compact_tests.blood) use `sim_fs_cut_sweep` to reproduce a power loss before and after each file operation. They check that keys and values are unchanged after recovery, and that the WAL can be read without repairing its tail.
 
-学習用の単一プロセス向けストア。1 更新の JSON は最大 16 MiB。起動時に WAL 全体を読み込む。値は平文で記録される。コンパクションは古いデータの安全な消去を保証しない。
+This is a store for learning, meant for a single process. The JSON of one update can be up to 16 MiB. The whole WAL is read on start. Values are stored in plain text. Compaction does not guarantee that old data is erased securely.
 
-### モデル検査で同期漏れを見つける
+### Finding a missing sync by model checking
 
 ```sh
 just kv-model
 ```
 
-Blood の [verify](https://github.com/anomalyco/blood/tree/v0.0.22/pkg/verify) を使う。次の 4 件は `just test` でも実行する。
+This uses [verify](https://github.com/anomalyco/blood/tree/v0.0.22/pkg/verify) of Blood. `just test` runs these 4 checks too.
 
-1. [親ディレクトリの同期](kv_protocol_tests.blood) を 1 キーの状態機械にする。書き込み成功を 1 手として扱い、置換前後の電源断、同期失敗、再オープンを含む 12 状態・42 遷移を探索する。復旧した値が最後に成功した更新と一致することを検査する。削除も更新に含める。
-2. 同期を省くようにモデルだけを変更し、下の最短の反例が出ることを検査する。続けて同じ操作列を現行の `Store` で実行し、`SimDisk` で電源断を起こして `new` が残ることを確かめる。
-3. [2 キーの参照モデル](kv_model_tests.blood) では `x` と `y` をともに `old` で初期化する。各キーの値は `old`、`new`、削除済みの 3 通り。手動コンパクション直後かどうかも区別し、3 × 3 × 2 = 18 状態を作る。各状態から 6 通りの更新と手動コンパクションを試す。
-4. [ブラウザに返す結果](kv_checker.blood) で、同期の有無を切り替えても操作列が一致し、電源断後の値だけが想定どおり変わることを確認する。
+1. [Syncing the parent directory](kv_protocol_tests.blood) is modelled as a state machine with 1 key. A successful write counts as one step, and 12 states and 42 transitions are explored, including power loss before and after the replacement, a failed sync, and reopening. It checks that the recovered value is that of the last update that succeeded. Deletions count as updates too.
+2. Only the model is changed to leave out the sync, and it checks that the shortest counterexample below appears. Then the same operations are run on the current `Store`, with a power loss from `SimDisk`, to confirm that `new` survives.
+3. [The reference model with 2 keys](kv_model_tests.blood) starts with both `x` and `y` set to `old`. Each key is `old`, `new` or deleted. Whether a manual compaction has just happened is distinguished as well, which makes 3 × 3 × 2 = 18 states. From each state, 6 updates and a manual compaction are tried.
+4. In [the result returned to the browser](kv_checker.blood), it confirms that the operations are the same with and without the sync, and that only the value after the power loss changes, as expected.
 
 ```text
 x = old
-→ 一時 WAL を同期 → rename → 親ディレクトリを同期せずに compact が成功を返す
-→ 同じ Store で x = new を確定 → 電源断で旧 WAL に戻る
-→ x = old （確定した更新が消えた）
+→ sync the temporary WAL → rename → compact reports success without syncing the parent directory
+→ commit x = new with the same Store → power loss brings back the old WAL
+→ x = old (the committed update is gone)
 ```
 
-`try_conform` は各状態までの最短経路に次の 1 手を加え、実装で再生する。途中で開き直すと `Store.open` が親ディレクトリを同期してしまうため、操作列ごとに新しい `SimDisk` と 1 つの `Store` を使う。電源断前と再オープン後の両方で 2 キーの値を照合する。126 遷移を自動コンパクションのしきい値 0（無効）と 1 バイト、電源断シード 0 と 1 で検査する。
+`try_conform` takes the shortest path to each state, adds one more step, and replays it on the implementation. Reopening on the way would make `Store.open` sync the parent directory, so each sequence of operations uses a new `SimDisk` and a single `Store`. The values of the 2 keys are compared both before the power loss and after reopening. The 126 transitions are checked with automatic compaction thresholds of 0 (off) and 1 byte, and with power loss seeds 0 and 1.
 
-全探索の対象はこの有限モデル。実装のすべての操作履歴や書き込み途中の破損は網羅しない。中断位置を変えるテストは `just kv-crash` で実行する。
+What is explored in full is this finite model. It does not cover every history of operations of the implementation, or corruption in the middle of a write. Tests that vary the point of interruption are run by `just kv-crash`.
 
-## タスクの依存関係から完了時刻を求める
+## Working out finish times from task dependencies
 
 ```sh
-just plan                      # 同梱のビルド例
-just plan examples/build.json  # ファイルを指定して実行
-just test                      # 全 CLI のテスト
-just check                     # 型検査と lint
+just plan                      # the build example included here
+just plan examples/build.json  # run with a file of your choice
+just test                      # tests of all the command line tools
+just check                     # type checking and lint
 ```
 
-[examples/build.json](examples/build.json) に、タスク名 `name`、所要秒数 `seconds`（正の整数）、先に完了する必要があるタスク名の配列 `deps` を書く。`deps` を省くと時刻 0 から始められる。行の順序は自由。
+In [examples/build.json](examples/build.json), write the task name as `name`, the seconds it takes as `seconds` (a positive integer), and an array of the names of the tasks that have to finish first as `deps`. Without `deps`, a task can start at time 0. The order of the lines does not matter.
 
 ```text
 直列 23秒 → 並列 13秒（10秒短縮）
@@ -366,23 +380,25 @@ just check                     # 型検査と lint
 クリティカルパス  schema → compile → test → package
 ```
 
-並列数に上限がなく、タスクの起動に時間がかからないと仮定して計算する。タスク自体は実行しない。最も時間がかかる経路が複数ある場合は、そのうち 1 つを表示する。
+The output is in Japanese. The first line says 23 seconds in series, 13 seconds in parallel, 10 seconds saved. The second says that one cell is 1 second, and the last line is the critical path.
 
-### 手を動かす
+It assumes that any number of tasks can run in parallel and that starting a task takes no time. The tasks themselves are not run. If several paths take the longest, one of them is shown.
 
-1. `assets` の `seconds` を 5 から 12 に変えて `just plan` を実行する。`bundle` の開始が 8 秒から 12 秒にずれ、全体は 15 秒になる。新しいクリティカルパスは `assets → bundle → package`。
-2. `schema` に `"deps": ["package"]` を追加してみる。循環に巻き込まれて開始できないタスクが表示される。
-3. [plan_tests.blood](plan_tests.blood) の最後にあるプロパティテストを `blood test -k 'parallel branches' --seeds 256` で実行する。2 本の枝の所要時間を変えながら、並列部分の所要時間が長い方に一致することを確かめる。
+### Try it
 
-### コードを読む順番
+1. Change the `seconds` of `assets` from 5 to 12 and run `just plan`. The start of `bundle` moves from 8 to 12 seconds, and the whole takes 15 seconds. The new critical path is `assets → bundle → package`.
+2. Add `"deps": ["package"]` to `schema`. The tasks that cannot start because they are caught in the cycle are shown.
+3. Run the property test at the end of [plan_tests.blood](plan_tests.blood) with `blood test -k 'parallel branches' --seeds 256`. It varies how long two branches take, and checks that the parallel part takes as long as the longer one.
 
-- [plan.blood](plan.blood) の `Task` と `Plan` が入出力の型。`graph` は名前を添字に変換し、各タスクの完了を待つタスクを登録する。
-- 同じファイルの `schedule` は、待ち件数が 0 になった順に開始時刻を確定する。`previous` を逆にたどるとクリティカルパスがわかる。
-- [plan_cli.blood](plan_cli.blood) の `main` がファイルを読み、`@derive(std.Json)` で生成された処理で JSON を `Vec<Task>` に変換する。計算結果は `render` が横棒にする。
+### Order to read the code in
 
-## 月を四半期に変換する
+- `Task` and `Plan` in [plan.blood](plan.blood) are the types of the input and output. `graph` turns names into indexes and registers, for each task, the tasks that wait for it.
+- `schedule` in the same file fixes start times in the order in which the number of tasks being waited for reaches 0. Following `previous` backwards gives the critical path.
+- `main` in [plan_cli.blood](plan_cli.blood) reads the file and turns the JSON into a `Vec<Task>` with the code generated by `@derive(std.Json)`. `render` turns the result into bars.
 
-コードとテストは [main.blood](main.blood) にある。
+## Turning a month into a quarter
+
+The code and the tests are in [main.blood](main.blood).
 
 ```sh
 just run       # 4月 → Q2
@@ -391,12 +407,12 @@ just test
 just check
 ```
 
-Blood の CLI で直接実行するには `blood run -- 12` を使う。
+The output is in Japanese: `4月` is April and `12月` is December. To run it directly with the Blood CLI, use `blood run -- 12`.
 
-### 試してみる
+### Things to try
 
-1. `just run 13` を実行する。実行時に `Month.check(13)` が `.None` を返し、エラーメッセージが出る。
-2. テストの `quarter(3)` を `quarter(13)` に書き換えて `blood check` を実行する。定数ならコンパイル時に範囲外だとわかる。確認後は `3` に戻す。
-3. `print the quarter` テストの `push_arg("12")` を `push_arg("7")` に変えて `just test` を実行する。`provide` で差し替えた標準出力と期待値の差を確認し、期待値を `7月 → Q3` に合わせてみる。
+1. Run `just run 13`. At run time, `Month.check(13)` returns `.None` and an error message appears.
+2. Change `quarter(3)` in the tests to `quarter(13)` and run `blood check`. For a constant, being out of range is found at compile time. Change it back to `3` afterwards.
+3. In the `print the quarter` test, change `push_arg("12")` to `push_arg("7")` and run `just test`. Look at the difference between the expected value and the standard output, which `provide` replaced, and then make the expected value `7月 → Q3`.
 
-`blood guide language` で型と構文、`blood guide effects` で `needs` と `provide` の解説を読める。
+`blood guide language` explains types and syntax, and `blood guide effects` explains `needs` and `provide`.

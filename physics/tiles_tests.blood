@@ -1,0 +1,120 @@
+// 複数のスレッドで進めたボクセルの世界が、1 本で進めた世界と 1 ビットも違わないことを確かめる。
+namespace playground.rigid
+
+// 井戸に、欠けた塊と球を落とす。組が多く、判定のやり直しも多い。
+priv fn pit(count: u64) -> VoxelWorld {
+    let w = VoxelWorld.new(0.1, 0.0, -10.0, 0.0)
+    let _ = w.add_body(Body3.fixed(0.0, -1.0, 0.0, 5.0, 1.0, 5.0))
+    for x in [-3.0f32, 3.0f32] {
+        let _ = w.add_body(Body3.fixed(x, 20.0, 0.0, 1.0, 20.0, 5.0))
+        let _ = w.add_body(Body3.fixed(0.0, 20.0, x, 5.0, 20.0, 1.0))
+    }
+    for i in 0..count {
+        let x = (i % 3).to_f32() * 1.2 - 1.2
+        let y = (i / 9).to_f32() * 1.1 + 0.6
+        let z = (i / 3 % 3).to_f32() * 1.2 - 1.2
+        if i % 7 == 3 {
+            let _ = w.add_body(Body3.ball(x, y, z, 0.35))
+            continue
+        }
+        let m = Model.block(8, 8, 8)
+        m.fill(((i & 1) * 4, ((i >> 1) & 1) * 4, 0), ((i & 1) * 4 + 4, ((i >> 1) & 1) * 4 + 4, 4), false)
+        let half = i.to_f32() * 0.5
+        let _ = w.add(m, Voxels { x, y, z, qx: std.f32.sin(half) * 0.6, qz: std.f32.sin(half) * 0.8, qw: std.f32.cos(half), strength: if i % 2 == 0 { 3.0 } else { 0.0 } })
+    }
+    w
+}
+// 空き番号の AABB は NaN で埋めてあるので、NaN どうしも同じとみなす。
+priv fn same_lanes(a: simd<f32, 4>, b: simd<f32, 4>) -> bool { ((a == b) | ((a != a) & (b != b))).all() }
+priv fn same_words(a: [Duo], b: [Duo]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !same_lanes(a[i].p, b[i].p) || !same_lanes(a[i].q, b[i].q) { return false } }
+    true
+}
+// 次の step に引き継ぐものがすべて同じか。
+priv fn same_voxels(a: VoxelWorld, b: VoxelWorld) -> bool {
+    if !same_words(a.rigid.pose, b.rigid.pose) || !same_words(a.rigid.vel, b.rigid.vel) || !same_words(a.rigid.fat, b.rigid.fat) { return false }
+    if a.tiles.len() != b.tiles.len() || a.breaks != b.breaks || a.dust != b.dust || a.seed != b.seed { return false }
+    for k in 0..a.tiles.len() {
+        if a.tiles[k].links.len() != b.tiles[k].links.len() || a.tiles[k].probed != b.tiles[k].probed || !same_words(a.tiles[k].faces, b.tiles[k].faces) { return false }
+        for i in 0..a.tiles[k].links.len() {
+            let p = a.tiles[k].links[i]
+            let q = b.tiles[k].links[i]
+            if p.a != q.a || p.b != q.b || p.room != q.room || p.first != q.first || p.count != q.count { return false }
+        }
+    }
+    true
+}
+// 途中で爆破し、突き飛ばし、物体を足す。
+priv fn meddle_voxels(mut w: VoxelWorld, k: u64) {
+    if k % 40 == 30 { w.explode(0.3, 0.8, -0.2, 0.35, 4.0) }
+    if k % 25 == 20 { w.set_velocity(8 + k % 30, (3.0, 9.0, -2.0), (0.0, 7.0, 1.0)) }
+    if k % 50 == 10 { let _ = w.add_body(Body3 { vy: -35.0, density: 9.0, ..Body3.ball(0.4, 12.0, 0.3, 0.3) }) }
+}
+
+test "Tiles: any number of threads gives exactly what one thread gives" {
+    provide { std.tasks.PoolTasks } {
+        let one = pit(72)
+        let worlds = [pit(72), pit(72), pit(72)]
+        for i in 0..3u64 { worlds[i].threads = i + 2 }
+        let shared: u64 = 0
+        let broke_shared: u64 = 0
+        for k in 0..60u64 {
+            meddle_voxels(mut one, k)
+            let before = one.breaks
+            one.step(1.0 / 60.0)
+            for i in 0..3u64 {
+                meddle_voxels(mut worlds[i], k)
+                // 途中で step に切り替えても続きは同じ。
+                if i == 1 && k % 10 < 3 { worlds[i].step(1.0 / 60.0) } else { worlds[i].step_parallel(1.0 / 60.0) }
+                assert same_voxels(one, worlds[i])
+            }
+            if seen(worlds[2].tally, PLACED) == 1 { shared += 1 }
+            if seen(worlds[2].tally, PLACED) == 1 && one.breaks > before { broke_shared += 1 }
+            note(worlds[2].tally, PLACED, 0)
+        }
+        // 本当に手分けした step と、手分けの途中で壊れると分かってやり直した step の両方を通っている。
+        if std.tasks.Tasks.width() > 1 { assert shared > 30 && broke_shared > 3 }
+    }
+}
+
+test "Tiles: how the pairs are cut into tiles does not change the result" {
+    let a = pit(27)
+    let b = pit(27)
+    for k in 0..50u64 {
+        a.step(1.0 / 60.0)
+        b.step(1.0 / 60.0)
+        let size = k % 5 + 1
+        let before: u64 = 0
+        for t in b.tiles { before += t.links.len() }
+        repack(mut b, size)
+        // 0 番の区切りには何も入れない。
+        assert b.tiles[0].links.len() == 0 && b.tiles[0].faces.len() == FACE
+        let after: u64 = 0
+        for t in b.tiles {
+            assert t.links.len() <= size
+            after += t.links.len()
+            let faces: u64 = 0
+            for link in t.links {
+                assert link.first.to_u64() == faces
+                faces += link.count.to_u64()
+            }
+            if t.links.len() > 0 { assert t.faces.len() == faces * FACE }
+        }
+        assert before == after
+        assert same_words(a.rigid.pose, b.rigid.pose) && same_words(a.rigid.vel, b.rigid.vel)
+    }
+}
+
+test "Tiles: threads limits how many threads share the work" {
+    let w = pit(72)
+    // 手分けするほどの仕事がないうちは 1 本。
+    assert hands(w, 4) == 1
+    let most: u64 = 0
+    for _ in 0..20 {
+        w.step(1.0 / 60.0)
+        most = std.num.max(most, hands(w, 64))
+        assert hands(w, 1) == 1 && hands(w, 2) <= 2
+    }
+    assert most >= 3
+}

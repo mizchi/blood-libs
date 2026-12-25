@@ -128,7 +128,11 @@ priv fn describe_core(q: Ast, mut r: Report, sel: u32, core: u32, parent: i64, s
         }
     }
     for v in c.plan.levels {
-        let _ = r.line(parent, describe_level(q, c, v, false))
+        if v.alts.is_empty() {
+            let _ = r.line(parent, describe_level(q, c, v, false))
+        } else {
+            describe_alts(q, mut r, c, v, v.alts, parent)
+        }
     }
     for (_, v) in c.plan.rights {
         let f = c.from[v.src.to_u64()]
@@ -186,13 +190,25 @@ priv fn describe_core(q: Ast, mut r: Report, sel: u32, core: u32, parent: i64, s
     }
 }
 
+priv fn describe_alts(q: Ast, mut r: Report, c: Core, v: Level, alts: [Alt], parent: i64) {
+    let top = r.line(parent, "MULTI-INDEX OR")
+    for i in 0..alts.len() {
+        let at = r.line(top, "INDEX ${i + 1}")
+        if alts[i].alts.is_empty() {
+            let _ = r.line(at, describe_level(q, c, Level { args: alts[i].args.clone(), ..v.clone() }, false))
+        } else {
+            describe_alts(q, mut r, c, v, alts[i].alts, at)
+        }
+    }
+}
+
 priv fn describe_level(q: Ast, c: Core, v: Level, right: bool) -> str {
     let f = c.from[v.src.to_u64()]
     let name = source_name(f)
     let seek = v.eq.len() > 0 || !(v.lo is .None) || !(v.hi is .None) || c.plan.extreme > 0
     let out = "${if seek { "SEARCH" } else { "SCAN" }} $name"
     if !(f.virtual is .None) {
-        out.push(" VIRTUAL TABLE INDEX ${if f.virtual is .Pragma { 0 } else { (1u64 << f.args.len()) - 1 }}:")
+        out.push(" VIRTUAL TABLE INDEX ${if f.virtual is .Pragma { 0 } else { (1u64 << v.args.len()) - 1 }}:")
     }
     let keys: Vec<str> = []
     if v.kind == 'r' {
