@@ -2,7 +2,7 @@
 
 The Borsh of NEAR and Solana. Each value has only one form, so it can be hashed.
 
-A port of the Rust crate [`borsh`](https://crates.io/crates/borsh) 1.9.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`borsh`](https://crates.io/crates/borsh) 1.9.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@borsh-v0.1.0 --path pkgs/borsh

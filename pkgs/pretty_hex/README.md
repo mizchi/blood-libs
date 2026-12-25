@@ -2,7 +2,7 @@
 
 Shows bytes in hexadecimal with addresses and characters.
 
-A port of the Rust crate [`pretty-hex`](https://crates.io/crates/pretty-hex) 0.5.2. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`pretty-hex`](https://crates.io/crates/pretty-hex) 0.5.2. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@pretty_hex-v0.1.0 --path pkgs/pretty_hex

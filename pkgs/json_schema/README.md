@@ -2,7 +2,7 @@
 
 Checks a JSON value against the rules of a JSON Schema (draft 2020-12) and returns where rules are broken.
 
-A port of the Rust crate [`jsonschema`](https://crates.io/crates/jsonschema) 0.46.10. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`jsonschema`](https://crates.io/crates/jsonschema) 0.46.10. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@json_schema-v0.1.0 --path pkgs/json_schema

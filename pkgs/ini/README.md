@@ -2,7 +2,7 @@
 
 INI files. Reads quoted values, escapes such as `\n` and continued lines, and writes them so that they read back as the same values.
 
-A port of the Rust crate [`rust-ini`](https://crates.io/crates/rust-ini) 0.21.3. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`rust-ini`](https://crates.io/crates/rust-ini) 0.21.3. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@ini-v0.1.0 --path pkgs/ini

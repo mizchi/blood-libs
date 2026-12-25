@@ -2,7 +2,7 @@
 
 Uncompressed video (YUV4MPEG2). Reads and writes one frame at a time.
 
-A port of the Rust crate [`y4m`](https://crates.io/crates/y4m) 0.8.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`y4m`](https://crates.io/crates/y4m) 0.8.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@y4m-v0.1.0 --path pkgs/y4m

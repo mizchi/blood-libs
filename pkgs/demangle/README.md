@@ -2,7 +2,7 @@
 
 Turns Rust symbol names back into readable form. Both the legacy and the v0 scheme.
 
-A port of the Rust crate [`rustc-demangle`](https://crates.io/crates/rustc-demangle) 0.1.28. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`rustc-demangle`](https://crates.io/crates/rustc-demangle) 0.1.28. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@demangle-v0.1.0 --path pkgs/demangle

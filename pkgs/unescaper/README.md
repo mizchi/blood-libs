@@ -2,7 +2,7 @@
 
 Turns `\n`, `\x41`, `\u{1f600}`, `\101` and the like back into the characters they stand for.
 
-A port of the Rust crate [`unescaper`](https://crates.io/crates/unescaper) 0.2.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`unescaper`](https://crates.io/crates/unescaper) 0.2.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@unescaper-v0.1.0 --path pkgs/unescaper

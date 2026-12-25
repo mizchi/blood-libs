@@ -2,7 +2,7 @@
 
 Reorders lines that mix in text written from right to left.
 
-A port of the Rust crate [`unicode-bidi`](https://crates.io/crates/unicode-bidi) 0.3.18. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`unicode-bidi`](https://crates.io/crates/unicode-bidi) 0.3.18. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@bidi-v0.1.0 --path pkgs/bidi

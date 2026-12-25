@@ -2,7 +2,7 @@
 
 CESU-8, and the modified UTF-8 that Java class files and JNI use.
 
-A port of the Rust crate [`cesu8`](https://crates.io/crates/cesu8) 1.1.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`cesu8`](https://crates.io/crates/cesu8) 1.1.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@cesu8-v0.1.0 --path pkgs/cesu8

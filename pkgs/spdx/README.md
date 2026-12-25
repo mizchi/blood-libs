@@ -2,7 +2,7 @@
 
 Reads licence expressions and checks whether the licences you accept are enough. Names and properties can be looked up in the list too.
 
-A port of the Rust crate [`spdx`](https://crates.io/crates/spdx) 0.13.8. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`spdx`](https://crates.io/crates/spdx) 0.13.8. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@spdx-v0.1.0 --path pkgs/spdx

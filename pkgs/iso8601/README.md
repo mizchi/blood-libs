@@ -3,7 +3,7 @@
 - `iso8601`: Reads ISO 8601 dates (calendar, week and ordinal), times and durations. Dates are returned as `std.time.Date`.
 - `ixdtf`: Reads date-times with the annotations of RFC 9557 (time zone, calendar). In the same module as iso8601.
 
-Ports of the Rust crates [`ixdtf`](https://crates.io/crates/ixdtf) 0.6.7 and [`iso8601`](https://crates.io/crates/iso8601) 0.6.6. Written for [Blood](https://blood-lang.org/) 0.0.22.
+Ports of the Rust crates [`ixdtf`](https://crates.io/crates/ixdtf) 0.6.7 and [`iso8601`](https://crates.io/crates/iso8601) 0.6.6. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@iso8601-v0.1.0 --path pkgs/iso8601

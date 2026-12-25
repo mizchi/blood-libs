@@ -2,7 +2,7 @@
 
 How different two colours look (CIEDE2000, CIE94, CMC and CIE76), and conversion between L\*a\*b\*, LCh and XYZ.
 
-A port of the Rust crate [`deltae`](https://crates.io/crates/deltae) 0.3.2. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`deltae`](https://crates.io/crates/deltae) 0.3.2. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@lab-v0.1.0 --path pkgs/lab

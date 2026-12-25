@@ -3,7 +3,7 @@
 - `json-patch`: Makes and applies JSON patches (RFC 6902, and Merge Patch, RFC 7396).
 - `jsonptr`: Points at places inside JSON in the form `/a/0/b` (RFC 6901).
 
-Ports of the Rust crates [`json-patch`](https://crates.io/crates/json-patch) 4.2.0 and [`jsonptr`](https://crates.io/crates/jsonptr) 0.7.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
+Ports of the Rust crates [`json-patch`](https://crates.io/crates/json-patch) 4.2.0 and [`jsonptr`](https://crates.io/crates/jsonptr) 0.7.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@json_patch-v0.1.0 --path pkgs/json_patch

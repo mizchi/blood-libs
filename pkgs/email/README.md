@@ -2,7 +2,7 @@
 
 Validates email addresses and splits them into parts.
 
-A port of the Rust crate [`email_address`](https://crates.io/crates/email_address) 0.2.10. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`email_address`](https://crates.io/crates/email_address) 0.2.10. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@email-v0.1.0 --path pkgs/email

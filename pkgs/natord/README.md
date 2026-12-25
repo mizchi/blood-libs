@@ -2,7 +2,7 @@
 
 Compares the numbers inside names by value. `img2` comes before `img10`.
 
-A port of the Rust crate [`natord`](https://crates.io/crates/natord) 1.0.9. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`natord`](https://crates.io/crates/natord) 1.0.9. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@natord-v0.1.0 --path pkgs/natord

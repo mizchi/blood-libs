@@ -2,7 +2,7 @@
 
 Blanks out comments and trailing commas in the JSON of configuration files. The positions of the characters do not change.
 
-A port of the Rust crate [`json-strip-comments`](https://crates.io/crates/json-strip-comments) 3.1.3. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`json-strip-comments`](https://crates.io/crates/json-strip-comments) 3.1.3. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@json_comments-v0.1.0 --path pkgs/json_comments

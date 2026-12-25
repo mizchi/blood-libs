@@ -2,7 +2,7 @@
 
 Cuts and pads text by display width.
 
-A port of the Rust crate [`unicode-truncate`](https://crates.io/crates/unicode-truncate) 2.0.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`unicode-truncate`](https://crates.io/crates/unicode-truncate) 2.0.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@truncate-v0.1.0 --path pkgs/truncate

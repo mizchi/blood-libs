@@ -2,7 +2,7 @@
 
 Word and sentence boundaries. The standard library already has graphemes.
 
-A port of the Rust crate [`unicode-segmentation`](https://crates.io/crates/unicode-segmentation) 1.14.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`unicode-segmentation`](https://crates.io/crates/unicode-segmentation) 1.14.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@segmentation-v0.1.0 --path pkgs/segmentation

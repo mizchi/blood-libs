@@ -2,7 +2,7 @@
 
 Base58, and Base58Check with its checksum.
 
-A port of the Rust crate [`bs58`](https://crates.io/crates/bs58) 0.5.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`bs58`](https://crates.io/crates/bs58) 0.5.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@bs58-v0.1.0 --path pkgs/bs58

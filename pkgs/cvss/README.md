@@ -2,7 +2,7 @@
 
 Reads the notation of CVSS 2.0, 3.0, 3.1 and 4.0, the severity of vulnerabilities, and computes the score.
 
-A port of the Rust crate [`cvss`](https://crates.io/crates/cvss) 3.0.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`cvss`](https://crates.io/crates/cvss) 3.0.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@cvss-v0.1.0 --path pkgs/cvss

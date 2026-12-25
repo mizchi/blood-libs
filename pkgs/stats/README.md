@@ -2,7 +2,7 @@
 
 The density, cumulative probability, quantiles, mean and variance of 22 distributions (normal, gamma, beta, t, F, binomial, Poisson and others), and the gamma, beta and error functions with their inverses.
 
-A port of the Rust crate [`statrs`](https://crates.io/crates/statrs) 0.19.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`statrs`](https://crates.io/crates/statrs) 0.19.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@stats-v0.1.0 --path pkgs/stats

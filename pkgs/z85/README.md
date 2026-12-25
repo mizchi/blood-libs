@@ -2,7 +2,7 @@
 
 The Base85 of ZeroMQ.
 
-A port of the Rust crate [`z85`](https://crates.io/crates/z85) 3.0.7. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`z85`](https://crates.io/crates/z85) 3.0.7. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@z85-v0.1.0 --path pkgs/z85

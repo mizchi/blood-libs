@@ -2,7 +2,7 @@
 
 Reads and writes RON, the notation for Rust data, as a tree of named values.
 
-A port of the Rust crate [`ron`](https://crates.io/crates/ron) 0.12.3. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`ron`](https://crates.io/crates/ron) 0.12.3. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@ron-v0.1.0 --path pkgs/ron

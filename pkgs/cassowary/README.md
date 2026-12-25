@@ -2,7 +2,7 @@
 
 Solves linear constraints of different strengths. Suited to laying out the parts of a window: adding and removing constraints or changing values takes little work.
 
-A port of the Rust crate [`cassowary`](https://crates.io/crates/cassowary) 0.3.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`cassowary`](https://crates.io/crates/cassowary) 0.3.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@cassowary-v0.1.0 --path pkgs/cassowary

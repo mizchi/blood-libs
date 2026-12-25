@@ -2,7 +2,7 @@
 
 Reads language tags such as `zh-Hant-TW` (BCP 47), writes them in canonical form, matches them, and fills in the missing parts (CLDR 44).
 
-A port of the Rust crate [`unic-langid`](https://crates.io/crates/unic-langid) 0.9.6. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`unic-langid`](https://crates.io/crates/unic-langid) 0.9.6. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@langid-v0.1.0 --path pkgs/langid

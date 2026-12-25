@@ -1,6 +1,6 @@
 # Porting the top crates of crates.io to Blood
 
-[`pkgs/`](pkgs) holds, among others, ports of top crates from crates.io that neither `std` nor the official `pkg/*` packages of Blood 0.0.22 provide. There are 156 so far. Rust is not needed at run time: it is only used to compare against the original crates.
+[`pkgs/`](pkgs) holds, among others, ports of top crates from crates.io that neither `std` nor the official `pkg/*` packages of Blood 0.0.23 provide. There are 156 so far. Rust is not needed at run time: it is only used to compare against the original crates.
 
 - [Ranks and selection](#ranks-and-selection)
 - [Ported crates](#ported-crates)

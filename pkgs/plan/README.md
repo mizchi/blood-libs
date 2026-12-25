@@ -2,7 +2,7 @@
 
 Works out when each task can start and finish, and the critical path, from how the tasks depend on each other.
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
+Written for [Blood](https://blood-lang.org/) 0.0.23. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
 ```sh
 blood pkg add github:mizchi/blood_libs@plan-v0.1.0 --path pkgs/plan

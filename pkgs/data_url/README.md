@@ -2,7 +2,7 @@
 
 Reads `data:` URLs by the same rules as browsers (WHATWG). `parse_mime` reads just the name of a type.
 
-A port of the Rust crate [`data-url`](https://crates.io/crates/data-url) 0.3.2. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`data-url`](https://crates.io/crates/data-url) 0.3.2. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@data_url-v0.1.0 --path pkgs/data_url

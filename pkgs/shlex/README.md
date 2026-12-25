@@ -2,7 +2,7 @@
 
 Splits text into words by the rules of the shell, and quotes words.
 
-A port of the Rust crate [`shlex`](https://crates.io/crates/shlex) 2.0.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`shlex`](https://crates.io/crates/shlex) 2.0.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@shlex-v0.1.0 --path pkgs/shlex

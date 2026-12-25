@@ -2,7 +2,7 @@
 
 An R*-tree. Out of many boxes or points, it quickly finds those that overlap, lie inside, or are near. In two and three dimensions.
 
-A port of the Rust crate [`rstar`](https://crates.io/crates/rstar) 0.14.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`rstar`](https://crates.io/crates/rstar) 0.14.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@rtree-v0.1.0 --path pkgs/rtree

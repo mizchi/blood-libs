@@ -2,7 +2,7 @@
 
 Writes numbers the way JavaScript does.
 
-A port of the Rust crate [`ryu-js`](https://crates.io/crates/ryu-js) 1.0.4. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`ryu-js`](https://crates.io/crates/ryu-js) 1.0.4. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@js_number-v0.1.0 --path pkgs/js_number

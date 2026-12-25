@@ -2,7 +2,7 @@
 
 Allocates small rectangles inside a large area, in shelves. Used to gather glyphs or sprites into one texture.
 
-A port of the Rust crate [`etagere`](https://crates.io/crates/etagere) 0.3.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`etagere`](https://crates.io/crates/etagere) 0.3.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@atlas-v0.1.0 --path pkgs/atlas
