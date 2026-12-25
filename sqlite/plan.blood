@@ -40,6 +40,8 @@ pub struct Level {
     where_: Vec<u32>
     /// RIGHT / FULL JOIN で、まだ相手のない行だけを読む
     unmatched: bool = false
+    /// 表値関数へ渡す引数
+    args: Vec<u32> = []
 }
 
 pub struct Plan {
@@ -129,6 +131,8 @@ priv struct Loop {
     index: u32
     terms: Vec<u32>
     sort: u32
+    /// Where.calls の番号
+    call: u32 = NONE
 }
 
 priv struct IndexInfo {
@@ -166,8 +170,6 @@ priv struct Src {
     correlated: bool
     recursive: bool
     virtual: bool
-    /// 表値関数を 1 回呼ぶ手間
-    cost: i64
     indexed_by: bool
     not_indexed: bool
     without_rowid: bool
@@ -193,7 +195,11 @@ priv struct Where {
     sorts_rows: bool
     onepass: bool
     unmatched: bool
+    calls: Vec<Invoke>
 }
+
+/// 表値関数の呼び方。引数の式と、引数にしたので後から調べなくてよい条件。
+priv struct Invoke { args: Vec<u32>, terms: Vec<u32> }
 
 // ---- 対数で表した見積もり (LogEst) ----
 
@@ -1097,14 +1103,6 @@ priv fn add_loops(q: Ast, mut w: Where, tab: u32, prereq: u64) {
     let me = 1u64 << s
     let blank = Loop { tab, prereq, flags: 0, setup: 0, run: 0, out: 0, neq: 0, index: NONE, terms: [], sort: 0 }
     let rows = w.srcs[s].rows
-    if w.srcs[s].virtual {
-        let l = blank.clone()
-        l.flags = F_VIRTUAL
-        l.run = w.srcs[s].cost
-        l.out = rows
-        insert_loop(mut w, l)
-        return
-    }
     let src_auto = !w.unmatched && !w.srcs[s].indexed_by && !w.srcs[s].not_indexed && !w.srcs[s].correlated && !w.srcs[s].recursive && !(w.srcs[s].join is .Right | .Full)
     if src_auto {
         for i in 0..w.terms.len() {
@@ -1872,71 +1870,132 @@ pub fn Comp.plan_select(mut c: Comp, db: Db, sel: u32, outer_rows: i64) -> i64 f
     if limit >= 0 { std.num.min(total, limit) } else { total }
 }
 
-/// 表値関数の隠し列への等値条件を、関数の引数として渡す。
-pub fn Comp.hidden_args(mut c: Comp, k: u64) {
-    for i in 0..c.q.cores[k].from.len() {
-        let src = c.q.cores[k].from[i]
-        if src.virtual is .None {
-            continue
-        }
-        let first: u64 = 0
-        while first < src.cols.len() && !src.cols[first].hidden {
-            first += 1
-        }
-        let count = src.cols.len() - first
-        let cur = src.cur
-        let args = src.args.clone()
-        let given = args.len()
-        let terms: Vec<u32> = []
-        if c.q.cores[k].where_ != NONE {
-            split_and(c.q, c.q.cores[k].where_, mut terms)
-        }
-        for f in c.q.cores[k].from {
-            if f.on != NONE {
-                split_and(c.q, f.on, mut terms)
-            }
-        }
-        for t in terms {
-            let .Cmp { op: .Eq, a, b, .. } = c.q.expr(t) else { continue }
-            for (l, r) in [(a, b), (b, a)] {
-                if c.q.expr(l) is .Col { cur: at, col, .. } && at == cur && col != ROWID_COL && col.to_u64() >= first + given && !uses_cursor(c.q, cur, r) {
-                    let slot = col.to_u64() - first
-                    while args.len() <= slot && slot < count {
-                        args.push(NONE)
-                    }
-                    if slot < count && args[slot] == NONE {
-                        args[slot] = r
-                    }
-                }
-            }
-        }
-        // 最初の引数がなければ、残りも渡さずに呼ぶ。条件は行を作ってから調べる。
-        if args.len() > 0 && args[0] == NONE {
-            args.clear()
-        }
-        for a in 0..args.len() {
-            if args[a] == NONE {
-                args[a] = c.q.lit(.Null)
-            }
-        }
-        c.q.cores[k].from[i].args = move args
-    }
-}
-
 /// 表値関数を 1 回呼ぶ手間と、返す行数の見積もり (pragmaVtabBestIndex, jsonEachBestIndex)
-priv fn virtual_cost(f: Source) -> (i64, i64) {
+priv fn virtual_cost(f: Source, given: u64) -> (i64, i64) {
     if !(f.virtual is .Pragma) {
-        return if f.args.len() > 0 { (0, 46) } else { (3280, 46) }
+        return if given > 0 { (0, 46) } else { (3280, 46) }
     }
-    if f.args.len() > 0 { (43, 43) } else if f.cols.any(|c| c.hidden) { (310, 310) } else { (0, 46) }
+    if given > 0 { (43, 43) } else if f.cols.any(|c| c.hidden) { (310, 310) } else { (0, 46) }
 }
 
-priv fn uses_cursor(q: Ast, cur: u32, e: u32) -> bool {
+/// 表値関数の引数を、隠し列への等値条件として並べる (sqlite3WhereTabFuncArgs)。
+pub fn Comp.argument_terms(mut c: Comp, mut w: Where, owner: [u32], k: u64) {
+    for i in 0..w.srcs.len() {
+        let f = c.q.cores[k].from[i]
+        let first = hidden_start(f)
+        let cur = f.cur
+        let args = f.args.clone()
+        for j in 0..args.len() {
+            let hidden = c.q.add(.Col { cur, col: (first + j).to_u32(), aff: AFF_NUMERIC, coll: 0 })
+            let value = c.q.add(.Un { op: .Plus, a: args[j] })
+            let same = c.q.add(.Cmp { op: .Eq, a: hidden, b: value, aff: AFF_NUMERIC, coll: 0 })
+            let outer = w.srcs[i].join is .Left | .Right | .Full
+            c.add_term(mut w, owner, same, if outer { i.to_u32() } else { NONE }, if outer { NONE } else { i.to_u32() })
+        }
+    }
+}
+
+priv fn hidden_start(f: Source) -> u64 {
+    let at: u64 = 0
+    while at < f.cols.len() && !f.cols[at].hidden {
+        at += 1
+    }
+    at
+}
+
+/// 式 e が cur の列を参照するか
+priv fn uses_source(q: Ast, cur: u32, e: u32) -> bool {
     let owner: Vec<u32> = std.Vec.filled(q.cursors.to_u64(), NONE)
     owner[cur.to_u64()] = 0
     let m: u64 = 0
     add_mask(q, owner, e, mut m)
     m != 0
+}
+
+/// 表値関数の呼び方の候補を並べる (whereLoopAddVirtual)。
+/// 隠し列に等値条件が複数あれば、どれを引数にするかで先に読む表が変わる。
+priv fn add_calls(q: Ast, mut w: Where, k: u64, tab: u32, prereq: u64) {
+    let s = tab.to_u64()
+    let f = q.cores[k].from[s]
+    let first = hidden_start(f)
+    let closed: u64 = 0
+    for j in s + 1..w.srcs.len() {
+        if w.srcs[j].join is .Left | .Right | .Full | .Cross {
+            closed = closed | (1u64 << j)
+        }
+    }
+    let outer = w.srcs[s].join is .Left | .Right | .Full
+    let usable: Vec<u32> = []
+    // 等値の推移で作った条件 (base より後) は、索引を引くためのもので引数にはしない。
+    for i in 0..w.base {
+        let t = w.terms[i]
+        if t.tab != tab || t.ops != OP_EQ || t.col >= ROWID_COL || t.col.to_u64() < first || (t.right_mask & closed) != 0 || uses_source(q, f.cur, t.right) {
+            continue
+        }
+        if (outer && t.outer != tab) || (w.srcs[s].before_right && t.outer != tab && t.inner_on != tab) {
+            continue
+        }
+        usable.push(i.to_u32())
+    }
+    let best = add_call(q, mut w, f, tab, prereq, usable, std.u64.MAX) ?? prereq
+    if best == prereq {
+        return
+    }
+    let masks: Vec<u64> = []
+    for i in usable {
+        let m = w.terms[i.to_u64()].right_mask | prereq
+        if m != best && !masks.any(|x| x == m) {
+            masks.push(m)
+        }
+    }
+    masks.sort()
+    let free = false
+    for m in masks {
+        free = (add_call(q, mut w, f, tab, prereq, usable, m) ?? prereq) == prereq || free
+    }
+    if !free {
+        let _ = add_call(q, mut w, f, tab, prereq, usable, prereq)
+    }
+}
+
+/// 表 ready だけを読んだ後の呼び方を 1 つ加え、必要な表の集合を返す。呼べなければ None。
+priv fn add_call(q: Ast, mut w: Where, f: Source, tab: u32, prereq: u64, usable: [u32], ready: u64) -> Option<u64> {
+    let first = hidden_start(f)
+    let picked: Vec<u32> = std.Vec.filled(f.cols.len() - first, NONE)
+    let missing: Vec<bool> = std.Vec.filled(picked.len(), false)
+    for i in usable {
+        let t = w.terms[i.to_u64()]
+        let slot = t.col.to_u64() - first
+        if (t.right_mask & ~ready) == 0 {
+            picked[slot] = i
+        } else if f.virtual is .Pragma {
+            return .None
+        } else {
+            missing[slot] = true
+        }
+    }
+    let call = Invoke { args: [], terms: [] }
+    let need = prereq
+    for slot in 0..picked.len() {
+        if picked[slot] == NONE && missing[slot] {
+            return .None
+        }
+    }
+    for i in picked {
+        // 前の引数がなければ、後ろの引数も渡さない。
+        if i == NONE {
+            break
+        }
+        let t = w.terms[i.to_u64()]
+        call.args.push(if q.expr(t.right) is .Un { op: .Plus, a } { a } else { t.right })
+        call.terms.push(if t.virtual { t.parent } else { i })
+        need = need | t.right_mask
+    }
+    let (run, out) = virtual_cost(f, call.args.len())
+    w.calls.push(move call)
+    let l = Loop { tab, prereq: need, flags: F_VIRTUAL, setup: 0, run, out, neq: 0, index: NONE, terms: [], sort: 0, call: (w.calls.len() - 1).to_u32() }
+    insert_loop(mut w, l)
+    .Some(need)
 }
 
 /// UPDATE や DELETE も同じ仕組みで行を探す。
@@ -1954,8 +2013,7 @@ pub fn Comp.plan_core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool, 
         }
         return
     }
-    c.hidden_args(k)
-    let w = Where { terms: [], base: 0, srcs: [], loops: [], order: [], group: false, distinct_by: false, distinct: false, limit: -1, width: c.q.cores[k].cols.len(), sorts_rows: false, onepass: c.q.cores[k].onepass, unmatched: c.q.cores[k].unmatched }
+    let w = Where { terms: [], base: 0, srcs: [], loops: [], order: [], group: false, distinct_by: false, distinct: false, limit: -1, width: c.q.cores[k].cols.len(), sorts_rows: false, onepass: c.q.cores[k].onepass, unmatched: c.q.cores[k].unmatched, calls: [] }
     let owner: Vec<u32> = std.Vec.filled(c.q.cursors.to_u64(), NONE)
     let used: Vec<ColSet> = [ColSet.new() for _ in 0..c.q.cursors]
     for e in c.q.exprs {
@@ -1984,7 +2042,7 @@ pub fn Comp.plan_core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool, 
         owner[cur.to_u64()] = i.to_u32()
         let s = Src {
             cur, table, join, before_right: false, rows, used: used[cur.to_u64()].clone(), indexes: [], size: 1, sub: sub != NONE, correlated: sub != NONE && !c.q.cores[k].from[i].fixed && !recursive,
-            recursive, virtual: !(c.q.cores[k].from[i].virtual is .None), cost: 0, indexed_by: !c.q.cores[k].from[i].index.is_empty(),
+            recursive, virtual: !(c.q.cores[k].from[i].virtual is .None), indexed_by: !c.q.cores[k].from[i].index.is_empty(),
             not_indexed: c.q.cores[k].from[i].not_indexed, without_rowid: false, ipk: NONE,
         }
         if table != NONE {
@@ -1994,11 +2052,6 @@ pub fn Comp.plan_core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool, 
             s.without_rowid = c.q.tables[table.to_u64()].without_rowid
             s.ipk = c.q.tables[table.to_u64()].ipk
         } else {
-            if s.virtual {
-                let (cost, rows) = virtual_cost(c.q.cores[k].from[i])
-                s.cost = cost
-                s.rows = rows
-            }
             for col in c.q.cores[k].from[i].cols {
                 s.size += 1
             }
@@ -2040,6 +2093,7 @@ pub fn Comp.plan_core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool, 
     for p in parts {
         c.add_term(mut w, owner, p.0, p.1, p.2)
     }
+    c.argument_terms(mut w, owner, k)
     w.base = w.terms.len()
     add_transitive(c.q, mut w)
     for i in 0..count {
@@ -2091,13 +2145,11 @@ pub fn Comp.plan_core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool, 
             } else if !sticky {
                 prereq = 0
             }
-            let before = prereq
-            if w.srcs[i].virtual || w.srcs[i].correlated {
-                for a in c.q.cores[k].from[i].args {
-                    add_mask(c.q, owner, a, mut before)
-                }
+            if w.srcs[i].virtual {
+                add_calls(c.q, mut w, k, i.to_u32(), prereq)
+            } else {
+                add_loops(c.q, mut w, i.to_u32(), prereq)
             }
-            add_loops(c.q, mut w, i.to_u32(), before)
             prior = prior | (1u64 << i)
         }
         found = solve(c.q, w, owner, outer_rows, 0)
@@ -2130,7 +2182,8 @@ pub fn Comp.plan_unmatched(mut c: Comp, db: Db, w: Where, k: u64) fails { Error 
             src: at.to_u32(), cur: w.srcs[at].cur, kind: if w.srcs[at].table == NONE { 'q' } else { 's' }, index: NONE, covering: false, map: [], eq: [], auto_cols: [],
             lo: .None, hi: .None, reverse: false, join: w.srcs[at].join, on: [], where_: [],
         }
-        if w.srcs[at].table != NONE {
+        let extra: Vec<u32> = []
+        if w.srcs[at].table != NONE || w.srcs[at].virtual {
             let where_ = NONE
             for t in w.terms {
                 if w.srcs[at].before_right || t.virtual {
@@ -2154,9 +2207,18 @@ pub fn Comp.plan_unmatched(mut c: Comp, db: Db, w: Where, k: u64) fails { Error 
             level.src = at.to_u32()
             level.join = w.srcs[at].join
             level.on = []
+            // 渡せなかった引数の条件は、この読み直しだけにある。
+            for e in level.where_ {
+                if !w.terms.any(|t| t.e == e) {
+                    extra.push(e)
+                }
+            }
         }
         level.unmatched = true
         level.where_ = c.q.cores[k].plan.levels[d].where_.clone()
+        for e in extra {
+            level.where_.push(e)
+        }
         c.q.cores[k].plan.rights.push((d, move level))
     }
 }
@@ -2395,6 +2457,7 @@ pub fn Comp.build_plan(mut c: Comp, mut w: Where, k: u64, path: Path, owner: [u3
     plan.outer = right
     let place: Vec<u64> = std.Vec.filled(w.srcs.len(), 0u64)
     let big = false
+    let given: Vec<bool> = std.Vec.filled(w.terms.len(), false)
     for i in 0..path.loops.len() {
         let l = w.loops[path.loops[i].to_u64()]
         let s = w.srcs[l.tab.to_u64()]
@@ -2425,7 +2488,13 @@ pub fn Comp.build_plan(mut c: Comp, mut w: Where, k: u64, path: Path, owner: [u3
                     v.auto_cols.push(col.to_u32())
                 }
             }
-        } else if (l.flags & F_VIRTUAL) == 0 {
+        } else if (l.flags & F_VIRTUAL) != 0 {
+            let call = w.calls[l.call.to_u64()]
+            v.args = call.args.clone()
+            for t in call.terms {
+                given[t.to_u64()] = true
+            }
+        } else {
             if l.index != NONE {
                 let x = s.indexes[l.index.to_u64()]
                 v.kind = 'i'
@@ -2453,11 +2522,19 @@ pub fn Comp.build_plan(mut c: Comp, mut w: Where, k: u64, path: Path, owner: [u3
         plan.levels.push(move v)
     }
     // 元の条件を、使える最初の段へ割り当てる。
-    for t in w.terms {
-        if t.virtual {
+    for i in 0..w.terms.len() {
+        let t = w.terms[i]
+        if t.virtual || given[i] {
             continue
         }
-        if t.outer != NONE {
+        let at: u64 = 0
+        for j in 0..place.len() {
+            if (t.all & (1u64 << j)) != 0 {
+                at = std.num.max(at, place[j])
+            }
+        }
+        // 引数が後で読む表を参照するときは、その表を読んでから WHERE と同じように調べる。
+        if t.outer != NONE && at <= place[t.outer.to_u64()] {
             plan.levels[place[t.outer.to_u64()]].on.push(t.e)
             continue
         }
@@ -2469,12 +2546,6 @@ pub fn Comp.build_plan(mut c: Comp, mut w: Where, k: u64, path: Path, owner: [u3
             if t.inner_on == NONE || !right {
                 plan.first.push(t.e)
                 continue
-            }
-        }
-        let at: u64 = 0
-        for i in 0..place.len() {
-            if (t.all & (1u64 << i)) != 0 {
-                at = std.num.max(at, place[i])
             }
         }
         if right {

@@ -52,13 +52,13 @@ pub struct Scope {
     binds: Vec<Bind>
     core: u32
     sel: u32
-    /// 参照できる binds の数 (ON 句は左側だけを見る)
-    visible: u64
     aliases: bool
     agg: bool
     win: bool
     /// 集約関数の引数を解決している。
     in_agg: bool
+    /// WHERE か ON を解決している。
+    where_: bool = false
 }
 
 pub struct Comp {
@@ -92,7 +92,7 @@ pub fn Comp.row_scope(c: Comp) -> Vec<Scope> {
 }
 
 priv fn empty_scope() -> Scope {
-    Scope { binds: [], core: NONE, sel: NONE, visible: std.u64.MAX, aliases: false, agg: false, win: false, in_agg: false }
+    Scope { binds: [], core: NONE, sel: NONE, aliases: false, agg: false, win: false, in_agg: false }
 }
 
 priv fn plain_column(name: str, aff: u8, coll: u8, decl: str) -> ColInfo {
@@ -420,6 +420,31 @@ pub fn Comp.column_ref(mut c: Comp, db: Db, cur: u32, table: u32, cols: [ColInfo
     e
 }
 
+/// 式が NULL になり得るか (sqlite3ExprCanBeNull)。外部結合で行のないことがある側の列は、なり得る。
+pub fn Comp.nullable(c: Comp, e: u32) -> bool {
+    match c.q.expr(e) {
+        .Un { op: .Plus | .Neg, a } => c.nullable(a)
+        .Lit(i) => c.q.lits[i.to_u64()].is_null()
+        .Col { cur, col, .. } => {
+            for s in c.scopes {
+                for i in 0..s.binds.len() {
+                    let b = s.binds[i]
+                    // トリガーの new は、BEFORE では NOT NULL の列でも NULL のことがある。
+                    if b.cur != cur || b.qualified {
+                        continue
+                    }
+                    if b.join is .Left | .Full || s.binds[i + 1..].any(|x| x.join is .Right | .Full) {
+                        return true
+                    }
+                    return col != ROWID_COL && (b.table == NONE || !c.q.tables[b.table.to_u64()].cols[col.to_u64()].not_null)
+                }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
 /// 生成列の計算式を、その行だけが見える文脈で解決する。
 pub fn Comp.generated(mut c: Comp, db: Db, cur: u32, table: u32, sql: str) -> u32 fails { Error } {
     let e = c.parse_expr(sql)?
@@ -481,7 +506,6 @@ pub fn Comp.lookup(mut c: Comp, db: Db, depth: u64, n: NameRef) -> Option<u32> f
     let found = NONE
     let rowid_binds: u64 = 0
     let rowid_at: u64 = 0
-    let limit = std.num.min(c.scopes[depth].visible, c.scopes[depth].binds.len())
     let want_db = NONE
     if !n.db.is_empty() {
         want_db = db.schema_index(n.db)
@@ -489,7 +513,7 @@ pub fn Comp.lookup(mut c: Comp, db: Db, depth: u64, n: NameRef) -> Option<u32> f
             return .None
         }
     }
-    for i in 0..limit {
+    for i in 0..c.scopes[depth].binds.len() {
         let hits: Vec<u32> = []
         let table_ok = false
         {
@@ -759,7 +783,13 @@ pub fn Comp.expr(mut c: Comp, db: Db, e: u32) fails { Error } {
     match c.q.expr(e) {
         .Name(id) => c.name(db, e, id)?
         .Un { a, .. } | .Cast { a, .. } | .Collate { a, .. } | .Truth { a, .. } => c.scalar(db, a)?
-        .IsNull { a, .. } => c.scalar(db, a)?
+        .IsNull { a, neg } => {
+            c.scalar(db, a)?
+            if !c.trace.on && c.scopes.len() > 0 && c.scopes[c.scopes.len() - 1].where_ && !c.scopes.any(|s| s.core != NONE && !s.where_) && !c.nullable(a) {
+                c.q.lits.push(.Int(if neg { 1 } else { 0 }))
+                c.set(e, .Lit((c.q.lits.len() - 1).to_u32()))
+            }
+        }
         .Bin { a, b, .. } => {
             c.scalar(db, a)?
             c.scalar(db, b)?

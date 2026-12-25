@@ -229,7 +229,7 @@ pub fn Comp.source_bind(c: Comp, core: u32, i: u64) -> Bind {
 pub fn Comp.core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool) fails { Error } {
     let k = core.to_u64()
     let depth = c.scopes.len()
-    c.scopes.push(Scope { core, sel, visible: 0, ..empty_scope() })
+    c.scopes.push(Scope { core, sel, ..empty_scope() })
     if c.q.cores[k].values.len() > 0 {
         c.scopes[depth].agg = false
         for row in c.q.cores[k].values.clone() {
@@ -254,18 +254,10 @@ pub fn Comp.core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool) fails
     for i in 0..count {
         c.scopes[depth].binds.push(c.source_bind(core, i))
     }
-    for i in 0..count {
-        c.scopes[depth].visible = i
-        let args = c.q.cores[k].from[i].args.clone()
-        for a in args {
-            c.scalar(db, a)?
-        }
-    }
     for i in 1..count {
         c.join_columns(db, core, i)?
         c.scopes[depth].binds[i].using = c.q.cores[k].from[i].using.clone()
     }
-    c.scopes[depth].visible = std.u64.MAX
     c.expand_stars(db, sel, core)?
     c.scopes[depth].agg = true
     c.scopes[depth].win = true
@@ -284,6 +276,7 @@ pub fn Comp.core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool) fails
         c.scalar(db, e)?
     }
     c.scopes[depth].agg = false
+    c.scopes[depth].where_ = true
     if c.q.cores[k].where_ != NONE {
         let e = c.q.cores[k].where_
         c.scalar(db, e)?
@@ -296,6 +289,14 @@ pub fn Comp.core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool) fails
             c.scopes[depth].aliases = true
         }
     }
+    c.scopes[depth].where_ = false
+    // 表値関数の引数は、右側の表も結果の列の別名も参照できる。
+    for i in 0..count {
+        for a in c.q.cores[k].from[i].args.clone() {
+            c.scalar(db, a)?
+        }
+    }
+    c.check_right(k)?
     // ORDER BY と GROUP BY は外側の問い合わせを参照できない。
     let mine = c.scopes.pop() ?? empty_scope()
     let near = c.row_scope()
@@ -804,15 +805,19 @@ pub fn Comp.virtual_table(mut c: Comp, db: Db, k: u64, i: u64, name: str) -> boo
         limit = 0
         if arg {
             limit += 1
-            cols.push(ColInfo { hidden: true, ..plain_column("arg", AFF_BLOB, 0, "") })
+            cols.push(ColInfo { hidden: true, ..plain_column("arg", AFF_NUMERIC, 0, "") })
         }
         if schema {
             limit += 1
-            cols.push(ColInfo { hidden: true, ..plain_column("schema", AFF_BLOB, 0, "") })
+            cols.push(ColInfo { hidden: true, ..plain_column("schema", AFF_NUMERIC, 0, "") })
         }
     } else {
-        for n in ["key", "value", "type", "atom", "id", "parent", "fullkey", "path", "json", "root"] {
-            cols.push(ColInfo { hidden: n == "json" || n == "root", ..plain_column(n, AFF_BLOB, 0, "") })
+        for n in ["key", "value", "type", "atom", "id", "parent", "fullkey", "path"] {
+            cols.push(plain_column(n, AFF_BLOB, 0, ""))
+        }
+        // 本家の宣言「json HIDDEN」は型名 HIDDEN と読まれ、数値の親和性になる。
+        for n in ["json", "root"] {
+            cols.push(ColInfo { hidden: true, ..plain_column(n, AFF_NUMERIC, 0, "") })
         }
     }
     let given = c.q.cores[k].from[i].args.len()
@@ -825,6 +830,61 @@ pub fn Comp.virtual_table(mut c: Comp, db: Db, k: u64, i: u64, name: str) -> boo
 }
 
 // ---- 結合 ----
+
+/// 外部結合の条件と引数が、右側の表を参照していないかを調べる (sqlite3SelectCheckOnClauses)。
+pub fn Comp.check_right(c: Comp, k: u64) fails { Error } {
+    let from = c.q.cores[k].from
+    let last_right: u64 = 0
+    let outer = false
+    for i in 0..from.len() {
+        outer = outer || from[i].join is .Left | .Right | .Full
+        if from[i].join is .Right | .Full {
+            last_right = i
+        }
+    }
+    if !outer {
+        return
+    }
+    let owner = from_owner(c.q, from)
+    for i in 0..from.len() {
+        // 引数が参照できる最後の表。後ろに外部結合がなければ、どの表でもよい。
+        let end = i
+        if i > last_right || last_right == 0 {
+            while end + 1 < from.len() && !(from[end + 1].join is .Left) {
+                end += 1
+            }
+        }
+        if highest_source(c.q, owner, from[i].args) > end {
+            fail sql_error("table-function argument references tables to its right")
+        }
+    }
+    for i in 0..from.len() {
+        if from[i].on != NONE && (last_right > 0 || from[i].join is .Left) && highest_source(c.q, owner, [from[i].on]) > i {
+            fail sql_error("ON clause references tables to its right")
+        }
+    }
+}
+
+/// カーソルから FROM の番号を引く表
+pub fn from_owner(q: Ast, from: [Source]) -> Vec<u32> {
+    let owner: Vec<u32> = std.Vec.filled(q.cursors.to_u64(), NONE)
+    for i in 0..from.len() {
+        owner[from[i].cur.to_u64()] = i.to_u32()
+    }
+    owner
+}
+
+/// 式が参照する FROM の番号のうち最大のもの。何も参照しなければ 0。
+priv fn highest_source(q: Ast, owner: [u32], list: [u32]) -> u64 {
+    let m: u64 = 0
+    add_masks(q, owner, list, mut m)
+    let at: u64 = 0
+    while (m >> 1) != 0 {
+        m = m >> 1
+        at += 1
+    }
+    at
+}
 
 /// 左側の表 (0..end) から名前の一致する列を探す。
 pub fn Comp.left_column(c: Comp, core: u32, start: u64, end: u64, name: str) -> Option<(u64, u32)> {
