@@ -225,6 +225,8 @@ pub struct Core {
     onepass: bool = false
     /// RIGHT JOIN の相手がない行を読む走査。自動索引は使わない。
     unmatched: bool = false
+    /// 行を読む間に評価する所にある集約。ほかの名前をすべて解決してからエラーにする。
+    misused: u32 = NONE
 }
 
 pub struct Cte {
@@ -238,6 +240,8 @@ pub struct Cte {
     slot: u32
     /// NOT MATERIALIZED か
     apart: bool
+    /// 括弧の中の SQL。引数 (?1 など) を含むなら空。
+    text: str = ""
 }
 
 pub struct Select {
@@ -261,6 +265,14 @@ pub struct Select {
     reals: Vec<bool> = []
     /// CTE として使われる回数。2 以上なら、一度だけ計算して使い回す。
     uses: u32 = 0
+    /// WITH で MATERIALIZED と指定された。
+    kept: bool = false
+    /// WITH の同じ名前を何度も参照したときの、それぞれの写し
+    many: bool = false
+    /// UNION ALL の項ごとに外側の問い合わせを分けたいが、この実装では分けられない。
+    stuck: bool = false
+    /// ウィンドウ関数の内側に作った問い合わせ。並べ替えて読むなら 's'、来た順に読むなら 'f'、ほかは 0。
+    inside: u8 = 0
 }
 
 pub struct Ast {
@@ -280,6 +292,8 @@ pub struct Ast {
     done: Vec<bool>
     /// 列参照だった式の、宣言どおりの列名
     labels: Map<u32, str>
+    /// 定数に置き換えた列の、もとのカーソルと列
+    fixed: Map<u32, (u32, u32)>
     /// もとは BETWEEN だった AND の式
     ranges: Map<u32, bool>
     /// 文全体で割り当てたカーソル・集約・結果キャッシュの数
@@ -292,7 +306,7 @@ pub struct Ast {
 pub fn Ast.new() -> Ast {
     Ast {
         exprs: [], lits: [], names: [], lists: [], calls: [], windows: [], selects: [], cores: [], ctes: [], tables: [],
-        params: [], done: [], labels: Map.new(), ranges: Map.new(), cursors: 0, slots: 0,
+        params: [], done: [], labels: Map.new(), fixed: Map.new(), ranges: Map.new(), cursors: 0, slots: 0,
     }
 }
 
