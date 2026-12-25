@@ -5,8 +5,8 @@
 
     python3 tests/sqlite/bulk.py [--seeds N] [--start N] [--rows N] [--batch N[:K]] [--bin 実行ファイル]
 
---rows は表を増やす行数の上限。既定では、小さい表を 3 行ずつの一括実行で (境目を多く通すため)、
-大きい表を既定の設定で調べる。
+--rows は表を増やす行数の上限。省くと小さい表と大きい表の両方を調べる。--batch も省けば、
+小さい表は 3 行ずつの一括実行で (境目を多く通すため)、大きい表は既定の設定で調べる。
 """
 import argparse
 import random
@@ -15,7 +15,7 @@ import time
 from collections import Counter
 
 from check import Blood, Native, build, print_oracle, show
-from fuzz import EXPECTED, outcome, reduce
+from fuzz import EXPECTED, Query, outcome, reduce
 
 WORDS = ["a", "ab", "abc", "row1", "row10", "abcdefgh", "abcdefghi", "abcdefghz", "", "Z", "あい", "x y"]
 
@@ -171,13 +171,14 @@ class Maker:
             sql = f"SELECT {'DISTINCT ' if self.chance(0.25) else ''}{', '.join(out)} FROM {text}{where}"
             if self.rows >= 200 and " JOIN " in text:
                 # 多対多の結合は数百万行になりうる。並びをすべて決めて、先頭だけを比べる。
-                return sql + " ORDER BY " + ", ".join(map(str, range(1, len(out) + 1))) + f" LIMIT {self.pick(10, 2500)}"
+                return Query(sql, out, [(i, str(i + 1), "") for i in range(len(out))], f" LIMIT {self.pick(10, 2500)}")
+        keys, limit = [], ""
         if self.chance(0.6):
             order = self.r.sample(range(1, len(out) + 1), self.r.randrange(1, len(out) + 1)) if self.chance(0.4) else range(1, len(out) + 1)
-            sql += " ORDER BY " + ", ".join(f"{i}{self.pick('', '', ' DESC', ' NULLS LAST', ' DESC NULLS FIRST')}" for i in order)
+            keys = [(i - 1, str(i), self.pick("", "", " DESC", " NULLS LAST", " DESC NULLS FIRST")) for i in order]
         if self.chance(0.4):
-            sql += f" LIMIT {self.pick(0, 1, 3, 10, 70, 2500)}" + (f" OFFSET {self.pick(1, 5, 100)}" if self.chance(0.3) else "")
-        return sql
+            limit = f" LIMIT {self.pick(0, 1, 3, 10, 70, 2500)}" + (f" OFFSET {self.pick(1, 5, 100)}" if self.chance(0.3) else "")
+        return Query(sql, out, keys, limit)
 
     # ---- 変更
 
@@ -264,7 +265,7 @@ def main():
     print_oracle()
     binary = args.bin or build()
     seeds = range(args.start, args.start + args.seeds)
-    plans = [(args.batch, seeds, args.rows)] if args.rows else [("0:3", seeds, 40), (None, seeds[: len(seeds) // 3], 4000)]
+    plans = [(args.batch, seeds, args.rows)] if args.rows else [(args.batch or "0:3", seeds, 40), (args.batch, seeds[: len(seeds) // 3], 4000)]
     failed = [run(binary, batch, s, rows, args.steps, args.n) for batch, s, rows in plans]
     return 1 if any(failed) else 0
 

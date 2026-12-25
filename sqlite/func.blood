@@ -35,12 +35,13 @@ priv fn call_function(q: Ast, db: Db, mut x: Exec, id: u32) -> Value fails { Err
         _ => {}
     }
     let args: Vec<Value> = Vec.with_capacity(n)
-    let marks: u64 = 0
+    // JSON として渡された引数の番号
+    let marks: Vec<u32> = []
     for i in 0..n {
         x.json = false
         args.push(eval(q, db, mut x, call.args[i])?)
-        if x.json && i < 64 {
-            marks = marks | (1u64 << i)
+        if x.json {
+            marks.push(i.to_u32())
         }
     }
     x.json = false
@@ -60,7 +61,14 @@ priv fn call_function(q: Ast, db: Db, mut x: Exec, id: u32) -> Value fails { Err
             }
             .Blob(move out)
         }
-        .Date | .Time | .Datetime | .Julianday | .Unixepoch | .Strftime | .Timediff | .CurrentDate | .CurrentTime | .CurrentTimestamp => date_function(call.f, args, db.now)
+        .Date | .Time | .Datetime | .Julianday | .Unixepoch | .Strftime | .Timediff | .CurrentDate | .CurrentTime | .CurrentTimestamp => {
+            let clock = Clock { now: db.now, read: false }
+            let v = date_function(call.f, args, mut clock)
+            if clock.read && !call.pure.is_empty() {
+                fail sql_error("non-deterministic use of ${lower_name(call.name)}() in ${call.pure}")
+            }
+            v
+        }
         .Like => if db.like_sensitive { like_function(args, false)? } else { like_function(args, true)? }
         .Glob => glob_function(args)?
         .Nullif => if compare_values(args[0], args[1], call.coll) is .Equal { .Null } else { args[0].clone() }

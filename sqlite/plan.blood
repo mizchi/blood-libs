@@ -159,7 +159,7 @@ priv struct Src {
     /// 後ろに RIGHT / FULL JOIN がある
     before_right: bool
     rows: i64
-    used: u64
+    used: ColSet
     indexes: Vec<IndexInfo>
     size: i64
     sub: bool
@@ -1189,24 +1189,61 @@ priv fn drives_index(q: Ast, w: Where, t: Term, tab: u32) -> bool {
 
 /// 式の中のこの表の列が、すべて索引に含まれるか
 priv fn covered(q: Ast, s: Src, x: IndexInfo, e: u32) -> bool {
-    let used: u64 = 0
+    let used = ColSet.new()
     column_use(q, s.cur, e, mut used)
+    used.within(x.cols)
+}
+
+/// 式が参照する列の集合。64 列目以降も区別する。
+pub struct ColSet {
+    low: u64
+    high: Vec<u32>
+    /// どの列を読むか分からない式がある。
+    all: bool
+}
+
+pub fn ColSet.new() -> ColSet {
+    ColSet { low: 0, high: [], all: false }
+}
+
+pub fn ColSet.add(mut s: ColSet, col: u32) {
+    if col < 64 {
+        s.low = s.low | (1u64 << col.to_u64())
+    } else if !s.high.contains(col) {
+        s.high.push(col)
+    }
+}
+
+pub fn ColSet.has(s: ColSet, col: u32) -> bool {
+    s.all || (if col < 64 { (s.low & (1u64 << col.to_u64())) != 0 } else { s.high.contains(col) })
+}
+
+/// すべての列が cols に含まれるか
+pub fn ColSet.within(s: ColSet, cols: Vec<u32>) -> bool {
+    if s.all {
+        return false
+    }
     for col in 0..64u64 {
-        if (used & (1u64 << col)) != 0 && !x.cols.contains(col.to_u32()) {
+        if (s.low & (1u64 << col)) != 0 && !cols.contains(col.to_u32()) {
+            return false
+        }
+    }
+    for col in s.high {
+        if !cols.contains(col) {
             return false
         }
     }
     true
 }
 
-priv fn column_use(q: Ast, cur: u32, e: u32, mut used: u64) {
+priv fn column_use(q: Ast, cur: u32, e: u32, mut used: ColSet) {
     if e == NONE {
         return
     }
     match q.expr(e) {
         .Col { cur: c, col, .. } => {
             if c == cur && col != ROWID_COL {
-                used = used | (1u64 << std.num.min(col.to_u64(), 63))
+                used.add(col)
             }
         }
         .Store { a, .. } | .Strict { a, .. } | .Un { a, .. } | .Truth { a, .. } | .IsNull { a, .. } | .Cast { a, .. } | .Collate { a, .. } => column_use(q, cur, a, mut used)
@@ -1233,7 +1270,7 @@ priv fn column_use(q: Ast, cur: u32, e: u32, mut used: u64) {
             }
         }
         .Lit(_) | .Param(_) => {}
-        _ => { used = std.u64.MAX }
+        _ => { used.all = true }
     }
 }
 
@@ -1544,10 +1581,10 @@ priv fn no_better(w: Where, cand: Loop, base: Loop) -> bool {
     w.srcs[cand.tab.to_u64()].indexes[cand.index.to_u64()].size >= w.srcs[base.tab.to_u64()].indexes[base.index.to_u64()].size
 }
 
-priv fn uses_generated(q: Ast, table: u32, cur: u32, used: u64) -> bool {
+priv fn uses_generated(q: Ast, table: u32, cur: u32, used: ColSet) -> bool {
     let t = q.tables[table.to_u64()]
     for i in 0..t.cols.len() {
-        if !t.cols[i].generated.is_empty() && (used & (1u64 << std.num.min(i, 63))) != 0 {
+        if !t.cols[i].generated.is_empty() && used.has(i.to_u32()) {
             return true
         }
     }
@@ -1690,7 +1727,7 @@ priv fn row_estimate(t: Table) -> i64 {
     t.est
 }
 
-pub fn Comp.index_infos(mut c: Comp, db: Db, cur: u32, table: u32, used: u64) -> Vec<IndexInfo> fails { Error } {
+pub fn Comp.index_infos(mut c: Comp, db: Db, cur: u32, table: u32, used: ColSet) -> Vec<IndexInfo> fails { Error } {
     let t = table.to_u64()
     let out: Vec<IndexInfo> = []
     let n = c.q.tables[t].indexes.len()
@@ -1778,11 +1815,7 @@ pub fn Comp.index_infos(mut c: Comp, db: Db, cur: u32, table: u32, used: u64) ->
             x.est.push(0)
         }
         if !primary {
-            for col in 0..64u64 {
-                if (used & (1u64 << col)) != 0 && !x.cols.contains(col.to_u32()) {
-                    x.cover = false
-                }
-            }
+            x.cover = used.within(x.cols)
             // 計算済みの仮想生成列は索引から直接は読まない。
             for j in 0..ix.keys.len() {
                 if x.cols[j] < 0xfffffff0 && c.q.tables[t].cols[x.cols[j].to_u64()].gen_kind == 1 && c.q.tables[t].cols[x.cols[j].to_u64()].decl == "\u{1}" {
@@ -1910,17 +1943,18 @@ pub fn Comp.plan_core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool, 
     c.hidden_args(k)
     let w = Where { terms: [], base: 0, srcs: [], loops: [], order: [], group: false, distinct_by: false, distinct: false, limit: -1, width: c.q.cores[k].cols.len(), sorts_rows: false, onepass: c.q.cores[k].onepass, unmatched: c.q.cores[k].unmatched }
     let owner: Vec<u32> = std.Vec.filled(c.q.cursors.to_u64(), NONE)
-    let used: Vec<u64> = std.Vec.filled(c.q.cursors.to_u64(), 0u64)
+    let used: Vec<ColSet> = [ColSet.new() for _ in 0..c.q.cursors]
     for e in c.q.exprs {
         if e is .Col { cur, col, .. } && col != ROWID_COL {
-            used[cur.to_u64()] = used[cur.to_u64()] | (1u64 << std.num.min(col.to_u64(), 63))
+            used[cur.to_u64()].add(col)
         }
     }
     for f in c.q.cores[k].from {
         if f.table != NONE && uses_generated(c.q, f.table, f.cur, used[f.cur.to_u64()]) {
             // 本家は生成列を 1 つでも読むと、表の全列を読むとみなす。
-            let n = c.q.tables[f.table.to_u64()].cols.len()
-            used[f.cur.to_u64()] = if n >= 64 { std.u64.MAX } else { (1u64 << n) - 1 }
+            for col in 0..c.q.tables[f.table.to_u64()].cols.len() {
+                used[f.cur.to_u64()].add(col.to_u32())
+            }
         }
     }
     for i in 0..count {
@@ -1935,7 +1969,7 @@ pub fn Comp.plan_core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool, 
         let table = c.q.cores[k].from[i].table
         owner[cur.to_u64()] = i.to_u32()
         let s = Src {
-            cur, table, join, before_right: false, rows, used: used[cur.to_u64()], indexes: [], size: 1, sub: sub != NONE, correlated: sub != NONE && !c.q.cores[k].from[i].fixed && !recursive,
+            cur, table, join, before_right: false, rows, used: used[cur.to_u64()].clone(), indexes: [], size: 1, sub: sub != NONE, correlated: sub != NONE && !c.q.cores[k].from[i].fixed && !recursive,
             recursive, virtual: !(c.q.cores[k].from[i].virtual is .None), indexed_by: !c.q.cores[k].from[i].index.is_empty(),
             not_indexed: c.q.cores[k].from[i].not_indexed, without_rowid: false, ipk: NONE,
         }
@@ -2356,12 +2390,11 @@ pub fn Comp.build_plan(mut c: Comp, mut w: Where, k: u64, path: Path, owner: [u3
         }
         if (l.flags & F_AUTO) != 0 {
             v.kind = 'a'
-            let seen: u64 = 0
+            let seen = ColSet.new()
             for t in w.terms {
                 if drives_index(c.q, w, t, l.tab) && (t.right_mask & ~l.prereq) == 0 && t.col < 0xfffffff0 {
-                    let bit = 1u64 << std.num.min(t.col.to_u64(), 63)
-                    if (seen & bit) == 0 {
-                        seen = seen | bit
+                    if !seen.has(t.col) {
+                        seen.add(t.col)
                         v.eq.push(probe_of(c.q, t))
                         v.auto_cols.push(t.col)
                     }
@@ -2369,8 +2402,7 @@ pub fn Comp.build_plan(mut c: Comp, mut w: Where, k: u64, path: Path, owner: [u3
             }
             let width = if s.table == NONE { c.q.cores[k].from[l.tab.to_u64()].cols.len() } else { c.q.tables[s.table.to_u64()].cols.len() }
             for col in 0..width {
-                let bit = 1u64 << std.num.min(col, 63)
-                if (s.used & bit) != 0 && (seen & bit) == 0 {
+                if s.used.has(col.to_u32()) && !seen.has(col.to_u32()) {
                     v.auto_cols.push(col.to_u32())
                 }
             }

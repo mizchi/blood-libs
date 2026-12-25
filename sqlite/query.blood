@@ -87,7 +87,10 @@ pub fn run_select(q: Ast, db: Db, mut x: Exec, sel: u32, want: u64) -> Vec<Vec<V
 priv fn probe_select(q: Ast, db: Db, mut x: Exec, sel: u32) -> Vec<Vec<Value>> fails { Error } {
     let outer = x.bare
     let s = q.selects[sel.to_u64()]
-    let plain = !q.cores[s.cores[0].to_u64()].distinct && s.recursive_from == 0
+    let plain = s.recursive_from == 0
+    for k in s.cores {
+        plain = plain && !q.cores[k.to_u64()].distinct
+    }
     for o in s.ops {
         plain = plain && o == 'a'
     }
@@ -357,6 +360,11 @@ priv fn run_recursive(q: Ast, db: Db, mut x: Exec, sel: u32, need: u64) -> Vec<V
     while head < queue.len() && out.len() < need {
         let row = std.mem.replace(mut queue[head], [])
         head += 1
+        // 必要な行がそろったら、次の行は計算しない。
+        if out.len() + 1 >= need {
+            out.push(move row)
+            break
+        }
         for i in first..s.cores.len() {
             let core = q.cores[s.cores[i].to_u64()]
             for f in core.from {
@@ -445,13 +453,24 @@ priv fn run_core(q: Ast, db: Db, mut x: Exec, sel: u32, core: u32, ordered: bool
         }
     }
     if pass {
-        materialize(q, db, mut x, c)?
-        if c.plan.outer {
-            for v in c.plan.levels {
-                x.matched.insert(v.cur, Set.new())
+        // 終わらない再帰 CTE も LIMIT で打ち切れるように、少しずつ増やして足りるまで試す。
+        let most: u64 = if out.mode == 0 && out.stop != std.u64.MAX && cuttable(q, c) { out.stop } else { std.u64.MAX }
+        loop {
+            let cut = materialize(q, db, mut x, c, most)?
+            if c.plan.outer {
+                for v in c.plan.levels {
+                    x.matched.insert(v.cur, Set.new())
+                }
             }
+            let _ = walk(q, db, mut x, core, 0, mut out)?
+            if !cut || out.items.len() >= out.stop {
+                break
+            }
+            out.items.clear()
+            out.seen = Set.new()
+            most = std.num.min(most, 0x1000000000000) * 4 + 64
+            continue()
         }
-        let _ = walk(q, db, mut x, core, 0, mut out)?
         if c.plan.outer {
             walk_unmatched(q, db, mut x, core, mut out)?
         }
@@ -474,8 +493,36 @@ priv fn run_core(q: Ast, db: Db, mut x: Exec, sel: u32, core: u32, ordered: bool
     rows
 }
 
-/// FROM の副問い合わせと CTE を先に計算する。
-priv fn materialize(q: Ast, db: Db, mut x: Exec, c: Core) fails { Error } {
+/// 再帰 CTE を最も外側のループで順に読むか。そうなら、先頭の行だけを作っても結果の先頭は変わらない。
+priv fn cuttable(q: Ast, c: Core) -> bool {
+    if c.plan.outer || c.plan.levels.is_empty() {
+        return false
+    }
+    let v = c.plan.levels[0]
+    let f = c.from[v.src.to_u64()]
+    f.sel != NONE && !f.recursive && !v.reverse && v.kind != 'a' && reads_recursive(q, f.sel)
+}
+
+/// 問い合わせが再帰 CTE の行を読むか
+priv fn reads_recursive(q: Ast, sel: u32) -> bool {
+    let s = q.selects[sel.to_u64()]
+    if s.recursive_from != 0 {
+        return true
+    }
+    for k in s.cores {
+        for f in q.cores[k.to_u64()].from {
+            if f.sel != NONE && !f.recursive && reads_recursive(q, f.sel) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// FROM の副問い合わせと CTE を先に計算する。最も外側のループが読むものは most 行で打ち切り、
+/// 続きがありうるなら真を返す。
+priv fn materialize(q: Ast, db: Db, mut x: Exec, c: Core, most: u64) -> bool fails { Error } {
+    let cut = false
     for i in 0..c.from.len() {
         let f = c.from[i]
         if f.sel == NONE || f.recursive {
@@ -488,13 +535,17 @@ priv fn materialize(q: Ast, db: Db, mut x: Exec, c: Core) fails { Error } {
                 continue
             }
         }
-        let rows = run_select(q, db, mut x, f.sel, std.u64.MAX)?
+        let want: u64 = if most != std.u64.MAX && c.plan.levels[0].src.to_u64() == i { most } else { std.u64.MAX }
+        let rows = run_select(q, db, mut x, f.sel, want)?
+        let part = want != std.u64.MAX && rows.len() >= want
         x.stores[cur] = move rows
         x.cur[cur].store = f.cur
-        if f.fixed {
+        if f.fixed && !part {
             x.made.insert(f.sel, f.cur)
         }
+        cut = cut || part
     }
+    cut
 }
 
 /// すべての段を通った行を Sink へ渡す。打ち切ってよければ真を返す。

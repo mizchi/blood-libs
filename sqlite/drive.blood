@@ -235,7 +235,10 @@ priv fn batch_series(q: Ast, d: Db, mut x: Exec, sel: u32, need: u64) -> Grid fa
     if cur != me || !(op is .Lt | .Le) {
         fail bail("一般の再帰")
     }
-    let limit = batch_limit(q, d, mut x, b)?
+    // 数値でない上限との比較は、値ではなく型の順で決まる。
+    let m = Machine.new()
+    let bound = compile(q, d, mut x, mut m, b)?
+    let .Some(.Int(limit)) = m.fixed.lookup(bound) else { fail bail("整数でない再帰の上限") }
     // 各列: そのまま、または自分 + 定数
     let steps: Vec<i64> = []
     for i in 0..c.cols.len() {
@@ -268,7 +271,7 @@ priv fn batch_series(q: Ast, d: Db, mut x: Exec, sel: u32, need: u64) -> Grid fa
         fail bail("止まらない再帰")
     }
     let end = if op is .Le { limit + 1 } else { limit }
-    let more: u64 = if from >= end { 0 } else { ((end - from + by - 1) / by).to_u64() }
+    let more: u64 = if from >= end { 0 } else { ((end - from - 1) / by).to_u64() + 1 }
     let rows = std.num.min(need, more + 1)
     if rows > 1000000000 {
         fail bail("長い再帰")
@@ -324,8 +327,16 @@ priv fn batch_core(q: Ast, d: Db, mut x: Exec, sel: u32, core: u32, ordered: boo
     if c.plan.levels.len() > 15 {
         fail bail("表が多すぎる")
     }
+    let want = std.u64.MAX
+    if need != std.u64.MAX && cuttable(q, c) && !c.aggregate && (!ordered || s.order.is_empty() || c.plan.ordered) {
+        let v = c.plan.levels[0]
+        if c.plan.levels.len() > 1 || v.on.len() + v.where_.len() > 0 || c.distinct {
+            fail bail("LIMIT で打ち切る再帰")
+        }
+        want = need
+    }
     for i in 0..c.plan.levels.len() {
-        prepare_seat(q, d, mut x, mut m, c, c.plan.levels[i], pass)?
+        prepare_seat(q, d, mut x, mut m, c, c.plan.levels[i], if pass { want } else { 0 })?
     }
     for i in 0..c.plan.levels.len() {
         m.frames.push(Frame { n: 0, slots: [] })
@@ -382,7 +393,7 @@ priv fn batch_values(q: Ast, d: Db, mut x: Exec, mut m: Machine, c: Core) -> Gri
 }
 
 /// 段が読む表か副問い合わせの結果を用意する。
-priv fn prepare_seat(q: Ast, d: Db, mut x: Exec, mut m: Machine, c: Core, v: Level, pass: bool) fails { Bail } {
+priv fn prepare_seat(q: Ast, d: Db, mut x: Exec, mut m: Machine, c: Core, v: Level, want: u64) fails { Bail } {
     let f = c.from[v.src.to_u64()]
     let seat = Seat { file: NONE, at: 0 }
     if f.table != NONE {
@@ -396,7 +407,7 @@ priv fn prepare_seat(q: Ast, d: Db, mut x: Exec, mut m: Machine, c: Core, v: Lev
         if f.sel == NONE || f.recursive || !(f.virtual is .None) || q.selects[f.sel.to_u64()].correlated {
             fail bail("特別な FROM")
         }
-        let g: Grid = if pass { batch_select(q, d, mut x, f.sel, std.u64.MAX)? } else { batch_select(q, d, mut x, f.sel, 0)? }
+        let g = batch_select(q, d, mut x, f.sel, want)?
         seat.at = m.grids.len().to_u32()
         m.grids.push(move g)
     }

@@ -57,6 +57,8 @@ pub struct Scope {
     aliases: bool
     agg: bool
     win: bool
+    /// 集約関数の引数を解決している。
+    in_agg: bool
 }
 
 pub struct Comp {
@@ -72,14 +74,13 @@ pub struct Comp {
     views: Vec<str>
     /// 仮想生成列の計算式 (cur << 32 | col)
     gens: Map<u64, u32>
-    in_agg: bool
     /// PRAGMA case_sensitive_like
     like_sensitive: bool = false
     trace: Trace
 }
 
 pub fn Comp.new(move q: Ast) -> Comp {
-    Comp { q: move q, scopes: [], ctes: [], refs: [], ban: "", home: NONE, views: [], gens: Map.new(), in_agg: false, trace: Trace { on: false, strict: false, links: [], words: [], targets: [], quotes: [], cores: [], hit: (NONE, NONE, false) } }
+    Comp { q: move q, scopes: [], ctes: [], refs: [], ban: "", home: NONE, views: [], gens: Map.new(), trace: Trace { on: false, strict: false, links: [], words: [], targets: [], quotes: [], cores: [], hit: (NONE, NONE, false) } }
 }
 
 /// トリガーの new / old だけが見える文脈。トリガーの外では空。
@@ -91,7 +92,7 @@ pub fn Comp.row_scope(c: Comp) -> Vec<Scope> {
 }
 
 priv fn empty_scope() -> Scope {
-    Scope { binds: [], core: NONE, sel: NONE, visible: std.u64.MAX, aliases: false, agg: false, win: false }
+    Scope { binds: [], core: NONE, sel: NONE, visible: std.u64.MAX, aliases: false, agg: false, win: false, in_agg: false }
 }
 
 priv fn plain_column(name: str, aff: u8, coll: u8, decl: str) -> ColInfo {
@@ -1014,6 +1015,12 @@ pub fn Comp.call(mut c: Comp, db: Db, e: u32, id: u32) fails { Error } {
         fail sql_error("unable to use function $name in the requested context")
     }
     c.q.calls[at].f = m.f
+    c.q.calls[at].pure = match c.ban {
+        "" => ""
+        "CHECK constraints" => if is_volatile(m.f) { "" } else { "a CHECK constraint" }
+        "generated columns" => "a generated column"
+        _ => "an index"
+    }
     for a in args {
         if c.q.collation(a) is .Some(x) {
             c.q.calls[at].coll = x
@@ -1029,7 +1036,7 @@ pub fn Comp.aggregate(mut c: Comp, db: Db, e: u32, id: u32, agg: Agg, over: bool
     if window_only(agg) && !over {
         fail sql_error("misuse of window function $name()")
     }
-    if !c.ban.is_empty() || here == 0 || c.in_agg {
+    if !c.ban.is_empty() || here == 0 || c.scopes[here - 1].in_agg {
         fail sql_error("misuse of ${if over { "window" } else { "aggregate" }} function $name()")
     }
     let args = c.q.calls[at].args.clone()
@@ -1045,7 +1052,7 @@ pub fn Comp.aggregate(mut c: Comp, db: Db, e: u32, id: u32, agg: Agg, over: bool
     }
     let mark = c.refs.len()
     if !over {
-        c.in_agg = true
+        c.scopes[here - 1].in_agg = true
     }
     let win = c.scopes[here - 1].win
     c.scopes[here - 1].win = false
@@ -1058,7 +1065,7 @@ pub fn Comp.aggregate(mut c: Comp, db: Db, e: u32, id: u32, agg: Agg, over: bool
     for o in order {
         c.scalar(db, o.e)?
     }
-    c.in_agg = false
+    c.scopes[here - 1].in_agg = false
     c.scopes[here - 1].win = win
     for i in 0..order.len() {
         c.q.calls[at].order[i].coll = c.q.collation(order[i].e) ?? COLL_BINARY
@@ -1088,6 +1095,9 @@ pub fn Comp.aggregate(mut c: Comp, db: Db, e: u32, id: u32, agg: Agg, over: bool
     let home = if owner < 0 { here - 1 } else { owner.to_u64() }
     if !c.scopes[home].agg || c.scopes[home].core == NONE {
         fail sql_error("misuse of aggregate function $name()")
+    }
+    if c.scopes[home].in_agg {
+        fail sql_error("misuse of aggregate: $name()")
     }
     let core = c.scopes[home].core.to_u64()
     c.q.cores[core].aggs.push(id)

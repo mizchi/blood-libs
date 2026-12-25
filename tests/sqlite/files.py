@@ -212,6 +212,27 @@ def locking(binary, folder):
     # 定義の変更も取り込む。
     con.execute("ALTER TABLE t ADD COLUMN y DEFAULT 7")
     assert blood.run("SELECT y FROM t LIMIT 1") == [(7,)]
+
+    # 二つのファイルのどちらかを確定できなければ、どちらも書き換えない。
+    other = folder / "lock2.db"
+    aux = native(other)
+    aux.execute("CREATE TABLE u(x)")
+    aux.execute("INSERT INTO u VALUES('old')")
+    assert blood.run("ATTACH ? AS o", str(other)) == []
+    for end in ["ROLLBACK", "COMMIT"]:
+        for sql in ["BEGIN", "UPDATE t SET x = x + 100", "UPDATE o.u SET x = 'new'"]:
+            assert blood.run(sql) == []
+        aux.execute("BEGIN IMMEDIATE")
+        assert blood.run("COMMIT") == ("error", 5, "database is locked")
+        assert con.execute("SELECT x FROM t").fetchall() == [(1,), (2,), (3,), (6,)], "片方だけ確定しています"
+        aux.execute("COMMIT")
+        assert blood.run(end) == []
+        # 取り消した変更が、後の書き込みに紛れ込まない。
+        assert blood.run("CREATE TABLE IF NOT EXISTS o.later(x)") == []
+        done = end == "COMMIT"
+        assert blood.run("SELECT x FROM o.u") == aux.execute("SELECT x FROM u").fetchall() == [("new" if done else "old",)]
+        assert blood.run("SELECT x FROM t") == con.execute("SELECT x FROM t").fetchall() == [(x + 100 * done,) for x in (1, 2, 3, 6)]
+    aux.close()
     blood.close()
     con.close()
 
@@ -239,6 +260,49 @@ def recovery(binary, folder):
     con = native(crashed)
     assert con.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
     con.close()
+    parent_journals(binary, folder)
+
+
+def parent_journals(binary, folder):
+    """複数ファイルのコミットの途中で止まった状態。親ジャーナルが残っていれば戻し、もう無ければ確定する。"""
+    source = folder / "parent.db"
+    con = native(source)
+    con.execute("CREATE TABLE t(x)")
+    con.execute("INSERT INTO t VALUES('old')")
+    con.execute("BEGIN")
+    con.execute("UPDATE t SET x = 'new'")
+    con.execute("PRAGMA cache_size=1")
+    con.execute("CREATE TABLE fill AS WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<4000) SELECT i, hex(zeroblob(50)) FROM c")
+    journal = bytearray(pathlib.Path(f"{source}-journal").read_bytes())
+    con.execute("COMMIT")
+    con.close()
+    # 同期する前のジャーナルは件数が 0 なので、1 ページ目からの件数を入れる。
+    size = struct.unpack(">I", journal[24:28])[0]
+    struct.pack_into(">I", journal, 8, (len(journal) - 512) // (size + 8))
+    seen = set()
+    for name in ["a.db-mj0123AB9CD", "日本語-mj0123AB9CD", "a.db-other"]:
+        for exists in [False, True]:
+            for signed in [False, True]:
+                for error in [0, 1]:
+                    parent = folder / name
+                    text = str(parent).encode()
+                    told = sum(c - 256 if signed and c > 127 else c for c in text) + error
+                    tail = struct.pack(">I", 0x40000000 // size + 1) + text + struct.pack(">II", len(text), told & 0xFFFFFFFF) + bytes(journal[:8])
+                    if exists:
+                        parent.write_bytes(b"x")
+                    got = []
+                    for who in ["blood", "native"]:
+                        path = folder / f"parent-{who}.db"
+                        shutil.copy(source, path)
+                        pathlib.Path(f"{path}-journal").write_bytes(bytes(journal) + tail)
+                        db = Blood(binary, path) if who == "blood" else native(path)
+                        got.append(db.run("SELECT x FROM t") if who == "blood" else native_run(db, "SELECT x FROM t"))
+                        db.close()
+                        assert not pathlib.Path(f"{path}-journal").exists()
+                    parent.unlink(missing_ok=True)
+                    assert got[0] == got[1], (name, exists, signed, error, got)
+                    seen.add(got[0][0][0])
+    assert seen == {"old", "new"}, seen
 
 
 def refusals(binary, folder):
@@ -267,7 +331,15 @@ def refusals(binary, folder):
     blood = Blood(binary, path)
     assert blood.run("SELECT * FROM t") == []
     assert blood.run("INSERT INTO t VALUES(1)") == ("error", 8, "unsupported: WAL database is read-only")
+    # 開いた後にログへ書かれたら、古い内容を返さずに断る。
+    con = native(path)
+    con.execute("INSERT INTO t VALUES(2)")
+    assert "write-ahead log" in blood.run("SELECT * FROM t")[2]
+    con.close()
+    assert blood.run("SELECT * FROM t") == [(2,)]
     blood.close()
+
+    malformed(binary, folder)
 
     path = folder / "auto.db"
     con = native(path)
@@ -300,6 +372,54 @@ def refusals(binary, folder):
         for sql in ["SELECT * FROM t", "PRAGMA integrity_check", "INSERT INTO t VALUES(1000, 1, 'z', x'00')", "DELETE FROM t WHERE id > 20", "VACUUM"]:
             blood.run(sql)
         blood.close()
+
+
+def malformed(binary, folder):
+    """本家の integrity_check が見つける壊れ方を、開くときに断る。"""
+    path = folder / "whole.db"
+    con = native(path)
+    for sql in [
+        "PRAGMA page_size=512",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT)",
+        "CREATE INDEX tx ON t(x)",
+        "INSERT INTO t VALUES(1, 'needle'), (2, hex(zeroblob(1500)))",
+        "CREATE TABLE gone AS SELECT zeroblob(9000) AS x",
+        "DROP TABLE gone",
+    ]:
+        con.execute(sql)
+    con.close()
+    good = path.read_bytes()
+    pages = [good[i:i + 512] for i in range(0, len(good), 512)]
+    free = struct.unpack(">I", good[36:40])[0]
+    # 表の葉にある長い行から、あふれページをたどって最後のページを探す。
+    chains = [i for i, p in enumerate(pages) if 0 < struct.unpack(">I", p[:4])[0] <= len(pages) and set(p[8:]) == {ord("0")}]
+    last = struct.unpack(">I", pages[chains[-1]][:4])[0] - 1
+    while following := struct.unpack(">I", pages[last][:4])[0]:
+        last = following - 1
+    at = good.index(b"\x03\x19\x01needle") if b"\x03\x19\x01needle" in good else good.index(b"\x03\x19\x09needle")
+    cases = {
+        "未使用ページの数": (36, struct.pack(">I", free - 1)),
+        "未使用ページの数が 0": (36, struct.pack(">I", 0)),
+        "あふれページの終わり": (last * 512, struct.pack(">I", 2)),
+        "索引の文字列の長さ": (at + 1, b"\x7f"),
+        "索引のヘッダーの長さ": (at, b"\x7f"),
+    }
+    for name, (offset, data) in cases.items():
+        broken = folder / "malformed.db"
+        broken.write_bytes(good[:offset] + data + good[offset + len(data):])
+        con = native(broken)
+        try:
+            found = con.execute("PRAGMA integrity_check").fetchall()
+        except sqlite3.DatabaseError as e:
+            found = str(e)
+        con.close()
+        assert found != [("ok",)], (name, "本家が壊れていないと言っています")
+        blood = Blood(binary, broken)
+        assert blood.opened.get("code") == 11, (name, blood.opened, found)
+        blood.close()
+    blood = Blood(binary, path)
+    assert blood.run("SELECT id FROM t WHERE x = 'needle'") == [(1,)]
+    blood.close()
 
 
 def bulk(binary, folder):

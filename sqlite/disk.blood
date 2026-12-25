@@ -135,15 +135,17 @@ priv fn read_file(path: str, stamp: Option<Stamp>) -> Option<Loaded> needs { std
         }
         let size = std.sys.Fs.size(fd)?
         let now = Stamp { size, head: read_range(fd, 0, std.num.min(size, 100))? }
-        if stamp is .Some(s) && s == now {
+        let wal = size > 0 && now.head.len() == 100 && now.head[19] == 2
+        if wal && std.sys.Fs.exists("$path-wal")? && std.sys.Fs.stat("$path-wal")?.len > 0 {
+            // 本体が変わらなくても、続きがログにある。
+            fail sql_error("unsupported: database has a write-ahead log to recover")
+        }
+        // WAL モードの書き込みは変更カウンターを進めないので、見分けがつかない。毎回読み直す。
+        if stamp is .Some(s) && s == now && !wal {
             return .None
         }
         let pager = if size == 0 { blank_pager(4096) } else { parse_pages(read_range(fd, 0, size)?)? }
-        if size > 0 && now.head[19] == 2 {
-            let wal = "$path-wal"
-            if std.sys.Fs.exists(wal)? && std.sys.Fs.stat(wal)?.len > 0 {
-                fail sql_error("unsupported: database has a write-ahead log to recover")
-            }
+        if wal {
             pager.frozen = "unsupported: WAL database is read-only"
         }
         if !writable {
@@ -224,6 +226,7 @@ pub fn Pager.verify(p: Pager) fails { Error } {
         }
     }
     let trunk = p.header(32)
+    let free: u64 = 0
     while trunk != 0 {
         mark_page(trunk, mut seen)?
         let n = p.page(trunk).load_u32_be(4).to_u64()
@@ -233,8 +236,12 @@ pub fn Pager.verify(p: Pager) fails { Error } {
         for i in 0..n {
             mark_page(p.page(trunk).load_u32_be(8 + 4 * i), mut seen)?
         }
+        free += n + 1
         trunk = p.page(trunk).load_u32_be(0)
         continue()
+    }
+    if free != p.header(36).to_u64() {
+        fail corrupt()
     }
 }
 
@@ -279,7 +286,11 @@ pub fn Pager.verify_tree(p: Pager, pg: u32, mut seen: Vec<bool>, root: bool, dep
                 left -= std.num.min(left, p.usable - 4)
                 next = p.page(next).load_u32_be(0)
             }
+            if next != 0 {
+                fail corrupt()
+            }
         }
+        p.verify_record(pg, i, c)?
     }
     if !is_leaf(kind) {
         for i in 0..n + 1 {
@@ -290,6 +301,33 @@ pub fn Pager.verify_tree(p: Pager, pg: u32, mut seen: Vec<bool>, root: bool, dep
                 fail corrupt()
             }
         }
+    }
+}
+
+/// レコードのヘッダーが言う列の長さの合計が、本文に収まること
+priv fn Pager.verify_record(p: Pager, pg: u32, i: u64, c: Cell) fails { Error } {
+    let d = p.page(pg)
+    let whole: Vec<u8> = []
+    let (header, n) = read_varint(d[c.at..c.at + c.local], 0)
+    if header > c.payload {
+        fail corrupt()
+    }
+    if header > c.local {
+        p.payload(pg, i, mut whole)
+    }
+    let b: [u8] = if header > c.local { whole } else { d[c.at..c.at + c.local] }
+    let at = n
+    let size = header
+    while at < header {
+        let (t, k) = read_varint(b, at)
+        at += k
+        size += serial_len(t)
+        if size > c.payload {
+            fail corrupt()
+        }
+    }
+    if at > std.num.max(header, n) {
+        fail corrupt()
     }
 }
 
@@ -319,15 +357,24 @@ priv fn finished_elsewhere(j: [u8]) -> bool needs { std.sys.Fs } fails { std.sys
         }
     }
     let len = j.load_u32_be(n - 16).to_u64()
-    if len == 0 || len > n - 16 {
+    if len < 12 || len > 512 || len > n - 16 {
         return false
     }
+    // 名前は "…-mjXXXXXX9XX"。符号つきの文字で和を取る版もある。
     let name = j[n - 16 - len..n - 16]
-    let sum: u32 = 0
+    let sum: i64 = 0
+    let signed: i64 = 0
     for c in name {
-        sum += c.to_u32()
+        sum += c.to_i64()
+        signed += c.to_i8().to_i64()
     }
-    sum == j.load_u32_be(n - 12) && !std.sys.Fs.exists(lossy(name))?
+    let told = j.load_u32_be(n - 12).to_i64()
+    if (sum != told && (signed & 0xffffffff) != told) || name[len - 12] != '-' || name[len - 11] != 'm' || name[len - 10] != 'j' || name[len - 3] != '9' {
+        return false
+    }
+    // 読めない名前を「もう無い」と取り違えると、戻すべき変更を確定してしまう。
+    let path = std.text.from_utf8(name.to_vec()) ?? fail std.sys.IoError { kind: .Invalid, path: lossy(name) }
+    !std.sys.Fs.exists(path)?
 }
 
 priv fn restore_pages(fd: std.os.Fd, j: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -385,16 +432,37 @@ priv fn checksum(nonce: u32, page: [u8]) -> u32 {
     sum
 }
 
-/// 変わったページをファイルへ書く。失敗したときファイルは元のまま。
-pub fn File.flush(mut f: File, nonce: u32) needs { std.sys.Fs } fails { Error } {
-    if f.path.is_empty() || f.pager.dirty.is_empty() {
+/// ファイルに書くべき変更があるか
+priv fn File.pending(f: File) -> bool {
+    !f.path.is_empty() && f.pager.dirty.len() > 0
+}
+
+/// 変わったページをすべてのファイルへ書く。どれかで失敗したら、書いた分も戻してすべて元のままにする。
+pub fn commit_files(mut files: Vec<File>, nonce: u32) needs { std.sys.Fs } fails { Error } {
+    commit_from(mut files, 0, nonce)?
+    for f in mut files {
         f.pager.dirty.clear()
+    }
+}
+
+/// i 番目以降を確定する。排他ロックは、すべてのファイルの確定が済むまで持ち続ける。
+priv fn commit_from(mut files: Vec<File>, i: u64, nonce: u32) needs { std.sys.Fs } fails { Error } {
+    if i == files.len() {
+        // すべて書き終えて同期した。ジャーナルを無効にした時点で確定する。
+        for f in files {
+            if f.pending() {
+                mark_journal(f.path, [0, 0, 0, 0, 0, 0, 0, 0]) ?? fail disk_error(.Invalid)
+            }
+        }
         return
     }
-    if !f.pager.frozen.is_empty() {
-        fail Error { code: READONLY, message: f.pager.frozen.clone() }
+    if !files[i].pending() {
+        return commit_from(mut files, i + 1, nonce)?
     }
-    let path = f.path.clone()
+    if !files[i].pager.frozen.is_empty() {
+        fail Error { code: READONLY, message: files[i].pager.frozen.clone() }
+    }
+    let path = files[i].path.clone()
     let (fd, writable) = try { open_handle(path)? } catch { e => fail disk_error(e.kind) }
     defer std.sys.Fs.close_quiet(move fd)
     if !writable {
@@ -406,17 +474,38 @@ pub fn File.flush(mut f: File, nonce: u32) needs { std.sys.Fs } fails { Error } 
             play_journal(fd, path)?
         }
         let size = std.sys.Fs.size(fd)?
-        if f.stamp != (Stamp { size, head: read_range(fd, 0, std.num.min(size, 100))? }) {
+        if files[i].stamp != (Stamp { size, head: read_range(fd, 0, std.num.min(size, 100))? }) {
             fail busy()
         }
-        f.write_pages(fd, nonce)?
+        files[i].write_pages(fd, nonce)?
     } catch {
         std.sys.IoError { kind, .. } => fail disk_error(kind)
         _ => ?
     }
+    if (try commit_from(mut files, i + 1, nonce)) is .Err(e) {
+        // 無効にしたジャーナルも中身は残っているので、有効に戻して使う。
+        // 戻せなければ残しておき、次に開いた接続に任せる。
+        let _ = try {
+            mark_journal(path, JOURNAL_MAGIC)?
+            play_journal(fd, path)?
+        }
+        fail e.clone()
+    }
+    // 無効なジャーナルは残っても読まれないので、消せなくてもかまわない。
+    std.sys.Fs.remove(journal_of(path)) ?? ()
+    files[i].stamp = Stamp { size: files[i].pager.pages.len() * files[i].pager.page_size, head: files[i].pager.pages[0][0..100].to_vec() }
 }
 
-pub fn File.write_pages(mut f: File, fd: std.os.Fd, nonce: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// ジャーナルの先頭 8 バイトを書き換えて同期する。印がなければジャーナルは無効になる。
+priv fn mark_journal(path: str, mark: [u8; 8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let j = std.sys.Fs.open(journal_of(path), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move j)
+    write_range(j, 0, mark)?
+    std.sys.Fs.sync(j, .Stable)?
+}
+
+/// 変更前のページをジャーナルに残してから、変わったページを書いて同期する。失敗したら元に戻す。
+priv fn File.write_pages(mut f: File, fd: std.os.Fd, nonce: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
     let journal = journal_of(f.path)
     let old = f.stamp.clone()
     let old_size: u64 = if old.size == 0 { f.pager.page_size } else { page_size_of(old.head) }
@@ -483,17 +572,12 @@ pub fn File.write_pages(mut f: File, fd: std.os.Fd, nonce: u32) needs { std.sys.
             std.sys.Fs.truncate(fd, count * size)?
         }
         std.sys.Fs.sync(fd, .Stable)?
-        // ジャーナルを消した時点でコミットが成立する。
-        std.sys.Fs.remove(journal)?
     }
     if failed.err() is .Some(e) {
         // 戻せなければジャーナルを残し、次に開いた接続に任せる。
         play_journal(fd, f.path) ?? ()
         fail e.clone()
     }
-    sync_folder(f.path) ?? ()
-    f.stamp = Stamp { size: count * size, head: f.pager.pages[0][0..100].to_vec() }
-    f.pager.dirty.clear()
 }
 
 priv fn page_size_of(head: [u8]) -> u64 {
@@ -530,20 +614,25 @@ pub fn Db.refresh(mut d: Db) needs { std.sys.Fs } fails { Error } {
             continue
         }
         if read_file(d.files[i].path, .Some(d.files[i].stamp.clone()))? is .Some(made) {
-            d.files[i].stamp = made.stamp.clone()
-            d.files[i].pager = made.pager.clone()
-            d.reload(i.to_u32())?
+            // 定義まで読めてから入れ替える。読めなければ、次の文でもう一度読む。
+            let Loaded { stamp, pager } = move made
+            let schema = load_schema(pager, i.to_u32())?
+            pager.limit = std.num.max(d.files[i].pager.limit, pager.pages.len())
+            d.files[i].stamp = move stamp
+            d.files[i].pager = move pager
+            d.files[i].schema = move schema
+            d.generation += 1
         }
     }
 }
 
-/// すべてのファイルの変更を確定する。先に書けたファイルは、後で失敗しても戻さない。
+/// すべてのファイルの変更を確定する。失敗したときは、どのファイルも元のまま。
 pub fn Db.flush(mut d: Db) needs { std.sys.Fs } fails { Error } {
-    for i in 0..d.files.len() {
-        let x = d.random ^ (d.random >> 29)
-        d.files[i].flush((x & 0xffffffff).to_u32())?
-        while d.files[i].pager.journals.len() > 0 {
-            d.files[i].pager.release()
+    let x = d.random ^ (d.random >> 29)
+    commit_files(mut d.files, (x & 0xffffffff).to_u32())?
+    for f in mut d.files {
+        while f.pager.journals.len() > 0 {
+            f.pager.release()
         }
     }
 }

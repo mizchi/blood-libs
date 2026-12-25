@@ -213,10 +213,20 @@ priv fn run_file(path: str, batch: str) -> Tally needs { std.sys.Fs } fails { st
             s.at += 1
         }
         let kinds = std.bytes.of_str(words[1])
-        let got = try answer_of(mut d, sql, kinds, if words.len() > 2 { words[2] } else { "nosort" })
-        if got is .Err(_) && (try d.execute("EXPLAIN QUERY PLAN $sql", [])).is_ok() {
-            // 公式の実行系は、準備できた文が途中で失敗しても、それまでの行だけで照合する。
-            got = .Ok([])
+        let order = if words.len() > 2 { words[2] } else { "nosort" }
+        let done = try d.execute(sql, [])
+        let got = match done {
+            .Ok(a) => try listed(a, kinds, order)
+            .Err(e) => {
+                // 公式の実行系は、準備できた文が途中で失敗しても、それまでの行だけで照合する。
+                let ready = (try d.execute("EXPLAIN QUERY PLAN $sql", [])).is_ok()
+                try {
+                    if !ready {
+                        fail e.clone()
+                    }
+                    rows_before_error(mut d, sql, kinds, order)?
+                }
+            }
         }
         match got {
             .Err(e) => t.miss(line, "問い合わせの失敗: ${e.message}")
@@ -266,8 +276,26 @@ priv fn run_file(path: str, batch: str) -> Tally needs { std.sys.Fs } fails { st
     t
 }
 
-priv fn answer_of(mut d: Db, sql: str, kinds: [u8], order: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Error } {
-    let a = d.execute(sql, [])?
+/// 途中で失敗する問い合わせが、失敗するまでに返す行。1 行ずつ増やして、失敗しない最大の行数を探す。
+priv fn rows_before_error(mut d: Db, sql: str, kinds: [u8], order: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    defer d.most = std.u64.MAX
+    let last = Answer { names: [], rows: [] }
+    for n in 1..std.u64.MAX {
+        d.most = n
+        match try d.execute(sql, []) {
+            .Ok(a) if a.rows.len() == n => last = a.clone()
+            .Ok(_) => fail sql_error("行エンジンでは失敗しない")
+            .Err(_) => break
+        }
+    }
+    if last.rows.is_empty() {
+        return []
+    }
+    listed(last, kinds, order)?
+}
+
+/// 指示の型と並べ方に従って、結果を文字列の並びにする。
+priv fn listed(a: Answer, kinds: [u8], order: str) -> Vec<Vec<u8>> fails { Error } {
     if a.names.len() != kinds.len() {
         fail sql_error("列の数が違う")
     }
@@ -329,4 +357,30 @@ priv fn compare_cells(a: [Vec<u8>], b: [Vec<u8>]) -> Ordering {
         }
     }
     .Equal
+}
+
+test "sqlite: sqllogictest の照合は、列の数の違いや途中の失敗を見逃さない" {
+    let head = "statement ok\nCREATE TABLE t(x)\n\nstatement ok\nINSERT INTO t VALUES(1),(2)\n\n"
+    let fails_at_2 = "SELECT CASE x WHEN 2 THEN abs(-9223372036854775808) ELSE x END FROM t"
+    let cases: [(str, u64); 9] = [
+        ("query I nosort\nSELECT x FROM t\n----\n1\n2\n", 0),
+        ("query I nosort\nSELECT x FROM t\n----\n1\n", 1),
+        ("query II nosort\nSELECT x FROM t\n----\n", 1),
+        ("query I othersort\nSELECT x FROM t\n----\n", 1),
+        ("query X nosort\nSELECT x FROM t\n----\n", 1),
+        ("query I nosort\nSELECT x FROM missing\n----\n", 1),
+        ("query I nosort\n$fails_at_2\n----\n1\n", 0),
+        ("query I nosort\n$fails_at_2\n----\n", 1),
+        ("query I nosort\n$fails_at_2 ORDER BY 1\n----\n", 0),
+    ]
+    for batch in ["off", "0", "0:1"] {
+        for c in cases {
+            provide { std.sys.MemFs } {
+                std.sys.write_text("/x.test", "$head${c.0}")?
+                let t = run_file("/x.test", batch)?
+                assert t.records == 3
+                assert t.errors == c.1
+            }
+        }
+    }
 }

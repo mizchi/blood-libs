@@ -6,8 +6,8 @@ namespace playground.sqlite
 pub struct RowCheck {
     name: str
     e: u32
-    /// 参照する列 (64 列目以降は最上位ビットにまとめる)
-    used: u64
+    /// 参照する列
+    used: ColSet
     rowid: bool
 }
 
@@ -333,7 +333,7 @@ pub fn Comp.table_target(mut c: Comp, db: Db, mut ps: Programs, table: u32, even
         for k in t.checks {
             let e = c.parse_expr(k.text)?
             c.resolve_on_row(db, e, out.row, table, "CHECK constraints")?
-            let used: u64 = 0
+            let used = ColSet.new()
             column_use(c.q, out.row, e, mut used)
             out.checks.push(RowCheck { name: k.name.clone(), e, used, rowid: uses_rowid(c.q, out.row, e) })
         }
@@ -970,7 +970,7 @@ pub fn Comp.set_plan(mut c: Comp, db: Db, mut ps: Programs, table: u32, cur: u32
         more = false
         for g in gens {
             if !plan.changed[g.0.to_u64()] {
-                let used: u64 = 0
+                let used = ColSet.new()
                 column_use(c.q, probe, g.1, mut used)
                 if touches(used, plan.changed) || (plan.rowid != NONE && uses_rowid(c.q, probe, g.1)) {
                     plan.changed[g.0.to_u64()] = true
@@ -997,14 +997,14 @@ pub fn Comp.set_plan(mut c: Comp, db: Db, mut ps: Programs, table: u32, cur: u32
             if k.col != NONE && k.col != ROWID_COL {
                 hit = hit || plan.changed[k.col.to_u64()]
             } else if k.col == NONE {
-                let used: u64 = 0
+                let used = ColSet.new()
                 column_use(c.q, plan.target.row, plan.target.codes[i].exprs[j], mut used)
                 hit = hit || touches(used, plan.changed)
             }
         }
         let w = plan.target.codes[i].where_
         if w != NONE {
-            let used: u64 = 0
+            let used = ColSet.new()
             column_use(c.q, plan.target.row, w, mut used)
             hit = hit || touches(used, plan.changed)
         }
@@ -1013,9 +1013,9 @@ pub fn Comp.set_plan(mut c: Comp, db: Db, mut ps: Programs, table: u32, cur: u32
     plan
 }
 
-priv fn touches(used: u64, changed: [bool]) -> bool {
+priv fn touches(used: ColSet, changed: [bool]) -> bool {
     for i in 0..changed.len() {
-        if changed[i] && (used & (1u64 << std.num.min(i, 63))) != 0 {
+        if changed[i] && used.has(i.to_u32()) {
             return true
         }
     }
@@ -1215,13 +1215,11 @@ pub fn Comp.child_links(mut c: Comp, db: Db, mut ps: Programs, t: Table, touched
                     let own = same_name(child.name, t.name)
                     link.count_old = fk_program(db, mut ps, "o:$tag", t, child, count_sql(t, child, f, index, cols, own))?
                     link.count_new = fk_program(db, mut ps, "n:$tag", t, child, count_sql(t, child, f, index, cols, false))?
-                    if !ps.quiet {
-                        if !(f.on_delete is .None) && !(f.on_delete is .Restrict && db.defer_foreign) {
-                            link.on_delete = fk_program(db, mut ps, "d:$tag", t, child, action_sql(t, child, f, index, cols, f.on_delete, false))?
-                        }
-                        if !(f.on_update is .None) && !(f.on_update is .Restrict && db.defer_foreign) {
-                            link.on_update = fk_program(db, mut ps, "u:$tag", t, child, action_sql(t, child, f, index, cols, f.on_update, true))?
-                        }
+                    if !(f.on_delete is .None) && !(f.on_delete is .Restrict && db.defer_foreign) {
+                        link.on_delete = fk_program(db, mut ps, "d:$tag", t, child, action_sql(t, child, f, index, cols, f.on_delete, false))?
+                    }
+                    if !(f.on_update is .None) && !(f.on_update is .Restrict && db.defer_foreign) {
+                        link.on_update = fk_program(db, mut ps, "u:$tag", t, child, action_sql(t, child, f, index, cols, f.on_update, true))?
                     }
                     out.push(move link)
                 }
@@ -1373,6 +1371,9 @@ priv fn fk_program(db: Db, mut ps: Programs, key: str, t: Table, child: Table, s
     c.home = t.db
     let s = c.parse_stmt(sql)?
     let event: Event = if key.starts_with("u:") { .Update } else { .Delete }
+    // DROP TABLE の暗黙の DELETE でも、動作の中で変わる子の表のトリガーは動く。
+    let quiet = std.mem.replace(mut ps.quiet, false)
     ps.list[id.to_u64()] = row_program(db, mut ps, move c, "", t, table_columns(t), event, NONE, [move s])?
+    ps.quiet = quiet
     id
 }

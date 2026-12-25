@@ -134,23 +134,32 @@ class Blood:
         self.proc = subprocess.Popen(
             [self.binary, "--lines", *(["--batch", self.batch] if self.batch else [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
         )
+        os.set_blocking(self.proc.stdin.fileno(), False)
         self.poll = selectors.DefaultSelector()
         self.poll.register(self.proc.stdout, selectors.EVENT_READ)
 
     def ask(self, request):
-        try:
-            self.proc.stdin.write(json.dumps(request).encode() + b"\n")
-            self.proc.stdin.flush()
-        except BrokenPipeError:
-            pass
+        """1 行送って 1 行受け取る。相手が読まずに止まっても待ち続けないように、送る間も時間を計る。"""
+        rest = memoryview(json.dumps(request).encode() + b"\n")
+        self.poll.register(self.proc.stdin, selectors.EVENT_WRITE)
         chunks = []
         end = time.monotonic() + TIMEOUT
         while not (chunks and chunks[-1].endswith(b"\n")):
-            if not self.poll.select(max(0, end - time.monotonic())):
+            ready = {key.fileobj for key, _ in self.poll.select(max(0, end - time.monotonic()))}
+            if not ready:
                 self.proc.kill()
                 self.proc.wait()
                 self.start()
                 raise Crash(f"{TIMEOUT} 秒で応答なし")
+            if self.proc.stdin in ready:
+                try:
+                    rest = rest[os.write(self.proc.stdin.fileno(), rest) :]
+                except BrokenPipeError:
+                    rest = rest[:0]
+                if not rest:
+                    self.poll.unregister(self.proc.stdin)
+            if self.proc.stdout not in ready:
+                continue
             data = os.read(self.proc.stdout.fileno(), 1 << 20)
             if not data:
                 error = self.proc.stderr.read().decode(errors="replace").strip()
@@ -176,17 +185,16 @@ def difference(native, blood, unordered=False):
             return "category"
     else:
         rows = [native["rows"], blood["rows"]]
-        if rows[0] != rows[1]:
-            same = sorted(map(json.dumps, rows[0])) == sorted(map(json.dumps, rows[1]))
-            if not same:
-                return "value"
-            if not unordered:
-                return "order"
+        if rows[0] != rows[1] and sorted(map(json.dumps, rows[0])) != sorted(map(json.dumps, rows[1])):
+            return "value"
         if native["names"] != blood["names"]:
             return "names"
     for key in ("changes", "total", "last"):
         if native[key] != blood[key]:
             return key
+    # 順序は無視されることがあるので、ほかがすべて同じときだけ返す。
+    if "error" not in native and not unordered and native["rows"] != blood["rows"]:
+        return "order"
     return None
 
 
@@ -222,6 +230,7 @@ class Result:
 
 def run_case(native, blood, id, steps, observe=(), fresh=True, unordered=False):
     result = Result(id, steps[-1] if isinstance(steps[-1], str) else steps[-1][0])
+    sql = "(接続を作り直すところ)"
     try:
         if fresh:
             native.new()

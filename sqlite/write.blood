@@ -287,6 +287,18 @@ priv fn compute_generated(q: Ast, d: Db, mut x: Exec, g: Target, mut im: Image) 
     settle_values(t, mut im, true)?
 }
 
+/// ページから読んだ行 im に、外部キーが使う仮想生成列の値を入れる。
+priv fn fill_links(q: Ast, d: Db, mut x: Exec, g: Target, mut im: Image) fails { Error } {
+    let cols = q.tables[g.table.to_u64()].cols
+    for p in g.parents {
+        for c in p.cols {
+            if cols[c.to_u64()].gen_kind == 1 {
+                return compute_generated(q, d, mut x, g, mut im)?
+            }
+        }
+    }
+}
+
 // ---- 制約 ----
 
 /// 索引 (rowid なら NONE) に対応する ON CONFLICT 句の番号
@@ -527,7 +539,7 @@ priv fn check_row(
         match act {
             .Ignore => { return .Skip }
             .Replace => {
-                delete_row(q, ps, mut d, mut x, mut r, g, found, at == NONE && counting, g.delete_before, g.delete_after, .Replace, NONE)?
+                delete_row(q, ps, mut d, mut x, mut r, g, found, false, g.delete_before, g.delete_after, .Replace, NONE)?
                 replaced = true
                 hits += 1
                 if needs_row(g) {
@@ -1102,6 +1114,7 @@ priv fn update_row(
     }
     let strong = has_foreign(g)
     if strong {
+        fill_links(q, d, mut x, g, mut old)?
         check_foreign(q, ps, mut d, mut r, g, old, -1, true)?
     }
     remove_row(q, mut d, mut x, g, key, p.index_changed, p.key_changed || strong)?
@@ -1178,6 +1191,7 @@ priv fn delete_row(
             return
         }
     }
+    fill_links(q, d, mut x, g, mut old)?
     check_foreign(q, ps, mut d, mut r, g, old, -1, false)?
     remove_row(q, mut d, mut x, g, key, [], true)?
     if count {

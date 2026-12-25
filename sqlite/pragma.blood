@@ -749,6 +749,13 @@ pub fn Db.check_foreign_keys(d: Db, file: str, i: u32, arg: Option<str>) -> Vec<
         let ps = Programs.new()
         ps.quiet = true
         let links = c.parent_links(d, mut ps, t, [])?
+        // 仮想生成列は行に入っていないので、参照する列なら計算する。
+        let g = empty_target(f, t.name)
+        g.table = 0
+        g.row = c.q.cursor()
+        g.gens = c.generation_order(d, 0, g.row)?
+        g.parents = links.clone()
+        let x = Exec.new(c.q, d, [])
         let p = d.files[f.to_u64()].pager
         let cur = Cursor.new()
         let rec: Vec<u8> = []
@@ -756,6 +763,7 @@ pub fn Db.check_foreign_keys(d: Db, file: str, i: u32, arg: Option<str>) -> Vec<
         while cur.valid {
             p.read(cur, mut rec)
             let im = unpack(t, rec, if t.without_rowid { 0 } else { p.rowid(cur) })
+            fill_links(c.q, d, mut x, g, mut im)?
             for k in 0..links.len() {
                 if !parent_found(c.q, d, links[k], im, -1) {
                     out.push([
@@ -853,7 +861,7 @@ pub fn Db.audit_table(d: Db, i: u32, at: u32, quick: bool, limit: u64, mut out: 
         for k in t.checks {
             let e = c.parse_expr(k.text)?
             c.resolve_on_row(d, e, g.row, 0, "CHECK constraints")?
-            g.checks.push(RowCheck { name: "", e, used: 0, rowid: false })
+            g.checks.push(RowCheck { name: "", e, used: ColSet.new(), rowid: false })
         }
     }
     g.codes = c.index_codes(d, 0, g.row)?

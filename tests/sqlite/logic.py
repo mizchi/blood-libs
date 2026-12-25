@@ -45,7 +45,7 @@ def main():
     ap.add_argument("-k", default="", help="ファイル名の一部で絞る")
     args = ap.parse_args()
     tests = fetch()
-    binary = args.bin or str(ROOT / "dist" / "sqlite-logic")
+    binary = str(Path(args.bin).resolve() if args.bin else ROOT / "dist" / "sqlite-logic")
     if not args.bin:
         env = dict(os.environ, PATH=f"{Path.home()}/.blood/bin:{os.environ['PATH']}")
         subprocess.run(["blood", "build", "--release", "playground.sqlite.logic.main", "-o", binary], cwd=ROOT, env=env, check=True, stdout=subprocess.DEVNULL)

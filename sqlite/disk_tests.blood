@@ -145,3 +145,70 @@ test "sqlite: 書き込みに失敗した文は、その場で元に戻る" {
         assert failures > 10
     }
 }
+
+test "sqlite: 複数のファイルへのコミットは、途中で失敗するとどちらも元のまま残る" {
+    let step: u64 = 1
+    let failures: u64 = 0
+    let finished = false
+    while !finished {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let d = Db.open("/db")?
+            let _ = d.execute(SETUP, [])?
+            let _ = d.execute("ATTACH '/other' AS o; CREATE TABLE o.u(x); INSERT INTO o.u VALUES('old')", [])?
+            let _ = d.execute("BEGIN; $CHANGE; UPDATE o.u SET x = 'new'", [])?
+            std.sim.Disk.faults(.{ eio_at: step, space: 0 })
+            let done = try d.execute("COMMIT", [])
+            std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
+            if done is .Err(e) {
+                failures += 1
+                assert e.code == IOERR
+                assert state("/db")? == "300|0|ok;"
+                assert texts(mut Db.open("/other")?, "SELECT x FROM u")? == "old;"
+                if step % 2 == 0 {
+                    // トランザクションは続いているので、もう一度確定できる。
+                    let _ = d.execute("COMMIT", [])?
+                } else {
+                    let _ = d.execute("ROLLBACK", [])?
+                    assert texts(mut d, "SELECT (SELECT sum(x LIKE 'new%') FROM t), x FROM o.u")? == "0|old;"
+                    let _ = d.execute("$CHANGE; UPDATE o.u SET x = 'new'", [])?
+                }
+            } else {
+                finished = failures > 0
+            }
+            assert state("/db")? == "300|100|ok;"
+            assert texts(mut Db.open("/other")?, "SELECT x FROM u")? == "new;"
+        }
+        step += 1
+        assert step < 500
+    }
+    assert failures > 20
+}
+
+test "sqlite: 定義を読めないファイルに変わっても、古い定義で新しいページを読まない" {
+    provide { std.sys.MemFs } {
+        let d = Db.open("/db")?
+        let _ = d.execute(SETUP, [])?
+        let _ = d.execute("PRAGMA max_page_count = 1000", [])?
+        let good = std.sys.Fs.read("/db")?
+        let e = Db.open("/db")?
+        let _ = e.execute("CREATE TABLE later(x); INSERT INTO later VALUES(1)", [])?
+        assert texts(mut d, "SELECT * FROM later")? == "1;"
+        assert texts(mut d, "PRAGMA max_page_count")? == "1000;"
+        // sqlite_schema の "CREATE TABLE" を壊す。
+        let bad = std.sys.Fs.read("/db")?
+        for i in 100..4090 {
+            if lossy(bad[i..i + 6]) == "CREATE" {
+                bad[i] = 'X'
+            }
+        }
+        bad[27] += 1
+        std.sys.Fs.write("/db", bad)?
+        for _ in 0..3 {
+            assert (try texts(mut d, "SELECT count(*) FROM t")) is .Err(_)
+        }
+        good[27] += 9
+        std.sys.Fs.write("/db", good)?
+        assert texts(mut d, "SELECT count(*) FROM t")? == "300;"
+        assert (try texts(mut d, "SELECT * FROM later")) is .Err(_)
+    }
+}

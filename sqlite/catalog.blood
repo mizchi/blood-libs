@@ -353,37 +353,36 @@ priv fn check_default(db: Db, d: ColumnDef) fails { Error } {
 /// 生成列の計算順。ほかの生成列を読む列は、その列より後になる。
 pub fn Comp.generation_order(mut c: Comp, db: Db, table: u32, cur: u32) -> Vec<(u32, u32)> fails { Error } {
     let n = c.q.tables[table.to_u64()].cols.len()
-    let left: Vec<(u32, u32, u64)> = []
+    let left: Vec<(u32, u32, ColSet)> = []
     for i in 0..n {
         if c.q.tables[table.to_u64()].cols[i].gen_kind != 0 {
             let info = table_columns(c.q.tables[table.to_u64()])
             let text = c.q.tables[table.to_u64()].cols[i].generated.clone()
             let e = c.generated(db, cur, table, text)?
-            let used: u64 = 0
+            let used = ColSet.new()
             column_use(c.q, cur, e, mut used)
-            left.push((i.to_u32(), c.q.add(.Store { a: c.strict_column(e, table, i.to_u32()), aff: info[i].aff, coll: info[i].coll, cur: NONE }), used))
+            left.push((i.to_u32(), c.q.add(.Store { a: c.strict_column(e, table, i.to_u32()), aff: info[i].aff, coll: info[i].coll, cur: NONE }), move used))
         }
     }
     let out: Vec<(u32, u32)> = []
     while left.len() > 0 {
-        let waiting: Vec<(u32, u32, u64)> = []
-        let stored: u64 = 0
-        for g in left {
-            if c.q.tables[table.to_u64()].cols[g.0.to_u64()].gen_kind == 2 {
-                stored = stored | (1u64 << std.num.min(g.0.to_u64(), 63))
-            }
-        }
+        let waiting: Vec<(u32, u32, ColSet)> = []
+        let stored: Vec<u32> = [g.0 for g in left if c.q.tables[table.to_u64()].cols[g.0.to_u64()].gen_kind == 2]
         let progress = false
-        for g in left {
-            if (g.2 & stored) == 0 {
+        for g in move left {
+            let free = true
+            for k in stored {
+                free = free && !g.2.has(k)
+            }
+            if free {
                 out.push((g.0, g.1))
                 progress = true
             } else {
-                waiting.push(g)
+                waiting.push(move g)
             }
         }
         if !progress {
-            fail sql_error("generated column loop on \"${c.q.tables[table.to_u64()].cols[left[0].0.to_u64()].name}\"")
+            fail sql_error("generated column loop on \"${c.q.tables[table.to_u64()].cols[waiting[0].0.to_u64()].name}\"")
         }
         left = move waiting
     }

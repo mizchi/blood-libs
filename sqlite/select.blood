@@ -173,6 +173,16 @@ pub fn Comp.copy_expr(mut c: Comp, e: u32) -> u32 {
         .Collate { a, coll } => .Collate { a: c.copy_expr(a), coll }
         .Cast { a, aff } => .Cast { a: c.copy_expr(a), aff }
         .IsNull { a, neg } => .IsNull { a: c.copy_expr(a), neg }
+        .Truth { a, want, neg } => .Truth { a: c.copy_expr(a), want, neg }
+        .Between { a, list, neg } => {
+            let l = c.copy_list(list)
+            .Between { a: c.copy_expr(a), list: l, neg }
+        }
+        .InList { a, list, neg, aff, coll, fixed } => {
+            let l = c.copy_list(list)
+            .InList { a: c.copy_expr(a), list: l, neg, aff, coll, fixed }
+        }
+        .Row(list) => .Row(c.copy_list(list))
         .Func(f) => {
             let call = c.q.calls[f.to_u64()].clone()
             for a in mut call.args {
@@ -182,8 +192,7 @@ pub fn Comp.copy_expr(mut c: Comp, e: u32) -> u32 {
             .Func((c.q.calls.len() - 1).to_u32())
         }
         .Case { base, list, last, rules } => {
-            let items = [c.copy_expr(i) for i in c.q.lists[list.to_u64()].clone()]
-            let l = c.q.list(move items)
+            let l = c.copy_list(list)
             .Case { base: c.copy_expr(base), list: l, last: c.copy_expr(last), rules }
         }
         .Name(i) => .Name(i)
@@ -192,6 +201,11 @@ pub fn Comp.copy_expr(mut c: Comp, e: u32) -> u32 {
     let id = c.q.add(x)
     c.q.done[id.to_u64()] = c.q.done[e.to_u64()]
     id
+}
+
+priv fn Comp.copy_list(mut c: Comp, list: u32) -> u32 {
+    let items = [c.copy_expr(i) for i in c.q.lists[list.to_u64()].clone()]
+    c.q.list(move items)
 }
 
 /// 解決済みの FROM から Scope を作り直す。
@@ -591,7 +605,9 @@ pub fn Comp.mark_correlated(mut c: Comp) {
 }
 
 pub fn Comp.use_view(mut c: Comp, db: Db, k: u64, i: u64, d: u32, move v: View) fails { Error } {
-    if has_name(c.views, v.name) || c.views.len() > 100 {
+    // 別のデータベースの同じ名前のビューは、循環ではない。
+    let key = "$d:${v.name}"
+    if has_name(c.views, key) || c.views.len() > 100 {
         fail sql_error("view ${v.name} is circularly defined")
     }
     let trace = c.trace.on
@@ -604,15 +620,12 @@ pub fn Comp.use_view(mut c: Comp, db: Db, k: u64, i: u64, d: u32, move v: View) 
     let refs = std.mem.replace(mut c.refs, [])
     let home = c.home
     let ban = std.mem.replace(mut c.ban, "")
-    let in_agg = c.in_agg
-    c.in_agg = false
     c.home = d
-    c.views.push(v.name.clone())
+    c.views.push(move key)
     c.select(db, sel)?
     let _ = c.views.pop() ?? ""
     c.home = home
     c.ban = move ban
-    c.in_agg = in_agg
     c.scopes = move scopes
     c.ctes = move ctes
     c.refs = move refs
@@ -692,14 +705,11 @@ pub fn Comp.use_cte(mut c: Comp, db: Db, core: u32, i: u64, level: u64, id: u32)
             keep.push(tail[l].clone())
         }
         c.ctes = move keep
-        let saved = c.in_agg
-        c.in_agg = false
         if recursive {
             c.recursive_select(db, sel, j, name)?
         } else {
             c.select(db, sel)?
         }
-        c.in_agg = saved
         c.ctes = move tail
         c.q.ctes[t].state = 2
     }

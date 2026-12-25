@@ -243,6 +243,20 @@ pub fn Db.name_taken(d: Db, i: u32, name: str, quiet: bool) -> bool fails { Erro
 /// エラー文は元の字面で名前を示す。
 priv fn name_text(name: str) -> str { name.clone() }
 
+/// TEMP 以外のビューとトリガーは、ほかのデータベースを参照できない。
+priv fn Db.check_home(d: Db, q: Ast, i: u32, kind: str, name: str) fails { Error } {
+    if i == 1 {
+        return
+    }
+    for c in q.cores {
+        for s in c.from {
+            if !s.db.is_empty() && d.schema_index(s.db) != i {
+                fail sql_error("$kind $name cannot reference objects in database ${s.db}")
+            }
+        }
+    }
+}
+
 pub fn Db.create_view(mut d: Db, c: Comp, v: CreateView, sql: str) fails { Error } {
     if c.q.params.len() > 0 {
         fail sql_error("parameters are not allowed in views")
@@ -252,6 +266,7 @@ pub fn Db.create_view(mut d: Db, c: Comp, v: CreateView, sql: str) fails { Error
     if d.name_taken(i, v.name, v.if_not_exists)? {
         return
     }
+    d.check_home(c.q, i, "view", sql[v.start.to_u64()..v.name_end.to_u64()])?
     d.schema_insert(i, "view", v.name, v.name, 0, "CREATE VIEW ${sql[v.start.to_u64()..v.end.to_u64()]}", true)
     d.bump(i)
     d.reload(i)?
@@ -295,6 +310,7 @@ pub fn Db.create_trigger(mut d: Db, c: Comp, t: CreateTrigger, sql: str) fails {
     if c.q.params.len() > 0 {
         fail sql_error("trigger cannot use variables")
     }
+    d.check_home(c.q, i, "trigger", t.name)?
     let table = match found {
         .Table { db: k, at } => d.files[k.to_u64()].schema.tables[at.to_u64()].name.clone()
         .View { db: k, at } => d.files[k.to_u64()].schema.views[at.to_u64()].name.clone()
@@ -482,10 +498,16 @@ pub fn Db.drop_references(mut d: Db, t: Table) fails { Error } {
         for f in t.foreigns {
             late = late || f.deferred || d.defer_foreign
         }
-        if !late || (d.deferred == 0 && d.deferred_now == 0) {
+        if !late {
+            return
+        }
+        // 本家はここから先を DELETE 文として数えるので、消す行がなくても changes() が変わる。
+        d.changes = 0
+        if d.deferred == 0 && d.deferred_now == 0 {
             return
         }
     }
+    d.changes = 0
     let ps = Programs.new()
     ps.quiet = true
     let c = Comp.new(Ast.new())
@@ -497,6 +519,8 @@ pub fn Db.drop_references(mut d: Db, t: Table) fails { Error } {
     if r.immediate > 0 && !d.defer_foreign {
         fail foreign_error()
     }
+    d.changes = r.changes
+    d.total += r.changes
 }
 
 /// name に属する定義と木を消す。

@@ -229,8 +229,12 @@ priv fn clear_parts(mut p: Moment) {
     p.tz = 0
 }
 
-priv fn set_now(mut p: Moment, now: i64) {
-    p.jd = now + UNIX_MS
+/// 文を始めた時刻。read は、時刻や現地時間帯を読んだかどうか。
+priv struct Clock { now: i64, read: bool }
+
+priv fn set_now(mut p: Moment, mut clock: Clock) {
+    clock.read = true
+    p.jd = clock.now + UNIX_MS
     p.valid_jd = true
     p.utc = true
     p.local = false
@@ -254,7 +258,7 @@ priv fn word_starts(z: [u8], word: str) -> bool {
     z.len() >= word.len() && std.bytes.eq_ignore_ascii_case(z, 0, word.len(), word)
 }
 
-priv fn parse_moment(z: [u8], mut p: Moment, now: i64) -> bool {
+priv fn parse_moment(z: [u8], mut p: Moment, mut clock: Clock) -> bool {
     if parse_ymd(z, mut p) {
         return true
     }
@@ -262,7 +266,7 @@ priv fn parse_moment(z: [u8], mut p: Moment, now: i64) -> bool {
         return true
     }
     if word_is(z, "now") {
-        set_now(mut p, now)
+        set_now(mut p, mut clock)
         return true
     }
     let s = scan_real(z)
@@ -272,7 +276,7 @@ priv fn parse_moment(z: [u8], mut p: Moment, now: i64) -> bool {
     }
     if word_is(z, "subsec") || word_is(z, "subsecond") {
         p.subsec = true
-        set_now(mut p, now)
+        set_now(mut p, mut clock)
         return true
     }
     false
@@ -355,7 +359,7 @@ priv fn start_of(mut p: Moment, z: [u8], end: bool) -> bool {
     word_is(z, "day")
 }
 
-priv fn apply_modifier(z: [u8], mut p: Moment, index: u64) -> bool {
+priv fn apply_modifier(z: [u8], mut p: Moment, index: u64, mut clock: Clock) -> bool {
     match lower_byte(at_or_zero(z, 0)) {
         'a' => {
             if !word_is(z, "auto") || index > 1 {
@@ -403,6 +407,7 @@ priv fn apply_modifier(z: [u8], mut p: Moment, index: u64) -> bool {
             if !word_is(z, "localtime") {
                 return false
             }
+            clock.read = true
             if !p.local {
                 // この処理系の現地時刻は UTC に固定している。
                 compute_jd(mut p)
@@ -441,6 +446,7 @@ priv fn apply_modifier(z: [u8], mut p: Moment, index: u64) -> bool {
             if !word_is(z, "utc") {
                 return false
             }
+            clock.read = true
             if !p.utc {
                 compute_jd(mut p)
                 if p.jd < 0 || p.jd > LAST_MS {
@@ -625,17 +631,17 @@ priv fn shift_moment(whole: [u8], mut p: Moment) -> bool {
 }
 
 /// 引数から時点を求める。解釈できなければ None。
-priv fn moment_of(args: [Value], now: i64) -> Option<Moment> {
+priv fn moment_of(args: [Value], mut clock: Clock) -> Option<Moment> {
     let p = Moment {}
     if args.is_empty() {
-        set_now(mut p, now)
+        set_now(mut p, mut clock)
         return .Some(p)
     }
     match args[0] {
         .Null => { return .None }
         .Int(_) | .Real(_) => set_number(mut p, value_real(args[0]))
         .Text(t) | .Blob(t) => {
-            if !parse_moment(c_text(t), mut p, now) {
+            if !parse_moment(c_text(t), mut p, mut clock) {
                 return .None
             }
         }
@@ -645,7 +651,7 @@ priv fn moment_of(args: [Value], now: i64) -> Option<Moment> {
             return .None
         }
         let t = value_text(args[i])
-        if !apply_modifier(c_text(t), mut p, i) || p.bad {
+        if !apply_modifier(c_text(t), mut p, i, mut clock) || p.bad {
             return .None
         }
     }
@@ -698,14 +704,14 @@ priv fn push_clock(mut out: Vec<u8>, p: Moment) {
     }
 }
 
-priv fn date_function(f: Fn, args: [Value], now: i64) -> Value {
+priv fn date_function(f: Fn, args: [Value], mut clock: Clock) -> Value {
     if f == .Timediff {
-        return time_difference(args, now)
+        return time_difference(args, mut clock)
     }
     if f == .Strftime {
-        return strftime(args, now)
+        return strftime(args, mut clock)
     }
-    let .Some(p) = moment_of(args, now) else { return .Null }
+    let .Some(p) = moment_of(args, mut clock) else { return .Null }
     let out: Vec<u8> = []
     match f {
         .Julianday => .Real(p.jd.to_f64() / 86400000.0)
@@ -756,13 +762,13 @@ priv fn thursday_of(p: Moment) -> Moment {
     y
 }
 
-priv fn strftime(args: [Value], now: i64) -> Value {
+priv fn strftime(args: [Value], mut clock: Clock) -> Value {
     if args.is_empty() || args[0].is_null() {
         return .Null
     }
     let whole = value_text(args[0])
     let f = c_text(whole)
-    let .Some(p) = moment_of(args[1..args.len()], now) else { return .Null }
+    let .Some(p) = moment_of(args[1..args.len()], mut clock) else { return .Null }
     compute_parts(mut p)
     let out: Vec<u8> = []
     let i: u64 = 0
@@ -826,9 +832,9 @@ priv fn strftime(args: [Value], now: i64) -> Value {
     .Text(move out)
 }
 
-priv fn time_difference(args: [Value], now: i64) -> Value {
-    let .Some(a) = moment_of(args[0..1], now) else { return .Null }
-    let .Some(b) = moment_of(args[1..2], now) else { return .Null }
+priv fn time_difference(args: [Value], mut clock: Clock) -> Value {
+    let .Some(a) = moment_of(args[0..1], mut clock) else { return .Null }
+    let .Some(b) = moment_of(args[1..2], mut clock) else { return .Null }
     compute_parts(mut a)
     compute_parts(mut b)
     let forward = a.jd >= b.jd

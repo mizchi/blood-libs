@@ -7,11 +7,11 @@
 その表を作る文と一緒に表示する。直したら tests/sqlite/corpus/local.jsonl に最小の例を足す。
 
 行の順序だけが違うもの (order) は、ORDER BY のない問い合わせの経路の違いなので、別に数える。
+ORDER BY があれば、並べ替えの列が同順位の行どうしが入れ替わった場合だけを order とする。
 """
 import argparse
 import json
 import random
-import re
 import sys
 import time
 from collections import Counter
@@ -20,6 +20,18 @@ from check import Blood, Crash, Native, build, difference, print_oracle, show
 
 TEXTS = ["a", "A", "b", "ab", "B ", "", "10", "2", "1e1", " 3", "x%y", "あ", "é"]
 AGGREGATES = ["count", "sum", "total", "avg", "min", "max", "group_concat"]
+
+
+class Query(str):
+    """問い合わせと、その並べ替えの指定。out は出力列の式、keys は (出力列の番号, 書き方, 向きや照合順序) の並び。"""
+
+    def __new__(cls, body, out, keys, limit=""):
+        self = super().__new__(cls, body + (" ORDER BY " + ", ".join(k + how for _, k, how in keys) if keys else "") + limit)
+        self.body, self.out, self.keys, self.limit = body, out, keys, limit
+        return self
+
+    def unlimited(self):
+        return Query(self.body, self.out, self.keys)
 
 
 class Maker:
@@ -216,15 +228,13 @@ class Maker:
             sql = parts[0]
             for p in parts[1:]:
                 sql += f" {self.pick('UNION', 'UNION ALL', 'INTERSECT', 'EXCEPT')} {p}"
-            keys = [str(i + 1) for i in range(width)]
+            keys, out = [(i, str(i + 1)) for i in range(width)], [sql] * width
         else:
             sql, out = self.core(1)
-            keys = [str(i + 1) if self.chance(0.6) else e for i, e in enumerate(out) if not e.lstrip("-").replace(".", "").isdigit()]
-        if keys and self.chance(0.5):
-            sql += " ORDER BY " + ", ".join(k + self.pick("", "", " DESC", " NULLS LAST", " COLLATE NOCASE") for k in keys)
-        if self.chance(0.2):
-            sql += f" LIMIT {self.r.randrange(0, 8)}" + (f" OFFSET {self.r.randrange(0, 4)}" if self.chance(0.5) else "")
-        return sql
+            keys = [(i, str(i + 1) if self.chance(0.6) else e) for i, e in enumerate(out) if not e.lstrip("-").replace(".", "").isdigit()]
+        order = [(i, k, self.pick("", "", " DESC", " NULLS LAST", " COLLATE NOCASE")) for i, k in keys] if keys and self.chance(0.5) else []
+        limit = f" LIMIT {self.r.randrange(0, 8)}" + (f" OFFSET {self.r.randrange(0, 4)}" if self.chance(0.5) else "") if self.chance(0.2) else ""
+        return Query(sql, out, order, limit)
 
     def change(self):
         t = self.pick(*self.tables)
@@ -258,13 +268,43 @@ def outcome(native, blood, sql):
     except Crash as e:
         return "crash", a, str(e)
     kind = difference(a, b)
-    whole = re.sub(r" LIMIT \d+( OFFSET \d+)?$", "", sql)
-    if kind == "value" and whole != sql and outcome(native, blood, whole)[0] in (None, "order"):
-        kind = "order"  # LIMIT で残る行が違うだけ
-    plain = sql.replace("group_concat(", "count(")
-    if kind == "value" and plain != sql and outcome(native, blood, plain)[0] in (None, "order"):
-        kind = "order"  # 連結した順が違うだけ
+    if kind in ("order", "value") and isinstance(sql, Query):
+        kind = excuse(native, blood, sql, a["rows"], b["rows"], kind)
     return kind, a, b
+
+
+def pieces(row):
+    """group_concat の連結の順を問わない形。"""
+    texts = [c and (c["t"].encode() if "t" in c else bytes.fromhex(c["x"]) if "x" in c else None) for c in row]
+    return json.dumps([c if t is None else sorted(p.hex() for p in t.split(b",")) for c, t in zip(row, texts)])
+
+
+def excuse(native, blood, sql, a, b, kind):
+    """SQL が決めていない順序の違いなら order、そうでなければ元の種類か sort を返す。"""
+    shape = pieces if "group_concat(" in sql else json.dumps
+    rows = [[shape(r) for r in x] for x in (a, b)]
+    if sql.limit and kind == "value":
+        # LIMIT で残る行が違うだけなら、全体は同じで、残った行もその中にある。
+        whole = sql.unlimited()
+        other, all, _ = outcome(native, blood, whole)
+        if other not in (None, "order") or "error" in all or len(a) != len(b) or Counter(rows[1]) - Counter(map(shape, all["rows"])):
+            return kind
+    elif Counter(rows[0]) != Counter(rows[1]):
+        return kind
+    if not sql.keys or any("group_concat(" in sql.out[i] for i, _, _ in sql.keys):
+        return "order"
+    ranks = ranks_of(native, sql)
+    return "order" if [ranks.get(json.dumps(r)) for r in a] == [ranks.get(json.dumps(r)) for r in b] else "sort"
+
+
+def ranks_of(native, sql):
+    """出力の行から、ORDER BY での順位を引く表。本家に数えさせるので、照合順序や型の扱いも本家と同じになる。"""
+    names = ", ".join(f"k{i}" for i in range(len(sql.out)))
+    order = ", ".join(f"k{i}{how}" for i, _, how in sql.keys)
+    got = native.run(f"WITH q({names}) AS ({sql.body}) SELECT *, dense_rank() OVER (ORDER BY {order}) FROM q", [])
+    if "error" in got:
+        raise SystemExit(f"順位を数えられません: {sql}\n{got['error']}")
+    return {json.dumps(r[:-1]): r[-1]["i"] for r in got["rows"]}
 
 
 def random_rowid(native, done, sql):
