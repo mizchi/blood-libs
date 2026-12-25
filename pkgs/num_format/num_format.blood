@@ -33,9 +33,7 @@ pub fn locale(name: str) -> Option<Style> {
 }
 
 pub fn integer(n: i64, style: Style = Style {}) -> str {
-    let out = if n < 0 { style.minus.clone() } else { "" }
-    push_grouped(mut out, std.text.show(n.unsigned_abs()), style)
-    out
+    grouped(if n < 0 { style.minus } else { "" }, std.text.show(n.unsigned_abs()), style)
 }
 
 /// Rewrites a number of any size in plain notation, such as `-1234567.25`. Only the whole part gets separators.
@@ -43,8 +41,7 @@ pub fn format(number: str, style: Style = Style {}) -> str fails { NotNumber } {
     let start: u64 = if number.starts_with("-") { 1 } else { 0 }
     let point = std.text.skip_bytes(number, start) { b => std.text.is_ascii_digit(b) }
     if point == start { fail NotNumber { at: start } }
-    let out = if start == 1 { style.minus.clone() } else { "" }
-    push_grouped(mut out, number[start..point], style)
+    let out = grouped(if start == 1 { style.minus } else { "" }, number[start..point], style)
     if point == number.len() { return out }
     let end = if number.byte(point) == '.' { std.text.skip_bytes(number, point + 1) { b => std.text.is_ascii_digit(b) } } else { point }
     if end < number.len() || end == point + 1 { fail NotNumber { at: end } }
@@ -53,15 +50,38 @@ pub fn format(number: str, style: Style = Style {}) -> str fails { NotNumber } {
     out
 }
 
-priv fn push_grouped(mut out: str, digits: str, style: Style) {
-    for i in 0..digits.len() {
-        let left = digits.len() - i
-        let here = match style.grouping {
-            .Standard => left % 3 == 0
-            .Indian => left == 3 || (left > 3 && left % 2 == 1)
-            .None => false
-        }
-        if i > 0 && here { out.push(style.separator) }
-        out.push(digits[i..i + 1])
+// 長さは先に決まるので、一度に場所を取る。64 バイトに収まるうちは確保もいらない。
+priv fn grouped(minus: str, digits: str, style: Style) -> str {
+    let size: u64 = match style.grouping { .Standard => 3, .Indian => 2, .None => 0 }
+    let cuts = if digits.len() > 3 && size > 0 { (digits.len() - 4) / size + 1 } else { 0 }
+    let total = minus.len() + digits.len() + cuts * style.separator.len()
+    if total <= 64 {
+        let short: [u8; 64] = [0; 64]
+        fill(mut short[0..total], minus, digits, style.separator, size)
+        return std.bytes.to_str(short[0..total]) ?? ""
     }
+    let long = Vec.zeroed_u8(total)
+    fill(mut long.slice_mut(0, total), minus, digits, style.separator, size)
+    long.into_str() ?? ""
+}
+
+// 右から埋める。区切りの前は 3 桁、その先は size 桁ごと。
+@inline
+priv fn fill(mut to: [u8], minus: [u8], digits: [u8], between: [u8], size: u64) {
+    let at = to.len
+    let left: u64 = if size == 0 { digits.len } else { 3 }
+    let i = digits.len
+    while i > 0 {
+        i -= 1
+        if left == 0 {
+            left = size
+            at -= between.len
+            // 1 バイトの写しに memcpy を呼ばせない。
+            if between.len == 1 { to[at] = between[0] } else { let _ = std.slice.copy_from(mut to[at..at + between.len], between) }
+        }
+        left -= 1
+        at -= 1
+        to[at] = digits[i]
+    }
+    let _ = std.slice.copy_from(mut to[0..at], minus)
 }

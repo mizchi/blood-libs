@@ -33,18 +33,34 @@ priv fn unit_ns(name: str) -> Option<u64> {
     }
 }
 
-priv fn is_letter(c: u32) -> bool { c == 0xb5 || (c < 128 && std.text.is_ascii_alpha(c.to_u8())) }
+priv fn is_letter(c: u32) -> bool { c == 0xb5 || c | 32 >= 'a' && c | 32 <= 'z' }
+priv fn is_space(c: u32) -> bool { if c < 128 { c == ' ' || c >= 9 && c <= 13 } else { std.text.is_whitespace(std.text.Char(c)) } }
+
+// 文字とそのバイト数。
+@inline
+priv fn char_at(s: str, bytes: [u8], at: u64) -> (u32, u64) {
+    let b = bytes[at]
+    if b < 128 { return (b.to_u32(), 1) }
+    let d = s.decode_char(at)
+    let c: u32 = d.c
+    (c, d.len)
+}
 
 // 数と単位の 1 組を at から読み、合計に足す。数の途中の空白は読み飛ばす(`1 000 ms`)。
+@overflow(wrap)
 priv fn term(s: str, mut at: u64, total: u64) -> u64 fails { Error } {
+    let bytes: [u8] = s
     let whole: u64 = 0
     let part: u64 = 0  // 小数部は part / scale
     let scale: u64 = 1
     let zeros: u64 = 1  // 末尾かもしれない 0 の分。後に 0 以外が来たら効かせる。
     let dot: Option<u64> = .None
     let decimals = false
-    let unit = s.len()
-    for (i, c) in s[at..].char_indices() {
+    // たいていは数字だけの並びに、文字だけの並びが続く。18 桁までは溢れない。
+    let unit = at
+    while unit < bytes.len && unit - at < 18 && std.text.is_ascii_digit(bytes[unit]) { whole = 10 * whole + (bytes[unit] - '0').to_u64(); unit += 1 }
+    while unit < bytes.len {
+        let (c, size) = char_at(s, bytes, unit)
         if c >= '0' && c <= '9' {
             let d = (c - '0').to_u64()
             if dot is .None { whole = digit_added(whole, 10, d)? }
@@ -55,36 +71,58 @@ priv fn term(s: str, mut at: u64, total: u64) -> u64 fails { Error } {
                 part = digit_added(part, zeros * 10, d)?
                 zeros = 1
             }
-        } else if c == '.' && dot is .None { dot = .Some(at + i) }
-        else if is_letter(c) { unit = at + i; break }
-        else if !std.text.is_whitespace(c) { fail .InvalidCharacter { at: at + i } }
+        } else if c == '.' && dot is .None { dot = .Some(unit) }
+        else if is_letter(c) { break }
+        else if !is_space(c) { fail .InvalidCharacter { at: unit } }
+        unit += size
     }
     if dot is .Some(i) && !decimals { fail .InvalidCharacter { at: i } }
-    let end = s.len()
-    for (i, c) in s[unit..].char_indices() {
-        if (c >= '0' && c <= '9') || std.text.is_whitespace(c) { end = unit + i; break }
-        if !is_letter(c) { fail .InvalidCharacter { at: unit + i } }
+    let end = unit
+    while end < bytes.len && bytes[end] | 32 >= 'a' && bytes[end] | 32 <= 'z' { end += 1 }
+    while end < bytes.len {
+        let (c, size) = char_at(s, bytes, end)
+        if (c >= '0' && c <= '9') || is_space(c) { break }
+        if !is_letter(c) { fail .InvalidCharacter { at: end } }
+        end += size
     }
     let ns = unit_ns(s[unit..end]) ?? fail .UnknownUnit { start: unit, end }
     at = end
+    if scale == 1 { return digit_added(whole, ns, total)? }
     // 先に約分する。割り切れなければ 1 ナノ秒より細かい。
     let g = gcd(ns, scale)
     if part % (scale / g) != 0 { fail .Overflow }
     digit_added(whole, ns, total + ns / g * (part / (scale / g)))?
 }
 
+@inline
 priv fn digit_added(x: u64, times: u64, more: u64) -> u64 fails { Error } {
-    let scaled = x.checked_mul(times) ?? fail .Overflow
-    let sum = scaled.checked_add(more) ?? fail .Overflow
-    if sum > std.i64.MAX.to_u64() { fail .Overflow }
-    sum
+    let limit = std.i64.MAX.to_u64()
+    let scaled = x.wrapping_mul(times)
+    if x.mul_hi(times) != 0 || scaled > limit || more > limit - scaled { fail .Overflow }
+    scaled + more
 }
 
 priv fn gcd(a: u64, b: u64) -> u64 { if b == 0 { a } else { gcd(b, a % b) } }
 
+@inline
 priv fn skip_space(s: str, from: u64) -> u64 {
-    for (i, c) in s[from..].char_indices() { if !std.text.is_whitespace(c) { return from + i } }
-    s.len()
+    let bytes: [u8] = s
+    let at = from
+    if at < bytes.len && bytes[at] == ' ' { at += 1 }
+    if at == bytes.len || bytes[at] > ' ' && bytes[at] < 128 { return at }
+    skip_any_space(s, at)
+}
+
+@inline(never)
+priv fn skip_any_space(s: str, from: u64) -> u64 {
+    let bytes: [u8] = s
+    let at = from
+    while at < bytes.len {
+        let (c, size) = char_at(s, bytes, at)
+        if !is_space(c) { break }
+        at += size
+    }
+    at
 }
 
 /// Parses one or more `<number><unit>` terms and adds them up. A bare `0` needs no unit.

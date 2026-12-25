@@ -17,6 +17,19 @@ pub enum Error {
 
 priv const DIGITS: [u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
+priv const VALUES: [u8; 256] = values()
+
+// 表にない文字は 255。
+priv fn values() -> [u8; 256] {
+    let out: [u8; 256] = [255; 256]
+    for i in 0..32 {
+        let c = DIGITS[i]
+        out[c.to_u64()] = i.to_u8()
+        if c > '9' { out[(c + 32).to_u64()] = i.to_u8() }
+    }
+    out
+}
+
 /// `random` is 80 bits, of which the first number gives 16.
 pub fn Ulid.new(millis: u64, random: (u16, u64)) -> Ulid requires millis >> 48 == 0 { Ulid { high: millis << 16 | random.0.to_u64(), low: random.1 } }
 
@@ -30,28 +43,47 @@ pub fn Ulid.next(u: Ulid) -> Option<Ulid> {
 }
 
 pub fn Ulid.to_str(u: Ulid) -> str {
-    let out: str = ""
-    for i in 0..26 {
-        let shift = 5 * (25 - i)
-        let digit = if shift >= 64 { u.high >> shift - 64 } else if shift > 59 { u.high << 64 - shift | u.low >> shift } else { u.low >> shift }
-        out.push_char(std.text.Char(DIGITS[digit & 31].to_u32()))
-    }
-    out
+    // 下から 60 ビットずつに分けると、12 文字、12 文字、2 文字になる。
+    let out: [u8; 26] = [0; 26]
+    put(mut out, 14, 12, u.low)
+    put(mut out, 2, 12, u.low >> 60 | u.high << 4)
+    put(mut out, 0, 2, u.high >> 56)
+    std.bytes.to_str_ascii(out) ?? ""
+}
+
+@inline
+@overflow(wrap)
+priv fn put(mut out: [u8; 26], at: u64, count: u64, bits: u64) {
+    for i in 0..count { out[at + i] = DIGITS[bits >> 5 * (count - 1 - i) & 31] }
 }
 
 /// Reads either case.
+@overflow(wrap)
 pub fn parse(s: str) -> Ulid fails { Error } {
     if s.len() != 26 { fail .Length }
-    let u = Ulid { high: 0, low: 0 }
     let b: [u8] = s
-    for i in 0..26 {
-        let c = if b[i] >= 'a' && b[i] <= 'z' { b[i] - 32 } else { b[i] }
-        let digit = std.bytes.find_byte(DIGITS, 0, 32, c)
-        if digit == 32 { fail .Invalid { at: i } }
-        if i == 0 && digit > 7 { fail .TooLarge }
-        u = Ulid { high: u.high << 5 | u.low >> 59, low: u.low << 5 | digit }
+    let (high, middle, low) = (take(b, 0, 2), take(b, 2, 12), take(b, 14, 12))
+    // 表にない文字の値は、下の 60 ビットの外に印を残す。
+    if (high | middle | low) >> 60 != 0 || high > 255 {
+        for i in 0..26 {
+            if VALUES[b[i].to_u64()] == 255 { fail .Invalid { at: i } }
+            if i == 0 && b[0] > '7' { fail .TooLarge }
+        }
     }
-    u
+    Ulid { high: high << 56 | middle >> 4, low: middle << 60 | low }
+}
+
+@inline
+@overflow(wrap)
+priv fn take(b: [u8], at: u64, count: u64) -> u64 {
+    let n: u64 = 0
+    let seen: u8 = 0
+    for c in b[at..at + count] {
+        let v = VALUES[c.to_u64()]
+        seen |= v
+        n = n << 5 | v.to_u64()
+    }
+    if seen >= 128 { std.u64.MAX } else { n }
 }
 
 impl std.Show for Ulid { fn show(u: Ulid, mut s: str) { s.push(u.to_str()) } }

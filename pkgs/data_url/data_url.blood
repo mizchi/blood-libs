@@ -41,7 +41,12 @@ pub fn parse(url: str) -> DataUrl fails { Error } {
     let (from, to) = (0u64, whole.len())
     while from < to && whole[from] <= ' ' { from += 1 }
     while to > from && whole[to - 1] <= ' ' { to -= 1 }
-    let b: Vec<u8> = [c for c in whole[from..to] if c != '\t' && c != '\n' && c != '\r']
+    let b: [u8] = whole[from..to]
+    let kept: Vec<u8> = []
+    if std.bytes.find_byte3(b, 0, b.len(), '\t', '\n', '\r') < b.len() {
+        kept = [c for c in b if c != '\t' && c != '\n' && c != '\r']
+        b = kept
+    }
     if b.len() < 5 || !std.bytes.eq_ignore_ascii_case(b, 0, 5, "data:") { fail .NotDataUrl }
     let hash = std.bytes.find_byte(b, 5, b.len(), '#')
     let comma = std.bytes.find_byte(b, 5, hash, ',')
@@ -84,10 +89,16 @@ priv fn split_marker(head: [u8]) -> (str, bool) {
 
 // 空白を飛ばし、末尾の = は揃っていなくても省いてあってもよい。余ったビットは捨てる。
 priv fn forgiving_base64(s: [u8]) -> Vec<u8> fails { Error } {
+    // たいていは空白がない。あればここでは読めないので、除いて読み直す。
+    if http_text.base64_decode(without_padding(s)) is .Some(data) { return data }
     let kept: Vec<u8> = [c for c in s if c != ' ' && (c < 9 || c > 13 || c == 11)]
-    let n = kept.len()
-    if n % 4 == 0 { for _ in 0..2 { if n > 0 && kept[n - 1] == '=' { n -= 1 } } }
-    http_text.base64_decode(kept[..n]) ?? fail Error.Base64
+    http_text.base64_decode(without_padding(kept)) ?? fail Error.Base64
+}
+
+priv fn without_padding(s: [u8]) -> [u8] from { s } {
+    let n = s.len()
+    if n % 4 == 0 { for _ in 0..2 { if n > 0 && s[n - 1] == '=' { n -= 1 } } }
+    s[..n]
 }
 
 /// Reads a media type as browsers do: parameters that make no sense and repeated ones are dropped.
