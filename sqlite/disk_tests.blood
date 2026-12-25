@@ -235,8 +235,8 @@ priv fn faulty_pair(eio: u64, meta: u64) -> bool needs { std.test.Asserts } fail
         std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
         let after = pair()?
         assert after == "new|ok;new|ok;" || (done.is_err() && after == "old|ok;old|ok;")
-        // 片方の失敗だけなら、エラーになった変更は残らない。
-        assert !(done.is_err() && after.starts_with("new")) || (eio > 0 && meta > 0)
+        // エラーになった変更は残らない。
+        assert !(done.is_err() && after.starts_with("new"))
         assert texts(mut d, "SELECT t.x, 'ok;' || u.x, 'ok' FROM t, o.u")? == after
         done.is_err()
     }
@@ -274,6 +274,49 @@ test "sqlite: 複数のファイルへのコミットは、取り消しまで失
     }
     assert failures > 300
 }
+
+/// eio 番目の書き込みや同期が失敗した後始末の途中でも電源を落とす。
+priv layer PairFaultCut(eio: u64): std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Disk } {
+    fn setup() fails { std.sys.IoError } {
+        for (path, sql) in PAIR_SETUP {
+            rewrite(path, sql, 0)?
+        }
+    }
+    fn run() fails { std.sys.IoError } {
+        std.sim.Disk.faults(.{ eio_at: eio, space: 0 })
+        let _ = try rewrite("/db", "$PAIR_CHANGE; COMMIT", 0)
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
+        let after = pair() ?? "読めない"
+        after == "old|ok;old|ok;" || after == "new|ok;new|ok;"
+    }
+}
+
+test "sqlite: 複数のファイルへのコミットは、失敗の後始末の途中で電源が落ちても片方だけ残らない" {
+    // 全ファイルを書き終えた後の、親を空にする操作とその同期の失敗を調べる。最後の 12 回は失敗しない。
+    let last = fault_range(false)?.1 - 12
+    for eio in last - 1..last + 1 {
+        provide { std.sim.SimDisk, std.sys.SimFs, PairFaultCut(eio) } {
+            let r = std.sim.sim_fs_cut_sweep()?
+            assert r.baseline()
+            assert r.passed()
+        }
+    }
+}
+
+test "sqlite: 親ジャーナルは、他の接続が先に作った名前には書かない" {
+    provide { std.sys.MemFs } {
+        // 乱数の種が同じ接続は、同じ名前から試す。
+        let first = make_parent("/db", ["/db-journal", "/other-journal"], 7)?
+        let second = make_parent("/db", ["/db-journal", "/third-journal"], 7)?
+        assert second != first
+        assert parent_names(first)? == "/db-journal;/other-journal;"
+        assert parent_names(second)? == "/db-journal;/third-journal;"
+    }
+}
+
+priv fn parent_names(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { lossy(std.sys.Fs.read(path)?).replace("\0", ";") }
 
 test "sqlite: トランザクションは、最初に読み書きした時点の内容で始まる" {
     for change in ["SELECT 1", "SELECT count(*) FROM t", "INSERT INTO t VALUES('mine')"] {

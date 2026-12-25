@@ -166,7 +166,14 @@ pub fn Db.modify(mut d: Db, mut c: Comp, move s: Stmt, params: [Value]) -> Answe
     let ps = Programs.new()
     let work = c.step(d, mut ps, move s)?
     c.plan_all(d)?
-    d.touch(c.q)?
+    // トリガーや外部キーの動作が使うファイルも、動くかどうかによらず先に確かめる。
+    let files = files_of(c.q)
+    for p in ps.list {
+        for i in files_of(p.q) {
+            files.push(i)
+        }
+    }
+    d.start_all(files)?
     if d.query_only {
         d.changes = 0
         fail Error { code: READONLY, message: "attempt to write a readonly database" }
@@ -229,6 +236,7 @@ pub fn Db.modify(mut d: Db, mut c: Comp, move s: Stmt, params: [Value]) -> Answe
 pub fn Db.apply(mut d: Db, q: Ast, ps: Programs, work: Work, params: [Value], mut r: Run) fails { Error } {
     let x = Exec.new(q, d, params.to_vec())
     let done = try d.apply_work(q, ps, work, mut x, mut r)
+    d.pin(x.opened)
     d.random = x.random
     match done {
         .Ok(_) => save_sequences(mut d, mut r)

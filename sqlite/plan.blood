@@ -166,6 +166,8 @@ priv struct Src {
     correlated: bool
     recursive: bool
     virtual: bool
+    /// 表値関数を 1 回呼ぶ手間
+    cost: i64
     indexed_by: bool
     not_indexed: bool
     without_rowid: bool
@@ -1098,8 +1100,8 @@ priv fn add_loops(q: Ast, mut w: Where, tab: u32, prereq: u64) {
     if w.srcs[s].virtual {
         let l = blank.clone()
         l.flags = F_VIRTUAL
-        l.run = 72
-        l.out = 46
+        l.run = w.srcs[s].cost
+        l.out = rows
         insert_loop(mut w, l)
         return
     }
@@ -1908,6 +1910,10 @@ pub fn Comp.hidden_args(mut c: Comp, k: u64) {
                 }
             }
         }
+        // 最初の引数がなければ、残りも渡さずに呼ぶ。条件は行を作ってから調べる。
+        if args.len() > 0 && args[0] == NONE {
+            args.clear()
+        }
         for a in 0..args.len() {
             if args[a] == NONE {
                 args[a] = c.q.lit(.Null)
@@ -1915,6 +1921,14 @@ pub fn Comp.hidden_args(mut c: Comp, k: u64) {
         }
         c.q.cores[k].from[i].args = move args
     }
+}
+
+/// 表値関数を 1 回呼ぶ手間と、返す行数の見積もり (pragmaVtabBestIndex, jsonEachBestIndex)
+priv fn virtual_cost(f: Source) -> (i64, i64) {
+    if !(f.virtual is .Pragma) {
+        return if f.args.len() > 0 { (0, 46) } else { (3280, 46) }
+    }
+    if f.args.len() > 0 { (43, 43) } else if f.cols.any(|c| c.hidden) { (310, 310) } else { (0, 46) }
 }
 
 priv fn uses_cursor(q: Ast, cur: u32, e: u32) -> bool {
@@ -1970,7 +1984,7 @@ pub fn Comp.plan_core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool, 
         owner[cur.to_u64()] = i.to_u32()
         let s = Src {
             cur, table, join, before_right: false, rows, used: used[cur.to_u64()].clone(), indexes: [], size: 1, sub: sub != NONE, correlated: sub != NONE && !c.q.cores[k].from[i].fixed && !recursive,
-            recursive, virtual: !(c.q.cores[k].from[i].virtual is .None), indexed_by: !c.q.cores[k].from[i].index.is_empty(),
+            recursive, virtual: !(c.q.cores[k].from[i].virtual is .None), cost: 0, indexed_by: !c.q.cores[k].from[i].index.is_empty(),
             not_indexed: c.q.cores[k].from[i].not_indexed, without_rowid: false, ipk: NONE,
         }
         if table != NONE {
@@ -1980,6 +1994,11 @@ pub fn Comp.plan_core(mut c: Comp, db: Db, sel: u32, core: u32, compound: bool, 
             s.without_rowid = c.q.tables[table.to_u64()].without_rowid
             s.ipk = c.q.tables[table.to_u64()].ipk
         } else {
+            if s.virtual {
+                let (cost, rows) = virtual_cost(c.q.cores[k].from[i])
+                s.cost = cost
+                s.rows = rows
+            }
             for col in c.q.cores[k].from[i].cols {
                 s.size += 1
             }

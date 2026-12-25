@@ -5,17 +5,25 @@ namespace playground.sqlite
 // ---- ATTACH / DETACH ----
 
 /// ファイル名やデータベース名の式。裸の名前は文字列として扱う。
-pub fn Db.name_value(d: Db, mut c: Comp, e: u32, params: [Value]) -> Value fails { Error } {
+pub fn Db.name_value(mut d: Db, mut c: Comp, e: u32, params: [Value]) -> Value fails { Error } {
     if c.q.expr(e) is .Name(n) {
         let x = c.q.names[n.to_u64()]
         if x.tab.is_empty() {
             return text_value(x.col)
         }
     }
+    d.lone_value(mut c, e, params)?
+}
+
+/// 文の中に単独で現れる式の値。副問い合わせが読むファイルは、ほかの文と同じように確かめて固定する。
+priv fn Db.lone_value(mut d: Db, mut c: Comp, e: u32, params: [Value]) -> Value fails { Error } {
     c.expr(d, e)?
     c.plan_all(d)?
+    d.touch(c.q)?
     let x = Exec.new(c.q, d, params.to_vec())
-    eval(c.q, d, mut x, e)?
+    let v = try eval(c.q, d, mut x, e)
+    d.pin(x.opened)
+    v?
 }
 
 pub fn Db.attach(mut d: Db, mut c: Comp, file: u32, name: u32, params: [Value]) needs { std.sys.Fs } fails { Error } {
@@ -82,10 +90,7 @@ pub fn Db.vacuum(mut d: Db, mut c: Comp, db: str, into: u32, params: [Value]) ne
     }
     let target: Value = .Null
     if into != NONE {
-        c.expr(d, into)?
-        c.plan_all(d)?
-        let x = Exec.new(c.q, d, params.to_vec())
-        target = eval(c.q, d, mut x, into)?
+        target = d.lone_value(mut c, into, params)?
     }
     if d.explicit {
         fail sql_error("cannot VACUUM from within a transaction")
@@ -252,7 +257,8 @@ pub fn Pager.copy_entries(mut p: Pager, from: Pager, old: u32, new: u32, spec: [
 
 // ---- REINDEX ----
 
-pub fn Db.reindex(mut d: Db, db: str, name: str) needs { std.sys.Fs } fails { Error } {
+/// REINDEX が作り直す索引の (データベース, 表, 索引)
+pub fn Db.reindexed(d: Db, db: str, name: str) -> Vec<(u32, u32, u64)> fails { Error } {
     let only: u32 = NONE
     if !db.is_empty() {
         only = d.schema_index(db)
@@ -276,34 +282,46 @@ pub fn Db.reindex(mut d: Db, db: str, name: str) needs { std.sys.Fs } fails { Er
             fail sql_error("unable to identify the object to be reindexed")
         }
     }
-    let m = d.open_statement()
-    let done = try {
-        for i in 0..d.files.len() {
-            if only != NONE && only != i.to_u32() {
-                continue
-            }
-            for t in d.table_listing(i.to_u32()) {
-                for k in index_order(d.files[i].schema.tables[t.to_u64()]) {
-                    let ix = d.files[i].schema.tables[t.to_u64()].indexes[k]
-                    let hit = name.is_empty() || (exprs && ix.has_expression()) || (coll && ix.uses_collation(name))
-                    if table is .Some(x) && x.0 == i.to_u32() && x.1 == t {
-                        hit = true
-                    }
-                    if index is .Some(x) && x.0 == i.to_u32() && x.1 == t && x.2 == k.to_u32() {
-                        hit = true
-                    }
-                    // WITHOUT ROWID 表の主キーは表の本体なので、作り直すものがない。
-                    if !hit || (d.files[i].schema.tables[t.to_u64()].without_rowid && ix.origin is .Primary) {
-                        continue
-                    }
-                    if d.query_only {
-                        fail Error { code: READONLY, message: "attempt to write a readonly database" }
-                    }
-                    let (root, title) = (ix.root, ix.name.clone())
-                    d.files[i].pager.clear_tree(root)
-                    d.fill_index(i.to_u32(), title)?
+    let out: Vec<(u32, u32, u64)> = []
+    for i in 0..d.files.len() {
+        if only != NONE && only != i.to_u32() {
+            continue
+        }
+        for t in d.table_listing(i.to_u32()) {
+            for k in index_order(d.files[i].schema.tables[t.to_u64()]) {
+                let ix = d.files[i].schema.tables[t.to_u64()].indexes[k]
+                let hit = name.is_empty() || (exprs && ix.has_expression()) || (coll && ix.uses_collation(name))
+                if table is .Some(x) && x.0 == i.to_u32() && x.1 == t {
+                    hit = true
+                }
+                if index is .Some(x) && x.0 == i.to_u32() && x.1 == t && x.2 == k.to_u32() {
+                    hit = true
+                }
+                if hit {
+                    out.push((i.to_u32(), t, k))
                 }
             }
+        }
+    }
+    out
+}
+
+pub fn Db.reindex(mut d: Db, db: str, name: str) needs { std.sys.Fs } fails { Error } {
+    let list = d.reindexed(db, name)?
+    let m = d.open_statement()
+    let done = try {
+        for (i, t, k) in list {
+            let home = d.files[i.to_u64()].schema.tables[t.to_u64()]
+            // WITHOUT ROWID 表の主キーは表の本体なので、作り直すものがない。
+            if home.without_rowid && home.indexes[k].origin is .Primary {
+                continue
+            }
+            if d.query_only {
+                fail Error { code: READONLY, message: "attempt to write a readonly database" }
+            }
+            let (root, title) = (home.indexes[k].root, home.indexes[k].name.clone())
+            d.files[i.to_u64()].pager.clear_tree(root)
+            d.fill_index(i, title)?
         }
     }
     if done.err() is .Some(e) {

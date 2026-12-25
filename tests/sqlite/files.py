@@ -81,7 +81,7 @@ def native_run(con, sql, *params):
     try:
         return con.execute(sql, params).fetchall()
     except sqlite3.Error as e:
-        return "error", getattr(e, "sqlite_errorcode", 0) & 0xFF, str(e)
+        return "error", getattr(e, "sqlite_errorcode", 0), str(e)
 
 
 TABLES = ["t", "w", "p"]
@@ -275,8 +275,14 @@ def snapshots(binary, folder):
 
 
 TOUCH_SETUP = [
-    ("main", ["CREATE TABLE t(x PRIMARY KEY)", "CREATE INDEX i ON t(x)", "CREATE VIEW v AS SELECT 1 a", "CREATE TABLE c(p REFERENCES t(x))", "INSERT INTO t VALUES(1)"]),
-    ("o", ["CREATE TABLE u(x PRIMARY KEY)", "CREATE INDEX ui ON u(x)", "CREATE VIEW w AS SELECT 1 a", "CREATE TABLE d(p REFERENCES u(x))", "CREATE TRIGGER ut AFTER INSERT ON u BEGIN SELECT 1; END"]),
+    ("main", ["CREATE TABLE t(x PRIMARY KEY)", "CREATE INDEX i ON t(x)", "CREATE VIEW v AS SELECT 1 a", "CREATE TABLE c(p REFERENCES t(x))", "INSERT INTO t VALUES(1)", "CREATE TABLE g(x)", "CREATE TABLE seen(x)", "INSERT INTO g VALUES(1)"]),
+    ("o", ["CREATE TABLE u(x PRIMARY KEY)", "CREATE INDEX ui ON u(x)", "CREATE VIEW w AS SELECT 1 a", "CREATE TABLE d(p REFERENCES u(x))", "CREATE TRIGGER ut AFTER INSERT ON u BEGIN SELECT 1; END", "CREATE TABLE e(y COLLATE NOCASE)", "CREATE INDEX en ON e(y)", "CREATE INDEX ee ON e(y || 'x')", "INSERT INTO e VALUES('a'), ('b'), (NULL)"]),
+]
+# 文そのものには出てこない o を読むトリガー
+TOUCH_TRIGGERS = [
+    "CREATE TEMP TRIGGER gi AFTER INSERT ON g BEGIN INSERT INTO seen SELECT x FROM u; END",
+    "CREATE TEMP TRIGGER gd AFTER DELETE ON g WHEN 0 BEGIN INSERT INTO seen SELECT x FROM u; END",
+    "CREATE TEMP TRIGGER gu AFTER UPDATE ON g BEGIN DELETE FROM g; END",
 ]
 TOUCHES = """
 SELECT 1
@@ -293,8 +299,41 @@ SELECT 1 WHERE EXISTS(SELECT 1 FROM u)
 SELECT * FROM pragma_table_info('t')
 SELECT * FROM pragma_user_version
 SELECT value FROM json_each('[1]')
+SELECT * FROM pragma_table_info('t', 'main')
+SELECT * FROM pragma_table_info('u', 'o')
+SELECT * FROM pragma_table_xinfo('u')
+SELECT * FROM pragma_table_list('u')
+SELECT * FROM pragma_index_list('t', 'main')
+SELECT * FROM pragma_index_list('u', 'o')
+SELECT * FROM pragma_index_list('u')
+SELECT * FROM pragma_index_list('nope', 'o')
+SELECT * FROM pragma_index_info('ui', 'o')
+SELECT * FROM pragma_index_xinfo('ui')
+SELECT * FROM pragma_foreign_key_list('d', 'o')
+SELECT * FROM pragma_foreign_key_check('d', 'o')
+SELECT * FROM pragma_foreign_key_check(NULL, 'o')
+SELECT * FROM pragma_user_version('o')
+SELECT * FROM pragma_page_count('o')
+SELECT * FROM pragma_freelist_count WHERE schema = 'o'
+SELECT * FROM pragma_integrity_check(NULL, 'o')
+SELECT * FROM pragma_encoding
+SELECT * FROM g, pragma_index_list('u', 'o') WHERE g.x > 5
+SELECT * FROM pragma_index_list('u', 'nope')
+INSERT INTO seen SELECT name FROM pragma_index_list('u', 'o')
 INSERT INTO t VALUES(2)
 INSERT INTO u VALUES(2)
+INSERT INTO g VALUES(2)
+INSERT INTO g SELECT 1 WHERE 0
+DELETE FROM g
+UPDATE g SET x = 3
+UPDATE seen SET x = 3
+ATTACH (SELECT ':memory:' FROM t) AS z
+ATTACH (SELECT ':memory:' FROM e) AS z
+ATTACH ':memory:' AS (SELECT 'z' FROM e)
+DETACH (SELECT 'nope' FROM e)
+VACUUM INTO (SELECT 5 FROM t)
+VACUUM INTO (SELECT 5 FROM e)
+VACUUM o INTO 5
 DELETE FROM t WHERE x IN (SELECT x FROM u)
 CREATE TABLE IF NOT EXISTS t(x)
 CREATE TABLE n(x)
@@ -310,6 +349,16 @@ CREATE TEMP TRIGGER n AFTER INSERT ON u BEGIN SELECT 1; END
 CREATE TRIGGER o.n AFTER INSERT ON u BEGIN SELECT 1; END
 DROP TABLE IF EXISTS nope
 DROP TABLE IF EXISTS o.nope
+DROP VIEW IF EXISTS nope
+DROP INDEX IF EXISTS nope
+DROP INDEX IF EXISTS o.nope
+DROP TRIGGER IF EXISTS nope
+DROP TRIGGER IF EXISTS o.nope
+CREATE VIEW IF NOT EXISTS o.w AS SELECT 2
+CREATE INDEX IF NOT EXISTS o.ui ON u(x)
+CREATE TRIGGER IF NOT EXISTS o.ut AFTER INSERT ON u BEGIN SELECT 2; END
+CREATE TABLE o.n AS SELECT * FROM t
+SELECT * FROM pragma_index_list WHERE schema = 'o'
 DROP TABLE u
 DROP TABLE t
 DROP INDEX ui
@@ -323,6 +372,35 @@ REINDEX
 REINDEX t
 REINDEX u
 REINDEX ui
+REINDEX nocase
+REINDEX binary
+REINDEX rtrim
+REINDEX expressions
+REINDEX o.e
+REINDEX nope
+INSERT INTO t VALUES(1)
+INSERT INTO d VALUES(7)
+CREATE UNIQUE INDEX o.n ON e(typeof(y))
+CREATE INDEX o.n ON e(nope)
+CREATE TABLE o.n AS SELECT abs(-9223372036854775808)
+CREATE TABLE o.e(x)
+CREATE TABLE IF NOT EXISTS o.e(x)
+CREATE VIEW o.n AS SELECT * FROM t
+CREATE TRIGGER o.n AFTER INSERT ON nope BEGIN SELECT 1; END
+ALTER TABLE e ADD COLUMN z NOT NULL
+ALTER TABLE e ADD COLUMN z UNIQUE
+ALTER TABLE e DROP COLUMN y
+ALTER TABLE e DROP COLUMN nope
+ALTER TABLE e RENAME y TO z
+ALTER TABLE e RENAME nope TO z
+ALTER TABLE e RENAME TO u
+ALTER TABLE e ALTER y SET NOT NULL
+ALTER TABLE e ALTER y DROP NOT NULL
+ALTER TABLE e ALTER nope SET NOT NULL
+ALTER TABLE e ADD CHECK(y IS NOT NULL)
+ALTER TABLE e DROP CONSTRAINT nope
+DROP INDEX o.nope
+DROP TABLE o.w
 ANALYZE
 ANALYZE t
 ANALYZE o
@@ -369,7 +447,7 @@ def touches(binary, folder):
                     shutil.copy(origin[name], path)
                 db = Blood(binary, paths["main"]) if who == "blood" else native(paths["main"])
                 run = db.run if who == "blood" else lambda sql: native_run(db, sql)
-                log = [run(s) for s in [f"ATTACH '{paths['o']}' AS o", "SELECT * FROM t, u", "PRAGMA foreign_keys=ON", "BEGIN"]]
+                log = [run(s) for s in [f"ATTACH '{paths['o']}' AS o", "SELECT * FROM t, u", "PRAGMA foreign_keys=ON", *TOUCH_TRIGGERS, "BEGIN"]]
                 if locked:
                     other = native(paths[locked])
                     other.execute("BEGIN EXCLUSIVE")
@@ -391,7 +469,8 @@ def killed(binary, folder):
     steps = ["BEGIN", "UPDATE t SET x = x + 1, s = randomblob(400)", "UPDATE o.u SET x = x + 1, s = randomblob(400)", "COMMIT"]
     script = "import sqlite3,sys\nc=sqlite3.connect(sys.argv[1],isolation_level=None)\nc.execute('ATTACH ? AS o',(sys.argv[2],))\n"
     script += f"for s in {steps[:-1]!r}: c.execute(s)\nprint(flush=True)\nc.execute('COMMIT')\n"
-    stopped = {"blood": 0, "native": 0}
+    # COMMIT の途中で止まった回数と、COMMIT の前か後で止まった回数
+    stopped = {"blood": [0, 0], "native": [0, 0]}
     for who in stopped:
         first, second = folder / f"kill-{who}.db", folder / f"kill-{who}-o.db"
         for path, table in [(first, "t"), (second, "u")]:
@@ -399,7 +478,10 @@ def killed(binary, folder):
             con.execute(f"CREATE TABLE {table}(x, s)")
             con.execute(f"INSERT INTO {table} WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<1500) SELECT 0, randomblob(400) FROM c")
             con.close()
-        for _ in range(40):
+        for n in range(400):
+            # 止まる場所は運によるので、COMMIT の途中が足りるまで続ける。
+            if n >= 40 and stopped[who][0] >= 5:
+                break
             if who == "blood":
                 db = Blood(binary, first)
                 assert db.run("ATTACH ? AS o", str(second)) == []
@@ -414,7 +496,8 @@ def killed(binary, folder):
             time.sleep(rng.random() * 0.012)
             child.kill()
             child.wait()
-            hot = pathlib.Path(f"{first}-journal").exists(), pathlib.Path(f"{second}-journal").exists(), any(folder.glob(f"kill-{who}*-mj*"))
+            # ジャーナルは更新を始めたときに先頭が 0 のまま作られ、COMMIT が同期して初めて有効になる。
+            hot = *(j.exists() and any(j.read_bytes()[:8]) for j in (pathlib.Path(f"{path}-journal") for path in (first, second))), any(folder.glob(f"kill-{who}*-mj*"))
             got = []
             for path, table in rng.sample([(first, "t"), (second, "u")], 2):
                 db = native(path) if who == "blood" else Blood(binary, path)
@@ -430,9 +513,9 @@ def killed(binary, folder):
                 path.unlink()
             # 同期する前に止まったジャーナルは先頭が 0 で、本家も読まずに残す。
             assert not any(p.read_bytes()[:1].strip(b"\0") for p in folder.glob(f"kill-{who}*-journal")), (who, hot)
-            stopped[who] += any(hot)
-    # 途中で止まった場合を実際に確かめていること。
-    assert min(stopped.values()) >= 3, stopped
+            stopped[who][not any(hot)] += 1
+    # COMMIT の途中で止まった場合を実際に確かめていること。
+    assert min(inside for inside, _ in stopped.values()) >= 5, stopped
 
 
 def recovery(binary, folder):

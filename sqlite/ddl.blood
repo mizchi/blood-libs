@@ -121,6 +121,7 @@ pub fn Db.define_body(mut d: Db, mut c: Comp, s: Stmt, params: [Value], sql: str
         .CreateVirtual { module, if_not_exists, db, name } => {
             let i = d.target_db(false, db, "")?
             if if_not_exists && d.files[i.to_u64()].schema.table_at(name) != NONE {
+                d.start(i)?
                 return
             }
             fail sql_error("no such module: $module")
@@ -189,6 +190,7 @@ pub fn Db.create_table(mut d: Db, mut c: Comp, ct: CreateTable, params: [Value],
     let i = d.target_db(ct.temp, ct.db, "temporary table name must be unqualified")?
     d.check_name(ct.name)?
     if d.name_taken(i, ct.name, ct.if_not_exists)? {
+        d.start(i)?
         return
     }
     let f = i.to_u64()
@@ -198,11 +200,14 @@ pub fn Db.create_table(mut d: Db, mut c: Comp, ct: CreateTable, params: [Value],
     if ct.sel != NONE {
         c.select(d, ct.sel)?
         c.plan_all(d)?
+        c.q.others.push(i)
         d.touch(c.q)?
         text = table_text(ct.name, c.result_columns(ct.sel, [], AFF_BLOB))
         let x = Exec.new(c.q, d, params.to_vec())
-        rows = run_select(c.q, d, mut x, ct.sel, std.u64.MAX)?
+        let made = try run_select(c.q, d, mut x, ct.sel, std.u64.MAX)
+        d.pin(x.opened)
         d.random = x.random
+        rows = made?
         let (s, _) = parse_definition(text)?
         let .CreateTable(made) = move s else { fail sql_error("malformed CREATE TABLE") }
         def = move made
@@ -211,6 +216,7 @@ pub fn Db.create_table(mut d: Db, mut c: Comp, ct: CreateTable, params: [Value],
     }
     let t = build_table(def, i)?
     validate_table(d, t, def)?
+    d.start(i)?
     let root = d.files[f].pager.create_tree(t.without_rowid)
     d.schema_insert(i, "table", t.name, t.name, root, text, true)
     for ix in t.indexes {
@@ -279,9 +285,11 @@ pub fn Db.create_view(mut d: Db, c: Comp, v: CreateView, sql: str) fails { Error
     let i = d.target_db(v.temp, v.db, "temporary table name must be unqualified")?
     d.check_name(v.name)?
     if d.name_taken(i, v.name, v.if_not_exists)? {
+        d.start(i)?
         return
     }
     d.check_home(c.q, i, "view", sql[v.start.to_u64()..v.name_end.to_u64()])?
+    d.start(i)?
     d.schema_insert(i, "view", v.name, v.name, 0, "CREATE VIEW ${sql[v.start.to_u64()..v.end.to_u64()]}", true)
     d.bump(i)
     d.reload(i)?
@@ -307,6 +315,7 @@ pub fn Db.create_trigger(mut d: Db, c: Comp, t: CreateTrigger, sql: str) fails {
     for x in d.files[i.to_u64()].schema.triggers {
         if same_name(x.name, t.name) {
             if t.if_not_exists {
+                d.start(i)?
                 return
             }
             fail sql_error("trigger ${t.name} already exists")
@@ -331,6 +340,7 @@ pub fn Db.create_trigger(mut d: Db, c: Comp, t: CreateTrigger, sql: str) fails {
         .View { db: k, at } => d.files[k.to_u64()].schema.views[at.to_u64()].name.clone()
         _ => t.table.clone()
     }
+    d.start(i)?
     d.schema_insert(i, "trigger", t.name, table, 0, "CREATE TRIGGER ${sql[t.start.to_u64()..t.end.to_u64()]}", true)
     d.bump(i)
     d.reload(i)?
@@ -361,6 +371,7 @@ pub fn Db.create_index(mut d: Db, ci: CreateIndex, sql: str) fails { Error } {
     }
     if d.find_index(d.files[f].name, ci.name) is .Some(_) {
         if ci.if_not_exists {
+            d.start(i)?
             return
         }
         fail sql_error("index ${ci.name} already exists")
@@ -369,6 +380,7 @@ pub fn Db.create_index(mut d: Db, ci: CreateIndex, sql: str) fails { Error } {
     let text = "CREATE ${if ci.unique { "UNIQUE " } else { "" }}INDEX ${index_tail(sql, ci)}"
     let ix = build_index(ci, t, true, text.clone())?
     validate_index(d, t, ix)?
+    d.start(i)?
     let root = d.files[f].pager.create_tree(true)
     d.schema_insert(i, "index", ci.name, t.name, root, text, true)
     d.bump(i)
@@ -458,6 +470,7 @@ pub fn Db.drop_table(mut d: Db, db: str, name: str, quiet: bool, view: bool) fai
     match found {
         .Nothing => {
             if quiet {
+                d.start_named(db)?
                 return
             }
             fail sql_error("no such ${if view { "view" } else { "table" }}: $shown")
@@ -468,6 +481,7 @@ pub fn Db.drop_table(mut d: Db, db: str, name: str, quiet: bool, view: bool) fai
             if !view {
                 fail sql_error("use DROP VIEW to delete view $real")
             }
+            d.start(i)?
             d.forget(i, real, [])?
         }
         .Table { db: i, at } => {
@@ -479,6 +493,7 @@ pub fn Db.drop_table(mut d: Db, db: str, name: str, quiet: bool, view: bool) fai
             if view {
                 fail sql_error("use DROP TABLE to delete table ${t.name}")
             }
+            d.start(i)?
             d.drop_references(t)?
             let roots: Vec<u32> = [t.root]
             for ix in t.indexes {
@@ -602,6 +617,7 @@ pub fn Db.delete_named(mut d: Db, i: u32, table: str, col: u64, name: str) {
 pub fn Db.drop_index(mut d: Db, db: str, name: str, quiet: bool) fails { Error } {
     let .Some((i, at, k)) = d.find_index(db, name) else {
         if quiet {
+            d.start_named(db)?
             return
         }
         fail sql_error("no such index: ${if db.is_empty() { name.clone() } else { "$db.$name" }}")
@@ -610,6 +626,7 @@ pub fn Db.drop_index(mut d: Db, db: str, name: str, quiet: bool) fails { Error }
     if !(ix.origin is .Create) {
         fail sql_error("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped")
     }
+    d.start(i)?
     for r in schema_rows(d.files[i.to_u64()].pager) {
         if r.kind == "index" && same_name(r.name, name) {
             d.schema_delete(i, r.rowid)
@@ -627,6 +644,7 @@ pub fn Db.drop_trigger(mut d: Db, db: str, name: str, quiet: bool) fails { Error
             if !same_name(t.name, name) {
                 continue
             }
+            d.start(i)?
             for r in schema_rows(d.files[i.to_u64()].pager) {
                 if r.kind == "trigger" && same_name(r.name, name) {
                     d.schema_delete(i, r.rowid)
@@ -640,4 +658,5 @@ pub fn Db.drop_trigger(mut d: Db, db: str, name: str, quiet: bool) fails { Error
     if !quiet {
         fail sql_error("no such trigger: ${if db.is_empty() { name.clone() } else { "$db.$name" }}")
     }
+    d.start_named(db)?
 }

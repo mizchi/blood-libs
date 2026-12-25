@@ -132,7 +132,7 @@ priv fn read_file(path: str, stamp: Option<Stamp>) -> Option<Loaded> needs { std
             }
             lock_exclusive(fd)?
             if hot_journal(fd, path)? {
-                play_journal(fd, path)?
+                play_journal(fd, path, false)?
             }
         }
         let size = std.sys.Fs.size(fd)?
@@ -336,13 +336,14 @@ priv fn Pager.verify_record(p: Pager, pg: u32, i: u64, c: Cell) fails { Error } 
 // ---- ロールバックジャーナル ----
 
 /// 残っていたジャーナルの内容でファイルを元へ戻す。排他ロックを持って呼ぶ。
-priv fn play_journal(fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// 確定に失敗した接続が自分で戻すときは、親の有無によらず戻す (undo)。
+priv fn play_journal(fd: std.os.Fd, path: str, undo: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let journal = journal_of(path)
     let j = std.sys.Fs.read(journal)?
     let parent = parent_of(j)?
     // 親がもう無ければ、すべてのファイルが確定した後なので戻さない。
     let alive = !parent.is_empty() && has_content(parent)?
-    if parent.is_empty() || alive {
+    if undo || parent.is_empty() || alive {
         restore_pages(fd, j)?
         std.sys.Fs.sync(fd, .Stable)?
     }
@@ -389,38 +390,66 @@ priv fn parent_of(j: [u8]) -> str fails { std.sys.IoError } {
     std.text.from_utf8(name.to_vec()) ?? fail std.sys.IoError { kind: .Invalid, path: lossy(name) }
 }
 
-/// 親ジャーナルを作り、確定するジャーナルの名前を並べて同期する。これを消した時点で、すべてのファイルが確定する。
+/// 親ジャーナルを作り、確定するジャーナルの名前を並べて同期する。これを空にした時点で、すべてのファイルが確定する。
 priv fn make_parent(path: str, journals: [str], seed: u32) -> str needs { std.sys.Fs } fails { Error } {
-    let parent = ""
     let at = seed
     loop {
-        parent = lossy(value_text(format_value([text_value("%s-mj%06X9%02X"), text_value(path), .Int((at >> 8).to_i64()), .Int((at & 0xff).to_i64())])?))
-        if !(std.sys.Fs.exists(parent) ?? false) {
-            break
+        let parent = lossy(value_text(format_value([text_value("%s-mj%06X9%02X"), text_value(path), .Int((at >> 8).to_i64()), .Int((at & 0xff).to_i64())])?))
+        if parent.len() > PARENT_MAX {
+            fail open_error(path)
+        }
+        // 他の接続も同じ名前を選びうるので、自分で作れたときだけ使う。
+        match try std.sys.Fs.open(parent, .ReadWriteCreateNew) {
+            .Ok(fd) => {
+                std.sys.Fs.close_quiet(move fd)
+                let made = try {
+                    write_parent(parent, journals)?
+                    sync_folder(parent)?
+                }
+                if made.err() is .Some(e) {
+                    std.sys.Fs.remove(parent) ?? ()
+                    fail disk_error(e.kind)
+                }
+                return parent
+            }
+            .Err(e) => {
+                if !(e.kind is .Exists) {
+                    fail disk_error(e.kind)
+                }
+            }
         }
         at = at.wrapping_add(1)
         continue()
     }
-    if parent.len() > PARENT_MAX {
-        fail open_error(path)
+}
+
+priv fn write_parent(parent: str, journals: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let body: Vec<u8> = []
+    for j in journals {
+        body.push_bytes(std.bytes.of_str(j))
+        body.push(0)
     }
-    let made = try {
-        let fd = std.sys.Fs.open(parent, .ReadWriteCreateTrunc)?
+    let fd = std.sys.Fs.open(parent, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, 0)?
+    write_range(fd, 0, body)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// すべてのファイルを一度に確定する。中身のない親は「もう無い」のと同じなので、空にして同期すれば、消したことが停電で巻き戻ってもよい。
+priv fn settle_parent(parent: str, journals: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done = try {
+        let fd = std.sys.Fs.open(parent, .ReadWrite)?
         defer std.sys.Fs.close_quiet(move fd)
-        let body: Vec<u8> = []
-        for j in journals {
-            body.push_bytes(std.bytes.of_str(j))
-            body.push(0)
-        }
-        write_range(fd, 0, body)?
+        std.sys.Fs.truncate(fd, 0)?
         std.sys.Fs.sync(fd, .Stable)?
-        sync_folder(parent)?
     }
-    if made.err() is .Some(e) {
-        std.sys.Fs.remove(parent) ?? ()
-        fail disk_error(e.kind)
+    if done.err() is .Some(e) {
+        // 空になったかどうか分からない。戻すと決めたことを先に残し、戻す途中で止まっても続きができるようにする。
+        write_parent(parent, journals) ?? ()
+        fail e.clone()
     }
-    parent
+    std.sys.Fs.remove(parent) ?? ()
 }
 
 /// own が載っている親ジャーナルを、それを指すジャーナルが残っていなければ消す。
@@ -520,7 +549,7 @@ pub fn commit_files(mut files: Vec<File>, nonce: u32) needs { std.sys.Fs } fails
         }
     }
     let parent = if journals.len() > 1 { make_parent(base, journals, seed)? } else { "" }
-    if (try commit_from(mut files, 0, nonce, parent)) is .Err(e) {
+    if (try commit_from(mut files, 0, nonce, parent, journals)) is .Err(e) {
         if !parent.is_empty() {
             // 元に戻せなかったファイルがあれば消さない。次に開いた接続が、これを見て戻す。
             drop_parent(parent, journals[0]) ?? ()
@@ -533,17 +562,12 @@ pub fn commit_files(mut files: Vec<File>, nonce: u32) needs { std.sys.Fs } fails
 }
 
 /// i 番目以降を確定する。排他ロックは、すべてのファイルの確定が済むまで持ち続ける。
-priv fn commit_from(mut files: Vec<File>, i: u64, nonce: u32, parent: str) needs { std.sys.Fs } fails { Error } {
+priv fn commit_from(mut files: Vec<File>, i: u64, nonce: u32, parent: str, journals: [str]) needs { std.sys.Fs } fails { Error } {
     if i == files.len() {
-        // すべて書き終えて同期した。親ジャーナルがあれば、それを消した時点ですべてが確定する。
+        // すべて書き終えて同期した。
         if !parent.is_empty() {
-            if (try std.sys.Fs.remove(parent)).err() is .Some(e) {
-                fail disk_error(e.kind)
-            }
-            if (try sync_folder(parent)).is_ok() {
-                return
-            }
-            // 消したことが停電で巻き戻りうるので、下でジャーナルを 1 つずつ無効にする。
+            settle_parent(parent, journals) ?? fail disk_error(.Invalid)
+            return
         }
         // 1 つのファイルなら、ジャーナルを無効にした時点で確定する。
         for f in files {
@@ -554,7 +578,7 @@ priv fn commit_from(mut files: Vec<File>, i: u64, nonce: u32, parent: str) needs
         return
     }
     if !files[i].pending() {
-        return commit_from(mut files, i + 1, nonce, parent)?
+        return commit_from(mut files, i + 1, nonce, parent, journals)?
     }
     if !files[i].pager.frozen.is_empty() {
         fail Error { code: READONLY, message: files[i].pager.frozen.clone() }
@@ -568,7 +592,7 @@ priv fn commit_from(mut files: Vec<File>, i: u64, nonce: u32, parent: str) needs
     try {
         lock_exclusive(fd)?
         if std.sys.Fs.exists(journal_of(path))? {
-            play_journal(fd, path)?
+            play_journal(fd, path, false)?
         }
         let size = std.sys.Fs.size(fd)?
         if files[i].stamp != (Stamp { size, head: read_range(fd, 0, std.num.min(size, 100))? }) {
@@ -579,14 +603,14 @@ priv fn commit_from(mut files: Vec<File>, i: u64, nonce: u32, parent: str) needs
         std.sys.IoError { kind, .. } => fail disk_error(kind)
         _ => ?
     }
-    if (try commit_from(mut files, i + 1, nonce, parent)) is .Err(e) {
+    if (try commit_from(mut files, i + 1, nonce, parent, journals)) is .Err(e) {
         // 戻せなければジャーナルを残しておき、次に開いた接続に任せる。
         let _ = try {
             if parent.is_empty() {
                 // 無効にしたジャーナルも中身は残っているので、有効に戻して使う。
                 mark_journal(path, JOURNAL_MAGIC)?
             }
-            play_journal(fd, path)?
+            play_journal(fd, path, true)?
         }
         fail e.clone()
     }
@@ -677,7 +701,7 @@ priv fn File.write_pages(mut f: File, fd: std.os.Fd, nonce: u32, parent: str) ne
     }
     if failed.err() is .Some(e) {
         // 戻せなければジャーナルを残し、次に開いた接続に任せる。
-        play_journal(fd, f.path) ?? ()
+        play_journal(fd, f.path, true) ?? ()
         fail e.clone()
     }
 }
