@@ -1,4 +1,4 @@
-// ボクセルの組を小さな区切りに分け、区切りごとに衝突を判定する。
+// ボクセルの組を小さな区切りに分け、区切りごとに衝突を判定する。判定から解き終えるまでを手分けする仕組みもここにある。
 // 区切りの仕事はほかの区切りの結果を使わないので、どの順に、どのスレッドで進めてもよい。
 // 結果をまとめるときは番号の順に読む。だから、スレッド数を変えても 1 ビットも変わらない。
 namespace playground.rigid
@@ -11,6 +11,10 @@ priv struct Tile {
     old_faces: Vec<Duo>
     // faces の 1 枚ごとの、物体の番号 2 つ。
     ends: Vec<(u32, u32)>
+    // faces の 1 枚ごとの、解いた Strip の番号と、その中で何枚目か。空なら faces が最新で、そうでなければ結果は kept にある。
+    lanes: Vec<(u32, u32)>
+    // faces を解く仕事の番号のビット集合。
+    jobs: u64
     // 余白ごと離れたので外した組。
     lost: Vec<u64>
     // 今の step で判定をやり直した組の数。加わったばかりの組も、判定するまではここに数えておく。
@@ -19,11 +23,10 @@ priv struct Tile {
     yields: Vec<Yield>
     stage: u8
 }
-// 今の step でどこまで進んだか。まだ判定していない、判定した、接触面に色を割り当てた。
+// 今の step でもう判定したか。
 priv const WAITS: u8 = 0
 priv const JUDGED: u8 = 1
-priv const COLORED: u8 = 2
-priv fn new_tile() -> Tile { Tile { links: [], faces: [], old_links: [], old_faces: [], ends: [], lost: [], probed: 0, blows: [], yields: [], stage: WAITS } }
+priv fn new_tile() -> Tile { Tile { links: [], faces: [], old_links: [], old_faces: [], ends: [], lanes: [], jobs: 0, lost: [], probed: 0, blows: [], yields: [], stage: WAITS } }
 // 0 番の区切り。組を持たず、空きレーンが指す面を 1 枚だけ持つ。
 priv fn idle_tile() -> Tile {
     let t = new_tile()
@@ -53,6 +56,11 @@ priv fn take_links(mut v: VoxelWorld) {
 }
 // 順番を保ったまま、組を size 個ずつの区切りに分け直す。
 priv fn repack(mut v: VoxelWorld, size: u64) {
+    for k in 0..v.tiles.len() {
+        let t = std.mem.take(mut v.tiles)
+        absorb(v, mut t[k])
+        v.tiles = move t
+    }
     let out: Vec<Tile> = [idle_tile()]
     for t in v.tiles {
         for link in t.links {
@@ -83,6 +91,8 @@ priv fn judge_tile(v: VoxelWorld, mut t: Tile, s: Sweep, mut hits: Vec<Hit>) {
     t.links.truncate(0)
     t.faces.truncate(0)
     t.ends.truncate(0)
+    t.lanes.truncate(0)
+    t.jobs = 0
     t.lost.truncate(0)
     t.probed = 0
     t.stage = JUDGED
@@ -113,7 +123,13 @@ priv fn judge_tile(v: VoxelWorld, mut t: Tile, s: Sweep, mut hits: Vec<Hit>) {
         link.count = (t.faces.len() / FACE).to_u32() - first
         link.first = first
         t.links.push(link)
-        for _ in 0..link.count { t.ends.push((link.a, link.b)) }
+        if link.count == 0 { continue }
+        let q = job_of(v.board, link.a, link.b)
+        t.jobs = t.jobs | (1u64 << q)
+        for _ in 0..link.count {
+            t.ends.push((link.a, link.b))
+            t.lanes.push((q.to_u32(), 0))
+        }
     }
 }
 // 判定の前と後を入れ替える。判定した直後に呼べば、判定を取り消せる。
@@ -125,244 +141,91 @@ priv fn swap_back(mut t: Tile) {
 @inline(always)
 priv fn falling(vel: Duo, pull: Point) -> Point { if vel.lane(3) > 0.0 { plus(head_of(vel), pull) } else { head_of(vel) } }
 
-// 1 色分の接触面。
-priv struct Pot {
-    color: Color
-    // レーンの順に、区切りの番号と、その中での番号。
-    slots: Vec<(u32, u32)>
-    // 接触面の最初の RAW 語の写し。行に直すとき、区切りを読まずに済む。
-    raw: Vec<Duo>
-}
-priv const RAW: u64 = 4
-priv fn new_pot() -> Pot {
-    Pot { color: Color { rows: [], stride: 0, extra: [], extra_stride: 0, ids: [], live: [], busy: [], todo: [], count: 0, stir: 0, spill: false }, slots: [], raw: [] }
-}
-// 接触面に色を割り当てる場所。ボクセルの Color は、割り当てから行に直すまでの間だけ World3 から借りる。
-priv struct Board {
-    pots: Vec<Pot>
-    // 物体ごとの、使った色のビット集合。
-    tint: Vec<u64>
-    // 次に割り当てる区切りの番号。
-    next: u64
-}
-priv fn new_board() -> Board {
-    let pots: Vec<Pot> = []
-    for _ in 0..SPILL + 1 { pots.push(new_pot()) }
-    Board { pots: move pots, tint: [], next: 1 }
-}
-// v から board を取り出す。使い終わったら戻すこと。
-priv fn lend_board(mut v: VoxelWorld) -> Board {
-    let b = Board { pots: [], tint: [], next: 1 }
-    std.mem.swap(mut b, mut v.board)
-    clear_board(mut b, mut v.rigid)
-    b
-}
-priv fn swap_colors(mut b: Board, mut w: World3) { for c in 0..SPILL + 1 { std.mem.swap(mut b.pots[c].color, mut w.colors[VOXELS * LISTS + c]) } }
-priv fn clear_board(mut b: Board, mut w: World3) {
-    swap_colors(mut b, mut w)
-    for pot in mut b.pots {
-        pot.color.live.truncate(0)
-        pot.color.busy.truncate(0)
-        pot.color.count = 0
+// 前の step で解いた結果を接触面に写す。解いた直後にまとめて写すより、ここで区切りごとに写すほうが手分けしやすい。
+priv fn absorb(v: VoxelWorld, mut t: Tile) {
+    for i in 0..t.lanes.len() {
+        let (q, n) = t.lanes[i]
+        let grip = v.kept[q.to_u64()][n.to_u64() * 2 + 1].p
+        let old = t.faces[i * FACE + 3]
+        t.faces[i * FACE + 2] = v.kept[q.to_u64()][n.to_u64() * 2]
+        // 4 番には、続けて何 step つぶれるほど押されたかを数えておく。
+        t.faces[i * FACE + 3] = Duo { p: quad(grip.lane(0), grip.lane(1), grip.lane(2), if grip.lane(3) > 0.0 { old.lane(3) + 1.0 } else { 0.0 }), q: old.q }
     }
-    b.tint.truncate(0)
-    for _ in 0..w.vel.len() { b.tint.push(0) }
-    b.next = 1
+    t.lanes.truncate(0)
 }
 
-// k 番の区切りの接触面に、色とレーンを割り当てる。必ず区切りの番号の順に呼ぶ。
-priv fn assign_lanes(mut b: Board, vel: [Duo], t: Tile, k: u64) {
-    for i in 0..t.ends.len() {
-        let (ia, ib) = t.ends[i]
-        let a = ia.to_u64()
-        let z = ib.to_u64()
-        let a_moves = vel[a].lane(3) > 0.0
-        let b_moves = vel[z].lane(3) > 0.0
-        let c = choose_color(b.tint[a], b.tint[z], a_moves, b_moves)
-        if c < SPILL {
-            if a_moves { b.tint[a] = b.tint[a] | (1u64 << c) }
-            if b_moves { b.tint[z] = b.tint[z] | (1u64 << c) }
-        }
-        place_face(mut b.pots[c], ia, ib, (k.to_u32(), i.to_u32()), t.faces[i * FACE..i * FACE + RAW])
-    }
-}
-priv fn place_face(mut p: Pot, ia: u32, ib: u32, face: (u32, u32), words: [Duo]) {
-    // あふれた接触面は 1 枚ずつ順に解くので、8 レーンのうち 1 つだけを使う。
-    let at = if p.color.spill { p.color.live.len() * 8 } else { p.color.count }
-    if at % 8 == 0 {
-        p.color.live.push(1)
-        p.color.busy.push(1)
-        // 置き場は step をまたいで使い回す。
-        while p.color.ids.len() < at * 2 + 16 { p.color.ids.push(0) }
-        while p.color.rows.len() < (at / 8 + 1) * ROWS3 * 8 { p.color.rows.push(0.0) }
-        while p.color.extra.len() < (at / 8 + 1) * EXTRA3 * 8 { p.color.extra.push(0.0) }
-        while p.slots.len() < at + 8 { p.slots.push((0, 0)) }
-        while p.raw.len() < (at + 8) * RAW { p.raw.push(BLANK) }
-        if p.color.spill { for k in at + 1..at + 8 { empty_lane(mut p, k) } }
-    }
-    p.color.count += 1
-    p.color.ids[at / 8 * 16 + at % 8] = ia
-    p.color.ids[at / 8 * 16 + at % 8 + 8] = ib
-    p.slots[at] = face
-    for k in 0..RAW { p.raw[at * RAW + k] = words[k] }
-}
-priv fn empty_lane(mut p: Pot, at: u64) {
-    p.color.ids[at / 8 * 16 + at % 8] = 0
-    p.color.ids[at / 8 * 16 + at % 8 + 8] = 0
-    p.slots[at] = (0, 0)
-    p.raw[at * RAW] = Duo { p: std.simd.f32x4.from_array([1.0, 0.0, 0.0, 0.0]), q: std.simd.f32x4.from_array([0.0, 1.0, 0.0, 0.0]) }
-    for k in 1..RAW { p.raw[at * RAW + k] = BLANK }
-}
-
-// 1 色分の接触面を、8 枚ずつ拘束の行に直す。速度にはまだ触れない。
-priv fn fill_pot(v: VoxelWorld, mut p: Pot, dt: f32) {
-    let w = v.rigid
-    let h = dt / w.substeps.to_f32()
-    if !p.color.spill { for k in p.color.count..p.color.live.len() * 8 { empty_lane(mut p, k) } }
-    for i in 0..p.color.live.len() {
-        let ia = eight(p.color.ids, i * 16)
-        let ib = eight(p.color.ids, i * 16 + 8)
-        let raw = p.raw[i * 8 * RAW..(i + 1) * 8 * RAW]
-        let f0 = gather_twin(raw, [0, 4, 8, 12, 16, 20, 24, 28])
-        let f1 = gather_twin(raw, [1, 5, 9, 13, 17, 21, 25, 29])
-        let f2 = gather_twin(raw, [2, 6, 10, 14, 18, 22, 26, 30])
-        let f3 = gather_twin(raw, [3, 7, 11, 15, 19, 23, 27, 31])
-        let n = head(f0.p)
-        let t = head(f0.q)
-        let patch = Patch {
-            frame: Basis { x: n, y: t, z: cross(n, t) }, height: f0.p.w
-            x: [f1.p.x, f1.p.y, f1.p.z, f1.p.w], y: [f1.q.x, f1.q.y, f1.q.z, f1.q.w], z: [f2.p.x, f2.p.y, f2.p.z, f2.p.w], on: [f3.q.x, f3.q.y, f3.q.z, f3.q.w]
-        }
-        let held = Held { l: [f2.q.x, f2.q.y, f2.q.z, f2.q.w], lt: head(f3.p) }
-        put(mut p.color.rows.slice_mut(i * ROWS3 * 8, (i + 1) * ROWS3 * 8), C3_CAP, f0.q.w * splat(h))
-        for k in 0..8u64 {
-            p.color.rows[(i * ROWS3 + C3_FRICTION) * 8 + k] = (w.friction[ia[k]] * w.friction[ib[k]]).sqrt()
-            p.color.extra[(i * EXTRA3 + E3_BOUNCE) * 8 + k] = std.num.max(w.restitution[ia[k]], w.restitution[ib[k]])
-        }
-        let pa = gather_twin(w.pose, ia)
-        let pb = gather_twin(w.pose, ib)
-        let _ = shape3(
-            mut p.color.rows.slice_mut(i * ROWS3 * 8, (i + 1) * ROWS3 * 8), gather_twin(w.vel, ia), gather_twin(w.vel, ib)
-            sub3(head(pb.p), head(pa.p)), basis(pa.q), basis(pb.q), head(gather_twin(w.shape, ia).q), head(gather_twin(w.shape, ib).q), patch, true, held, false
-        )
-    }
-}
-// 引き継いだ力積を速度に加える。
-priv fn warm_color(mut c: Color, mut vel: [Duo], base: [Duo], bouncy: bool) {
-    for i in 0..c.live.len() {
-        let ia = eight(c.ids, i * 16)
-        let ib = eight(c.ids, i * 16 + 8)
-        if bouncy { impact3(c.rows[i * ROWS3 * 8..(i + 1) * ROWS3 * 8], mut c.extra.slice_mut(i * EXTRA3 * 8, (i + 1) * EXTRA3 * 8), ia, ib, base) }
-        apply_held(c.rows[i * ROWS3 * 8..(i + 1) * ROWS3 * 8], ia, ib, mut vel)
-    }
-}
-
-// 接触面 8 枚の、k 番目の語。
-@inline(always)
-priv fn face_word(tiles: [Tile], slots: [(u32, u32)], k: u64) -> Twin {
-    let a = tiles[slots[0].0.to_u64()].faces[slots[0].1.to_u64() * FACE + k]
-    let b = tiles[slots[1].0.to_u64()].faces[slots[1].1.to_u64() * FACE + k]
-    let c = tiles[slots[2].0.to_u64()].faces[slots[2].1.to_u64() * FACE + k]
-    let d = tiles[slots[3].0.to_u64()].faces[slots[3].1.to_u64() * FACE + k]
-    let e = tiles[slots[4].0.to_u64()].faces[slots[4].1.to_u64() * FACE + k]
-    let f = tiles[slots[5].0.to_u64()].faces[slots[5].1.to_u64() * FACE + k]
-    let g = tiles[slots[6].0.to_u64()].faces[slots[6].1.to_u64() * FACE + k]
-    let h = tiles[slots[7].0.to_u64()].faces[slots[7].1.to_u64() * FACE + k]
-    Twin { p: weave(a.p, b.p, c.p, d.p, e.p, f.p, g.p, h.p), q: weave(a.q, b.q, c.q, d.q, e.q, f.q, g.q, h.q) }
-}
-@inline(always)
-priv fn set_word(v: Twin, mut tiles: [Tile], slots: [(u32, u32)], k: u64) {
-    let p = unweave(v.p)
-    let q = unweave(v.q)
-    for i in 0..4u64 {
-        tiles[slots[i].0.to_u64()].faces[slots[i].1.to_u64() * FACE + k] = Duo { p: lower(p[i]), q: lower(q[i]) }
-        tiles[slots[i + 4].0.to_u64()].faces[slots[i + 4].1.to_u64() * FACE + k] = Duo { p: upper(p[i]), q: upper(q[i]) }
-    }
-}
-// 解いた後の隙間と力積を接触面へ書き戻す。
-priv fn keep_color(c: Color, slots: [(u32, u32)], mut tiles: [Tile]) {
-    for i in 0..c.live.len() {
-        let r = c.rows[i * ROWS3 * 8..(i + 1) * ROWS3 * 8]
-        let on = slots[i * 8..i * 8 + 8]
-        let grip = row3(r, C3_LT)
-        let cap = row(r, C3_CAP) * splat(0.999)
-        let most = max(max(row(r, C3_L), row(r, C3_L + 1)), max(row(r, C3_L + 2), row(r, C3_L + 3)))
-        let before = face_word(tiles, on, 3)
-        let crushed = pick((most > cap) & (cap > splat(0.0)), before.p.w + splat(1.0), splat(0.0))
-        set_word(Twin {
-            p: Lanes { x: row(r, C3_S), y: row(r, C3_S + 1), z: row(r, C3_S + 2), w: row(r, C3_S + 3) }
-            q: Lanes { x: row(r, C3_L), y: row(r, C3_L + 1), z: row(r, C3_L + 2), w: row(r, C3_L + 3) }
-        }, mut tiles, on, 2)
-        set_word(Twin { p: Lanes { x: grip.x, y: grip.y, z: grip.z, w: crushed }, q: before.q }, mut tiles, on, 3)
-    }
-}
-
-// 判定をやり直す組がこの数だけあるごとに、スレッドを 1 本使う。
-// 組 1 つの判定は 1〜2 µs で終わる。少ないときに分けると、スレッドを起こす手間のほうが高くつく。
+// 判定をやり直す組か接触面がこの数だけあるごとに、スレッドを 1 本使う。
+// 組 1 つの判定は 1〜2 µs、面 1 枚を解くのは 0.1 µs で終わる。少ないときに分けると、スレッドを起こす手間のほうが高くつく。
 priv const WORTH: u64 = 24
-// 手分けするスレッドの数。判定をやり直す組は、前の step と同じくらいあるとみる。
+priv const WORTH_FACES: u64 = 300
+// 手分けするスレッドの数。どちらの数も、前の step と同じくらいあるとみる。
 priv fn hands(v: VoxelWorld, limit: u64) -> u64 {
     let load: u64 = 0
     for t in v.tiles { load += t.probed }
-    std.num.clamp(load / WORTH, 1, limit)
+    std.num.clamp((load * WORTH_FACES + v.held * WORTH) / (WORTH * WORTH_FACES), 1, limit)
 }
 
-// tally の使い道。次に行へ直す色、色の割り当てがすべて済んだか、壊れそうな場所が見つかったか。
-priv const NEXT_POT: u64 = 0
+// tally の使い道。解く準備の済んだ仕事の数、すべて済んだか、壊れそうな場所が見つかったか。
+priv const FITTED: u64 = 0
 priv const PLACED: u64 = 1
 priv const CRACKED: u64 = 2
 
-// 区切りの判定から行を作るところまでを、crew 本のスレッドで進める。
+// 判定から接触を解き終えるまでを、crew 本のスレッドで進める。
 // スレッドを起こすには数十 µs かかるので、工程ごとに起こし直さず、1 回で最後まで進める。
 // scan なら、壊れそうな場所も同時に探す。見つかったら、判定を取り消して false を返す。
-priv fn share_tiles(mut v: VoxelWorld, sweep: Sweep, scan: bool, crew: u64) -> bool needs { std.tasks.Tasks } {
+priv fn share_step(mut v: VoxelWorld, sweep: Sweep, scan: bool, crew: u64) -> bool needs { std.tasks.Tasks } {
+    let world = std.sync.Mutex.new(prepare(mut v))
     let tiles = std.Vec.new_linear<std.sync.Mutex<Tile>>()
     for t in move std.mem.take(mut v.tiles) {
         t.stage = WAITS
         tiles.push_linear(std.sync.Mutex.new(move t))
     }
-    let pots = std.Vec.new_linear<std.sync.Mutex<Pot>>()
-    for _ in 0..SPILL + 1 { pots.push_linear(std.sync.Mutex.new(new_pot())) }
-    let board = std.sync.Mutex.new(lend_board(mut v))
+    let strips = std.Vec.new_linear<std.sync.Mutex<Strip>>()
+    for s in move std.mem.take(mut v.board.strips) { strips.push_linear(std.sync.Mutex.new(move s)) }
     while v.cursor.len() < crew {
         v.cursor.push(tally())
         v.owner.push(tally())
         v.filled.push(tally())
     }
     for t in [v.tally.view_of(), v.cursor.view_of(), v.filled.view_of()] { for i in 0..t.len() { note(t, i, 0) } }
-    fork_tiles(v, tiles.view_of(), board, pots.view_of(), sweep, scan, crew)
+    let pace = pace_of(v.rigid, sweep.dt, sweep.check)
+    v.crew.bands = v.board.bands
+    ready_for(mut v.crew, pace.passes, false, 0)
+    fork_step(v, tiles.view_of(), strips.view_of(), world, sweep, pace, scan, crew)
 
     let whole = seen(v.tally, CRACKED) == 0
-    v.board = std.sync.Mutex.into_inner(move board)
-    let c: u64 = 0
-    pots.drain_with() { move m =>
-        let pot = std.sync.Mutex.into_inner(move m)
-        if whole { std.mem.swap(mut pot, mut v.board.pots[c]) }
-        c += 1
-    }
     tiles.drain_with() { move m =>
         let t = std.sync.Mutex.into_inner(move m)
-        if !whole && t.stage != WAITS { swap_back(mut t) }
+        if !whole && t.stage != WAITS {
+            swap_back(mut t)
+            t.lanes.truncate(0)
+        }
         v.tiles.push(move t)
     }
-    if !whole { swap_colors(mut v.board, mut v.rigid) }
+    strips.drain_with() { move m => v.board.strips.push(std.sync.Mutex.into_inner(move m)) }
+    let mixed = return_world(mut v, move std.sync.Mutex.into_inner(move world))
+    if whole { conclude(mut v, sweep, mixed) }
     whole
 }
-priv fn fork_tiles(
-    v: VoxelWorld, tiles: [std.sync.Mutex<Tile>], board: std.sync.Mutex<Board>, pots: [std.sync.Mutex<Pot>], sweep: Sweep, scan: bool, crew: u64
+priv fn fork_step(
+    v: VoxelWorld, tiles: [std.sync.Mutex<Tile>], strips: [std.sync.Mutex<Strip>], world: std.sync.Mutex<Vec<World3>>, sweep: Sweep, pace: Pace, scan: bool, crew: u64
 ) needs { std.tasks.Tasks } {
+    let bands = v.board.bands
     std.tasks.parallel_for(crew, |n: u64| -> () {
-        // 0 番は step を呼んだスレッド。この後で 1 人で解くので、色の割り当ても受け持つ。
-        labor(v, tiles, board, pots, sweep, scan, crew, if n == 0 { 0 } else { take_post(v.owner, v.filled, 1, crew) })
+        // 0 番は step を呼んだスレッド。帯が 1 つなら、判定のほかはすべて受け持つ。
+        let post = if n == 0 { 0 } else { take_post(v.owner, v.filled, 1, crew) }
+        if judge_all(v, tiles, strips, sweep, scan, crew, post) && (bands > 1 || post == 0) {
+            toil(v.crew, post, if bands > 1 { crew } else { 1 }, |k: u64, pass: u64| -> () { strip_job(v.board, strips, world, pace, k, pass) })
+        }
     })
 }
-// スレッド 1 本の仕事。
-priv fn labor(
-    v: VoxelWorld, tiles: [std.sync.Mutex<Tile>], board: std.sync.Mutex<Board>, pots: [std.sync.Mutex<Pot>], sweep: Sweep, scan: bool, crew: u64, post: u64
-) needs { std.tasks.Tasks } {
+// スレッド 1 本の、判定の仕事。どの帯も解く準備が済むまで戻らない。壊れそうな場所が見つかったら false。
+priv fn judge_all(
+    v: VoxelWorld, tiles: [std.sync.Mutex<Tile>], strips: [std.sync.Mutex<Strip>], sweep: Sweep, scan: bool, crew: u64, post: u64
+) -> bool needs { std.tasks.Tasks } {
     let hits: Vec<Hit> = []
     // 区切りを crew 個おきに受け持つ。毎回同じスレッドが同じ区切りを見るので、データがコアの間を往復しない。
-    // 番号の順に色を割り当てる仕事が、判定のすぐ後を追える並びでもある。自分の分が済んだら、ほかの持ち場を手伝う。
+    // 接触面を番号の順に引き取る仕事が、判定のすぐ後を追える並びでもある。自分の分が済んだら、ほかの持ち場を手伝う。
     for turn in 0..crew {
         let p = (post + turn) % crew
         while true {
@@ -370,43 +233,122 @@ priv fn labor(
             let k = bump(v.cursor, p) * crew + p + 1
             if k >= tiles.len() { break }
             tiles[k].with { mut t => do_tile(v, mut t, sweep, scan, mut hits) }
-            if post == 0 { color_next(v, tiles, board, pots) }
+            chase(v, tiles, strips, sweep, crew, post)
         }
     }
     let start = std.perf.now_ns()
     while seen(v.tally, PLACED) == 0 {
-        if seen(v.tally, CRACKED) != 0 { return }
-        // 0 番のスレッドが止められているときだけ、代わりに割り当てる。
-        if post == 0 || std.perf.now_ns() - start > BAND_PATIENCE { color_next(v, tiles, board, pots) }
+        if seen(v.tally, CRACKED) != 0 { return false }
+        // 持ち主のスレッドが止められているときだけ、代わりに引き取る。
+        if std.perf.now_ns() - start > BAND_PATIENCE { for p in 0..crew { chase(v, tiles, strips, sweep, crew, p) } } else { chase(v, tiles, strips, sweep, crew, post) }
         nap(start)
     }
-    while true {
-        let c = bump(v.tally, NEXT_POT)
-        if c >= pots.len() { break }
-        pots[c].with { mut p => fill_pot(v, mut p, sweep.dt) }
-    }
+    true
 }
 priv fn do_tile(v: VoxelWorld, mut t: Tile, sweep: Sweep, scan: bool, mut hits: Vec<Hit>) {
+    absorb(v, mut t)
     if scan && scan_tile(v, mut t, sweep.dt, mut hits) { note(v.tally, CRACKED, 1) }
     if seen(v.tally, CRACKED) == 0 { judge_tile(v, mut t, sweep, mut hits) }
 }
-// 番号の順に、判定の済んだ区切りの接触面へ色を割り当てる。ほかのスレッドが進めている最中なら、何もしない。
-priv fn color_next(v: VoxelWorld, tiles: [std.sync.Mutex<Tile>], board: std.sync.Mutex<Board>, pots: [std.sync.Mutex<Pot>]) {
-    let _ = board.try_with { mut b => color_ready(v, mut b, tiles, pots) }
-}
-priv fn color_ready(v: VoxelWorld, mut b: Board, tiles: [std.sync.Mutex<Tile>], pots: [std.sync.Mutex<Pot>]) {
-    while b.next < tiles.len() {
-        if !(tiles[b.next].try_with { mut t => color_tile(v, mut b, mut t) } ?? false) { return }
-        b.next += 1
+// post 番の持ち場が解く仕事に、判定の済んだ区切りの接触面を引き取る。帯の持ち主の決め方は crew.blood の toil と同じ。
+priv fn chase(v: VoxelWorld, tiles: [std.sync.Mutex<Tile>], strips: [std.sync.Mutex<Strip>], sweep: Sweep, crew: u64, post: u64) {
+    let bands = v.board.bands
+    for q in 0..bands * 2 {
+        let home = if q == bands * 2 - 1 { 0 } else { q % bands }
+        if home * crew / bands == post { let _ = strips[q].try_with { mut s => push_on(v, mut s, q, tiles, sweep) } }
     }
-    if seen(v.tally, PLACED) != 0 { return }
-    for c in 0..pots.len() { hand_over(mut b.pots[c], pots[c]) }
+}
+priv fn push_on(v: VoxelWorld, mut s: Strip, q: u64, tiles: [std.sync.Mutex<Tile>], sweep: Sweep) {
+    if s.done { return }
+    let h = sweep.dt / v.rigid.substeps.to_f32()
+    while s.next < tiles.len() {
+        if !(tiles[s.next].try_with { mut t => take_tile(v, mut s, q, mut t, h) } ?? false) { return }
+        s.next += 1
+    }
+    finish_strip(v, mut s, gravity_of(v.rigid, h), h)
+    let bands = v.board.bands
+    if q >= bands { note(v.crew.needed, q - bands, is_needed(s)) }
+    if bump(v.tally, FITTED) + 1 < bands * 2 { return }
+    open_crew(v.crew)
     note(v.tally, PLACED, 1)
 }
-priv fn color_tile(v: VoxelWorld, mut b: Board, mut t: Tile) -> bool {
+priv fn take_tile(v: VoxelWorld, mut s: Strip, q: u64, mut t: Tile, h: f32) -> bool {
     if t.stage != JUDGED { return false }
-    assign_lanes(mut b, v.rigid.vel, t, b.next)
-    t.stage = COLORED
+    place_tile(v, mut s, q, mut t, h)
     true
 }
-priv fn hand_over(mut pot: Pot, to: std.sync.Mutex<Pot>) { to.with { mut p => std.mem.swap(mut p, mut pot) } }
+priv fn gravity_of(w: World3, h: f32) -> simd<f32, 4> { quad(w.gravity_x * h, w.gravity_y * h, w.gravity_z * h, 0.0) }
+
+// 物体を帯に振り分ける。箱や球の接触があれば、v から World3 を取り出し、判定が読む配列の写しを代わりに置く。
+priv fn prepare(mut v: VoxelWorld) -> Vec<World3> {
+    plan_strips(mut v.board, v.rigid, v.held)
+    if !is_mixed(v.rigid) { return [] }
+    let last = v.board.bands * 2 - 1
+    for _ in 0..v.board.bands { v.board.strips[last].boxed.push([]) }
+    [lend_world(mut v)]
+}
+priv fn lend_world(mut v: VoxelWorld) -> World3 {
+    let w = v.shade.pop() ?? World3.new(0.0, 0.0, 0.0)
+    w.vel = v.rigid.vel.clone()
+    w.pose = v.rigid.pose.clone()
+    w.shape = v.rigid.shape.clone()
+    w.fat = v.rigid.fat.clone()
+    w.friction = v.rigid.friction.clone()
+    w.restitution = v.rigid.restitution.clone()
+    w.gravity_x = v.rigid.gravity_x
+    w.gravity_y = v.rigid.gravity_y
+    w.gravity_z = v.rigid.gravity_z
+    w.substeps = v.rigid.substeps
+    w.bouncy = v.rigid.bouncy
+    w.count = v.rigid.count
+    std.mem.swap(mut w, mut v.rigid)
+    w
+}
+// 取り出した World3 を戻す。取り出していなかったら false。
+priv fn return_world(mut v: VoxelWorld, move box: Vec<World3>) -> bool {
+    let mixed = box.len() > 0
+    for w in move box {
+        std.mem.swap(mut w, mut v.rigid)
+        v.shade.push(move w)
+    }
+    mixed
+}
+// 解いた結果を World3 と kept へ移す。
+priv fn conclude(mut v: VoxelWorld, sweep: Sweep, touched: bool) {
+    if !touched { touch3(mut v.rigid, sweep.dt, sweep.check) }
+    balance(mut v.board)
+    v.held = 0
+    for q in 0..v.board.bands * 2 {
+        if q < v.board.bands { unload_band(v.board.strips[q], mut v.rigid) }
+        v.held += v.board.strips[q].faces
+        while v.kept.len() <= q { v.kept.push([]) }
+        std.mem.swap(mut v.kept[q], mut v.board.strips[q].kept)
+    }
+}
+// 判定から解き終えるまでを、1 本のスレッドで share_step と同じ順に進める。
+priv fn solve_alone(mut v: VoxelWorld, sweep: Sweep) {
+    let world = std.sync.Mutex.new(prepare(mut v))
+    let bands = v.board.bands
+    let pace = pace_of(v.rigid, sweep.dt, sweep.check)
+    let tiles = std.mem.take(mut v.tiles)
+    let strips = std.mem.take(mut v.board.strips)
+    for k in 1..tiles.len() {
+        judge_tile(v, mut tiles[k], sweep, mut v.hits)
+        for q in 0..bands * 2 { place_tile(v, mut strips[q], q, mut tiles[k], pace.h) }
+    }
+    v.tiles = move tiles
+    for q in 0..bands * 2 {
+        finish_strip(v, mut strips[q], gravity_of(v.rigid, pace.h), pace.h)
+        if q >= bands { note(v.crew.needed, q - bands, is_needed(strips[q])) }
+    }
+    let locks = std.Vec.new_linear<std.sync.Mutex<Strip>>()
+    for s in move strips { locks.push_linear(std.sync.Mutex.new(move s)) }
+    for pass in 0..pace.passes {
+        for k in 0..bands { strip_job(v.board, locks.view_of(), world, pace, k, pass) }
+        for odd in 0..2u64 { for s in 0..bands - 1 { if s % 2 == odd && seen(v.crew.needed, s) > 0 { strip_job(v.board, locks.view_of(), world, pace, bands + s, pass) } } }
+        if seen(v.crew.needed, bands - 1) > 0 { strip_job(v.board, locks.view_of(), world, pace, bands * 2 - 1, pass) }
+    }
+    locks.drain_with() { move m => v.board.strips.push(std.sync.Mutex.into_inner(move m)) }
+    let mixed = return_world(mut v, move std.sync.Mutex.into_inner(move world))
+    conclude(mut v, sweep, mixed)
+}

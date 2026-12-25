@@ -1,0 +1,558 @@
+// ボクセルの接触を解く。接触が多いときは、物体を長く広がっている向きに帯で切り、帯ごとに解く。
+// 1 つの工程は 帯 → 偶数番の継ぎ目 → 奇数番の継ぎ目 → 残り の順に進める (crew.blood)。
+// 帯の数と境は世界の状態だけで決め、1 本のスレッドで解くときも同じ順に進めるので、結果はスレッド数によらない。
+namespace playground.rigid
+
+// 1 色分の接触面。color.ids は Strip の中での番号。
+priv struct Pot {
+    color: Color
+    // レーンごとの、Strip の中で何枚目の面か。空きレーンは 0。
+    slots: Vec<u32>
+    // 書きかけの束。
+    open: Open
+}
+// 8 枚そろうまで接触面をためておく場所。1 か所にまとめて置き、そろってから行に直す。
+priv struct Open {
+    // 接触面の最初の RAW 語の写し。
+    raw: [Duo; 32]
+    // Strip の中と世界全体での、物体の番号。並びは color.ids と同じ。
+    ids: [u32; 16]
+    ends: [u32; 16]
+    slots: [u32; 8]
+}
+priv const RAW: u64 = 4
+priv fn new_pot(spill: bool) -> Pot {
+    Pot {
+        color: Color { rows: [], stride: 0, extra: [], extra_stride: 0, ids: [], live: [], busy: [], todo: [], count: 0, stir: 0, spill }
+        slots: [], open: Open { raw: [BLANK; 32], ids: [0; 16], ends: [0; 16], slots: [0; 8] }
+    }
+}
+
+// 解く仕事 1 つ分。帯・継ぎ目・残りのどれか。番号の付け方は crew.blood と同じ。
+priv struct Strip {
+    // 次に接触面を引き取る区切りの番号。done は、すべて引き取って解く準備も済んだか。
+    next: u64
+    done: bool
+    pots: Vec<Pot>
+    // 接触のある色。
+    lit: Vec<u32>
+    // 以下 6 つは受け持つ物体ごと。0 番は止まっている固定物をまとめて表す。
+    // 帯では、own 番の手前までがその帯にいる物体で、残りはほかの帯にいる動く固定物の写し。写しも自分で進める。
+    who: Vec<u32>
+    // 使った色のビット集合。
+    tint: Vec<u64>
+    vel: Vec<Duo>
+    base: Vec<Duo>
+    shift: Vec<Duo>
+    force: Vec<simd<f32, 4>>
+    own: u64
+    // よその帯にいる物体の番号から、上の番号を引く表。0 ならまだ写していない。
+    at: Vec<u32>
+    // 帯から写す物体。継ぎ目では [左の帯, 右の帯]、残りの仕事では帯の順。
+    pulls: Vec<Vec<Pull>>
+    // 面ごとの、解いた後の隙間と力積。2 語目の 4 番は、つぶれるほど強く押されたか。0 枚目は空きレーンの捨て場。
+    kept: Vec<Duo>
+    faces: u64
+    // 残りの仕事だけが使う。箱や球の接触のために World3 へ写す物体を帯の順に並べたものと、World3 の中で進める固定物。
+    // boxed は、箱や球の接触がなければ空。
+    boxed: Vec<Vec<Pull>>
+    drifting: Vec<u32>
+}
+priv fn new_strip() -> Strip {
+    Strip {
+        next: 1, done: false, pots: [], lit: [], who: [0], tint: [0], vel: [], base: [], shift: [], force: [], own: 1, at: [], pulls: [], kept: [], faces: 0, boxed: [], drifting: []
+    }
+}
+priv fn clear_strip(mut s: Strip, pulls: u64) {
+    for c in s.lit {
+        s.pots[c.to_u64()].color.live.truncate(0)
+        s.pots[c.to_u64()].color.busy.truncate(0)
+        s.pots[c.to_u64()].color.count = 0
+    }
+    s.lit.truncate(0)
+    for i in s.who { if i.to_u64() < s.at.len() { s.at[i.to_u64()] = 0 } }
+    s.who.truncate(1)
+    s.tint.truncate(1)
+    s.drifting.truncate(0)
+    s.next = 1
+    s.done = false
+    s.own = 1
+    s.faces = 0
+    s.boxed.truncate(0)
+    s.pulls.truncate(pulls)
+    while s.pulls.len() < pulls { s.pulls.push([]) }
+    for p in mut s.pulls { p.truncate(0) }
+}
+
+// 物体のいる帯と、その中での番号。止まっている固定物の番号は 0。moves は、押されて動く物体か。
+@derive(Copy)
+priv struct Berth {
+    band: u32
+    seat: u32
+    moves: bool
+}
+
+// 接触を解く仕事の割り振り。
+priv struct Board {
+    strips: Vec<Strip>
+    berths: Vec<Berth>
+    bands: u64
+    // 1 つの帯に入れる接触面の数の目安。テストのほかは STRIP。
+    size: u64
+    // 帯を切る軸と、境の置き方。物体を軸に沿って並べたとき、境までに全体の何割がいるか。
+    axis: u64
+    parts: Vec<f32>
+    // 前の step で使い、仕事の偏りをならした axis と parts。
+    last_axis: u64
+    last_parts: Vec<f32>
+}
+priv fn no_board() -> Board { Board { strips: [], berths: [], bands: 1, size: STRIP, axis: 0, parts: [], last_axis: 0, last_parts: [] } }
+
+// 1 つの帯に入れる接触面の数の目安と、帯の数の上限。
+// 少ない面を帯に分けると、8 枚そろわない束と継ぎ目の待ち合わせが増え、分けないより遅くなる。
+priv const STRIP: u64 = 600
+priv const STRIPS: u64 = 4
+// 帯の境を決めるために調べる物体の数。
+priv const SAMPLE: u64 = 96
+
+// 前の step の接触面の数から帯の数を決め、物体を帯に振り分ける。
+priv fn plan_strips(mut b: Board, w: World3, faces: u64) {
+    b.bands = std.num.clamp(faces / b.size, 1, STRIPS)
+    while b.strips.len() < b.bands * 2 { b.strips.push(new_strip()) }
+    for q in 0..b.strips.len() { clear_strip(mut b.strips[q], if q < b.bands { 0 } else if q < b.bands * 2 - 1 { 2 } else { b.bands }) }
+    let cuts = cut_bands(mut b, w)
+    b.berths.truncate(0)
+    b.berths.push(Berth { band: 0, seat: 0, moves: false })
+    for i in 1..w.count {
+        let band: u32 = 0
+        if cuts.len() > 0 {
+            let x = w.pose[i].lane(b.axis)
+            for c in cuts { if x > c { band += 1 } }
+        }
+        let moves = w.vel[i].lane(3) > 0.0
+        let seat: u32 = 0
+        if moves || is_mover(w.vel[i]) {
+            seat = b.strips[band.to_u64()].who.len().to_u32()
+            b.strips[band.to_u64()].who.push(i.to_u32())
+            b.strips[band.to_u64()].tint.push(0)
+        }
+        b.berths.push(Berth { band, seat, moves })
+    }
+    for q in 0..b.bands { b.strips[q].own = b.strips[q].who.len() }
+}
+// 等間隔に選んだ物体を軸ごとに並べ、両端の 1 割を除いた広がりが最も大きい軸で切る。遠くへ飛んだ破片には左右されない。
+priv fn cut_bands(mut b: Board, w: World3) -> Vec<f32> {
+    let cuts: Vec<f32> = []
+    b.axis = 0
+    b.parts.truncate(0)
+    if b.bands == 1 { return move cuts }
+    let wide: f32 = -1.0
+    let line: Vec<f32> = []
+    for k in 0..3u64 {
+        let xs: Vec<f32> = []
+        let hop = w.count / SAMPLE + 1
+        let i: u64 = 1
+        while i < w.count {
+            if moves3(w, i) { xs.push(w.pose[i].lane(k)) }
+            i += hop
+        }
+        if xs.len() < 2 { continue }
+        xs.sort_by() { (p: f32, q: f32) -> std.Ordering => if p < q { .Less } else if p > q { .Greater } else { .Equal } }
+        let span = xs[xs.len() - 1 - xs.len() / 10] - xs[xs.len() / 10]
+        if span > wide {
+            wide = span
+            b.axis = k
+            line = move xs
+        }
+    }
+    let known = b.axis == b.last_axis && b.last_parts.len() + 1 == b.bands
+    for q in 1..b.bands {
+        let part = if known { b.last_parts[q - 1] } else { q.to_f32() / b.bands.to_f32() }
+        b.parts.push(part)
+        if line.len() < 2 { continue }
+        let x = part * (line.len() - 1).to_f32()
+        let i = std.num.min(x.to_u64(), line.len() - 2)
+        cuts.push(line[i] + (line[i + 1] - line[i]) * (x - i.to_f32()))
+    }
+    move cuts
+}
+// 次の step で帯の仕事がそろうように境を動かす。帯は両隣の継ぎ目も済むのを待つので、継ぎ目の面も数に入れる。
+priv fn balance(mut b: Board) {
+    let loads: Vec<f32> = []
+    let total: f32 = 0.0
+    for q in 0..b.bands {
+        let n = b.strips[q].faces + 1
+        if q > 0 { n += b.strips[b.bands + q - 1].faces }
+        if q + 1 < b.bands { n += b.strips[b.bands + q].faces }
+        loads.push(n.to_f32())
+        total += n.to_f32()
+    }
+    b.last_axis = b.axis
+    b.last_parts.truncate(0)
+    // 1 つの帯の中では、仕事が一様に散らばっているとみなす。
+    let q: u64 = 0
+    let before: f32 = 0.0
+    for k in 1..b.bands {
+        let goal = total * k.to_f32() / b.bands.to_f32()
+        while q + 1 < b.bands && before + loads[q] < goal {
+            before += loads[q]
+            q += 1
+        }
+        let from = if q == 0 { 0.0 } else { b.parts[q - 1] }
+        let to = if q + 1 == b.bands { 1.0 } else { b.parts[q] }
+        let best = from + (to - from) * std.num.min((goal - before) / loads[q], 1.0)
+        // 行き過ぎないように、半分だけ近づける。
+        b.last_parts.push((b.parts[k - 1] + best) * 0.5)
+    }
+}
+priv fn is_mover(vel: Duo) -> bool { vel.lane(3) == 0.0 && !((vel.p == BLANK.p).all() && (vel.q == BLANK.q).all()) }
+
+// 物体 a と b の接触面を解く仕事。
+@inline(always)
+priv fn job_of(b: Board, ia: u32, ib: u32) -> u64 {
+    let p = b.berths[ia.to_u64()]
+    let q = b.berths[ib.to_u64()]
+    meeting(Seat { part: p.band, at: 0 }, Seat { part: q.band, at: 0 }, p.moves, q.moves, b.bands)
+}
+
+// 物体 i の、仕事 q の中での番号。まだいなければ加える。
+@inline(always)
+priv fn seat_of(b: Board, mut s: Strip, q: u64, i: u32) -> u32 {
+    let home = b.berths[i.to_u64()]
+    if home.seat == 0 || q == home.band.to_u64() { return home.seat }
+    if s.at.len() > i.to_u64() && s.at[i.to_u64()] != 0 { return s.at[i.to_u64()] }
+    settle_seat(b, mut s, q, i)
+}
+@inline(never)
+priv fn settle_seat(b: Board, mut s: Strip, q: u64, i: u32) -> u32 {
+    let home = b.berths[i.to_u64()]
+    while s.at.len() < b.berths.len() { s.at.push(0) }
+    let here = s.who.len().to_u32()
+    s.who.push(i)
+    s.tint.push(0)
+    s.at[i.to_u64()] = here
+    // 固定物はどちらの物体の帯で解いてもよいので、継ぎ目と残りの仕事には現れない。
+    if q < b.bands { return here }
+    let side = if q == b.bands * 2 - 1 { home.band.to_u64() } else { home.band.to_u64() + b.bands - q }
+    s.pulls[side].push(Pull { here, there: home.seat })
+    here
+}
+
+// 区切り t の接触面のうち仕事 q の分に、色とレーンを割り当てる。必ず区切りの番号の順に呼ぶ。
+priv fn place_tile(v: VoxelWorld, mut s: Strip, q: u64, mut t: Tile, h: f32) {
+    if (t.jobs >> q) & 1 == 0 { return }
+    for i in 0..t.lanes.len() {
+        if t.lanes[i].0.to_u64() != q { continue }
+        let (ia, ib) = t.ends[i]
+        let a_moves = v.board.berths[ia.to_u64()].moves
+        let b_moves = v.board.berths[ib.to_u64()].moves
+        let a = seat_of(v.board, mut s, q, ia)
+        let b = seat_of(v.board, mut s, q, ib)
+        let c = choose_color(s.tint[a.to_u64()], s.tint[b.to_u64()], a_moves, b_moves)
+        if c < SPILL {
+            if a_moves { s.tint[a.to_u64()] = s.tint[a.to_u64()] | (1u64 << c) }
+            if b_moves { s.tint[b.to_u64()] = s.tint[b.to_u64()] | (1u64 << c) }
+        }
+        s.faces += 1
+        while s.pots.len() <= c { s.pots.push(new_pot(s.pots.len() == SPILL)) }
+        if s.pots[c].color.count == 0 { s.lit.push(c.to_u32()) }
+        place_lane(v, mut s.pots[c], (a, b), (ia, ib), s.faces.to_u32(), t.faces[i * FACE..i * FACE + RAW], h)
+        t.lanes[i].1 = s.faces.to_u32()
+    }
+}
+@inline(always)
+priv fn place_lane(v: VoxelWorld, mut p: Pot, here: (u32, u32), ends: (u32, u32), n: u32, words: [Duo], h: f32) {
+    // あふれた接触面は 1 枚ずつ順に解くので、8 レーンのうち 1 つだけを使う。
+    let at = if p.color.spill { p.color.live.len() * 8 } else { p.color.count }
+    let k = at % 8
+    if k == 0 { open_eight(mut p, at) }
+    p.color.count += 1
+    p.open.ids[k] = here.0
+    p.open.ids[k + 8] = here.1
+    p.open.ends[k] = ends.0
+    p.open.ends[k + 8] = ends.1
+    p.open.slots[k] = n
+    for j in 0..RAW { p.open.raw[k * RAW + j] = words[j] }
+    if at % 8 == 7 || p.color.spill { close_eight(v, mut p, at + 1, h) }
+}
+@inline(never)
+priv fn open_eight(mut p: Pot, at: u64) {
+    p.color.live.push(1)
+    p.color.busy.push(1)
+    // 置き場は step をまたいで使い回す。
+    while p.color.ids.len() < at * 2 + 16 { p.color.ids.push(0) }
+    while p.color.rows.len() < (at / 8 + 1) * ROWS3 * 8 { p.color.rows.push(0.0) }
+    while p.color.extra.len() < (at / 8 + 1) * EXTRA3 * 8 { p.color.extra.push(0.0) }
+    while p.slots.len() < at + 8 { p.slots.push(0) }
+}
+// 書きかけの束の、at 番から後ろのレーンを空きにして、拘束の行に直す。速度にはまだ触れない。
+@inline(never)
+priv fn close_eight(v: VoxelWorld, mut p: Pot, from: u64, h: f32) {
+    let i = (from - 1) / 8
+    for k in from - i * 8..8 {
+        for side in [0u64, 8u64] {
+            p.open.ids[k + side] = 0
+            p.open.ends[k + side] = 0
+        }
+        p.open.slots[k] = 0
+        p.open.raw[k * RAW] = Duo { p: std.simd.f32x4.from_array([1.0, 0.0, 0.0, 0.0]), q: std.simd.f32x4.from_array([0.0, 1.0, 0.0, 0.0]) }
+        for j in 1..RAW { p.open.raw[k * RAW + j] = BLANK }
+    }
+    for k in 0..16u64 { p.color.ids[i * 16 + k] = p.open.ids[k] }
+    for k in 0..8u64 { p.slots[i * 8 + k] = p.open.slots[k] }
+    let w = v.rigid
+    let ia = eight(p.open.ends, 0)
+    let ib = eight(p.open.ends, 8)
+    let f0 = gather_twin(p.open.raw, [0, 4, 8, 12, 16, 20, 24, 28])
+    let f1 = gather_twin(p.open.raw, [1, 5, 9, 13, 17, 21, 25, 29])
+    let f2 = gather_twin(p.open.raw, [2, 6, 10, 14, 18, 22, 26, 30])
+    let f3 = gather_twin(p.open.raw, [3, 7, 11, 15, 19, 23, 27, 31])
+    let n = head(f0.p)
+    let t = head(f0.q)
+    let patch = Patch {
+        frame: Basis { x: n, y: t, z: cross(n, t) }, height: f0.p.w
+        x: [f1.p.x, f1.p.y, f1.p.z, f1.p.w], y: [f1.q.x, f1.q.y, f1.q.z, f1.q.w], z: [f2.p.x, f2.p.y, f2.p.z, f2.p.w], on: [f3.q.x, f3.q.y, f3.q.z, f3.q.w]
+    }
+    let held = Held { l: [f2.q.x, f2.q.y, f2.q.z, f2.q.w], lt: head(f3.p) }
+    put(mut p.color.rows.slice_mut(i * ROWS3 * 8, (i + 1) * ROWS3 * 8), C3_CAP, f0.q.w * splat(h))
+    for k in 0..8u64 {
+        p.color.rows[(i * ROWS3 + C3_FRICTION) * 8 + k] = (w.friction[ia[k]] * w.friction[ib[k]]).sqrt()
+        p.color.extra[(i * EXTRA3 + E3_BOUNCE) * 8 + k] = std.num.max(w.restitution[ia[k]], w.restitution[ib[k]])
+    }
+    let pa = gather_twin(w.pose, ia)
+    let pb = gather_twin(w.pose, ib)
+    let _ = shape3(
+        mut p.color.rows.slice_mut(i * ROWS3 * 8, (i + 1) * ROWS3 * 8), gather_twin(w.vel, ia), gather_twin(w.vel, ib)
+        sub3(head(pb.p), head(pa.p)), basis(pa.q), basis(pb.q), head(gather_twin(w.shape, ia).q), head(gather_twin(w.shape, ib).q), patch, true, held, false
+    )
+}
+
+// 接触面をすべて引き取った後の仕上げ。書きかけの束を行に直し、よその帯の物体も含めて、始めの速度を写す。gravity は最初の substep の分。
+priv fn finish_strip(v: VoxelWorld, mut s: Strip, gravity: simd<f32, 4>, h: f32) {
+    // 色は番号の順に解く。
+    s.lit.sort()
+    for c in s.lit {
+        let i = c.to_u64()
+        if s.pots[i].color.count % 8 != 0 && !s.pots[i].color.spill {
+            let count = s.pots[i].color.count
+            close_eight(v, mut s.pots[i], count, h)
+        }
+        list_todo(mut s.pots[i].color)
+    }
+    while s.kept.len() < s.faces * 2 + 2 { s.kept.push(BLANK) }
+    while s.vel.len() < s.who.len() {
+        s.vel.push(BLANK)
+        s.base.push(BLANK)
+        s.shift.push(BLANK)
+        s.force.push(BLANK.p)
+    }
+    for i in 1..s.who.len() { start_body(mut s, i, v.rigid.vel[s.who[i].to_u64()], gravity) }
+    s.done = true
+}
+// begin3 の、物体 1 つ分。
+@inline(always)
+priv fn start_body(mut s: Strip, i: u64, v: Duo, gravity: simd<f32, 4>) {
+    let f = if v.p.lane(3) > 0.0 { gravity } else { BLANK.p }
+    let n = Duo { p: v.p + f, q: v.q }
+    s.force[i] = f
+    s.base[i] = n
+    s.vel[i] = n
+    s.shift[i] = BLANK
+}
+
+// 箱や球どうしの接触があるか。ふつうのボクセルの世界にはない。
+priv fn is_mixed(w: World3) -> bool {
+    for c in 0..VOXELS * LISTS { if w.colors[c].count > 0 { return true } }
+    false
+}
+// 箱や球の接触を World3 の中で作り、そこで使う物体を帯から写すと決める。「残り」の仕事の最初の工程。
+priv fn meet_boxes(b: Board, mut s: Strip, mut w: World3, t: Pace) {
+    touch3(mut w, t.dt, t.check)
+    list_all3(mut w)
+    let met = std.Vec.filled<bool>(w.count, false)
+    for l in w.lit {
+        for q in w.colors[l].todo {
+            for k in 0..16u64 {
+                let i = w.colors[l].ids[q.to_u64() * 16 + k]
+                let home = b.berths[i.to_u64()]
+                if home.seat == 0 || met[i.to_u64()] { continue }
+                met[i.to_u64()] = true
+                if home.moves { s.boxed[home.band.to_u64()].push(Pull { here: i, there: home.seat }) } else { s.drifting.push(i) }
+            }
+        }
+    }
+}
+// 仕事 q にすることがあるか。
+priv fn is_needed(s: Strip) -> u64 { if s.faces > 0 || s.boxed.len() > 0 { 1 } else { 0 } }
+
+// 1 step の間変わらない値。
+@derive(Copy)
+priv struct Pace {
+    h: f32
+    inv_h: f32
+    soft: Soft
+    firm: Soft
+    substeps: u64
+    bouncy: bool
+    // World3 の接触を作るための値。Sweep を見よ。
+    dt: f32
+    check: bool
+    // 前回の力積を加える 1 回、substep ごとに 2 回、あれば跳ね返りの 1 回。
+    passes: u64
+}
+priv fn pace_of(w: World3, dt: f32, check: bool) -> Pace {
+    let h = dt / w.substeps.to_f32()
+    let hertz = std.num.min(30.0, 0.125 / h)
+    Pace { h, inv_h: 1.0 / h, soft: soften(hertz, 10.0, h), firm: soften(hertz * 2.0, 10.0, h), substeps: w.substeps, bouncy: w.bouncy, dt, check, passes: 1 + w.substeps * 2 + (if w.bouncy { 1 } else { 0 }) }
+}
+
+// 色の順に、工程 1 つ分を解く。
+priv fn solve_pots(mut s: Strip, mut vel: [Duo], base: [Duo], shift: [Duo], t: Pace, pass: u64) {
+    let k = if pass == 0 { 0 } else { (pass - 1) / 2 }
+    for c in s.lit {
+        let i = c.to_u64()
+        if pass == 0 { warm_color(mut s.pots[i].color, mut vel, base, t.bouncy) } else if k == t.substeps { bounce_color3(mut s.pots[i].color, mut vel) } else if pass % 2 == 1 {
+            push_color3(mut s.pots[i].color, mut vel, if i < MOVING_COLORS { t.soft } else { t.firm }, t.inv_h, VOXELS)
+        } else {
+            settle_color3(mut s.pots[i].color, mut vel, shift, t.inv_h, k + 1 == t.substeps, VOXELS)
+            if t.bouncy { peak_color3(mut s.pots[i].color) }
+        }
+    }
+    if pass + 1 == t.passes { for c in s.lit { keep_pot(s.pots[c.to_u64()], mut s.kept) } }
+}
+// 引き継いだ力積を速度に加える。
+priv fn warm_color(mut c: Color, mut vel: [Duo], base: [Duo], bouncy: bool) {
+    for i in 0..c.live.len() {
+        let ia = eight(c.ids, i * 16)
+        let ib = eight(c.ids, i * 16 + 8)
+        if bouncy { impact3(c.rows[i * ROWS3 * 8..(i + 1) * ROWS3 * 8], mut c.extra.slice_mut(i * EXTRA3 * 8, (i + 1) * EXTRA3 * 8), ia, ib, base) }
+        apply_held(c.rows[i * ROWS3 * 8..(i + 1) * ROWS3 * 8], ia, ib, mut vel)
+    }
+}
+// 解いた後の隙間と力積を、面の順に残す。
+priv fn keep_pot(p: Pot, mut kept: Vec<Duo>) {
+    for i in 0..p.color.live.len() {
+        let r = p.color.rows[i * ROWS3 * 8..(i + 1) * ROWS3 * 8]
+        let grip = row3(r, C3_LT)
+        let cap = row(r, C3_CAP) * splat(0.999)
+        let most = max(max(row(r, C3_L), row(r, C3_L + 1)), max(row(r, C3_L + 2), row(r, C3_L + 3)))
+        let zero = splat(0.0)
+        let crushed = pick((most > cap) & (cap > zero), splat(1.0), zero)
+        let at: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        for k in 0..8u64 { at[k] = p.slots[i * 8 + k].to_u64() * 2 }
+        scatter_twin(Twin {
+            p: Lanes { x: row(r, C3_S), y: row(r, C3_S + 1), z: row(r, C3_S + 2), w: row(r, C3_S + 3) }
+            q: Lanes { x: row(r, C3_L), y: row(r, C3_L + 1), z: row(r, C3_L + 2), w: row(r, C3_L + 3) }
+        }, mut kept, at)
+        for k in 0..8u64 { at[k] += 1 }
+        scatter_twin(Twin { p: Lanes { x: grip.x, y: grip.y, z: grip.z, w: crushed }, q: Lanes { x: zero, y: zero, z: zero, w: zero } }, mut kept, at)
+    }
+}
+
+// 帯の仕事。物体に重力を加え、動かすのも受け持つ。
+priv fn band_job(mut s: Strip, t: Pace, pass: u64) {
+    if pass > 0 && (pass - 1) / 2 < t.substeps {
+        let n = s.who.len()
+        if pass % 2 == 1 {
+            if pass > 1 { for i in 1..n { carry_body(mut s.vel.view_of_mut(), mut s.base.view_of_mut(), s.force, i) } }
+        } else { for i in 1..n { drift_body(s.vel, mut s.shift.view_of_mut(), t.h, i) } }
+    }
+    solve_own(mut s, t, pass)
+}
+priv fn solve_own(mut s: Strip, t: Pace, pass: u64) {
+    let vel = std.mem.take(mut s.vel)
+    let base = std.mem.take(mut s.base)
+    let shift = std.mem.take(mut s.shift)
+    solve_pots(mut s, mut vel.view_of_mut(), base, shift, t, pass)
+    s.vel = move vel
+    s.base = move base
+    s.shift = move shift
+}
+// carry3 と drift3 の、物体 1 つ分。
+@inline(always)
+priv fn carry_body(mut vel: [Duo], mut base: [Duo], force: [simd<f32, 4>], i: u64) {
+    let v = vel[i]
+    let n = Duo { p: v.p + force[i], q: v.q }
+    vel[i] = duo_add(n, duo_sub(v, base[i]))
+    base[i] = n
+}
+@inline(always)
+priv fn drift_body(vel: [Duo], mut shift: [Duo], h: f32, i: u64) {
+    let step = quad(h, h, h, 0.0)
+    shift[i] = Duo { p: std.simd.f32x4.fma(vel[i].p, step, shift[i].p), q: std.simd.f32x4.fma(vel[i].q, step, shift[i].q) }
+}
+
+// 継ぎ目の仕事。両側の帯から速度を写し、解いて返す。
+priv fn seam_job(mut s: Strip, mut left: Strip, mut right: Strip, t: Pace, pass: u64) {
+    pull_strip(mut s, left, 0, pass)
+    pull_strip(mut s, right, 1, pass)
+    solve_own(mut s, t, pass)
+    give_strip(s, mut left, 0)
+    give_strip(s, mut right, 1)
+}
+priv fn pull_strip(mut s: Strip, from: Strip, side: u64, pass: u64) {
+    for p in s.pulls[side] {
+        s.vel[p.here.to_u64()] = from.vel[p.there.to_u64()]
+        if pass > 0 && pass % 2 == 0 { s.shift[p.here.to_u64()] = from.shift[p.there.to_u64()] }
+    }
+}
+priv fn give_strip(s: Strip, mut to: Strip, side: u64) { for p in s.pulls[side] { to.vel[p.there.to_u64()] = s.vel[p.here.to_u64()] } }
+
+// 残りの仕事。箱や球どうしの接触と、離れた帯どうしの接触を解く。
+priv fn far_job(b: Board, mut s: Strip, world: std.sync.Mutex<Vec<World3>>, strips: [std.sync.Mutex<Strip>], t: Pace, pass: u64) {
+    if s.boxed.len() > 0 {
+        let w = take_world(world)
+        if pass == 0 { meet_boxes(b, mut s, mut w, t) }
+        for q in 0..s.boxed.len() { strips[q].with { from => pull_world(mut w, from, s.boxed[q], pass) } }
+        if pass > 0 { solve_boxes(mut w, s.drifting, t, pass) }
+        for q in 0..s.boxed.len() { strips[q].with { mut to => give_world(w, mut to, s.boxed[q]) } }
+        world.with { mut box => box.push(move w) }
+    }
+    if s.faces == 0 { return }
+    for q in 0..s.pulls.len() { if s.pulls[q].len() > 0 { strips[q].with { from => pull_strip(mut s, from, q, pass) } } }
+    solve_own(mut s, t, pass)
+    for q in 0..s.pulls.len() { if s.pulls[q].len() > 0 { strips[q].with { mut to => give_strip(s, mut to, q) } } }
+}
+priv fn take_world(world: std.sync.Mutex<Vec<World3>>) -> World3 { world.with { mut box => box.pop() ?? World3.new(0.0, 0.0, 0.0) } }
+priv fn solve_boxes(mut w: World3, drifting: [u32], t: Pace, pass: u64) {
+    let k = (pass - 1) / 2
+    if k < t.substeps && pass % 2 == 0 { for i in drifting { drift_body(w.vel, mut w.shift.view_of_mut(), t.h, i.to_u64()) } }
+    for c in w.lit {
+        if k == t.substeps { bounce_color3(mut w.colors[c], mut w.vel.view_of_mut()) } else if pass % 2 == 1 {
+            push_color3(mut w.colors[c], mut w.vel.view_of_mut(), if c % LISTS < MOVING_COLORS { t.soft } else { t.firm }, t.inv_h, c / LISTS)
+        } else {
+            settle_color3(mut w.colors[c], mut w.vel.view_of_mut(), w.shift, t.inv_h, k + 1 == t.substeps, c / LISTS)
+            if t.bouncy { peak_color3(mut w.colors[c]) }
+        }
+    }
+}
+priv fn pull_world(mut w: World3, from: Strip, pulls: [Pull], pass: u64) {
+    for p in pulls {
+        let v = from.vel[p.there.to_u64()]
+        // 最初の工程では、touch3 が前回の力積を加えた分も足す。
+        w.vel[p.here.to_u64()] = if pass == 0 { duo_add(v, duo_sub(w.vel[p.here.to_u64()], w.base[p.here.to_u64()])) } else { v }
+        if pass > 0 && pass % 2 == 0 { w.shift[p.here.to_u64()] = from.shift[p.there.to_u64()] }
+    }
+}
+priv fn give_world(w: World3, mut to: Strip, pulls: [Pull]) { for p in pulls { to.vel[p.there.to_u64()] = w.vel[p.here.to_u64()] } }
+
+// 仕事 k の 1 工程。順番札のおかげで、鍵は取り合いにならない。world には、箱や球の接触があるときだけ World3 が 1 つ入っている。
+priv fn strip_job(b: Board, strips: [std.sync.Mutex<Strip>], world: std.sync.Mutex<Vec<World3>>, t: Pace, k: u64, pass: u64) {
+    let bands = b.bands
+    if k < bands { strips[k].with { mut s => band_job(mut s, t, pass) } } else if k < bands * 2 - 1 { lock_seam(strips[k], strips[k - bands], strips[k - bands + 1], t, pass) } else {
+        strips[k].with { mut s => far_job(b, mut s, world, strips, t, pass) }
+    }
+}
+priv fn lock_seam(m: std.sync.Mutex<Strip>, l: std.sync.Mutex<Strip>, r: std.sync.Mutex<Strip>, t: Pace, pass: u64) { m.with { mut s => lock_left(mut s, l, r, t, pass) } }
+priv fn lock_left(mut s: Strip, l: std.sync.Mutex<Strip>, r: std.sync.Mutex<Strip>, t: Pace, pass: u64) { l.with { mut left => lock_right(mut s, mut left, r, t, pass) } }
+priv fn lock_right(mut s: Strip, mut left: Strip, r: std.sync.Mutex<Strip>, t: Pace, pass: u64) { r.with { mut right => seam_job(mut s, mut left, mut right, t, pass) } }
+
+// 解き終わった帯の物体を World3 へ返す。
+priv fn unload_band(s: Strip, mut w: World3) {
+    for i in 1..s.own {
+        let g = s.who[i].to_u64()
+        w.vel[g] = s.vel[i]
+        w.base[g] = s.base[i]
+        w.shift[g] = s.shift[i]
+    }
+}

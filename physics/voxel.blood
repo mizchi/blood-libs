@@ -98,10 +98,15 @@ pub struct VoxelWorld {
     priv rigid: World3
     priv shards: Vec<Shard>
     priv tiles: Vec<Tile>
-    // 色ごとの接触面と、物体ごとの使った色。
     priv board: Board
-    // 以下 4 つは、複数のスレッドで分け合う数。tally は tiles.blood の NEXT_POT などを見よ。
+    // 前の step で解いた結果 (Strip.kept) を、仕事の番号の順に並べたものと、接触面の数。
+    priv kept: Vec<Vec<Duo>>
+    priv held: u64
+    // 箱や球の接触を解く間は rigid を仕事に貸し出す。その間、判定が読む配列の写しを入れて代わりに置く World3。使い回す。
+    priv shade: Vec<World3>
+    // 以下 5 つは、複数のスレッドで分け合う数。tally は tiles.blood の PLACED などを見よ。
     // cursor は持ち場ごとの、次に判定する区切り。owner と filled は crew.blood の Crew と同じ。
+    priv crew: Crew
     priv tally: Vec<Tally>
     priv cursor: Vec<Tally>
     priv owner: Vec<Tally>
@@ -127,7 +132,7 @@ pub fn VoxelWorld.new(size: f32, gravity_x: f32, gravity_y: f32, gravity_z: f32)
     // 形が変わって支えを失うことがあるので、止まっている物体も毎回解く。
     rigid.rest = false
     VoxelWorld {
-        size, threads: 0, rigid, shards: [no_shard()], tiles: [idle_tile()], board: new_board(), tally: counters(3), cursor: [], owner: [], filled: [], hits: [], stir: [], whirl: []
+        size, threads: 0, rigid, shards: [no_shard()], tiles: [idle_tile()], board: no_board(), kept: [], held: 0, shade: [], crew: crew_of(STRIPS), tally: counters(3), cursor: [], owner: [], filled: [], hits: [], stir: [], whirl: []
         flood: new_flood(), crater_a: [], crater_b: [], blows: [], yields: [], hurt: [], breaks: 0, dust: 0, seed: 1
     }
 }
@@ -223,25 +228,24 @@ pub fn VoxelWorld.step(mut v: VoxelWorld, dt: f32) requires dt > 0.0 {
 }
 priv fn step_alone(mut v: VoxelWorld, dt: f32, refitted: bool) {
     let check = refitted
-    let tiles = std.mem.take(mut v.tiles)
-    for k in 1..tiles.len() { let _ = scan_tile(v, mut tiles[k], dt, mut v.hits) }
-    v.tiles = move tiles
+    scan_all(mut v, dt)
     if smash(mut v) {
         // 壊れてできた物体も、この step から支えられるようにする。
         let _ = gather_pairs(mut v, dt)
         check = true
     }
-    let sweep = sweep_of(v, dt, check)
+    solve_alone(mut v, sweep_of(v, dt, check))
+    settle_down(mut v, dt)
+}
+
+// 壊れそうな場所を探す。
+priv fn scan_all(mut v: VoxelWorld, dt: f32) {
     let tiles = std.mem.take(mut v.tiles)
-    let board = lend_board(mut v)
     for k in 1..tiles.len() {
-        judge_tile(v, mut tiles[k], sweep, mut v.hits)
-        assign_lanes(mut board, v.rigid.vel, tiles[k], k)
+        absorb(v, mut tiles[k])
+        let _ = scan_tile(v, mut tiles[k], dt, mut v.hits)
     }
-    for pot in mut board.pots { fill_pot(v, mut pot, dt) }
     v.tiles = move tiles
-    v.board = move board
-    settle_down(mut v, dt, check)
 }
 
 // step と同じことを、複数のスレッドで進める。結果は step と 1 ビットも違わないので、途中で切り替えてもよい。
@@ -254,14 +258,14 @@ pub fn VoxelWorld.step_parallel(mut v: VoxelWorld, dt: f32) needs { std.tasks.Ta
         return
     }
     // 何も壊れないとみて、壊れる場所を探すのと同時に判定も進める。外れたら判定を取り消してやり直す。
-    if !share_tiles(mut v, sweep_of(v, dt, check), true, crew) {
+    if !share_step(mut v, sweep_of(v, dt, check), true, crew) {
         if smash(mut v) {
             let _ = gather_pairs(mut v, dt)
             check = true
         }
-        let _ = share_tiles(mut v, sweep_of(v, dt, check), false, crew)
+        let _ = share_step(mut v, sweep_of(v, dt, check), false, crew)
     }
-    settle_down(mut v, dt, check)
+    settle_down(mut v, dt)
 }
 
 // 近づいた組を探す。AABB が変わった物体か、なくなった物体があれば true。
@@ -279,14 +283,10 @@ priv fn sweep_of(v: VoxelWorld, dt: f32, check: bool) -> Sweep {
     let late = if w.fall > 0.0 { dt * (n - 1.0) / (2.0 * n) } else { 0.0 }
     Sweep { dt, pull: point(w.gravity_x * h, w.gravity_y * h, w.gravity_z * h), late: times(late, point(w.gravity_x, w.gravity_y, w.gravity_z)), check }
 }
-// 箱や球の接触を作り、前回の力積を速度に加え、解いて、動かす。
-priv fn settle_down(mut v: VoxelWorld, dt: f32, refitted: bool) {
+// 解いた速度で物体を動かし、離れた組を忘れる。
+priv fn settle_down(mut v: VoxelWorld, dt: f32) {
+    move_on3(mut v.rigid, dt)
     for t in v.tiles { for key in t.lost { remove_pair(mut v.rigid.pairs, key) } }
-    touch3(mut v.rigid, dt, refitted)
-    for pot in mut v.board.pots { warm_color(mut pot.color, mut v.rigid.vel.view_of_mut(), v.rigid.base, v.rigid.bouncy) }
-    swap_colors(mut v.board, mut v.rigid)
-    solve3(mut v.rigid, dt)
-    for c in 0..SPILL + 1 { keep_color(v.rigid.colors[VOXELS * LISTS + c], v.board.pots[c].slots, mut v.tiles.view_of_mut()) }
     measure_stir(mut v)
 }
 
@@ -557,8 +557,10 @@ pub fn VoxelWorld.stats(v: VoxelWorld) -> VoxelStats {
         s.probed += t.probed
         s.faces += t.faces.len() / FACE
         for i in 0..t.faces.len() / FACE {
+            // 使う点かどうかは、解いても変わらない。
+            let solved = if t.lanes.len() > 0 { v.kept[t.lanes[i].0.to_u64()][t.lanes[i].1.to_u64() * 2] } else { t.faces[i * FACE + 2] }
             for k in 0..4u64 {
-                let gap = t.faces[i * FACE + 2].lane(k)
+                let gap = solved.lane(k)
                 if t.faces[i * FACE + 3].lane(k + 4) > 0.0 && gap <= SLOP {
                     s.points += 1
                     s.depth = std.num.max(s.depth, 0.0 - gap)

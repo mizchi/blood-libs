@@ -100,9 +100,9 @@ priv fn ready_for(mut c: Crew, passes: u64, last: bool, scouts: u64) {
     c.last = last
     c.scouts = scouts
     for t in [c.turn.view_of(), c.state.view_of(), c.filled.view_of(), c.total.view_of()] { for i in 0..t.len() { note(t, i, 0) } }
-    if scouts == 0 { c.open() }
+    if scouts == 0 { open_crew(c) }
 }
-priv fn Crew.open(c: Crew) {
+priv fn open_crew(c: Crew) {
     let left: u64 = 0
     for k in 0..c.bands * 2 { if c.goal(k) > 0 { left += 1 } }
     note(c.total, LEFT, left)
@@ -166,16 +166,15 @@ priv fn nap(since: u64) needs { std.tasks.Tasks } {
     if std.perf.now_ns() - since > NAP_PATIENCE { std.tasks.sleep(std.time.nanos(20000)) ?? () }
 }
 
-// workers 本のうちの 1 本として、仕事がなくなるまで進める。work は (仕事, 工程) を受け取る。
-priv fn toil(c: Crew, workers: u64, work: |u64, u64| -> ()) needs { std.tasks.Tasks } {
-    let post = take_post(c.owner, c.filled, 0, workers)
+// workers 本のうちの post 番として、仕事がなくなるまで進める。work は (仕事, 工程) を受け取る。
+priv fn toil(c: Crew, post: u64, workers: u64, work: |u64, u64| -> ()) needs { std.tasks.Tasks } {
     while true {
         let n = bump(c.total, NEXT)
         if n >= c.scouts { break }
         work(SCOUT, n)
         if bump(c.total, DONE) + 1 == c.scouts {
             work(GATHER, 0)
-            c.open()
+            open_crew(c)
         }
     }
     let start = std.perf.now_ns()
@@ -229,7 +228,7 @@ test "Crew: every job runs its passes in the promised order" {
             let ends = counters(bands)
             let early = counters(2)
             std.tasks.parallel_for(4, |_: u64| -> () {
-                toil(c, 4, |k: u64, _: u64| -> () {
+                toil(c, take_post(c.owner, c.filled, 0, 4), 4, |k: u64, _: u64| -> () {
                     if k >= SCOUT {
                         // まとめは、下調べが全部済んだ後に 1 度だけ。
                         if k == GATHER { note(early, 1, seen(early, 1) + seen(early, 0)) } else { let _ = bump(early, 0) }
