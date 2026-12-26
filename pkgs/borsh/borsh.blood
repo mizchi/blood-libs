@@ -42,7 +42,7 @@ pub fn push_f64(mut out: Vec<u8>, x: f64) fails { Error } {
 /// Writes values one after another, and holds them until [[Writer.finish]].
 pub struct Writer { priv out: std.bytes.Bytes }
 
-pub fn Writer.new() -> Writer { Writer { out: std.bytes.Bytes.new() } }
+pub fn Writer.new() -> Writer { Writer { out: std.bytes.Bytes.with_capacity(1024) } }
 pub fn Writer.finish(move w: Writer) -> Vec<u8> { w.out.into_vec() }
 
 // 数は 1 つずつが小さいので、呼び出しにせず、書く場所に展開させる。
@@ -66,6 +66,37 @@ pub fn Writer.f64(mut w: Writer, x: f64) fails { Error } {
 
 /// How many items follow.
 @inline(always) pub fn Writer.len(mut w: Writer, n: u64) requires n <= 0xffffffff { w.out.push_u32_le(n.to_u32()) }
+
+/// A list of numbers: its length, and then the items.
+@inline(always) @overflow(wrap)
+pub fn Writer.u16s(mut w: Writer, xs: [u16]) requires xs.len() <= 0xffffffff {
+    let (n, at) = (xs.len(), 0u64)
+    w.len(n)
+    // 書くたびに空きを確かめるので、4 つずつ 1 度に書く。
+    while n - at >= 4 {
+        w.out.push_u64_le(xs[at].to_u64() | xs[at + 1].to_u64() << 16 | xs[at + 2].to_u64() << 32 | xs[at + 3].to_u64() << 48)
+        at += 4
+    }
+    let rest = n - at
+    if rest == 0 { return }
+    let end = w.out.len() + 2 * rest
+    w.out.push_u64_le(xs[at].to_u64() | xs[at + rest / 2].to_u64() << 16 * (rest / 2) | xs[n - 1].to_u64() << 16 * (rest - 1))
+    w.out.truncate(end)
+}
+
+@inline(always) @overflow(wrap)
+pub fn Writer.u32s(mut w: Writer, xs: [u32]) requires xs.len() <= 0xffffffff {
+    let (n, at) = (xs.len(), 0u64)
+    w.len(n)
+    while n - at >= 2 { w.out.push_u64_le(xs[at].to_u64() | xs[at + 1].to_u64() << 32); at += 2 }
+    if at < n { w.out.push_u32_le(xs[at]) }
+}
+
+@inline(always)
+pub fn Writer.u64s(mut w: Writer, xs: [u64]) requires xs.len() <= 0xffffffff {
+    w.len(xs.len())
+    for x in xs { w.out.push_u64_le(x) }
+}
 
 @inline(always)
 pub fn Writer.bytes(mut w: Writer, data: [u8]) requires data.len() <= 0xffffffff { w.len(data.len()); append(mut w.out, data) }

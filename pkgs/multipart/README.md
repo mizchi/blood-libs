@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | 10 files, 64 KiB in all | `multer` 3.1.0 | 1.57 |
+| `parse` | 10 files, 64 KiB in all | `multer` 3.1.0 | 1.54 |
 <!-- /speed -->
 
 ## Differences from the crate

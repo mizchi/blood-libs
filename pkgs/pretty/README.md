@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `render` | Nested calls, 100 columns | `pretty` 0.12.5 | 0.99 |
+| `render` | Nested calls, 100 columns | `pretty` 0.12.5 | 0.88 |
 <!-- /speed -->
 
 ## Differences from the crate

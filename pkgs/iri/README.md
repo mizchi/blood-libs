@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | 500 addresses, normalized | `iri-string` 0.7.16 | 0.94 |
+| `parse` | 500 addresses, normalized | `iri-string` 0.7.16 | 0.95 |
 <!-- /speed -->
 
 ## Differences from the crate
