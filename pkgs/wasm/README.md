@@ -69,13 +69,17 @@ For components, types are checked only as far as linking and translating need. I
 
 **Memory.** Each linear memory gets 8 GiB of address space, and only the valid part of it can be read and written. The sum of a 32-bit address and a 32-bit offset always falls inside this, so the MMU catches references out of range and no instructions are needed to check bounds. The start address is a constant, so no register has to hold the base of the memory. The exception is the first-run machine code on AArch64: a 64-bit constant cannot be written in one instruction there, so the start address stays in a register.
 
+In 6 programs that copy often, 77–99% of the calls to `memory.copy` with a length that is not constant move at most 32 bytes, and more than half move less than 8. Such a copy is [done in place](wasm_runtime.blood) with a few loads and stores instead of calling `memmove`. In contrast, many programs clear a large block right after `memory.grow`, although the kernel hands out pages that are already zero. So a `memory.fill` with 0 of 1 MiB or more first asks the kernel (`/proc/self/pagemap`, only on Linux) which pages were ever touched, and skips the others.
+
 **The first translation.** Machine code is written directly [while reading the function body once from the start](wasm_fast.blood). A value on the stack is remembered as a register, a constant or a local variable, and becomes an instruction only when it is used. Local variables that are used often are counted beforehand, when the function is validated in one pass, and stay in registers. While a loop that makes no calls runs, the variables it reads most that had no register move from the frame to registers that a call would destroy; writes also go to the frame, so no way out of the loop needs extra code. Reads are passed on to at most 16 surrounding loops, so that deep nesting does not make translation slow.
 
 Validation also writes down every read and write of a local variable, and [going through them once backwards](wasm_live.blood) (twice in a function with loops) finds where each value is read for the last time. A value that is not read again is not saved around a call, and the last instruction to read it may overwrite its register. A value written to a variable that lives in the frame stays in a spare register as well, and is written to the frame only when that register is needed or before a branch. A value that is replaced before then is never written.
 
 A branch right after a comparison, and adding a constant to an address, are merged into a single instruction. Two shifts that together rotate the 32-bit or 64-bit lanes of a vector become a rotation. On x86-64 it is one instruction and needs a rotation by whole bytes, or AVX-512, which is used if this machine has it and `BLOOD_WASM_CPU` is `native`. On AArch64 it is two instructions. Also on x86-64, the heads of loops are aligned to 32 bytes, and dividing by a constant becomes a multiplication by its reciprocal, for quotients and remainders, signed and unsigned, 32-bit and 64-bit (on AArch64, where dividing is faster, only for unsigned 32-bit quotients). Functions are gathered into batches that are translated on all cores at once; how they are gathered depends only on the input, so the result does not depend on the number of cores. A program with less than 64 KiB of code is a single batch, because waking the other cores takes longer than translating it. Everything up to register allocation is shared between x86-64 and AArch64, and only [what comes after choosing instructions](wasm_target.blood) is written for each CPU.
 
-**The base.** The environment a program runs in, such as WASI, does not depend on the input, so it is built with Clang only once, as [an executable with empty sections at fixed addresses](wasm_first.blood). From the second program on, neither Clang nor a linker runs. `run` writes the machine code to a file of its own, and the base maps that file to the fixed addresses when it starts, so the base itself is never copied. `compile` has to make a single executable, so it adds the machine code to a copy of the base and rewrites the ELF header. The base for components holds, besides WASI, the functions that deal with tables of handles and with waiting.
+**The base.** The environment a program runs in, such as WASI, does not depend on the input, so it is built with Clang only once, as [an executable with empty sections at fixed addresses](wasm_first.blood). From the second program on, neither Clang nor a linker runs. `run` writes the machine code to a file of its own, and the base maps that file to the fixed addresses when it starts, so the base itself is never copied. `compile` has to make a single executable, so with `BLOOD_WASM_TIER=quick` or `count` it adds the machine code to a copy of the base and rewrites the ELF header. The base for components holds, besides WASI, the functions that deal with tables of handles and with waiting.
+
+On x86-64 Linux neither the base nor the optimised executable contains glibc. When a statically linked glibc starts, it executes `cpuid` about 90 times to learn the sizes of the caches. In a virtual machine each of these leaves for the hypervisor, which added up to 0.5 ms here, more than a third of the time a short program took to start. The runtime needs only system calls, a clock, memory allocation and a few functions on bytes and strings, so [it brings its own](wasm_libc.blood). This is compiled once, kept in the cache and linked into every executable. The optimised executable still uses glibc when `BLOOD_WASM_CPU` is not `native`, as an older CPU also needs the mathematical functions, when `BLOOD_WASM_CFLAGS` is set, and when the cache cannot be written.
 
 On AArch64 the base also takes the machine code from a separate file, but reads it into memory. `compile` leaves the base as it is and puts that file after it, because on macOS a signed executable no longer starts once its contents have been changed. Low addresses cannot be used there either. The address of the code is not known until it runs, so inside the code only relative branches are used, and the start address is added to values that point to functions when they are loaded.
 
@@ -91,7 +95,7 @@ With a record, only the functions that make up 99.5% of the run go to Clang, tog
 
 **Mixing in first-run code.** All other functions [keep the machine code of the first translation](wasm_mix.blood). In a large program nearly every function is of this kind: of the 14,000 in SpiderMonkey, 380 go to Clang. Compiling the others took four fifths of the CPU time even when it was done lightly, and the first translation is more than 100 times faster. Its code goes to the same fixed addresses as in a first run, and so does the state it works on. Sizes of memories, globals and tables exist only there, and the C sees them as external variables at known addresses. The two kinds of code call each other directly in most cases, because the first translation keeps close to the calling convention of C. It relies on the upper half of a register that holds an `i32` being 0, so the C passes such arguments as 64-bit values. Only a function with arguments on the stack or with more than one result goes through a small wrapper. For core modules the C of the WASI host no longer depends on the input either, so it is compiled once, kept next to the bases and linked in.
 
-This is done on x86-64 Linux when `BLOOD_WASM_CPU` is `native`, for programs whose tables never change and which have no tail calls and no references that could pass between the two. In all other cases the rare functions are compiled lightly (`-O1` without inlining). If a later input spends its time in functions that the record calls rare, it gets the speed of the first translation there. Whole programs built that way took 1.26 times as long on average, and 2.5 times in the worst of 41. With light compilation this was 1.19 and 2.1 times.
+This is done on x86-64 Linux when `BLOOD_WASM_CPU` is `native`, for programs whose tables never change and which have no tail calls and no references that could pass between the two. In all other cases the rare functions are compiled lightly (`-O1` without inlining), except with `BLOOD_WASM_CHUNK=0`, where all of the C is one part and gets the full optimisation. If a later input spends its time in functions that the record calls rare, it gets the speed of the first translation there. Whole programs built that way took 1.26 times as long on average, and 2.5 times in the worst of 41. With light compilation this was 1.19 and 2.1 times.
 
 **128-bit multiplication.** Wasm has no instruction that gives the upper 64 bits of a product, so C and Rust compilers call a function named `__multi3`. The translator [finds this function](wasm_wide.blood) and replaces it with a form that uses a single multiply instruction of the CPU. It does not rely on the name or on the sequence of instructions: it computes with polynomials to confirm that the value written is equal to the product modulo 2^128. If that cannot be confirmed, the function is translated as it is. A call to such a function becomes the multiplication itself, in both translations. When the upper words of both operands are the constant 0, which is what multiplying two 64-bit values comes to, the first translation leaves out the cross products.
 
@@ -105,7 +109,7 @@ This is done on x86-64 Linux when `BLOOD_WASM_CPU` is `native`, for programs who
 | --- | --- |
 | [`wasm_reader`](wasm_reader.blood), [`wasm_module`](wasm_module.blood), [`wasm_layout`](wasm_layout.blood) | Parsing the binary, and numbering things across the whole program |
 | [`wasm_code`](wasm_code.blood), [`wasm_simd`](wasm_simd.blood), [`wasm_wide`](wasm_wide.blood) | Validating function bodies and turning them into C, and finding 128-bit products |
-| [`wasm_program`](wasm_program.blood), [`wasm_runtime`](wasm_runtime.blood) | Putting the whole C program together, and the parts used at run time |
+| [`wasm_program`](wasm_program.blood), [`wasm_runtime`](wasm_runtime.blood), [`wasm_libc`](wasm_libc.blood) | Putting the whole C program together, the parts used at run time, and the small libc |
 | [`wasm_check`](wasm_check.blood), [`wasm_live`](wasm_live.blood), [`wasm_fast`](wasm_fast.blood), [`wasm_target`](wasm_target.blood) | The first translation: validating function bodies and counting, finding last reads, register allocation, switching between CPUs |
 | [`wasm_x64`](wasm_x64.blood), [`wasm_x64_ops`](wasm_x64_ops.blood), [`wasm_x64_simd`](wasm_x64_simd.blood) | Choosing and encoding instructions for x86-64 |
 | [`wasm_a64`](wasm_a64.blood), [`wasm_a64_ops`](wasm_a64_ops.blood), [`wasm_a64_simd`](wasm_a64_simd.blood) | Choosing and encoding instructions for AArch64 |
@@ -155,15 +159,15 @@ Besides these, random modules made with `wasm-tools smith` were run with both tr
 
 ## Speed
 
-With the other runtime as 1, by the geometric mean of the run time of 95 programs. Above 1, this package is faster.
+With the other runtime as 1, by the geometric mean of the run time of 97 programs. Above 1, this package is faster.
 
 | Compared with | Speed |
 | --- | ---: |
-| Wasmtime (Rust) | 1.81 |
-| Wasmer (Rust) | 1.86 |
+| Wasmtime (Rust) | 1.80 |
+| Wasmer (Rust) | 1.79 |
 | WasmEdge (C++) | 1.57 |
-| WAMR (C) | 1.39 |
-| WAVM (C++) | 1.40 |
+| WAMR (C) | 1.37 |
+| WAVM (C++) | 1.35 |
 
 [How it was measured](../../bench/WASM.md).
 

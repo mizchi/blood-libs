@@ -30,12 +30,24 @@ pub struct Mixing {
 /// いまの CPU と設定で混ぜられるなら、その指定。
 pub fn mixing(o: Options, path: str) -> Option<Mixing> needs { std.sys.Env, std.sys.Fs } {
     let target = first_target() ?? return .None
-    // ほかの CPU 向けに作るときは、その CPU が機械語の命令を持つか分からない。
-    if target.arm || o.quick || o.cpu != "native" { return .None }
-    let flags = cpu_flags()
-    for name in FEATURES { if !std.text.contains(flags, " $name ") { return .None } }
+    if target.arm || !is_known(o) { return .None }
     use_native(mut target)
     .Some(Mixing { path: path.clone(), target })
+}
+
+/// 最適化した版を、glibc の代わりに LIBC とリンクするか。
+/// 端数の処理や積和の命令を持たない CPU では、数学関数も要る。引数を足されたときは、それが libc に頼るかもしれない。
+pub fn is_bare(o: Options) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let target = first_target() ?? return false
+    !target.arm && is_known(o) && o.flags.is_empty()
+}
+
+// x86-64 で、初回用の機械語が使う命令がどれもあると分かっているか。ほかの CPU 向けに作るときは分からない。
+priv fn is_known(o: Options) -> bool needs { std.sys.Fs } {
+    if o.quick || o.cpu != "native" { return false }
+    let flags = cpu_flags()
+    for name in FEATURES { if !std.text.contains(flags, " $name ") { return false } }
+    true
 }
 
 /// Linux が見つけた CPU の機能。前後を空白で挟んで並べる。

@@ -1,0 +1,405 @@
+namespace wasm
+
+// 実行環境が使う分だけの、小さな libc。x86-64 の Linux だけで使う。
+//
+// 静的にリンクした glibc の起動処理は、キャッシュの大きさなどを調べるために cpuid を 90 回ほど実行する。仮想マシンでは、
+// 1 回ごとにハイパーバイザーに抜けるので、これだけで 0.5 ms かかり、短いプログラムの起動の 3 分の 1 を超える。
+// どの CPU で動くかは作るときに決まっているので、調べ直す必要はない。
+//
+// ほかの実行ファイルのコードと混ざらないので、使う SIMD の命令はどれも AVX の形に揃う。レジスタの上半分を消す命令
+// （vzeroupper）は、古い形の命令と混ぜるときにだけ要るものなので、省いてよい。コピーのたびに 1 ns ほど得をする。
+//
+// 型と定数と宣言は glibc のヘッダのものを使い、ここでは実体だけを定義する。スレッドは使わないので、errno は普通の変数でよい。
+
+/// LIBC を使うときの Clang の引数。
+priv const BARE: [str; 2] = ["-DBARE", "-mno-vzeroupper"]
+/// LIBC を使うときのリンクの引数。区画の数を減らすと、写像する手間の分だけ起動が速い。
+priv const BARE_LINK: [str; 4] = ["-no-pie", "-static", "-nostdlib", "-Wl,-z,noseparate-code"]
+
+/// 単独でコンパイルするときの引数。コピーのループと関数の先頭を揃え、並び方で速さが変わらないようにする。
+pub const LIBC_FLAGS: [str; 4] = ["-O2", "-falign-loops=64", "-falign-functions=32", "-c"]
+
+/// LIBC だけの翻訳単位。どの入力でも同じなので、一度だけコンパイルして使い回す。
+pub fn libc_source() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for text in ["#define LIBC_ONLY 1\n", RUNTIME, LIBC] { out.push_str(text) }
+    out
+}
+
+priv const LIBC: str = r#"
+#include <elf.h>
+#include <stdarg.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+
+// この中の繰り返しを、これから定義する関数の呼び出しに直させない。
+#define LIBC __attribute__((no_builtin))
+
+int main(int argc, char **argv);
+char **environ;
+static int last_error;
+static const u8 *kernel_code;   // カーネルが写像した vDSO
+int *__errno_location(void) { return &last_error; }
+
+INLINE long kernel(long n, long a, long b, long c, long d, long e, long f) {
+  register long d_ __asm__("r10") = d, e_ __asm__("r8") = e, f_ __asm__("r9") = f;
+  long r;
+  __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(d_), "r"(e_), "r"(f_) : "rcx", "r11", "memory");
+  return r;
+}
+INLINE long checked(long r) {
+  if (likely((u64)r <= -4096ull)) return r;
+  last_error = (int)-r;
+  return -1;
+}
+#define CALL6(name, a, b, c, d, e, f, ...) checked(kernel(SYS_##name, (long)(a), (long)(b), (long)(c), (long)(d), (long)(e), (long)(f)))
+#define CALL(name, ...) CALL6(name, ##__VA_ARGS__, 0, 0, 0, 0, 0, 0)
+
+// ---- 起動と終了 ----
+
+__asm__(".text\n.globl _start\n.type _start,@function\n_start:\n"
+  "xorl %ebp,%ebp\nmovq %rsp,%rdi\nandq $-16,%rsp\ncall bare_start\n");
+_Noreturn __attribute__((used)) HIDDEN void bare_start(long *stack) {
+  char **argv = (char **)(stack + 1);
+  environ = argv + stack[0] + 1;
+  char **end = environ;
+  while (*end) end++;
+  for (const u64 *v = (const u64 *)(end + 1); v[0] != AT_NULL; v += 2) if (v[0] == AT_SYSINFO_EHDR) kernel_code = (const u8 *)v[1];
+  _exit(main((int)stack[0], argv));
+}
+void _exit(int code) { for (;;) kernel(SYS_exit_group, code, 0, 0, 0, 0, 0); }
+
+// ---- メモリと文字列 ----
+
+// 512 ビットの命令を使うとほかの計算まで遅くなる CPU では、256 ビットずつに分ける。
+#if defined(__AVX512VL__) && (defined(__AVX512FP16__) || defined(__AVX512VP2INTERSECT__) || defined(__znver4__) || defined(__znver5__))
+#define WIDE LIBC __attribute__((min_vector_width(512)))
+#else
+#define WIDE LIBC
+#endif
+typedef u64 v256 __attribute__((vector_size(32), aligned(1), may_alias));
+typedef u64 v512 __attribute__((vector_size(64), aligned(1), may_alias));
+#define V256(p) (*(v256 *)(p))
+#define V512(p) (*(v512 *)(p))
+// 2 次キャッシュに収まらない大きさでは、書く前に元の中身を読まずに済む、CPU の命令に任せる。
+#define BULK (1u << 20)
+
+WIDE void *memmove(void *to_, const void *from_, size_t n) {
+  u8 *to = to_;
+  const u8 *from = from_;
+  if (n <= 32) { move_short(to, from, n); return to_; }
+  if (n <= 64) { v256 a = V256(from), z = V256(from + n - 32); V256(to) = a; V256(to + n - 32) = z; return to_; }
+  // 端は先に読んでおき、最後に書く。間を写すときに、元の端が書き換わってもよい。
+  v512 a = V512(from), z = V512(from + n - 64);
+  if (n > 128) {
+    v512 b = V512(from + 64), y = V512(from + n - 128);
+    if (n > 256) {
+      if ((u64)to - (u64)from >= n) {
+        if (n >= BULK && (u64)from - (u64)to >= n) { __asm__ volatile("rep movsb" : "+D"(to), "+S"(from), "+c"(n) : : "memory"); return to_; }
+        for (u64 k = 64 - ((u64)to & 63); k + 128 < n; k += 128) {
+          v512 p = V512(from + k), q = V512(from + k + 64);
+          V512(to + k) = p; V512(to + k + 64) = q;
+        }
+      } else {
+        for (u64 k = n - ((u64)(to + n) & 63); k > 128; k -= 128) {
+          v512 p = V512(from + k - 64), q = V512(from + k - 128);
+          V512(to + k - 64) = p; V512(to + k - 128) = q;
+        }
+      }
+    }
+    V512(to + 64) = b; V512(to + n - 128) = y;
+  }
+  V512(to) = a; V512(to + n - 64) = z;
+  return to_;
+}
+void *memcpy(void *to, const void *from, size_t n) __attribute__((alias("memmove")));
+
+WIDE void *memset(void *to_, int value, size_t n) {
+  u8 *to = to_;
+  u64 v = (u8)value * 0x0101010101010101ull;
+  if (n < 32) {
+    if (n >= 16) { *(v128a *)to = VC(v, v); *(v128a *)(to + n - 16) = VC(v, v); }
+    else if (n >= 8) { *(u64a *)to = v; *(u64a *)(to + n - 8) = v; }
+    else if (n >= 4) { *(u32a *)to = (u32)v; *(u32a *)(to + n - 4) = (u32)v; }
+    else if (n) { to[0] = (u8)v; to[n >> 1] = (u8)v; to[n - 1] = (u8)v; }
+    return to_;
+  }
+  if (n <= 64) { v256 a = {v, v, v, v}; V256(to) = a; V256(to + n - 32) = a; return to_; }
+  if (n >= BULK) { __asm__ volatile("rep stosb" : "+D"(to), "+c"(n) : "a"(value) : "memory"); return to_; }
+  v512 a = {v, v, v, v, v, v, v, v};
+  V512(to) = a; V512(to + n - 64) = a;
+  if (n <= 128) return to_;
+  V512(to + 64) = a; V512(to + n - 128) = a;
+  for (u64 k = 128 - ((u64)to & 63); k + 128 < n; k += 128) { V512(to + k) = a; V512(to + k + 64) = a; }
+  return to_;
+}
+
+LIBC int memcmp(const void *a, const void *b, size_t n) {
+  const u8 *x = a, *y = b;
+  for (size_t i = 0; i < n; i++) if (x[i] != y[i]) return x[i] - y[i];
+  return 0;
+}
+int bcmp(const void *a, const void *b, size_t n) __attribute__((alias("memcmp")));
+LIBC void *memchr(const void *from, int c, size_t n) {
+  const u8 *p = from;
+  for (size_t i = 0; i < n; i++) if (p[i] == (u8)c) return (void *)(p + i);
+  return 0;
+}
+LIBC size_t strlen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
+LIBC int strcmp(const char *a, const char *b) { while (*a && *a == *b) a++, b++; return (u8)*a - (u8)*b; }
+LIBC char *strcpy(char *to, const char *from) { memcpy(to, from, strlen(from) + 1); return to; }
+LIBC char *strchr(const char *s, int c) {
+  for (;; s++) { if (*s == (char)c) return (char *)s; if (!*s) return 0; }
+}
+LIBC char *getenv(const char *name) {
+  size_t n = strlen(name);
+  for (char **v = environ; *v; v++) if (!memcmp(*v, name, n) && (*v)[n] == '=') return *v + n + 1;
+  return 0;
+}
+
+// ---- 割り当て ----
+
+// 大きさを 2 のべき乗に切り上げ、返されたものは大きさごとに使い回す。前の 16 バイトに、大きさの対数を置く。
+static struct Free { struct Free *next; } *free_blocks[20];
+static u8 first_heap[32768] __attribute__((aligned(16)));
+static u8 *heap = first_heap, *heap_end = first_heap + sizeof first_heap;
+
+void *malloc(size_t n) {
+  if (n > 1ull << 46) { last_error = ENOMEM; return 0; }
+  u32 k = n <= 16 ? 4 : 64 - (u32)__builtin_clzll(n - 1);
+  if (k < 20 && free_blocks[k]) {
+    struct Free *p = free_blocks[k];
+    free_blocks[k] = p->next;
+    return p;
+  }
+  size_t size = (1ull << k) + 16;
+  u8 *p = heap;
+  if ((size_t)(heap_end - heap) < size) {
+    size_t whole = k < 20 ? 4u << 20 : size;
+    p = mmap(0, whole, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) return 0;
+    if (k < 20) heap_end = p + whole;
+  }
+  if (k < 20) heap = p + size;
+  *(u64 *)p = k;
+  return p + 16;
+}
+void free(void *p) {
+  if (!p) return;
+  u64 k = *(u64 *)((u8 *)p - 16);
+  if (k >= 20) { kernel(SYS_munmap, (long)p - 16, (1ll << k) + 16, 0, 0, 0, 0); return; }
+  struct Free *f = p;
+  f->next = free_blocks[k];
+  free_blocks[k] = f;
+}
+void *calloc(size_t count, size_t size) {
+  size_t n;
+  if (__builtin_mul_overflow(count, size, &n)) { last_error = ENOMEM; return 0; }
+  void *p = malloc(n);
+  // 大きいものは、カーネルから受け取ったばかりで 0 になっている。
+  if (p && n <= 1u << 19) memset(p, 0, n);
+  return p;
+}
+void *realloc(void *old, size_t n) {
+  if (!old) return malloc(n);
+  u64 room = 1ull << *(u64 *)((u8 *)old - 16);
+  if (n <= room) return old;
+  void *p = malloc(n);
+  if (!p) return 0;
+  memcpy(p, old, room);
+  free(old);
+  return p;
+}
+void *mmap(void *at, size_t n, int prot, int flags, int fd, off_t from) { return (void *)CALL(mmap, at, n, prot, flags, fd, from); }
+int munmap(void *at, size_t n) { return (int)CALL(munmap, at, n); }
+int mprotect(void *at, size_t n, int prot) { return (int)CALL(mprotect, at, n, prot); }
+int madvise(void *at, size_t n, int advice) { return (int)CALL(madvise, at, n, advice); }
+
+// ---- ファイル ----
+
+int openat(int dir, const char *path, int flags, ...) {
+  va_list v;
+  va_start(v, flags);
+  int mode = flags & O_CREAT ? va_arg(v, int) : 0;
+  va_end(v);
+  return (int)CALL(openat, dir, path, flags, mode);
+}
+int open(const char *path, int flags, ...) {
+  va_list v;
+  va_start(v, flags);
+  int mode = flags & O_CREAT ? va_arg(v, int) : 0;
+  va_end(v);
+  return (int)CALL(openat, AT_FDCWD, path, flags, mode);
+}
+int fcntl(int fd, int what, ...) {
+  va_list v;
+  va_start(v, what);
+  long value = va_arg(v, long);
+  va_end(v);
+  return (int)CALL(fcntl, fd, what, value);
+}
+int close(int fd) { return (int)CALL(close, fd); }
+ssize_t read(int fd, void *p, size_t n) { return CALL(read, fd, p, n); }
+ssize_t write(int fd, const void *p, size_t n) { return CALL(write, fd, p, n); }
+ssize_t pread(int fd, void *p, size_t n, off_t at) { return CALL(pread64, fd, p, n, at); }
+ssize_t pwrite(int fd, const void *p, size_t n, off_t at) { return CALL(pwrite64, fd, p, n, at); }
+ssize_t readv(int fd, const struct iovec *v, int n) { return CALL(readv, fd, v, n); }
+ssize_t writev(int fd, const struct iovec *v, int n) { return CALL(writev, fd, v, n); }
+ssize_t preadv(int fd, const struct iovec *v, int n, off_t at) { return CALL(preadv, fd, v, n, at); }
+ssize_t pwritev(int fd, const struct iovec *v, int n, off_t at) { return CALL(pwritev, fd, v, n, at); }
+off_t lseek(int fd, off_t at, int from) { return CALL(lseek, fd, at, from); }
+int fsync(int fd) { return (int)CALL(fsync, fd); }
+int ftruncate(int fd, off_t n) { return (int)CALL(ftruncate, fd, n); }
+int fstat(int fd, struct stat *s) { return (int)CALL(fstat, fd, s); }
+int fstatat(int dir, const char *path, struct stat *s, int flags) { return (int)CALL(newfstatat, dir, path, s, flags); }
+int utimensat(int dir, const char *path, const struct timespec t[2], int flags) {
+  if (!path) { last_error = EINVAL; return -1; }
+  return (int)CALL(utimensat, dir, path, t, flags);
+}
+int futimens(int fd, const struct timespec t[2]) { return (int)CALL(utimensat, fd, 0, t, 0); }
+int mkdirat(int dir, const char *path, mode_t mode) { return (int)CALL(mkdirat, dir, path, mode); }
+int linkat(int a, const char *from, int b, const char *to, int flags) { return (int)CALL(linkat, a, from, b, to, flags); }
+int symlinkat(const char *text, int dir, const char *path) { return (int)CALL(symlinkat, text, dir, path); }
+ssize_t readlinkat(int dir, const char *path, char *to, size_t n) { return CALL(readlinkat, dir, path, to, n); }
+int renameat(int a, const char *from, int b, const char *to) { return (int)CALL(renameat, a, from, b, to); }
+int unlinkat(int dir, const char *path, int flags) { return (int)CALL(unlinkat, dir, path, flags); }
+int isatty(int fd) { struct winsize w; return !CALL(ioctl, fd, TIOCGWINSZ, &w); }
+int shutdown(int fd, int how) { return (int)CALL(shutdown, fd, how); }
+
+struct __dirstream { int fd; u32 at, end; u8 entries[32768] __attribute__((aligned(8))); };
+DIR *fdopendir(int fd) {
+  DIR *d = malloc(sizeof *d);
+  if (d) { d->fd = fd; d->at = d->end = 0; }
+  return d;
+}
+struct dirent *readdir(DIR *d) {
+  if (d->at == d->end) {
+    long n = CALL(getdents64, d->fd, d->entries, sizeof d->entries);
+    if (n <= 0) return 0;
+    d->at = 0;
+    d->end = (u32)n;
+  }
+  struct dirent *e = (struct dirent *)(d->entries + d->at);
+  d->at += e->d_reclen;
+  return e;
+}
+int dirfd(DIR *d) { return d->fd; }
+void rewinddir(DIR *d) { lseek(d->fd, 0, SEEK_SET); d->at = d->end = 0; }
+int closedir(DIR *d) { int fd = d->fd; free(d); return close(fd); }
+
+// ---- 時計、シグナル、その他 ----
+
+typedef long Clock(clockid_t, struct timespec *);
+// カーネルに入らずに時計を読む関数を、vDSO の記号の表から探す。見つからなければ、カーネルに頼む。
+LIBC static Clock *find_clock(void) {
+  const u8 *base = kernel_code;
+  if (!base) return 0;
+  const Elf64_Ehdr *h = (const Elf64_Ehdr *)base;
+  const Elf64_Phdr *part = (const Elf64_Phdr *)(base + h->e_phoff);
+  const Elf64_Dyn *info = 0;
+  const u8 *zero = 0;
+  for (u32 i = 0; i < h->e_phnum; i++) {
+    if (part[i].p_type == PT_LOAD && !zero) zero = base + part[i].p_offset - part[i].p_vaddr;
+    if (part[i].p_type == PT_DYNAMIC) info = (const Elf64_Dyn *)(base + part[i].p_offset);
+  }
+  if (!info || !zero) return 0;
+  const char *names = 0;
+  const Elf64_Sym *symbols = 0;
+  const u32 *hash = 0, *gnu = 0;
+  for (; info->d_tag != DT_NULL; info++) {
+    const u8 *at = zero + info->d_un.d_ptr;
+    if (info->d_tag == DT_STRTAB) names = (const char *)at;
+    if (info->d_tag == DT_SYMTAB) symbols = (const Elf64_Sym *)at;
+    if (info->d_tag == DT_HASH) hash = (const u32 *)at;
+    if (info->d_tag == DT_GNU_HASH) gnu = (const u32 *)at;
+  }
+  if (!names || !symbols) return 0;
+  // 記号の数は、どちらかのハッシュ表から分かる。
+  u32 count = hash ? hash[1] : 0;
+  if (!hash && gnu) {
+    const u32 *buckets = gnu + 4 + 2 * gnu[2], *chain = buckets + gnu[0];
+    for (u32 i = 0; i < gnu[0]; i++) if (buckets[i] > count) count = buckets[i];
+    if (count) { while (!(chain[count - gnu[1]] & 1)) count++; count++; }
+  }
+  for (u32 i = 0; i < count; i++) {
+    if (symbols[i].st_shndx && !strcmp(names + symbols[i].st_name, "__vdso_clock_gettime")) return (Clock *)(zero + symbols[i].st_value);
+  }
+  return 0;
+}
+static long ask_clock(clockid_t id, struct timespec *t) { return kernel(SYS_clock_gettime, id, (long)t, 0, 0, 0, 0); }
+int clock_gettime(clockid_t id, struct timespec *t) {
+  static Clock *read_clock;
+  if (unlikely(!read_clock)) { read_clock = find_clock(); if (!read_clock) read_clock = ask_clock; }
+  return (int)checked(read_clock(id, t));
+}
+int clock_getres(clockid_t id, struct timespec *t) { return (int)CALL(clock_getres, id, t); }
+int poll(struct pollfd *p, nfds_t n, int ms) { return (int)CALL(poll, p, n, ms); }
+int ppoll(struct pollfd *p, nfds_t n, const struct timespec *limit, const sigset_t *mask) {
+  // カーネルは、残りの時間を書き戻す。
+  struct timespec copy;
+  if (limit) copy = *limit;
+  return (int)CALL(ppoll, p, n, limit ? &copy : 0, mask, 8);
+}
+int sched_yield(void) { return (int)CALL(sched_yield); }
+int getentropy(void *p, size_t n) {
+  for (size_t done = 0; done < n;) {
+    long k = CALL(getrandom, (u8 *)p + done, n - done, 0);
+    if (k > 0) done += (size_t)k;
+    else if (last_error != EINTR) return -1;
+  }
+  return 0;
+}
+int getrlimit(__rlimit_resource_t what, struct rlimit *r) { return (int)CALL(prlimit64, 0, what, 0, r); }
+long sysconf(int what) { return what == _SC_PAGESIZE ? 4096 : -1; }
+int setitimer(__itimer_which_t which, const struct itimerval *t, struct itimerval *old) { return (int)CALL(setitimer, which, t, old); }
+int sigaltstack(const stack_t *s, stack_t *old) { return (int)CALL(sigaltstack, s, old); }
+
+__asm__(".text\n.type bare_return,@function\nbare_return:\nmovl $15,%eax\nsyscall\n");
+void bare_return(void) HIDDEN;
+int sigaction(int sig, const struct sigaction *a, struct sigaction *old) {
+  struct { void *handler; u64 flags; void (*restorer)(void); u64 mask; } k = {(void *)a->sa_sigaction, (u64)(u32)a->sa_flags | 0x04000000, bare_return, a->sa_mask.__val[0]};
+  return (int)CALL(rt_sigaction, sig, &k, 0, 8);
+}
+__sighandler_t signal(int sig, __sighandler_t handler) {
+  struct sigaction a = {.sa_handler = handler, .sa_flags = SA_RESTART};
+  return sigaction(sig, &a, 0) ? SIG_ERR : SIG_DFL;
+}
+
+static const char error_names[] =
+  "Success\0Operation not permitted\0No such file or directory\0No such process\0Interrupted system call\0"
+  "Input/output error\0No such device or address\0Argument list too long\0Exec format error\0Bad file descriptor\0"
+  "No child processes\0Resource temporarily unavailable\0Cannot allocate memory\0Permission denied\0Bad address\0"
+  "Block device required\0Device or resource busy\0File exists\0Invalid cross-device link\0No such device\0"
+  "Not a directory\0Is a directory\0Invalid argument\0Too many open files in system\0Too many open files\0"
+  "Inappropriate ioctl for device\0Text file busy\0File too large\0No space left on device\0Illegal seek\0"
+  "Read-only file system\0Too many links\0Broken pipe\0Numerical argument out of domain\0Numerical result out of range\0"
+  "Resource deadlock avoided\0File name too long\0No locks available\0Function not implemented\0Directory not empty\0"
+  "Too many levels of symbolic links\0\0No message of desired type\0Identifier removed\0Channel number out of range\0"
+  "Level 2 not synchronized\0Level 3 halted\0Level 3 reset\0Link number out of range\0Protocol driver not attached\0"
+  "No CSI structure available\0Level 2 halted\0Invalid exchange\0Invalid request descriptor\0Exchange full\0No anode\0"
+  "Invalid request code\0Invalid slot\0\0Bad font file format\0Device not a stream\0No data available\0Timer expired\0"
+  "Out of streams resources\0Machine is not on the network\0Package not installed\0Object is remote\0"
+  "Link has been severed\0Advertise error\0Srmount error\0Communication error on send\0Protocol error\0"
+  "Multihop attempted\0RFS specific error\0Bad message\0Value too large for defined data type\0"
+  "Name not unique on network\0File descriptor in bad state\0Remote address changed\0"
+  "Can not access a needed shared library\0Accessing a corrupted shared library\0.lib section in a.out corrupted\0"
+  "Attempting to link in too many shared libraries\0Cannot exec a shared library directly\0"
+  "Invalid or incomplete multibyte or wide character\0Interrupted system call should be restarted\0Streams pipe error\0"
+  "Too many users\0Socket operation on non-socket\0Destination address required\0Message too long\0"
+  "Protocol wrong type for socket\0Protocol not available\0Protocol not supported\0Socket type not supported\0"
+  "Operation not supported\0Protocol family not supported\0Address family not supported by protocol\0"
+  "Address already in use\0Cannot assign requested address\0Network is down\0Network is unreachable\0"
+  "Network dropped connection on reset\0Software caused connection abort\0Connection reset by peer\0"
+  "No buffer space available\0Transport endpoint is already connected\0Transport endpoint is not connected\0"
+  "Cannot send after transport endpoint shutdown\0Too many references: cannot splice\0Connection timed out\0"
+  "Connection refused\0Host is down\0No route to host\0Operation already in progress\0Operation now in progress\0"
+  "Stale file handle\0Structure needs cleaning\0Not a XENIX named type file\0No XENIX semaphores available\0"
+  "Is a named type file\0Remote I/O error\0Disk quota exceeded\0No medium found\0Wrong medium type\0Operation canceled\0"
+  "Required key not available\0Key has expired\0Key has been revoked\0Key was rejected by service\0Owner died\0"
+  "State not recoverable\0Operation not possible due to RF-kill\0Memory page has hardware error\0";
+LIBC char *strerror(int code) {
+  const char *p = error_names, *end = p + sizeof error_names - 1;
+  for (; code > 0 && p < end; code--) p += strlen(p) + 1;
+  return code == 0 && p < end && *p ? (char *)p : (char *)"Unknown error";
+}
+"#
