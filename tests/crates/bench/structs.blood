@@ -13,6 +13,9 @@ priv fn Out.seen(mut o: Out, x: Option<view u64>) { match x { .Some(x) => o.num(
 
 fn structs(op: str, i: [Input], mut c: Clock, mut o: Out) -> bool {
     match op {
+        "permutation.check" => permutation_check(i[0], mut o)
+        "permutation.sort" => o.nums(time(mut c, i) { i => permutation.sort(i.xs) }.apply(Vec.from_fn(5000) { k => k }))
+        "permutation.apply" => o.nums(time(mut c, [(permutation.sort(i[0].xs), [x for x in i[0].xs])]) { p => there_and_back(p.0, p.1) }.view_of())
         "litemap.check" => litemap_check(i[0], mut o)
         "bit_vec.check" => bit_vec_check(i[0], mut o)
         "arraydeque.check" => arraydeque_check(i[0], mut o)
@@ -281,6 +284,35 @@ priv fn Out.bag(mut o: Out, bag: hashbag.HashBag<u64>) {
     bag.for_each() { x, n => all.push((x, n)) }
     all.sort()
     for x in all { o.num(x.0); o.num(x.1) }
+}
+
+priv fn there_and_back(p: permutation.Permutation, xs: Vec<u64>) -> Vec<u64> {
+    let xs = xs.clone()
+    p.apply_in_place(mut xs.view_of_mut())
+    xs[7] = 1
+    p.undo_in_place(mut xs.view_of_mut())
+    xs
+}
+priv fn permutation_seen(p: permutation.Permutation, mut o: Out) { for k in 0..p.len() { o.num(p.source(k)); o.num(p.place(k)) } }
+priv fn permutation_check(i: Input, mut o: Out) {
+    let xs = [step(i, x).key for x in i.xs]
+    let p = permutation.sort(xs)
+    let by = permutation.sort_by_key(i.xs) { x => x >> 24 & 7 }
+    let same = permutation.sort_by(i.xs) { a, b => (b >> 24 & 7).cmp(a >> 24 & 7) }
+    // crate の a * b は、b の次に a。
+    let all = [p.clone(), by.clone(), same.clone(), by.inverse(), by.then(p), same.inverse().then(by)]
+    for p in all { permutation_seen(p, mut o); o.nums(p.apply(xs)); o.nums(p.undo(xs)) }
+    let moved = [x for x in i.xs]
+    p.apply_in_place(mut moved.view_of_mut())
+    o.nums(moved)
+    p.undo_in_place(mut moved.view_of_mut())
+    p.undo_in_place(mut moved.view_of_mut())
+    o.nums(moved)
+    let to: Vec<u64> = if i.n < 20 { Vec.from_fn(xs.len()) { k => (k + i.n) % xs.len() } } else { xs.clone() }
+    match permutation.Permutation.from_places(to) {
+        .Some(q) => { o.flag(true); permutation_seen(q, mut o) }
+        .None => o.flag(false)
+    }
 }
 
 priv fn hashbag_check(i: Input, mut o: Out) {

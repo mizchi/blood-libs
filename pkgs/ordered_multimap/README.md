@@ -18,6 +18,18 @@ m.for_each() { k, v => all.push("$k$v") }
 all // => ["b2", "a9"]
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `build` | Append 5,000 values under 1,000 keys | `ordered-multimap` 0.7.3 | 2.70 |
+| `read` | All values of 1,000 keys, then of the whole map | `ordered-multimap` 0.7.3 | 1.43 |
+| `remove` | Build, then remove 500 keys | `ordered-multimap` 0.7.3 | 2.10 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 - `retain` of 0.7.3 panics when it removes several values in a row under one key. The port does not.

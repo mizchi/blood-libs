@@ -20,7 +20,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `english` | 5,000 words | `rust-stemmers` 1.2.0 | 1.34 |
+| `english` | 5,000 words | `rust-stemmers` 1.2.0 | 1.29 |
 <!-- /speed -->
 
 ## Differences from the crate

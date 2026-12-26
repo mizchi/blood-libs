@@ -14,6 +14,18 @@ assert d.get("tokyo") is .Some(3) && d.get("toky") is .None
 [(p.value, p.len) for p in d.prefixes("tokyo station")] // => [(1, 2), (2, 3), (3, 5)]
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `build` | Build a double array of 4,000 paths | `yada` 0.7.0 | 8.93 |
+| `get` | Look up 4,000 paths | `yada` 0.7.0 | 0.99 |
+| `prefixes` | Find the words at every place of 10 kB of text | `yada` 0.7.0 | 1.77 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 - The bytes are the same as those of the crate, so either can read what the other wrote.

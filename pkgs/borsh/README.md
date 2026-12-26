@@ -25,7 +25,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `read` | 1,000 records | `borsh` 1.9.0 | 3.00 |
+| `read` | 1,000 records | `borsh` 1.9.0 | 2.41 |
 | `write` | 1,000 records | `borsh` 1.9.0 | 0.60 |
 <!-- /speed -->
 

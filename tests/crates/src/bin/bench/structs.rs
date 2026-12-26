@@ -155,6 +155,19 @@ pub fn all() -> Vec<Bench> {
             });
             out.nums(t.root().children().map(|n| *n.value()))
         }),
+        bench("permutation.sort", "permutation", "The order that sorts 5,000 numbers", Input::nums(numbers(5000, 100000)), |i, t, out| {
+            let p = t.time(i, |i| permutation::sort(&i.xs));
+            out.nums(p.apply_slice((0..5000).collect::<Vec<u64>>()))
+        }),
+        bench("permutation.apply", "permutation", "Move 5,000 numbers to an order and back", Input::nums(numbers(5000, 100000)), |i, t, out| {
+            out.nums(t.time(&(permutation::sort(&i.xs), i.xs.clone()), |(p, xs)| {
+                let (mut p, mut xs) = (p.clone(), xs.clone());
+                p.apply_slice_in_place(&mut xs);
+                xs[7] = 1;
+                p.apply_inv_slice_in_place(&mut xs);
+                xs
+            }))
+        }),
     ]
 }
 
@@ -388,6 +401,26 @@ pub fn checks() -> Vec<Check> {
                 o.num(g.rows() as u64); o.num(g.cols() as u64)
             }
             o.nums(g.iter().copied())
+        }),
+        check("permutation.check", steps, |i, o| {
+            use permutation::Permutation;
+            let xs: Vec<u64> = i.xs.iter().map(|&x| step(i, x).key).collect();
+            let n = xs.len();
+            let (mut p, by) = (permutation::sort(&xs), permutation::sort_by_key(&i.xs, |x| x >> 24 & 7));
+            let same = permutation::sort_by(&i.xs, |a, b| (b >> 24 & 7).cmp(&(a >> 24 & 7)));
+            let each = |p: &Permutation, o: &mut Out| (0..n).for_each(|k| { o.num(p.apply_inv_idx(k) as u64); o.num(p.apply_idx(k) as u64) });
+            for p in [&p, &by, &same, &by.clone().inverse(), &(&p * &by), &(&by * &same.clone().inverse())] { each(p, o); o.nums(p.apply_slice(&xs)); o.nums(p.apply_inv_slice(&xs)) }
+            let mut moved = i.xs.clone();
+            p.apply_slice_in_place(&mut moved);
+            o.nums(moved.clone());
+            p.apply_inv_slice_in_place(&mut moved);
+            p.apply_inv_slice_in_place(&mut moved);
+            o.nums(moved);
+            // 数の並びから順を作る。欠けや重なりがあるものは valid で見分ける。
+            let to: Vec<usize> = xs.iter().zip(0..).map(|(&x, k)| if i.n < 20 { (k + i.n as usize) % n } else { x as usize }).collect();
+            let q = Permutation::oneline(to);
+            o.flag(q.valid());
+            if q.valid() { each(&q, o) }
         }),
         check("ego_tree.check", steps, |i, o| {
             let mut t = ego_tree::Tree::new(0u64);

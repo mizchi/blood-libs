@@ -19,6 +19,17 @@ assert back == ids
 bytes.len() // => 160
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `pack` | Pack 10,240 numbers in rising order | `bitpacking` 0.9.3 | 0.70 |
+| `unpack` | Unpack 10,240 numbers in rising order | `bitpacking` 0.9.3 | 0.37 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 - The bytes are the same as those of the crate. `Lanes.One`, `.Four` and `.Eight` are `BitPacker1x`, `BitPacker4x` and `BitPacker8x`, with 32, 128 and 256 numbers in a block.

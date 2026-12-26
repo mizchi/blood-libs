@@ -16,6 +16,17 @@ let more = bag.difference(hashbag.HashBag.from_vec(["be", "or"]))
 more.count("be") // => 1
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `count` | Count 10,000 numbers of 1,000 kinds | `hashbag` 0.1.13 | 2.08 |
+| `difference` | What one bag of 5,000 has more than another | `hashbag` 0.1.13 | 2.47 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 - `difference`, `not_in` and `join` do the work of the iterators with the same names in the crate. `join` calls a closure with the element and both counts, and covers `outer_join`.

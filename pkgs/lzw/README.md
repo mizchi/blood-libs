@@ -20,7 +20,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `decode` | 256 x 256 pixels in 16 colours, GIF order | `weezl` 0.1.12 | 2.14 |
+| `decode` | 256 x 256 pixels in 16 colours, GIF order | `weezl` 0.1.12 | 2.16 |
 | `encode` | 256 x 256 pixels in 16 colours, GIF order | `weezl` 0.1.12 | 1.84 |
 <!-- /speed -->
 

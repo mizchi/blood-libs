@@ -3,7 +3,7 @@
     python3 bench/crates.py               全部
     python3 bench/crates.py heck css      選んだパッケージだけ
     python3 bench/crates.py css.parse     場面を 1 つだけ
-    python3 bench/crates.py --quick css   直しながら測る。つなぎ直しが速い代わりに、crate は少し遅くなることがある
+    python3 bench/crates.py --quick css   直しながら測る。つなぎ直しが速い代わりに、crate は遅くなる (場面によっては 5 倍)。比べるときは使わない
     python3 bench/crates.py --check 500   測る代わりに、データ構造の移植を乱数の入力 500 個ずつで照合する
     python3 bench/crates.py --write       全部を測り、bench/CRATES.md と CRATES.md、各パッケージの README を書き直す
 

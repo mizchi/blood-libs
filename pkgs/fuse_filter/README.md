@@ -16,6 +16,17 @@ let words: fuse_filter.FuseFilter<u16> = fuse_filter.FuseFilter.build([std.hash.
 words.contains(std.hash.xxh64("fig", 0)) // => true
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `build` | Build a filter of 50,000 numbers | `xorf` 0.13.0 | 0.79 |
+| `contains` | Ask for 50,000 numbers | `xorf` 0.13.0 | 1.00 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 - Only the binary fuse filters are ported: `BinaryFuse8`, `BinaryFuse16` and `BinaryFuse32` are `FuseFilter<u8>`, `<u16>` and `<u32>`. The crate also has the older xor and fuse filters, which are larger.

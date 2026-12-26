@@ -24,8 +24,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `push` | Fill 2,000 lists of 4 numbers without the heap | `smallvec` 1.16.7 | 0.77 |
-| `spill` | Fill 1,000 lists of 8 numbers, 4 of them without the heap | `smallvec` 1.16.7 | 0.99 |
+| `push` | Fill 2,000 lists of 4 numbers without the heap | `smallvec` 1.16.7 | 0.79 |
+| `spill` | Fill 1,000 lists of 8 numbers, 4 of them without the heap | `smallvec` 1.16.7 | 0.73 |
 <!-- /speed -->
 
 ## Differences from the crates

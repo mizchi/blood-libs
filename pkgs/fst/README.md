@@ -15,6 +15,20 @@ let near = t.search(fst.Levenshtein.new("sonday", 1)?)
 [std.text.from_utf8_lossy(x.0) for x in near.items(t)] // => ["monday", "sunday"]
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `build` | Build a map of 4,000 paths | `fst` 0.4.7 | 2.51 |
+| `fuzzy` | Find 5 words within 2 changes among 4,000 paths | `fst` 0.4.7 | 0.77 |
+| `get` | Look up 4,000 paths | `fst` 0.4.7 | 0.72 |
+| `stream` | Go through a map of 4,000 paths | `fst` 0.4.7 | 1.07 |
+| `union` | Merge three maps of 2,000 paths | `fst` 0.4.7 | 1.19 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 - The bytes are the same as those of the crate, so either can read what the other wrote. Bytes of the older versions 1 and 2 are refused.

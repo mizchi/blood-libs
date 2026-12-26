@@ -23,8 +23,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `lookup` | 1,000 places among 3,000 mappings | `sourcemap` 9.3.2 | 1.07 |
-| `parse` | 3,000 mappings | `sourcemap` 9.3.2 | 0.96 |
+| `lookup` | 1,000 places among 3,000 mappings | `sourcemap` 9.3.2 | 1.08 |
+| `parse` | 3,000 mappings | `sourcemap` 9.3.2 | 0.99 |
 <!-- /speed -->
 
 ## Differences from the crate

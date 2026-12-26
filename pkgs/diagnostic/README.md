@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `render` | One error with 3 labels in 40 lines | `annotate-snippets` 0.12.18 | 0.98 |
+| `render` | One error with 3 labels in 40 lines | `annotate-snippets` 0.12.18 | 0.97 |
 <!-- /speed -->
 
 ## Differences from the crate

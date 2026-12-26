@@ -20,6 +20,17 @@ g.for_each_in_row(0) { x => first.push(x) }
 first // => [0, 0]
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `insert` | Insert 20 columns and 20 rows, take 20 away | `grid` 0.18.0 | 1.12 |
+| `turn` | Turn a grid of 100 by 80 and flip it | `grid` 0.18.0 | 0.49 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 - `from_columns` makes a grid that keeps columns together in memory. It takes the number of rows. In the crate, `from_vec_with_order` takes the number of columns.

@@ -25,7 +25,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `ctr` | AES-128-CTR of 64 KiB | `aes` 0.9.4 | 0.13 |
+| `ctr` | AES-128-CTR of 64 KiB | `aes` 0.9.4 | 0.11 |
 <!-- /speed -->
 
 ## Licence

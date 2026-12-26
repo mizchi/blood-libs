@@ -15,6 +15,17 @@ assert t.get("en-GB") is .Some(2) && t.get("e") is .None
 zerotrie.get(t.view_of(), "ja", .PerfectHash) // => .Some(400)
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `build` | Build a trie of 4,000 paths | `zerotrie` 0.2.5 | 2.17 |
+| `get` | Look up 4,000 paths | `zerotrie` 0.2.5 | 1.14 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 - The bytes are the same as those of the crate for each of the four kinds. `Kind` takes the place of the four types `ZeroAsciiIgnoreCaseTrie`, `ZeroTrieSimpleAscii`, `ZeroTriePerfectHash` and `ZeroTrieExtendedCapacity`.

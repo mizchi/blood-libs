@@ -17,6 +17,16 @@ assert last.pop_front() == .Some(2)
 last.linearize() // => [3, 4]
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `queue` | 10,000 pushes and pops at both ends | `arraydeque` 0.5.1 | 0.85 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 - The capacity is an argument of `new`, not part of the type. The storage grows up to it as it is needed.

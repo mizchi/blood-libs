@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `cbc` | Twofish-256-CBC of 64 KiB | `twofish` 0.8.0 | 64.97 |
+| `cbc` | Twofish-256-CBC of 64 KiB | `twofish` 0.8.0 | 65.96 |
 <!-- /speed -->
 
 ## Licence

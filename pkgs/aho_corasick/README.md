@@ -17,6 +17,19 @@ let g = aho_corasick.CharFinder.of(["東京", "東京都", "京都"], .LeftmostL
 [m.value for m in g.matches("東京都と京都")] // => [1, 2]
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `build` | Build a finder for 4,000 paths | `daachorse` 5.1.0 | 1.10 |
+| `chars` | Find 500 words in 100 KB of Japanese | `daachorse` 5.1.0 | 0.90 |
+| `find` | Find 500 words in 100 KB of English | `daachorse` 5.1.0 | 0.88 |
+| `rare` | Find 20 rare words in 100 KB of English | `daachorse` 5.1.0 | 1.29 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 - The bytes are the same as those of the crate for values of `u32`, the only type of value here. `Finder` is `DoubleArrayAhoCorasick`, and `CharFinder` is `CharwiseDoubleArrayAhoCorasick`.

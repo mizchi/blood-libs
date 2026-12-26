@@ -18,6 +18,18 @@ small.truncate(4)
 "$small" // => "1010"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `logic` | Or, and, xor and count of 100,000 bits | `bit-vec` 0.8.0 | 1.26 |
+| `push` | Push 20,000 bits and set 5,000 | `bit-vec` 0.8.0 | 1.78 |
+| `read` | Read 100,000 bits one by one | `bit-vec` 0.8.0 | 1.06 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 - Words have 64 bits. There is no choice of another size.

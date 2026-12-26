@@ -20,6 +20,17 @@ found.sort()
 found // => ["lunch", "review"]
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `build` | Build a tree of 5,000 intervals | `sif-itree` 0.4.1 | 0.50 |
+| `query` | 2,000 queries of 5,000 intervals | `sif-itree` 0.4.1 | 0.75 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 - `query` takes a range without its end and `query_closed` one with its end. The crate decides this by the type of the range.

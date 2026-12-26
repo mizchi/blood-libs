@@ -18,6 +18,18 @@ t.append_id(body, item)
 "$t" // => "html\n└── body\n    ├── h1\n    ├── ul\n    └── li\n"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `build` | Append 5,000 nodes to parents all over the tree | `ego-tree` 0.11.1 | 0.80 |
+| `move` | Move 5,000 nodes under the root | `ego-tree` 0.11.1 | 0.96 |
+| `walk` | Visit 5,000 nodes in order | `ego-tree` 0.11.1 | 0.89 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 - Every function belongs to the tree and takes a `NodeId`. The crate hands out references to nodes. An id is only valid for the tree that gave it.

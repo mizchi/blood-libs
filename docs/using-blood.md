@@ -1,6 +1,6 @@
 # What it is like to use Blood
 
-Notes from writing about 108,000 lines of Blood, first on 0.0.22 and now on 0.0.23, in this repository: a KV store, a rewrite of SQLite, physics engines, a Wasm runtime, and ports of 156 crates and 4 MoonBit libraries. They cover what helped, what got in the way, how to design for the language, and how to make code fast.
+Notes from writing about 108,000 lines of Blood, first on 0.0.22 and now on 0.0.23, in this repository: a KV store, a rewrite of SQLite, physics engines, a Wasm runtime, and ports of 172 crates and 4 MoonBit libraries. They cover what helped, what got in the way, how to design for the language, and how to make code fast.
 
 **In short.** Blood is at its best for libraries and tools that read untrusted bytes, have to be right, and have to be fast. Failures and side effects are part of a function's signature, so crash recovery and parallelism can be tested, not just hoped for. The price is paid at the borders of strings and views, in a few errors that point at the wrong thing, and in features you may expect from Rust that are not there. Good speed is the default. Great speed comes from the same work as in C: laying out data, SIMD, and looking at the machine code.
 
@@ -217,6 +217,13 @@ priv fn fill(mut v: Vec<u64>, n: u64) {
 | A list of children for each node, pushed on a stack | All nodes in one list in the order they are visited, each with the index of its end | `pretty` | 0.6 → 1.0 times the speed of the crate |
 | Making a lower-case copy of a name and then looking for it | Look first, and copy only if the text has capitals | `selectors` | 0.6 → 1.1 times the speed of the crate |
 | Reading a whole record to use one field | A function that takes the path to the field and skips the rest | `maxminddb` | 0.35 → 1.1 times the speed of the crate |
+| `sort_by` with a closure | `sort_by_key`. It takes each key once and sorts pairs of key and index without jumps, and numbers by radix. The closure of `sort_by` is a call for each comparison | Sorting 5,000 pairs | 295 → 41 µs |
+| A type with its own `Ord`, and `sort_unstable()` | `sort_by_key` as well. The comparison is inlined only as long as the program sorts that type in one place | Sorting 5,000 pairs, in one place and in two | 102 and 332 → 41 µs |
+| `Vec.insert` into a long `Vec` | `insert_copy` if the elements are `Copy`. If not, go once through the rest and swap each element with one that is held. `insert` swaps neighbours | 1,000 inserts at random places | 546 → 109 µs |
+| `if` in a binary search | Multiply the step by the result of the comparison, with `.black_box()`. The jump cannot be predicted, and the compiler puts it back without `black_box` | 5,000 searches in 5,000 pairs | 303 → 114 µs |
+| A width or a mode as a variable of the inner loop | One `match` outside, with an arm for each value that calls an `@inline(always)` function with a constant | Unpacking bits, `bit_packing` | 6.3 → 3.8 µs |
+| A sum in which every vector waits for the one before | Add up inside each vector first, then add the sum so far. `from_array` with `lane` calls becomes a shuffle | `bit_packing` | 3.8 → 2.1 µs |
+| Return a pair of `u32` from a function in a hot loop | Return one and give the other through a `mut` parameter. The pair is packed into one register, so the next load waits for both | `aho_corasick` | 553 → 455 µs |
 
 **A closure is only free when it is inlined.** Passed to a generic function that is used in two places of the program, it becomes a call through a pointer: 1.5–2 ns per element, against less than 0.5 ns. The same happens when a closure is called from inside another closure.
 

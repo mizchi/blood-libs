@@ -98,6 +98,7 @@ The copyright and licence are those of the original crate. Where a crate offers 
 | ogg | 0.9.2 | BSD-3-Clause | Copyright (c) 2016-2017 est31 and contributors<br>Copyright (c) 2002-2015 Xiph.org Foundation |
 | ordered-multimap | 0.7.3 | MIT | Copyright (c) 2018 sgodwincs |
 | parity-scale-codec | 3.8.0 | Apache-2.0 | Authors: Parity Technologies |
+| permutation | 0.4.1 | Apache-2.0/MIT | Copyright (c) 2017-2022 Jeremy Salwen and contributors |
 | plist | 1.11.0 | MIT | Copyright (c) 2015 Edward Barnard |
 | postcard | 1.2.0 | MIT OR Apache-2.0 | Copyright (c) 2019 Anthony James Munns |
 | pretty | 0.12.5 | MIT | Copyright (c) 2014 Jonathan Sterling and Darin Morrison |

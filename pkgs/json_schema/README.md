@@ -24,7 +24,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `accepts` | 300 records | `jsonschema` 0.46.10 | 0.54 |
+| `accepts` | 300 records | `jsonschema` 0.46.10 | 0.55 |
 <!-- /speed -->
 
 ## Differences from the crate
