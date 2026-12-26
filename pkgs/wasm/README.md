@@ -169,7 +169,7 @@ With the other runtime as 1, by the geometric mean of the run time of 97 program
 | WAMR (C) | 1.37 |
 | WAVM (C++) | 1.35 |
 
-[How it was measured](../../bench/WASM.md).
+[How it was measured](../../bench/WASM.md), and [which ideas made it fast](../../docs/blood-wasm-perf.md).
 
 ## Licence
 

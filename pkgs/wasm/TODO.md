@@ -21,7 +21,7 @@ If only three things get done, these are the ones: [the record that can be cut o
   - Before and after each run, time 4,000 multiplications that each wait for the one before. That is 12,000 cycles on the CPUs used here. A loop of `dec` and `jnz` does not work: it takes twice as long when it crosses a cache line.
   - Then time a loop of 4 additions and a counter, which takes 1 cycle per turn when the core is free. If it takes 1.12 times as long or more, another virtual machine is on the same core, and the run is dropped. It is also dropped when the clock moved by more than 6%.
   - Report the median of the rest. Repeated this way, results agreed within about 0.5%.
-- [ ] **Send the output of the programs to `/dev/null` in the first-run tables.** `hex-simd` writes 63 MB. Reading that through a pipe adds about 70 ms to every runtime (109 ms instead of 39 for the first run here), which makes the runtimes look closer than they are.
+- [ ] **Send the output of the programs to `/dev/null` in the first-run tables.** `hex-simd` writes 63 MB. Reading that through a pipe adds 50–70 ms to every runtime, which makes the runtimes look closer than they are.
 - [ ] **Measure the compile times and the async calls again.** They are from another CPU than all other tables.
 - [ ] **Measure outside a virtual machine.** Half a millisecond of the last gain is `cpuid`, which is slow only in a virtual machine.
 

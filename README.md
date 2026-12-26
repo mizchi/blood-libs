@@ -84,7 +84,7 @@ just wasm-rt-bench                          # compare with the other runtimes on
 just wasm-rt-bench-async                    # compare async calls and streams with Wasmtime
 ```
 
-[What it supports and how it works](pkgs/wasm/README.md), and [measurement results](bench/WASM.md).
+[What it supports and how it works](pkgs/wasm/README.md), [what makes it fast](docs/blood-wasm-perf.md), and [measurement results](bench/WASM.md).
 
 ### Calling Blood from JavaScript
 
