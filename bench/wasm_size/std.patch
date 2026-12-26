@@ -1,0 +1,637 @@
+Blood 0.0.23 の std/ に、短いコードの分岐を足す。docs/blood-wasm-size.md を見る。
+元のコードは https://github.com/anomalyco/blood（MIT License, Copyright (c) 2026 Anomaly）。
+
+diff --git a/std/bytes.blood b/std/bytes.blood
+--- a/std/bytes.blood
++++ b/std/bytes.blood
+@@ -2004,6 +2004,11 @@ priv const UTF8_RUN_MAX: u64 = 65536u64;
+ @overflow(wrap)
+ @inline
+ pub fn std.bytes.validate_utf8(bytes: [u8]) fails { std.Malformed } {
++    if std.os.small_code() {
++        let at: u64 = 0
++        while at < bytes.len { at = if bytes[at] < 128u8 { std.bytes.find_non_ascii(bytes, at, bytes.len) } else { at + std.bytes.utf8_step(bytes, at)? } }
++        return
++    }
+     if bytes.len <= 64u64 && is_ascii_short(bytes) { return };
+     validate_utf8_slow(bytes)?
+ }
+@@ -2452,6 +2457,9 @@ priv fn eq_other(a: [u8], b: [u8]) -> bool {
+ @inline
+ @overflow(wrap)
+ pub fn std.bytes.eq(a: [u8], b: [u8]) -> bool {
++    if std.os.small_code() {
++        return a.len() == b.len() && eq_long(a, b)
++    }
+     let n: u64 = a.len();
+     if n != b.len() {
+         false
+@@ -2630,6 +2638,19 @@ priv fn widen_u8x32(v: simd<u8, 32>) -> simd<i16, 16> {
+ /// for `>= 512` bytes, and 64/32-byte bitmask popcount for remaining tails.
+ @overflow(wrap)
+ pub fn std.bytes.count_byte(d: [u8], c: u8) -> u64 {
++    if std.os.small_code() {
++        let k: u64 = 0
++        let at: u64 = 0
++        while d.len >= 16u64 && at <= d.len - 16u64 {
++            k = k + (std.simd.u8x16.load(d, at) == c).bitmask().popcount().to_u64()
++            at = at + 16u64
++        }
++        while at < d.len {
++            if d[at] == c { k = k + 1 }
++            at = at + 1
++        }
++        return k
++    }
+     let n: u64 = d.len()
+     if n < 32u64 {
+         if n >= 16u64 {
+diff --git a/std/bytes/ops.blood b/std/bytes/ops.blood
+--- a/std/bytes/ops.blood
++++ b/std/bytes/ops.blood
+@@ -82,6 +82,19 @@ pub fn std.bytes.mask64_4(d: [u8], at: u64, a: u8, b: u8, c: u8, e: u8) -> u64
+ /// hit, not a byte. Never reads past `to`.
+ @overflow(wrap)
+ pub fn std.bytes.find_non_ascii(d: [u8], from: u64, to: u64) -> u64 requires from <= to && to <= d.len ensures { r => r >= from && r <= to } {
++    if std.os.small_code() {
++        let at: u64 = from
++        while to >= 16u64 && at <= to - 16u64 {
++            let m: u32 = (std.simd.u8x16.load(d, at) >= 128u8).bitmask()
++            if m != 0u32 { return at + m.trailing_zeros().to_u64() }
++            at = at + 16u64
++        }
++        while at < to {
++            if d[at] >= 128u8 { return at }
++            at = at + 1u64
++        }
++        return to
++    }
+     let n: u64 = to - from;
+     let sub: [u8] = d[from..to];
+     let at: u64 = 0u64;
+@@ -448,6 +461,13 @@ pub fn std.bytes.find_any2(haystack: [u8], a: u8, b: u8) -> Option<u64> {
+ /// (which uses it for equal-length slices of any length).
+ @overflow(wrap)
+ priv fn common_prefix_len_long(a: [u8], b: [u8]) -> u64 {
++    if std.os.small_code() {
++        let n: u64 = if a.len < b.len { a.len } else { b.len }
++        let i: u64 = 0
++        while n >= 16u64 && i <= n - 16u64 && (std.simd.u8x16.load(a, i) != std.simd.u8x16.load(b, i)).bitmask() == 0u32 { i = i + 16u64 }
++        while i < n && a[i] == b[i] { i = i + 1 }
++        return i
++    }
+     let n: u64 = if a.len < b.len { a.len } else { b.len }
+     let sa: [u8] = a[0u64..n]
+     let sb: [u8] = b[0u64..n]
+@@ -574,6 +594,19 @@ priv fn find_simd_prefix(buf: [u8], from: u64, mid_to: u64, a: u8, b: u8, c: u8)
+ @inline(always)
+ @overflow(wrap)
+ pub fn std.bytes.find_byte(buf: [u8], from: u64, to: u64, needle: u8) -> u64 requires from <= to && to <= buf.len ensures { r => r >= from && r <= to } {
++    if std.os.small_code() {
++        let at: u64 = from
++        while to >= 16u64 && at <= to - 16u64 {
++            let m: u32 = (std.simd.u8x16.load(buf, at) == needle).bitmask()
++            if m != 0u32 { return at + m.trailing_zeros().to_u64() }
++            at = at + 16u64
++        }
++        while at < to {
++            if buf[at] == needle { return at }
++            at = at + 1u64
++        }
++        return to
++    }
+     let rem: u64 = to - from;
+     if rem < 16u64 {
+         find_byte_near(buf, from, to, needle)
+@@ -919,6 +952,19 @@ priv const BYTE_RANK: [u8; 256] = [
+ @inline
+ @overflow(wrap)
+ pub fn std.bytes.find(buf: [u8], from: u64, to: u64, needle: [u8]) -> u64 requires from <= to && to <= buf.len ensures { r => r >= from && r <= to } {
++    if std.os.small_code() {
++        let m: u64 = needle.len
++        if m == 0u64 { return from }
++        let at: u64 = from
++        while to - at >= m {
++            let last: u64 = to - m + 1
++            at = std.bytes.find_byte(buf, at, last, needle[0])
++            if at == last { return to }
++            if std.bytes.eq(buf[at..at + m], needle) { return at }
++            at = at + 1
++        }
++        return to
++    }
+     let m: u64 = needle.len;
+     if m == 0u64 {
+         from
+diff --git a/std/json/emit.blood b/std/json/emit.blood
+--- a/std/json/emit.blood
++++ b/std/json/emit.blood
+@@ -85,6 +85,21 @@ priv fn find_escape_wide(bytes: [u8], from: u64) -> u64 {
+ /// longer runs to `u8x16` / 128-byte `u8x32` SIMD scanning.
+ @inline @overflow(wrap)
+ pub fn std.json.find_escape(bytes: [u8], from: u64) -> u64 {
++    if std.os.small_code() {
++        let n: u64 = bytes.len
++        let i: u64 = if from < n { from } else { n }
++        while n >= 16u64 && i <= n - 16u64 {
++            let v: simd<u8, 16> = std.simd.u8x16.load(bytes, i)
++            let m: u32 = ((v < 32u8) | (v == '"') | (v == '\\')).bitmask()
++            if m != 0u32 { return i + m.trailing_zeros().to_u64() }
++            i = i + 16u64
++        }
++        while i < n {
++            if needs_json_escape(bytes[i]) { return i }
++            i = i + 1u64
++        }
++        return n
++    }
+     let n: u64 = bytes.len
+     if from >= n { return n }
+     let rem: u64 = n - from
+@@ -126,6 +141,10 @@ priv fn json_put_byte(mut out: [u8], mut at: u64, b: u8) {
+ /// Copies `count < 8` bytes from `src[from..]` into `dst[at..]` and returns `at + count`.
+ @inline(always) @overflow(wrap)
+ priv fn copy_tiny_bytes(mut dst: [u8], at: u64, src: [u8], from: u64, count: u64) -> u64 {
++    if std.os.small_code() {
++        copy_bytes_range(mut dst, at, src, from, count)
++        return at + count
++    }
+     if count >= 4 {
+         store_u32_le(mut dst, at, std.bytes.load_u32_le(src, from))
+         store_u32_le(mut dst, at + count - 4, std.bytes.load_u32_le(src, from + count - 4))
+@@ -384,6 +403,13 @@ priv fn copy_plain_run_wide(mut out: [u8], mut at: u64, src: [u8], from: u64) ->
+ /// shorter strings stay inline in a single fused SWAR scan-and-copy pass.
+ @inline @overflow(wrap)
+ priv fn copy_plain_run(mut out: [u8], mut at: u64, src: [u8], from: u64) -> u64 {
++    if std.os.small_code() {
++        let esc: u64 = std.json.find_escape(src, from)
++        let run: u64 = if esc - from <= out.len - at { esc - from } else { out.len - at }
++        copy_bytes_range(mut out, at, src, from, run)
++        at = at + run
++        return from + run
++    }
+     let n: u64 = src.len
+     let out_n: u64 = out.len
+     if from < n && n - from >= 32 && at <= out_n && out_n - at >= n - from {
+@@ -448,6 +474,29 @@ priv fn str_encoded_tail_len(src: [u8], from: u64) -> u64 {
+ /// Finishes an escaped string after the opening `"` and plain prefix `src[0..esc0]` are written.
+ @overflow(wrap)
+ priv fn put_str_escaped(mut out: [u8], mut at: u64, src: [u8], esc0: u64) {
++    if std.os.small_code() {
++        let i: u64 = 0
++        let dst: u64 = at
++        loop {
++            let to: u64 = std.json.find_escape(src, i)
++            put_range(mut out, mut dst, src, i, to)
++            if to >= src.len { break }
++            let c: u8 = src[to]
++            i = to + 1
++            let short: u8 = if c < ' ' { ESC_SHORT[c.to_u64()] } else { c }
++            json_put_byte(mut out, mut dst, '\\')
++            if short != 0 { json_put_byte(mut out, mut dst, short) } else {
++                json_put_byte(mut out, mut dst, 'u')
++                json_put_byte(mut out, mut dst, '0')
++                json_put_byte(mut out, mut dst, '0')
++                json_put_byte(mut out, mut dst, '0' | (c >> 4))
++                json_put_byte(mut out, mut dst, std.enc.hex_digit_lower(c.to_u64()))
++            }
++        }
++        json_put_byte(mut out, mut dst, '"')
++        at = dst
++        return
++    }
+     let n: u64 = src.len
+     let out_n: u64 = out.len
+     let pos: u64 = esc0
+@@ -500,6 +549,12 @@ priv fn put_str_escaped(mut out: [u8], mut at: u64, src: [u8], esc0: u64) {
+ /// Out-of-line slow path for [[put_str_bytes_at]]: handles `bytes.len > 32`, escapes, and truncation.
+ @overflow(wrap)
+ priv fn put_str_bytes_slow(mut out: [u8], pos: u64, bytes: [u8]) -> u64 {
++    if std.os.small_code() {
++        let at: u64 = pos
++        json_put_byte(mut out, mut at, '"')
++        put_str_escaped(mut out, mut at, bytes, 0)
++        return at
++    }
+     let at: u64 = pos
+     if at >= out.len { sat_add_at(mut at, std.json.bytes_encoded_len(bytes)); return at }
+     let n: u64 = bytes.len
+@@ -507,7 +562,7 @@ priv fn put_str_bytes_slow(mut out: [u8], pos: u64, bytes: [u8]) -> u64 {
+     if room >= 2 && room - 2 >= n {
+         out[at] = '"'
+         at += 1
+-        let esc: u64 = if n >= 32 {
++        let esc: u64 = if n >= 32 && !std.os.small_code() {
+             copy_plain_run_wide(mut out, mut at, bytes, 0)
+         } else {
+             copy_plain_run(mut out, mut at, bytes, 0)
+@@ -525,6 +580,9 @@ priv fn put_str_bytes_slow(mut out: [u8], pos: u64, bytes: [u8]) -> u64 {
+ /// Handles plain `<= 32` B strings inline with a single fused overlapping SWAR/SIMD scan-and-copy.
+ @inline(always) @overflow(wrap)
+ priv fn put_str_bytes_at(mut out: [u8], pos: u64, bytes: [u8]) -> u64 {
++    if std.os.small_code() {
++        return put_str_bytes_slow(mut out, pos, bytes)
++    }
+     let n: u64 = bytes.len
+     let out_n: u64 = out.len
+     if n <= 32 && pos < out_n && out_n - pos >= n + 2 {
+diff --git a/std/json/parse.blood b/std/json/parse.blood
+--- a/std/json/parse.blood
++++ b/std/json/parse.blood
+@@ -259,6 +259,11 @@ priv fn skip_indent(bytes: [u8], p: u64) -> u64 {
+ 
+ @inline(always) @overflow(wrap)
+ pub fn std.json.skip_ws(bytes: [u8], at: u64) -> u64 {
++    if std.os.small_code() {
++        let i: u64 = at
++        while i < bytes.len && std.json.is_ws(bytes[i]) { i = i + 1 }
++        return i
++    }
+     let n: u64 = bytes.len
+     if at >= n { return at }
+     let c: u8 = bytes[at]
+@@ -334,6 +339,21 @@ priv fn stop_at_slow(bytes: [u8], from: u64) -> u64 {
+ 
+ @inline(always) @overflow(wrap)
+ pub fn std.json.stop_at(bytes: [u8], from: u64) -> u64 {
++    if std.os.small_code() {
++        let n: u64 = bytes.len
++        let i: u64 = if from < n { from } else { n }
++        while n >= 16u64 && i <= n - 16u64 {
++            let v: simd<u8, 16> = std.simd.u8x16.load(bytes, i)
++            let m: u32 = ((v < 32u8) | (v == '"') | (v == '\\') | (v >= 128u8)).bitmask()
++            if m != 0u32 { return i + m.trailing_zeros().to_u64() }
++            i = i + 16u64
++        }
++        while i < n {
++            if needs_json_escape(bytes[i]) || bytes[i] >= 128u8 { return i }
++            i = i + 1u64
++        }
++        return n
++    }
+     let n: u64 = bytes.len
+     if n >= 16 && from <= n - 16 {
+         let v: simd<i8, 16> = std.simd.i8x16.load(bytes, from)
+@@ -717,6 +737,11 @@ priv fn digit_run_end_slow(bytes: [u8], from: u64) -> u64 {
+ /// runs past 16 digits or within 15 bytes of EOF to `digit_run_end_slow`.
+ @inline @overflow(wrap)
+ priv fn std.json.digit_run_end(bytes: [u8], start: u64) -> u64 {
++    if std.os.small_code() {
++        let i: u64 = start
++        while i < bytes.len && is_ascii_digit_fast(bytes[i]) { i = i + 1 }
++        return i
++    }
+     let n: u64 = bytes.len
+     if start <= n && n - start >= 16 {
+         let bad0: u64 = swar_non_digits(std.bytes.load_u64_le(bytes, start))
+@@ -784,7 +809,7 @@ priv fn scan_number_core(bytes: [u8], at: u64) -> ScanOutcome {
+     let v0: simd<u8, 16> = std.simd.u8x16.splat(48)
+     let v10: simd<u8, 16> = std.simd.u8x16.splat(10)
+     if d0 != '0' {
+-        if n - i < 16 { return scan_number_int_slow(bytes, i) }
++        if n - i < 16 || std.os.small_code() { return scan_number_int_slow(bytes, i) }
+         let v: simd<u8, 16> = std.simd.u8x16.load(bytes, i)
+         let non = ((v - v0) >= v10).bitmask()
+         if non != 0 {
+@@ -800,7 +825,7 @@ priv fn scan_number_core(bytes: [u8], at: u64) -> ScanOutcome {
+     }
+     if i < n && bytes[i] == '.' {
+         let fs = i + 1
+-        if n - fs < 16 { return scan_number_frac_slow(bytes, fs, .Required) }
++        if n - fs < 16 || std.os.small_code() { return scan_number_frac_slow(bytes, fs, .Required) }
+         let v: simd<u8, 16> = std.simd.u8x16.load(bytes, fs)
+         let non = ((v - v0) >= v10).bitmask()
+         if non == 0 { return scan_number_frac_slow(bytes, fs + 16, .Optional) }
+@@ -1001,6 +1026,9 @@ priv const JSON_UTF8_SIMD_MIN: u64 = 35u64;
+ /// delegates slices of at least `JSON_UTF8_SIMD_MIN` bytes to `std.bytes.is_valid_utf8`.
+ @overflow(wrap)
+ priv fn json_is_valid_utf8(s: [u8]) -> bool {
++    if std.os.small_code() {
++        return std.bytes.is_valid_utf8(s)
++    }
+     let n: u64 = s.len
+     if n >= JSON_UTF8_SIMD_MIN { return std.bytes.is_valid_utf8(s) }
+     let i: u64 = 0
+@@ -1167,6 +1195,16 @@ priv fn try_parse_f32_in(bytes: [u8], start: u64, mut out: f32) -> u64 {
+ /// `min(bytes.len, int_start + 19)`.
+ @inline(always) @overflow(wrap)
+ priv fn json_scan_digits_swar(bytes: [u8], int_start: u64, mut v: u64) -> u64 {
++    if std.os.small_code() {
++        let i: u64 = int_start + 1
++        while i < bytes.len && i - int_start < 19 {
++            let d: u8 = bytes[i] - '0'
++            if d > 9 { break }
++            v = v * 10 + d.to_u64()
++            i = i + 1
++        }
++        return i
++    }
+     let n: u64 = bytes.len
+     let i: u64 = int_start + 1
+     if i >= n { return i }
+diff --git a/std/map.blood b/std/map.blood
+--- a/std/map.blood
++++ b/std/map.blood
+@@ -390,6 +390,7 @@ priv fn map_place_vacant<K: std.Eq + std.Hash, V>(mut m: std.Map<K, V>, slot: u3
+         if m.idx.len() == 0 { return NO_ENTRY }
+     }
+     let mixed: u64 = swar_mix(std.Hash.hash(k))
++    if std.os.small_code() { return seek_slow<K, V>(m, k, mixed) }
+     let g2: u64 = mixed & (nw - 2)
+     let v0: simd<u8, 16> = ctrl_load16(m.ctrl, g2)
+     let ms: u32 = ctrl_match16(v0, swar_h2(mixed).to_u8())
+@@ -424,7 +425,7 @@ priv fn map_place_vacant<K: std.Eq + std.Hash, V>(mut m: std.Map<K, V>, slot: u3
+         let base: u64 = g2 << 3
+         let v: simd<u8, 16> = ctrl_load16(m.ctrl, g2)
+         let raw_ms: u32 = ctrl_match16(v, h2)
+-        let ms: u32 = if step2 == 0 { raw_ms & (raw_ms - 1u32) } else { raw_ms }
++        let ms: u32 = if step2 == 0 && !std.os.small_code() { raw_ms & (raw_ms - 1u32) } else { raw_ms }
+         while ms != 0u32 {
+             let s: u64 = base + ms.trailing_zeros().to_u64()
+             if s >= idx_len { return NO_ENTRY }
+@@ -444,6 +445,11 @@ priv fn map_place_vacant<K: std.Eq + std.Hash, V>(mut m: std.Map<K, V>, slot: u3
+ @inline
+ @overflow(wrap)
+ pub fn std.Map.get<K: std.Eq + std.Hash, V: std.Clone>(m: std.Map<K, V>, k: K) -> V fails { std.NotFound } {
++    if std.os.small_code() {
++        let i: u64 = seek<K, V>(m, k)
++        if i < m.values.len() { return m.values.get(i).clone() }
++        fail std.NotFound {}
++    }
+     let keys_len: u64 = m.keys.len()
+     if keys_len == 0 { fail std.NotFound {} }
+     let nw: u64 = m.ctrl.len()
+diff --git a/std/map/ops.blood b/std/map/ops.blood
+--- a/std/map/ops.blood
++++ b/std/map/ops.blood
+@@ -179,6 +179,10 @@ pub fn std.Map.with_value_mut<K, V>(mut m: Map<K, V>, i: u64, f: |mut V| -> ())
+ @inline
+ @overflow(wrap)
+ pub fn std.Map.put<K: std.Eq + std.Hash, V>(mut m: Map<K, V>, move k: K, move v: V) -> u64 {
++    if std.os.small_code() {
++        let mixed: u64 = swar_mix(std.Hash.hash(k))
++        return Map.put_slow<K, V>(mut m, move k, move v, mixed)
++    }
+     let mixed: u64 = swar_mix(std.Hash.hash(k))
+     let nw: u64 = m.ctrl.len()
+     if nw >= 2 && m.growth_left.to_i64() > 0 {
+diff --git a/std/map/table.blood b/std/map/table.blood
+--- a/std/map/table.blood
++++ b/std/map/table.blood
+@@ -199,7 +199,7 @@ priv fn reindex_index(mut ctrl: buf<u64>, mut idx: buf<u32>, mut growth_left: u6
+         let wi0: u64 = mixed & wmask
+         let w0: u64 = cw[wi0]
+         let f0: u64 = w0 & SWAR_HI
+-        if f0 != 0 {
++        if f0 != 0 && !std.os.small_code() {
+             let lane: u64 = f0.trailing_zeros() >> 3
+             cw[wi0] = w0 ^ ((0x80u64 | h2) << (lane << 3))
+             ix[((wi0 << 3) + lane) & smask] = i.to_u32()
+@@ -207,12 +207,12 @@ priv fn reindex_index(mut ctrl: buf<u64>, mut idx: buf<u32>, mut growth_left: u6
+             let sib0: u64 = (wi0 ^ 1) & wmask
+             let ws: u64 = cw[sib0]
+             let fs: u64 = ws & SWAR_HI
+-            if fs != 0 {
++            if fs != 0 && !std.os.small_code() {
+                 let lane: u64 = fs.trailing_zeros() >> 3
+                 cw[sib0] = ws ^ ((0x80u64 | h2) << (lane << 3))
+                 ix[((sib0 << 3) + lane) & smask] = i.to_u32()
+             } else {
+-                loop (raw: u64 = ((mixed & nmask) + 2) & nmask, step2: u64 = 2) {
++                loop (raw: u64 = if std.os.small_code() { mixed & nmask } else { ((mixed & nmask) + 2) & nmask }, step2: u64 = if std.os.small_code() { 0 } else { 2 }) {
+                     let g2: u64 = raw & nmask
+                     let wa: u64 = cw[g2]
+                     let fa: u64 = wa & SWAR_HI
+diff --git a/std/num.blood b/std/num.blood
+--- a/std/num.blood
++++ b/std/num.blood
+@@ -326,6 +326,9 @@ priv fn hash_bytes(s: str) -> u64 {
+ @inline
+ @overflow(wrap)
+ priv fn str_eq(a: str, b: str) -> bool {
++    if std.os.small_code() {
++        return a == b
++    }
+     let n: u64 = a.len
+     if n != b.len {
+         false
+diff --git a/std/os.blood b/std/os.blood
+--- a/std/os.blood
++++ b/std/os.blood
+@@ -682,3 +682,7 @@ pub fn std.os.shell_quote(x: str) -> str {
+     let len = out.len()
+     text_into_str(out.into_buf(), len)
+ }
++/// Whether this build asks for small code before fast code (`--opt z`). This patch answers `true`
++/// for every build; the compiler would answer by the optimisation level.
++@inline(always)
++pub fn std.os.small_code() -> bool { true }
+diff --git a/std/rt/str.blood b/std/rt/str.blood
+--- a/std/rt/str.blood
++++ b/std/rt/str.blood
+@@ -158,6 +158,12 @@ priv fn str_alloc(n: u64, site: u64) -> (u64, u64) {
+ /// every clone site cost `str_join` 19% more instructions and `str_push` 25%.
+ @overflow(wrap)
+ pub fn str_clone_val(data: u64, len: u64, cap: u64) -> (u64, u64, u64) {
++    if std.os.small_code() {
++        if cap.to_i64() <= 0i64 && cap != STR_CAP_BORROWED { return (data, len, cap) }
++        if len == 0u64 { return (0u64, 0u64, 0u64) }
++        if len <= 23u64 { return str_small_words(data, len) }
++        return str_clone_val_slow(data, len)
++    }
+     if cap.to_i64() <= 0i64 && cap != STR_CAP_BORROWED { return (data, len, cap) }
+     if len == 0u64 { return (0u64, 0u64, 0u64) }
+     if len <= 23u64 { return str_small_words(data, len) }
+@@ -272,6 +278,15 @@ priv fn str_store_u32(p: u64, off: u64, w: u64) {
+ @inline(always)
+ @overflow(wrap)
+ priv fn str_small_word(src: u64, at: u64, k: u64) -> u64 {
++    if std.os.small_code() {
++        let w: u64 = 0
++        let i: u64 = if k > 8u64 { 8u64 } else { k }
++        while i > 0u64 {
++            i = i - 1u64
++            w = (w << 8u64) | rt_load_u8(src, at + i).to_u64()
++        }
++        return w
++    }
+     if k >= 8u64 { rt_load_u64(src, at) }
+     else if k == 0u64 { 0u64 }
+     else if k >= 4u64 { str_load_u32(src, at) | (str_load_u32(src, at + k - 4u64) << ((k - 4u64) << 3u64)) }
+@@ -435,6 +450,10 @@ priv fn str_join_alloc(p: u64, n: u64, q: u64, m: u64, site: u64) -> str {
+ @inline(always)
+ @overflow(wrap)
+ priv fn str_copy_to(dst: u64, src: u64, n: u64) {
++    if std.os.small_code() {
++        rt_memcpy(dst, 0u64, src, 0u64, n)
++        return
++    }
+     if n > 32u64 {
+         rt_memcpy(dst, 0u64, src, 0u64, n)
+     } else if n >= 16u64 {
+@@ -498,13 +517,13 @@ pub fn str_push_bytes(place: u64, q: u64, n: u64, site: u64) -> str {
+     if cap.to_i64() > 0i64 && len <= cap && n <= cap - len {
+         let p: u64 = rt_load_u64(place, STR_DATA * 8u64);
+         if p != 0u64 {
+-            if n == 1u64 {
++            if n == 1u64 && !std.os.small_code() {
+                 let next: u64 = len + n;
+                 rt_store_u8(p, len, rt_load_u8(q, 0u64));
+                 rt_store_u64(place, STR_LEN * 8u64, next);
+                 return rt_str_from_parts(p, next, cap)
+             }
+-            if n > 32u64 { return str_push_bytes_long(place, p, len, cap, q, n) }
++            if n > 32u64 && !std.os.small_code() { return str_push_bytes_long(place, p, len, cap, q, n) }
+             str_copy_to(p + len, q, n);
+             rt_store_u64(place, STR_LEN * 8u64, len + n);
+             return rt_str_from_parts(p, len + n, cap)
+diff --git a/std/slice.blood b/std/slice.blood
+--- a/std/slice.blood
++++ b/std/slice.blood
+@@ -141,6 +141,15 @@ priv fn copy_bytes_bulk(mut dst: [u8], src: [u8], n: u64) {
+ @inline(always)
+ @overflow(wrap)
+ priv fn copy_bytes_upto(mut dst: [u8], src: [u8], n: u64) {
++    if std.os.small_code() {
++        if n > dst.len || n > src.len { return }
++        let i: u64 = 0
++        while i < n {
++            dst[i] = src[i]
++            i = i + 1
++        }
++        return
++    }
+     if n > dst.len || n > src.len { return }
+     if n >= 32u64 {
+         copy_bytes_bulk(mut dst, src, n)
+diff --git a/std/text.blood b/std/text.blood
+--- a/std/text.blood
++++ b/std/text.blood
+@@ -1232,6 +1232,26 @@ pub fn std.text.repeat(s: str, n: u64) -> str {
+ /// `ascii_prefix_end` + `std.bytes.utf8_step` for the remainder (Unicode §3.9 Table 3-7).
+ @overflow(wrap)
+ priv fn from_utf8_lossy_from(bytes: [u8], first_err: u64) -> str {
++    if std.os.small_code() {
++        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len + 16u64)
++        let i: u64 = 0
++        let good: u64 = 0
++        while i < bytes.len {
++            i = std.bytes.find_non_ascii(bytes, i, bytes.len)
++            if i == bytes.len { break }
++            try { i = i + std.bytes.utf8_step(bytes, i)? } catch {
++                std.Malformed { at } => {
++                    out.push_bytes(bytes[good..i])
++                    out.push_str("\u{FFFD}")
++                    i = if at > i { if at < bytes.len { at } else { bytes.len } } else { i + 1 }
++                    good = i
++                }
++            }
++        }
++        out.push_bytes(bytes[good..i])
++        let out_len: u64 = out.len()
++        return text_into_str(out.into_buf(), out_len)
++    }
+     let n: u64 = bytes.len;
+     let err: u64 = if first_err <= n { first_err } else { n };
+     let first_bad: u64 = std.bytes.utf8_rewind_incomplete(bytes, err);
+diff --git a/std/text/fmt.blood b/std/text/fmt.blood
+--- a/std/text/fmt.blood
++++ b/std/text/fmt.blood
+@@ -95,6 +95,15 @@ priv fn swar_write_20(mut dst: [u8], x: u64) -> u32 {
+ /// The number of decimal digits of `x`, including one for zero.
+ @inline(always)
+ pub fn std.text.decimal_len(x: u64) -> u64 {
++    if std.os.small_code() {
++        let n: u64 = 1
++        let v: u64 = x
++        while v >= 10 {
++            v = v / 10
++            n = n + 1
++        }
++        return n
++    }
+     let t: u64 = 64u64.wrapping_sub((x | 1).leading_zeros()).wrapping_mul(1233) >> 12;
+     t.wrapping_add(1).wrapping_sub(if x < DEC_POW10[t] { 1 } else { 0 })
+ }
+@@ -150,6 +159,19 @@ priv fn push_u64_large(mut s: str, x: u64) {
+ @inline
+ @overflow(wrap)
+ pub fn std.text.push_u64(mut s: str, x: u64) {
++    if std.os.small_code() {
++        let tmp: [u8; 20] = [0u8; 20]
++        let at: u64 = 20
++        let v: u64 = x
++        loop {
++            at = at - 1
++            tmp[at] = 48u8 + (v % 10).to_u8()
++            v = v / 10
++            if v == 0 { break }
++        }
++        s.push(raw_str_view(tmp[at..20]))
++        return
++    }
+     if x < 100u64 {
+         let p: u64 = x << 1u64
+         let lo: u64 = if x < 10u64 { p + 1u64 } else { p }
+@@ -405,6 +427,9 @@ priv fn write_decimal_mid_small(mut out: [u8], at: u64, x: u64) -> u64 {
+ @overflow(wrap)
+ priv fn write_decimal_fit20(mut out: [u8], at: u64, x: u64, spare: bool) -> u64
+     requires at <= out.len && out.len - at >= 20u64 {
++    if std.os.small_code() {
++        return std.text.write_decimal(mut out, at, x)
++    }
+     if x >= 10000000000000000u64 {
+         let hi4: u32 = (x / 10000000000000000u64).to_u32();
+         let off: u64 = hi4_leading_zeros(hi4);
+@@ -458,6 +483,17 @@ priv fn write_i64_fit21(mut out: [u8], at: u64, x: i64) -> u64
+ @inline
+ @overflow(wrap)
+ pub fn std.text.write_decimal(mut out: [u8], at: u64, x: u64) -> u64 {
++    if std.os.small_code() {
++        let end: u64 = at + std.text.decimal_len(x)
++        let i: u64 = end
++        let v: u64 = x
++        while i > at {
++            i = i - 1
++            if i < out.len { out[i] = 48u8 + (v % 10).to_u8() }
++            v = v / 10
++        }
++        return end
++    }
+     if at <= out.len && out.len - at >= 20u64 {
+         return write_decimal_fit20(mut out, at, x, false)
+     };
+@@ -510,6 +546,10 @@ pub fn std.text.i64_len(x: i64) -> u64 {
+ /// stack-buffered SSO paths with zero Arena or intermediate heap allocations.
+ @overflow(wrap)
+ pub fn std.text.push_i64(mut s: str, x: i64) {
++    if std.os.small_code() {
++        if x < 0 { s.push("-"); s.push_u64(std.i64.unsigned_abs(x)) } else { s.push_u64(x.to_u64()) }
++        return
++    }
+     if x < 0 {
+         let mag: u64 = std.i64.unsigned_abs(x);
+         if mag >= 10000000000000000u64 {
+diff --git a/std/text/split.blood b/std/text/split.blood
+--- a/std/text/split.blood
++++ b/std/text/split.blood
+@@ -58,6 +58,19 @@ priv fn find_sep_end(s: str, start: u64, to: u64, sep: str, single: bool, b: u8)
+ /// Every cut is a UTF-8 scalar boundary because `b < 0x80` never appears inside a multi-byte scalar.
+ @overflow(wrap)
+ priv fn split_single_byte(s: str, b: u8, n: u64, first: u64) -> Vec<str> requires b < 0x80u8 {
++    if std.os.small_code() {
++        let sb: [u8] = s
++        let parts: Vec<str> = Vec.with_capacity(std.bytes.count_byte(sb, b) + 1u64)
++        let start: u64 = 0
++        let at: u64 = first
++        loop {
++            parts.push(raw_str_view(sb[start..at]))
++            if at == n { break }
++            start = at + 1u64
++            at = std.bytes.find_byte(sb, start, n, b)
++        }
++        return parts
++    }
+     let sb: [u8] = s
+     let start: u64 = first + 1u64
+     let rest: u64 = n - start

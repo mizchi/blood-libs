@@ -294,6 +294,8 @@ It is not a guarantee. Blood can compile one package as several object files, an
 - **Leave SIMD on.** With `BLOOD_CPU=-mno-simd128` the same module took 74,333 bytes in place of 41,812, because the vectors of the standard library are then taken apart lane by lane.
 - **Look at what the standard library brings.** A `Map` costs about 6 KB, the check for UTF-8 about 4 KB, and JSON much more.
 
+[How small can WebAssembly from Blood get?](blood-wasm-size.md) measures what is left after that. A standard library with shorter loops would take off another third.
+
 ### Keep it fast
 
 - `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` on a helper in a test makes the test fail if someone adds an allocation. Put it on the helper, not on the hot function, because it stops inlining.
