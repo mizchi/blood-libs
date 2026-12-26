@@ -31,10 +31,13 @@ pub enum Error {
 pub struct Problem { value: str, rule: str, missing: Option<str> }
 
 /// A schema made ready by `compile`.
-pub struct Schema { nodes: Vec<Node>, remembers: bool }
+/// `dynamic` tells whether a `$dynamicRef` depends on the way to it.
+pub struct Schema { nodes: Vec<Node>, remembers: bool, dynamic: bool }
 
-// home は、$id で区切られた文書のどれに属すか。
-priv struct Node { home: u64, tests: Vec<Test>, parts: Vec<Part> }
+// home は、$id で区切られた文書のどれに属すか。mask は許す型で、more は型のほかにも tests があるか。
+// leaf は、型だけを見ればよい節での mask で、ほかの節では 0。
+// near は、parts が値の中身だけを見るか。そうでなければ、同じ値を別の節でも調べる。
+priv struct Node { home: u64, tests: Vec<Test>, parts: Vec<Part>, mask: u64 = ALL, more: bool = false, near: bool = true, leaf: u64 = 0 }
 
 // 値そのものだけを見る規則。
 priv struct Test { at: str, rule: Rule }
@@ -105,7 +108,23 @@ pub fn compile(schema: std.json.Value) -> Schema fails { Error } {
         connect(mut b, schema, done)?
         done += 1
     }
-    Schema { nodes: move b.nodes, remembers: b.remembers }
+    let dynamic = false
+    for i in 0..b.nodes.len() {
+        let (mask, more, near) = (ALL, false, true)
+        for t in b.nodes[i].tests { if t.rule is .Types { mask: these } { mask &= these } else { more = true } }
+        for p in b.nodes[i].parts {
+            match p.step {
+                .Fields { .. } | .Names { .. } | .Items { .. } | .Contains { .. } | .Rest { .. } => {}
+                .Refer { inner, .. } => { near = false; if !inner.is_empty() { dynamic = true } }
+                _ => near = false
+            }
+        }
+        b.nodes[i].mask = mask
+        b.nodes[i].more = more
+        b.nodes[i].near = near
+        b.nodes[i].leaf = if more || !b.nodes[i].parts.is_empty() { 0 } else { mask }
+    }
+    Schema { nodes: move b.nodes, remembers: b.remembers, dynamic }
 }
 
 priv fn under(path: str, name: str) -> str { "$path/${name.replace("~", "~0").replace("/", "~1")}" }
@@ -301,6 +320,7 @@ priv fn read_count(v: std.json.Value) -> Option<u64> {
 
 priv const NUMBER: u64 = 1 << 5
 priv const INTEGER: u64 = 1 << 6
+priv const ALL: u64 = ~0
 priv const TYPES: [str; 7] = ["null", "boolean", "string", "array", "object", "number", "integer"]
 
 priv fn read_types(v: std.json.Value) -> Option<u64> {
@@ -560,19 +580,24 @@ priv fn mark(mut seen: Vec<bool>, i: u64) { if i < seen.len() { seen[i] = true }
 @inline(always)
 priv fn holds_all(node: Node, v: std.json.Value, seen: u64, mut w: Walk) -> bool fails { Error } {
     // 長い文字列や大きな入れ物は、見るだけでも時間がかかる。
-    let (kind, size): (u64, u64) = match v {
-        .Null => (1, 0)
-        .Bool { .. } => (2, 0)
-        .Str { value } => (4, value.len())
-        .List { items } => (8, items.len())
-        .Object { keys, .. } => (16, keys.len())
-        .Number { .. } => (NUMBER, 0)
-    }
+    let kind = kind_of(v)
+    let size: u64 = match v { .Str { value } => value.len(), .List { items } => items.len(), .Object { keys, .. } => keys.len(), _ => 0 }
     w.spend(1 + seen + size / 16)?
     if w.depth == MAX_DEPTH { fail .TooDeep }
+    let typed = node.mask & kind != 0 || node.mask & INTEGER != 0 && v is .Number { value } && is_whole(value.text)
+    if !w.loud && !(typed && node.more) { return typed }
+    holds_rest(node, v, typed, mut w)?
+}
+
+@inline(always)
+priv fn kind_of(v: std.json.Value) -> u64 {
+    match v { .Null => 1, .Bool { .. } => 2, .Str { .. } => 4, .List { .. } => 8, .Object { .. } => 16, .Number { .. } => NUMBER }
+}
+
+priv fn holds_rest(node: Node, v: std.json.Value, typed: bool, mut w: Walk) -> bool fails { Error } {
     let fine = true
     for t in node.tests {
-        if t.rule is .Types { mask } && mask & kind > 0 { continue }
+        if t.rule is .Types { .. } && typed { continue }
         if t.rule is .Required { given, names } {
             fine = has_all(v, given, names, t.at, mut w)? && fine
         } else if !holds(t.rule, v, mut w)? {
@@ -585,22 +610,126 @@ priv fn holds_all(node: Node, v: std.json.Value, seen: u64, mut w: Walk) -> bool
 }
 
 priv fn run(s: Schema, id: u64, v: std.json.Value, mut seen: Vec<bool>, mut w: Walk) -> bool fails { Error } {
+    if !w.loud && !s.remembers { return passes_or_not(s, id, v, mut w)? }
     let node = s.nodes[id]
     let fine = holds_all(node, v, seen.len(), mut w)?
     if node.parts.is_empty() || !fine && !w.loud { return fine }
-    w.depth += 1
-    w.open.push(id)
-    w.homes.push(node.home)
+    s.enter(node, id, mut w)
     for p in node.parts {
         if !follow(s, p, v, mut seen, mut w)? {
             fine = false
             if !w.loud { break }
         }
     }
-    w.homes.truncate(w.homes.len() - 1)
-    w.open.truncate(w.open.len() - 1)
-    w.depth -= 1
+    s.leave(node, mut w)
     fine
+}
+
+@inline(always)
+priv fn Schema.enter(s: Schema, node: Node, id: u64, mut w: Walk) {
+    w.depth += 1
+    if !node.near { w.open.push(id) }
+    if s.dynamic { w.homes.push(node.home) }
+}
+
+@inline(always)
+priv fn Schema.leave(s: Schema, node: Node, mut w: Walk) {
+    if s.dynamic { w.homes.truncate(w.homes.len() - 1) }
+    if !node.near { w.open.truncate(w.open.len() - 1) }
+    w.depth -= 1
+}
+
+// 違反を集めず、見た所も覚えないときの run。よくある規則だけを、短い道で調べる。
+// 節の多くは値そのものだけを見るので、そこまでは呼び出しを挟まない。
+@inline(always)
+priv fn passes(s: Schema, id: u64, v: std.json.Value, mut w: Walk) -> bool fails { Error } {
+    if s.nodes[id].leaf & kind_of(v) != 0 && w.depth < MAX_DEPTH {
+        w.spend(1)?
+        return true
+    }
+    if !holds_all(s.nodes[id], v, 0, mut w)? { return false }
+    s.nodes[id].parts.is_empty() || passes_parts(s, id, v, mut w)?
+}
+
+priv fn passes_parts(s: Schema, id: u64, v: std.json.Value, mut w: Walk) -> bool fails { Error } {
+    let node = s.nodes[id]
+    s.enter(node, id, mut w)
+    let fine = true
+    for p in node.parts {
+        fine = passes_part(s, p, v, mut w)?
+        if !fine { break }
+    }
+    s.leave(node, mut w)
+    fine
+}
+
+priv fn passes_or_not(s: Schema, id: u64, v: std.json.Value, mut w: Walk) -> bool fails { Error } { passes(s, id, v, mut w)? }
+
+@inline(always)
+priv fn passes_part(s: Schema, p: Part, v: std.json.Value, mut w: Walk) -> bool fails { Error } {
+    match p.step {
+        .Fields { named, patterns, others } if patterns.is_empty() => match v {
+            .Object { keys, values } => passes_fields(s, named, others, keys, values, mut w)?
+            _ => true
+        }
+        .Items { first, rest } => match v {
+            .List { items } => passes_items(s, first, rest, items, mut w)?
+            _ => true
+        }
+        .Any { nodes } => {
+            for node in nodes { if passes(s, node, v, mut w)? { return true } }
+            false
+        }
+        .Refer { node, inner } if inner.is_empty() => {
+            for i in w.since..w.open.len() { if w.open[i] == node { fail .Loop { at: p.at.clone() } } }
+            passes(s, node, v, mut w)?
+        }
+        _ => {
+            let none: Vec<bool> = []
+            follow(s, p, v, mut none, mut w)?
+        }
+    }
+}
+
+priv fn passes_fields(s: Schema, named: Map<str, u64>, others: Option<u64>, keys: buf<str>, values: buf<std.json.Value>, mut w: Walk) -> bool fails { Error } {
+    let (names, nodes) = (named.keys_view(), named.values_view())
+    let since = w.since
+    w.since = w.open.len()
+    let next: u64 = 0
+    let fine = true
+    for i in 0..keys.len() {
+        let at = place(named, names, keys[i], next)
+        let node = if at < names.len() { next = at + 1; nodes[at] } else { others ?? continue }
+        fine = passes(s, node, values[i], mut w)?
+        if !fine { break }
+    }
+    w.since = since
+    fine
+}
+
+priv fn passes_items(s: Schema, first: [u64], rest: Option<u64>, items: buf<std.json.Value>, mut w: Walk) -> bool fails { Error } {
+    let since = w.since
+    w.since = w.open.len()
+    let fine = true
+    for i in 0..items.len() {
+        let node = if i < first.len() { first[i] } else { rest ?? break }
+        fine = passes(s, node, items[i], mut w)?
+        if !fine { break }
+    }
+    w.since = since
+    fine
+}
+
+// 名前 key の規則の番号。なければ names の数。値の名前は、たいてい規則と同じ順に並ぶので、next から探す。
+@inline(always)
+priv fn place(named: Map<str, u64>, names: [str], key: str, next: u64) -> u64 {
+    // 任意の名前が 1 つ 2 つ抜けていても、続きから見つかる。
+    let (at, ahead) = (next, std.num.min(next + 3, names.len()))
+    while at < ahead {
+        if same_text(names[at], key) { return at }
+        at += 1
+    }
+    named.index_of_str_opt(key) ?? names.len()
 }
 
 priv fn has_all(v: std.json.Value, given: Option<str>, names: [str], rule: str, mut w: Walk) -> bool fails { Error } {
@@ -617,12 +746,19 @@ priv fn has_all(v: std.json.Value, given: Option<str>, names: [str], rule: str, 
 }
 
 priv fn has(keys: buf<str>, name: str) -> bool {
-    let want: [u8] = name
-    for i in 0..keys.len() {
-        let key: [u8] = keys[i]
-        if key.len() == want.len() && key == want { return true }
-    }
+    for i in 0..keys.len() { if same_text(keys[i], name) { return true } }
     false
+}
+
+// 名前はたいてい短いので、呼び出しを挟まずに比べる。
+@inline(always)
+priv fn same_text(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    if n > 16 { return a == b }
+    if n >= 8 { return (std.bytes.load_u64_le(a, 0) ^ std.bytes.load_u64_le(b, 0)) | (std.bytes.load_u64_le(a, n - 8) ^ std.bytes.load_u64_le(b, n - 8)) == 0 }
+    if n >= 4 { return (std.bytes.load_u32_le(a, 0) ^ std.bytes.load_u32_le(b, 0)) | (std.bytes.load_u32_le(a, n - 4) ^ std.bytes.load_u32_le(b, n - 4)) == 0 }
+    n == 0 || (a[0] ^ b[0]) | (a[n / 2] ^ b[n / 2]) | (a[n - 1] ^ b[n - 1]) == 0
 }
 
 // v の i 番目の中身を調べる。
@@ -676,11 +812,10 @@ priv fn follow(s: Schema, p: Part, v: std.json.Value, mut seen: Vec<bool>, mut w
     match p.step {
         .Fields { named, patterns, others } => if v is .Object { keys, .. } {
             let names = named.keys_view()
-            // 値の名前は、たいてい規則と同じ順に並ぶ。
             let next: u64 = 0
             for i in 0..keys.len() {
                 let known = false
-                let at = if next < names.len() && names[next] == keys[i] { next } else { named.index_of_str_opt(keys[i]) ?? names.len() }
+                let at = place(named, names, keys[i], next)
                 if at < names.len() {
                     next = at + 1
                     known = true
@@ -798,8 +933,8 @@ priv fn pick(inner: Vec<(u64, u64)>, home: u64) -> Option<u64> {
 priv fn holds(rule: Rule, v: std.json.Value, mut w: Walk) -> bool fails { Error } {
     match rule {
         .Never => false
-        // ほかの型は、呼ぶ前に確かめてある。
-        .Types { mask } => if v is .Number { value } { mask & INTEGER > 0 && is_whole(value.text) } else { false }
+        // 合うかどうかは、呼ぶ前に確かめてある。
+        .Types { .. } => false
         .Among { values } => {
             for x in values { if json_value.equal(x, v) { return true } }
             false
@@ -818,7 +953,8 @@ priv fn holds(rule: Rule, v: std.json.Value, mut w: Walk) -> bool fails { Error 
         .MultipleOf { by, exponent } => if v is .Number { value } { is_multiple(value.text, by, exponent) } else { true }
         .Size { of, low, by } => {
             let size = match (of, v) {
-                (.Text, .Str { value }) => std.text.char_count(value)
+                // 1 文字は 1 から 4 バイトなので、たいてい数えなくても分かる。
+                (.Text, .Str { value }) => if value.len() < by || (value.len() + 3) / 4 > by { value.len() } else { std.text.char_count(value) }
                 (.List, .List { items }) => items.len()
                 (.Object, .Object { keys, .. }) => positions(keys).len()
                 _ => return true
