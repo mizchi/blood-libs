@@ -122,7 +122,6 @@ The copyright and licence are those of the original crate. Where a crate offers 
 | roff | 1.1.1 | MIT OR Apache-2.0 | Copyright (c) Individual contributors |
 | ron | 0.12.3 | MIT OR Apache-2.0 | Copyright (c) 2017 RON developers |
 | ropey | 1.6.1 | MIT | Copyright (c) 2017 Nathan Vegdahl |
-| rpds | 1.2.1 | MIT | Copyright (c) 2025 Diogo Sousa |
 | rstar | 0.14.0 | MIT OR Apache-2.0 | Authors: Stefan Altmayer, The Georust Developers |
 | rust-ini | 0.21.3 | MIT | Copyright (c) 2014 Y. T. CHUNG |
 | rust-stemmers | 1.2.0 | MIT/BSD-3-Clause | Copyright (c) 2017 Jakob Demler |

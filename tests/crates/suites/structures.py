@@ -26,21 +26,6 @@ def ranked_set():
         yield {"op": "ranked_set", "ys": _nums(rng.choice((10, 400)), 300), "xs": _steps(30, rng.choice((5, 6)), 300)}
 
 
-def persistent_map():
-    for _ in range(2000):
-        yield {"op": "persistent_map", "xs": _steps(40, rng.choice((4, 7)), rng.choice((9, 60)), 9, 40)}
-
-
-def persistent_sorted():
-    for _ in range(2000):
-        yield {"op": "persistent_sorted", "xs": _steps(40, rng.choice((4, 7)), rng.choice((9, 60)), 9, 40)}
-
-
-def persistent_vector():
-    for _ in range(1000):
-        yield {"op": "persistent_vector", "xs": _steps(25, rng.choice((6, 7)), rng.choice((9, 1200)), 40)}
-
-
 def suffix_array():
     for i in range(3000):
         text = string(rng.choice(("a", "ab", "abc", "abcdefgh", "a\x00é")), rng.choice((5, 40, 300)))

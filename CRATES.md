@@ -1,6 +1,6 @@
 # Porting the top crates of crates.io to Blood
 
-[`pkgs/`](pkgs) holds, among others, ports of top crates from crates.io that neither `std` nor the official `pkg/*` packages of Blood 0.0.23 provide. There are 178 so far. Rust is not needed at run time: it is only used to compare against the original crates.
+[`pkgs/`](pkgs) holds, among others, ports of top crates from crates.io that neither `std` nor the official `pkg/*` packages of Blood 0.0.23 provide. There are 177 so far. Rust is not needed at run time: it is only used to compare against the original crates.
 
 - [Ranks and selection](#ranks-and-selection)
 - [Ported crates](#ported-crates)
@@ -168,7 +168,6 @@ The ports do not copy the original APIs. They follow Blood conventions, with def
 | 2210 | [`unicode-security`](pkgs/security) | `security` | 1.26 | Finds identifiers that cannot be told apart by eye (UTS #39) |
 | 2211 | [`linkify`](pkgs/linkify) | `linkify` | 1.11 | The ranges of URLs and email addresses in text |
 | 2225 | [`maxminddb`](pkgs/maxminddb) | `maxminddb` | 1.18 | Looks up the country or organization of an IP address in `.mmdb` files such as GeoLite2 |
-| 2258 | [`rpds`](pkgs/persistent) | `persistent` | 5.38 | Maps and lists where every change gives a new version and the old ones stay |
 | 2274 | [`graphql-parser`](pkgs/graphql) | `graphql` | 1.67 | Reads and writes GraphQL queries and schemas |
 | 2279 | [`pretty-hex`](pkgs/pretty_hex) | `pretty_hex` | 1.55 | Shows bytes in hexadecimal with addresses and characters |
 | 2310 | [`priority-queue`](pkgs/priority_queue) | `priority_queue` | 0.98 | A priority queue whose waiting items can be found by key, given another priority or removed |
@@ -259,6 +258,7 @@ These look portable but have not been started.
 | 1163 | `urlpattern` | Matching URLs against patterns |
 | 1197 | `ico` | Windows icons |
 | 1404 | `deflate64` | Deflate with a 64 KiB window |
+| 1614 | `imbl` | Lists and maps that share their parts with older versions of themselves |
 | 1642 | `tabled` | Tables drawn with characters |
 | 1819 | `tiktoken-rs` | The tokenizer of OpenAI |
 | 1940, 2828 | `calamine`, `rust_xlsxwriter` | Excel files |
@@ -280,13 +280,13 @@ python3 bench/crates.py --check 1000 # compare the data structures on random inp
 just crates-tables                   # regenerate the *_data.blood files
 ```
 
-[A Python script](tests/crates/check.py) generates the inputs and gives the same ones to [a program that calls the original crates](tests/crates/src/main.rs) and [a program that calls the Blood versions](tests/crates/oracle.blood), then compares the outputs. There are about 1.37 million inputs. The random seed is fixed, so the inputs are always the same. Rust and Python 3 are required.
+[A Python script](tests/crates/check.py) generates the inputs and gives the same ones to [a program that calls the original crates](tests/crates/src/main.rs) and [a program that calls the Blood versions](tests/crates/oracle.blood), then compares the outputs. There are about 1.39 million inputs. The random seed is fixed, so the inputs are always the same. Rust and Python 3 are required.
 
 About 40,000 of the outputs are not byte-for-byte equal but count as a match. Floating point results may differ in the last few digits. Where the original crate has a mistake or departs from the specification, the port follows the specification and its README says so under "Differences". Those parts are either left out of the comparison, or compared after correcting the output of the original.
 
 Sixteen of the data structures are compared in another way. `python3 bench/crates.py --check 1000` makes 1,000 random lists of operations for each of them, gives them to the crate and to the port in one process, and shows the shortest list it can find for which they differ. Where the crate has a format, the bytes must be the same too.
 
-[Speed of the ports against the original crates](bench/CRATES.md) compares the time of all 154 packages, with the same outputs.
+[Speed of the ports against the original crates](bench/CRATES.md) compares the time of all 153 packages, with the same outputs.
 
 Tables such as character properties and encodings are in the `*_data.blood` files. They are generated from [crates with pinned versions](tests/crates/Cargo.toml) and are not edited by hand.
 

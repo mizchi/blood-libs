@@ -18,7 +18,7 @@ just crates-bench --check 1000 # do not measure: compare the data structures on 
 Intel Xeon 2.80 GHz (a virtual machine with 4 cores), Ubuntu 24.04, Blood 0.0.23, Rust 1.97.0. Times are for one pass over the input. "Ratio" is the time of the original divided by the time of the port: **above 1 the port is faster, below 1 it is slower**.
 
 <!-- results -->
-254 scenes from 154 packages. The port is more than 1.1 times as fast in 163, about the same in 60, and slower in 31, of which 2 are more than 5 times slower. The median ratio is 1.25.
+251 scenes from 153 packages. The port is more than 1.1 times as fast in 160, about the same in 60, and slower in 31, of which 2 are more than 5 times slower. The median ratio is 1.24.
 
 | Package and scene | What is measured | Original | Its time | Port | Ratio |
 | --- | --- | --- | ---: | ---: | ---: |
@@ -182,9 +182,6 @@ Intel Xeon 2.80 GHz (a virtual machine with 4 cores), Ubuntu 24.04, Blood 0.0.23
 | [`otp`](../pkgs/otp) `totp` | 500 codes with SHA-1 | `totp-rs` 6.0.0 | 274 µs | 197 µs | 1.39 |
 | [`permutation`](../pkgs/permutation) `apply` | Move 5,000 numbers to an order and back | `permutation` 0.4.1 | 44.7 µs | 45.5 µs | 0.98 |
 | [`permutation`](../pkgs/permutation) `sort` | The order that sorts 5,000 numbers | `permutation` 0.4.1 | 141 µs | 68.0 µs | 2.07 |
-| [`persistent`](../pkgs/persistent) `map` | Insert 5,000 entries keeping every version, read them from the last | `rpds` 1.2.1 | 5.43 ms | 1.07 ms | 5.06 |
-| [`persistent`](../pkgs/persistent) `sorted` | Insert 5,000 entries in order of keys, keeping every version | `rpds` 1.2.1 | 11.9 ms | 2.21 ms | 5.38 |
-| [`persistent`](../pkgs/persistent) `vector` | Push 5,000 items and change each, keeping every version | `rpds` 1.2.1 | 10.3 ms | 930 µs | 11.08 |
 | [`plist`](../pkgs/plist) `parse_binary` | 300 records | `plist` 1.11.0 | 907 µs | 1.09 ms | 0.83 |
 | [`plist`](../pkgs/plist) `parse_xml` | 300 records | `plist` 1.11.0 | 2.25 ms | 2.17 ms | 1.04 |
 | [`plist`](../pkgs/plist) `write_binary` | 300 records | `plist` 1.11.0 | 623 µs | 481 µs | 1.29 |
@@ -280,7 +277,7 @@ Intel Xeon 2.80 GHz (a virtual machine with 4 cores), Ubuntu 24.04, Blood 0.0.23
 
 ## What made ports slow, and what fixed them
 
-In the first measurement, 68 scenes took more than twice as long as the crate, and the median ratio was 0.78. Now it is 7 scenes, all of them AES, and the median is 1.25. The instructions each function executes were counted with Valgrind, and the code was read. Most of the slow ones had one of these causes. The numbers are the ratios before and after the change, so they can differ a little from the table above, which was measured later.
+In the first measurement, 68 scenes took more than twice as long as the crate, and the median ratio was 0.78. Now it is 7 scenes, all of them AES, and the median is 1.24. The instructions each function executes were counted with Valgrind, and the code was read. Most of the slow ones had one of these causes. The numbers are the ratios before and after the change, so they can differ a little from the table above, which was measured later.
 
 | Cause | Scenes | Change |
 | --- | --- | --- |
@@ -318,7 +315,6 @@ Three more use a function that was added to the port for this. `maxminddb.lookup
 
 - `twofish` first prepares tables that depend on the key. The crate computes every byte again.
 - `bimap` in Rust uses the maps of the standard library, whose SipHash resists chosen keys but is slow for small numbers.
-- `persistent` keeps the parts of all versions together in a few lists. The crate allocates each part on its own and counts the references to it.
 - A port often does less than the crate. The READMEs of the ports say how they differ. Read a high ratio as "fast enough", not as "better".
 
 ## How much the version and the options matter

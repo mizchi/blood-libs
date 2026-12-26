@@ -72,31 +72,6 @@ pub fn all() -> Vec<Bench> {
                 i.xs.iter().fold(0, |s, x| mix(mix(s, r.rank(x).unwrap() as u64), *r.get_by_index(*x as usize % n).unwrap()))
             }))
         }),
-        bench("persistent.map", "rpds", "Insert 5,000 entries keeping every version, read them from the last", Input::nums(numbers(5000, 1 << 30)), |i, t, out| {
-            out.num(t.time(i, |i| {
-                let mut made = vec![rpds::HashTrieMap::<u64, u64>::new()];
-                i.xs.iter().enumerate().for_each(|(k, x)| made.push(made[k].insert(*x, k as u64)));
-                let last = made.last().unwrap();
-                i.xs.iter().fold(made[2500].size() as u64, |s, x| mix(s, *last.get(x).unwrap()))
-            }))
-        }),
-        bench("persistent.sorted", "rpds", "Insert 5,000 entries in order of keys, keeping every version", Input::nums(numbers(5000, 1 << 30)), |i, t, out| {
-            out.num(t.time(i, |i| {
-                let mut made = vec![rpds::RedBlackTreeMap::<u64, u64>::new()];
-                i.xs.iter().enumerate().for_each(|(k, x)| made.push(made[k].insert(*x, k as u64)));
-                let last = made.last().unwrap();
-                let s = i.xs.iter().fold(made[2500].size() as u64, |s, x| mix(s, *last.get(x).unwrap()));
-                last.iter().fold(s, |s, (k, _)| mix(s, *k))
-            }))
-        }),
-        bench("persistent.vector", "rpds", "Push 5,000 items and change each, keeping every version", Input::nums(numbers(5000, 5000)), |i, t, out| {
-            out.num(t.time(i, |i| {
-                let mut made = vec![rpds::Vector::<u64>::new()];
-                i.xs.iter().enumerate().for_each(|(k, x)| made.push(made[k].push_back(*x)));
-                i.xs.iter().enumerate().for_each(|(k, x)| made.push(made[5000 + k].set(*x as usize, k as u64).unwrap()));
-                made.last().unwrap().iter().fold(0, |s, x| mix(s, *x))
-            }))
-        }),
         bench("suffix_array.sort", "divsufsort", "Sort the suffixes of a text of 100 KB", Input::text(prose(100_000)), |i, t, out| {
             t.time(i, |i| divsufsort::sort(i.s.as_bytes()).into_parts().1).iter().step_by(100).for_each(|x| out.num(*x as u64))
         }),

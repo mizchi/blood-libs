@@ -129,73 +129,6 @@ fn ranked(c: &Case) -> String {
 }
 
 /// ほかの版がすべてそのまま残っていることも見るため、最後に全部の版を書き出す。
-fn persistent_maps(c: &Case) -> String {
-    let mut out = String::new();
-    let mut made = vec![rpds::HashTrieMap::<u64, u64>::new()];
-    for t in c.xs.chunks_exact(4) {
-        let v = made[t[3] as usize % made.len()].clone();
-        match t[0] {
-            0..=2 => made.push(v.insert(t[1], t[2])),
-            3 | 4 => made.push(v.remove(&t[1])),
-            5 => made.push((0..t[2] * 10).fold(v.clone(), |m, i| m.insert((t[1] + i * 7) % 70, i))),
-            _ => {}
-        }
-        let new = made.last().unwrap();
-        out += &row([new.size() as u64, seen(new.get(&t[1])), v.contains_key(&t[2]) as u64]);
-    }
-    for v in &made {
-        let mut all: Vec<_> = v.iter().collect();
-        all.sort();
-        for (k, x) in all { out += &format!("{k}-{x} ") }
-        out += ";";
-    }
-    out
-}
-
-fn persistent_sorted(c: &Case) -> String {
-    let mut out = String::new();
-    let mut made = vec![rpds::RedBlackTreeMap::<u64, u64>::new()];
-    for t in c.xs.chunks_exact(4) {
-        let v = made[t[3] as usize % made.len()].clone();
-        match t[0] {
-            0..=2 => made.push(v.insert(t[1], t[2])),
-            3 | 4 => made.push(v.remove(&t[1])),
-            5 => made.push((0..t[2] * 10).fold(v.clone(), |m, i| m.insert((t[1] + i * 7) % 70, i))),
-            _ => {}
-        }
-        let new = made.last().unwrap();
-        let at = new.iter().nth(t[2] as usize);
-        out += &row([new.size() as u64, seen(new.get(&t[1])), v.contains_key(&t[2]) as u64, new.range(..t[1]).count() as u64, seen(at.map(|e| e.0)), seen(at.map(|e| e.1))]);
-        for (k, x) in new.range(t[1]..).take(3) { out += &format!("{k}-{x} ") }
-    }
-    for v in &made {
-        for (k, x) in v { out += &format!("{k}-{x} ") }
-        out += ";";
-    }
-    out
-}
-
-fn persistent_vectors(c: &Case) -> String {
-    let mut out = String::new();
-    let mut made = vec![rpds::Vector::<u64>::new()];
-    let shorter = |v: &rpds::Vector<u64>| v.drop_last().unwrap_or_else(|| v.clone());
-    for t in c.xs.chunks_exact(3) {
-        let v = made[t[2] as usize % made.len()].clone();
-        match t[0] {
-            0 => made.push(v.push_back(t[1])),
-            1 => made.push(v.set(t[1] as usize, 5).unwrap_or(v)),
-            2 => made.push(shorter(&v)),
-            3 => made.push((0..t[1] % 40).fold(v, |w, _| shorter(&w)).push_back(7)),
-            4 => made.push(v.iter().skip(t[1] as usize % 40).copied().collect()),
-            5 => made.push((0..t[1]).fold(v, |w, i| w.push_back(i + t[2]))),
-            _ => {}
-        }
-        let new = made.last().unwrap();
-        out += &row([new.len() as u64, seen(new.get(t[1] as usize)), seen(new.first())]);
-    }
-    for v in &made { out += &list(v) }
-    out
-}
 
 fn suffixes(c: &Case) -> String {
     let order: Vec<usize> = divsufsort::sort(&c.p).into_parts().1.iter().map(|i| *i as usize).collect();
@@ -257,9 +190,6 @@ pub fn run(c: &Case) -> Option<String> {
         "linked_list" => lists(c),
         "segment_tree" => segments::segments(c),
         "ranked_set" => ranked(c),
-        "persistent_map" => persistent_maps(c),
-        "persistent_sorted" => persistent_sorted(c),
-        "persistent_vector" => persistent_vectors(c),
         "suffix_array" => suffixes(c),
         "rank_bits" => bits_of(c),
         "elias_fano" => elias(c),

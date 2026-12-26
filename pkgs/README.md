@@ -15,7 +15,7 @@ This page shows how fast they are next to the Rust crates they come from.
 The speed of the crate is 1: **above 1 the port is faster, below 1 it is slower**. The port and the crate got the same input, and gave the same output. The speed of a package is the median of its scenes. The crates named here are those that were measured; some packages cover more, which [the list by rank](../CRATES.md#ported-crates) shows. [How it was measured](../bench/CRATES.md), with the times, the machine and [why some are slower](../bench/CRATES.md#why-some-are-still-slower).
 
 <!-- results -->
-254 scenes from 154 packages. The port is more than 1.1 times as fast in 163, about the same in 60, and slower in 31, of which 2 are more than 5 times slower. The median ratio is 1.25.
+251 scenes from 153 packages. The port is more than 1.1 times as fast in 160, about the same in 60, and slower in 31, of which 2 are more than 5 times slower. The median ratio is 1.24.
 
 ### Slower than the crate
 
@@ -153,7 +153,6 @@ The scenes in which the port takes more than 1.1 times as long, the slowest firs
 | [`ordered_multimap`](ordered_multimap#speed) | `ordered-multimap` 0.7.3 | 1.85 | `build` 2.51, `read` 1.19, `remove` 1.85 | A map with many values for a key that keeps the order of insertion |
 | [`otp`](otp#speed) | `totp-rs` 6.0.0 | 1.39 | `totp` 1.39 | The 6-digit codes of authenticator apps (HOTP and TOTP) |
 | [`permutation`](permutation#speed) | `permutation` 0.4.1 | 1.53 | `apply` 0.98, `sort` 2.07 | The order that sorts a list, to apply to other lists, undo and combine |
-| [`persistent`](persistent#speed) | `rpds` 1.2.1 | 5.38 | `map` 5.06, `sorted` 5.38, `vector` 11.08 | Maps and lists where every change gives a new version and the old ones stay |
 | [`plist`](plist#speed) | `plist` 1.11.0 | 1.04 | `parse_binary` 0.83, `parse_xml` 1.04, `write_binary` 1.29 | Reads and writes the settings files of Apple (plist), both as XML and in binary form |
 | [`pretty`](pretty#speed) | `pretty` 0.12.5 | 0.72 | `render` 0.72 | A pretty printer that chooses where to break lines to fit a width (Wadler's method) |
 | [`pretty_hex`](pretty_hex#speed) | `pretty-hex` 0.5.2 | 1.55 | `dump` 1.55 | Shows bytes in hexadecimal with addresses and characters |
