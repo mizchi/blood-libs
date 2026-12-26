@@ -18,6 +18,12 @@ let .Some(place) = found.value else { assert false; return }
 (place.get("iso_code") is .Some(.Text("JP"))) // => true
 ```
 
+If you need only one part of the record, `lookup_path` skips the rest. In the scene measured below it is about three times as fast as `lookup`:
+
+```blood excerpt
+db.lookup_path(address, ["country", "iso_code"])?
+```
+
 <!-- speed -->
 ## Speed
 
@@ -30,7 +36,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 ## Differences from the crate
 
-Values are returned as `Value`, without a type chosen beforehand. There is no check of the file (`verify`).
+Values are returned as `Value`, without a type chosen beforehand. `lookup_path` reads one part of a record, where the crate would take a struct with only that field. There is no check of the file (`verify`).
 
 ## Licence
 

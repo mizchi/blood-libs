@@ -1,10 +1,12 @@
 namespace maxminddb
 
 // 根の節だけの、IPv4 の木。左半分には値がなく、右半分は {"iso_code": "JP"} を指す。
-priv fn sample() -> Vec<u8> {
+priv fn sample() -> Vec<u8> { holding(b"\xe1\x48iso_code\x42JP") }
+
+priv fn holding(record: [u8]) -> Vec<u8> {
     let out: Vec<u8> = [0, 0, 1, 0, 0, 17]
     for _ in 0..16 { out.push(0) }
-    out.push_bytes(b"\xe1\x48iso_code\x42JP")
+    out.push_bytes(record)
     out.push_bytes(MARKER)
     out.push_bytes(b"\xe4\x4anode_count\xa1\x01\x4brecord_size\xa1\x18\x4aip_version\xa1\x04\x5bbinary_format_major_version\xa1\x02")
     out
@@ -31,4 +33,24 @@ test "maxminddb refuses what is not a database" {
     assert (try read(cut)) is .Err(.Malformed { .. })
     let db = read(sample())?
     assert (try db.lookup(std.sys.IpAddr.parse("::1")?)) is .Err(.OnlyIpv4)
+}
+
+test "記録の一部だけを読む" {
+    // {"country": {"iso_code": "JP"}, "iso_code": ["a", {"b": 5}]} で、2 つ目の鍵は 1 つ目の iso_code を指す。
+    let db = read(holding(b"\xe2\x47country\xe1\x48iso_code\x42JP\x20\x0a\x02\x04\x41a\xe1\x41b\xa1\x05"))?
+    let at = std.sys.IpAddr.parse("200.1.2.3")?
+    assert db.lookup_path(at, ["country", "iso_code"])? is .Some(.Text("JP"))
+    assert db.lookup_path(at, ["iso_code", "0"])? is .Some(.Text("a"))
+    assert db.lookup_path(at, ["iso_code", "1", "b"])? is .Some(_)
+    for path in ["country/name", "iso_code/2", "iso_code/x", "country/iso_code/0", "JP/a"] {
+        let steps: Vec<str> = [step.clone() for step in path.split("/")]
+        assert db.lookup_path(at, steps)? is .None
+    }
+    // 全体を読んでから選んだものと同じ。
+    let whole = db.lookup(at)?.value ?? .Map([])
+    let .Some(.Map(entries)) = db.lookup_path(at, [])? else { assert false; return }
+    assert whole is .Map(all) && all.len() == 2 && entries.len() == 2 && entries[0].0 == "country" && entries[1].0 == "iso_code"
+    assert whole.get_view("country") is .Some(country) && country.get_view("iso_code") is .Some(.Text("JP"))
+    assert db.lookup_path(std.sys.IpAddr.parse("1.2.3.4")?, ["country"])? is .None
+    assert (try db.lookup_path(std.sys.IpAddr.parse("::1")?, [])) is .Err(.OnlyIpv4)
 }

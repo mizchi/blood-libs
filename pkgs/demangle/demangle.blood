@@ -6,7 +6,7 @@ priv enum Stop { Broken }
 /// The readable form of a symbol, or nothing when it is not a Rust symbol.
 /// `hash` keeps the parts that only tell equal names apart: crate numbers, and the hash at the end of old names.
 pub fn demangle(symbol: str, hash: bool = false) -> Option<str> {
-    match try read(without_llvm(symbol), hash) { .Ok(s) => .Some(s.clone()), .Err(.Broken) => .None }
+    (try read(without_llvm(symbol), hash)).ok()
 }
 
 /// Replaces every Rust symbol in a text such as a stack trace.
@@ -33,14 +33,14 @@ pub fn demangle_all(text: str, hash: bool = false) -> str {
 priv fn is_word(c: u8) -> bool { c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
 
 // LLVM が最適化のときに付ける「.llvm.」と 16 進数は名前ではない。
-priv fn without_llvm(s: str) -> str {
+priv fn without_llvm(s: str) -> view str from { s } {
     match try std.text.find(s, ".llvm.") {
         .Ok(at) => {
             let b: [u8] = s
-            for c in b[at + 6..b.len()] { if !(c >= 'A' && c <= 'F' || c >= '0' && c <= '9' || c == '@') { return s.clone() } }
-            s[0..at].clone()
+            for c in b[at + 6..b.len()] { if !(c >= 'A' && c <= 'F' || c >= '0' && c <= '9' || c == '@') { return s } }
+            s[0..at]
         }
-        .Err(_) => s.clone()
+        .Err(_) => s
     }
 }
 
@@ -68,7 +68,7 @@ priv fn legacy(name: str, hash: bool) -> str fails { Stop } {
         if s[at] == 'E' { break }
         let n: u64 = 0
         let start = at
-        while at < s.len() && std.text.is_ascii_digit(s[at]) {
+        while at < s.len() && is_digit(s[at]) {
             n = n * 10 + (s[at] - '0').to_u64()
             if n > s.len() { fail .Broken }
             at += 1
@@ -95,6 +95,9 @@ priv fn is_hash(s: str) -> bool {
     for c in b[1..b.len()] { if hex(c) > 15 { return false } }
     true
 }
+
+@inline(always)
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
 priv fn hex(c: u8) -> u64 {
     if c >= '0' && c <= '9' { return (c - '0').to_u64() }
@@ -129,8 +132,8 @@ priv fn push_legacy(mut out: str, part: str) {
 }
 
 priv fn escaped(code: str) -> str {
-    for (from, to) in ESCAPES { if code == from { return to.clone() } }
     let b: [u8] = code
+    for (from, to) in ESCAPES { if b.len() <= 2 && code == from { return to.clone() } }
     if b.len() < 2 || b.len() > 7 || b[0] != 'u' { return "" }
     let n: u64 = 0
     for c in b[1..b.len()] {
@@ -247,12 +250,13 @@ priv fn Reader.number(mut r: Reader) -> u64 fails { Stop } {
 
 priv fn Reader.optional(mut r: Reader, tag: u8) -> u64 fails { Stop } { if r.eat(tag) { r.number()? + 1 } else { 0 } }
 
-priv fn Reader.ident(mut r: Reader) -> str fails { Stop } {
+// 名前の範囲と、Punycode で書かれているか。
+priv fn Reader.ident(mut r: Reader) -> (u64, u64, bool) fails { Stop } {
     let coded = r.eat('u')
     let n: u64 = 0
-    if !std.text.is_ascii_digit(r.peek()) { fail .Broken }
+    if !is_digit(r.peek()) { fail .Broken }
     if !r.eat('0') {
-        while std.text.is_ascii_digit(r.peek()) {
+        while is_digit(r.peek()) {
             n = n * 10 + (r.next()? - '0').to_u64()
             if n > r.s.len() { fail .Broken }
         }
@@ -262,8 +266,19 @@ priv fn Reader.ident(mut r: Reader) -> str fails { Stop } {
     let start = r.at
     r.at += n
     if r.at > r.s.len() { fail .Broken }
-    let name = r.s[start..r.at].clone()
-    if coded { decoded(name)? } else { name }
+    (start, r.at, coded)
+}
+
+priv fn Reader.name(mut r: Reader, before: str, at: (u64, u64, bool)) fails { Stop } {
+    if at.2 {
+        let name = decoded(r.s[at.0..at.1])?
+        r.print(before)?
+        return r.print(name)?
+    }
+    if r.quiet { return }
+    if r.out.len() + before.len() + at.1 - at.0 > LONGEST { fail .Broken }
+    r.out.push(before)
+    r.out.push(r.s[at.0..at.1])
 }
 
 // Punycode(RFC 3492)。元の文字と符号を - でなく _ で区切る。
@@ -317,7 +332,8 @@ priv fn Reader.path(mut r: Reader, value: bool) fails { Stop } {
     match tag {
         'C' => {
             let number = r.optional('s')?
-            r.print(r.ident()?)?
+            let at = r.ident()?
+            r.name("", at)?
             if r.hash && number > 0 { r.print("[${lower_hex(number)}]")? }
         }
         'N' => {
@@ -325,13 +341,14 @@ priv fn Reader.path(mut r: Reader, value: bool) fails { Stop } {
             if !is_upper(kind) && !(kind >= 'a' && kind <= 'z') { fail .Broken }
             r.path(value)?
             let number = r.optional('s')?
-            let name = r.ident()?
+            let at = r.ident()?
+            let named = at.0 < at.1 || at.2
             if is_upper(kind) {
                 r.print(match kind { 'C' => "::{closure", 'S' => "::{shim", _ => "::{${letter(kind)}" })?
-                if !name.is_empty() { r.print(":$name")? }
-                r.print("#$number}")?
-            } else if !name.is_empty() {
-                r.print("::$name")?
+                if named { r.name(":", at)? }
+                if !r.quiet { r.print("#$number}")? }
+            } else if named {
+                r.name("::", at)?
             }
         }
         'M' | 'X' | 'Y' => {
@@ -421,7 +438,8 @@ priv fn Reader.kind(mut r: Reader) fails { Stop } {
                 let abi = "C"
                 if !r.eat('C') {
                     if r.peek() == 'u' { fail .Broken }
-                    abi = r.ident()?
+                    let at = r.ident()?
+                    abi = if at.2 { decoded(r.s[at.0..at.1])? } else { r.s[at.0..at.1].clone() }
                     if abi.is_empty() { fail .Broken }
                 }
                 r.print("extern \"${abi.replace("_", "-")}\" ")?
@@ -485,7 +503,8 @@ priv fn Reader.bounds(mut r: Reader) fails { Stop } {
     while r.eat('p') {
         r.print(if open { ", " } else { "<" })?
         open = true
-        r.print(r.ident()?)?
+        let at = r.ident()?
+        r.name("", at)?
         r.print(" = ")?
         if r.eat('K') { r.constant(false)? } else { r.kind()? }
     }
@@ -580,7 +599,7 @@ priv fn Reader.constant(mut r: Reader, value: bool) fails { Stop } {
                         if !first { r.print(", ")? }
                         first = false
                         let _ = r.optional('s')?
-                        r.print("${r.ident()?}: ")?
+                        let at = r.ident()?; r.name("", at)?; r.print(": ")?
                         r.constant(true)?
                     }
                     r.print(" }")?

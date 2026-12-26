@@ -5,7 +5,7 @@ Compresses and decompresses bzip2. The compressed output is the same as that of 
 A port of the Rust crate [`bzip2`](https://crates.io/crates/bzip2) 0.6.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@bzip2-v0.1.0 --path pkgs/bzip2
+blood pkg add github:mizchi/blood_libs@bzip2-v0.1.1 --path pkgs/bzip2
 ```
 
 ```blood

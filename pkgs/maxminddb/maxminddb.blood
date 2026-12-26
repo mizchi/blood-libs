@@ -29,8 +29,11 @@ pub enum Value {
 }
 
 /// The value under a key of a map.
-pub fn Value.get(v: Value, key: str) -> Option<Value> {
-    if v is .Map(entries) { for (k, x) in entries { if k == key { return .Some(x.clone()) } } }
+pub fn Value.get(v: Value, key: str) -> Option<Value> { match v.get_view(key) { .Some(x) => .Some(x.to_owned()), .None => .None } }
+
+/// Like [[Value.get]], without a copy.
+pub fn Value.get_view(v: Value, key: str) -> Option<view Value> from { v } {
+    if v is .Map(entries) { for i in 0..entries.len() { if entries[i].0 == key { return .Some(entries[i].1) } } }
     .None
 }
 
@@ -125,10 +128,13 @@ priv fn Database.network(db: Database, p: Place, ipv4: bool) -> Network fails { 
 priv fn Database.value(db: Database, record: u64) -> Option<Value> fails { Error } {
     if record == db.nodes { return .None }
     // 番号のうち、節の数より 16 大きいものから先が、値の位置を指す。
-    let at = db.start + record - db.nodes - 16
-    if record < db.nodes + 16 || at >= db.end { fail .Malformed { at: db.start } }
-    let decoder = Decoder { base: db.start, end: db.end, at, values: 65535, bytes: 2097152 }
+    let decoder = db.decoder(record)?
     .Some(decode(db.data, mut decoder, 0)?)
+}
+
+priv fn Database.decoder(db: Database, record: u64) -> Decoder fails { Error } {
+    if record < db.nodes + 16 || record - db.nodes - 16 >= db.end - db.start { fail .Malformed { at: db.start } }
+    Decoder { base: db.start, end: db.end, at: db.start + record - db.nodes - 16, values: 65535, bytes: 2097152 }
 }
 
 /// The network an address belongs to. When an IPv4 address falls into one larger than all of IPv4, that is given as an IPv6 network.
@@ -136,6 +142,18 @@ pub fn Database.lookup(db: Database, address: std.sys.IpAddr) -> Network fails {
     let p = db.descend(address, 128)?
     if p.node < db.nodes { fail .TooLarge }
     db.network(p, address is .V4(_))?
+}
+
+/// One part of what is known of an address: `["country", "iso_code"]` leads through two maps, and a number such as `"0"`
+/// picks an item of an array. Nothing when it is not there. Only this part is read, so this is much faster than
+/// [[Database.lookup]], and does not notice when another part is damaged.
+pub fn Database.lookup_path(db: Database, address: std.sys.IpAddr, path: [str]) -> Option<Value> fails { Error } {
+    let p = db.descend(address, 128)?
+    if p.node < db.nodes { fail .TooLarge }
+    if p.node == db.nodes { return .None }
+    let d = db.decoder(p.node)?
+    for i in 0..path.len() { if !d.enter(db.data, path[i])? { return .None } }
+    .Some(decode(db.data, mut d, 0)?)
 }
 
 pub struct Networks { priv waiting: Vec<Place>, priv steps: u64 }
@@ -180,9 +198,9 @@ priv fn whole_number(data: [u8], from: u64, to: u64) -> u64 {
     n
 }
 
-priv fn decode(data: [u8], mut d: Decoder, depth: u64) -> Value fails { Error } {
+// 値の種類と大きさを読む。指し示しなら、指す先を大きさとして返す。
+priv fn Decoder.head(mut d: Decoder, data: [u8]) -> (u64, u64) fails { Error } {
     let start = d.at
-    if depth > 512 { fail .TooLarge }
     let control = data[d.need(1)?].to_u64()
     let kind = control >> 5
     let size = control & 31
@@ -190,13 +208,9 @@ priv fn decode(data: [u8], mut d: Decoder, depth: u64) -> Value fails { Error } 
         let extra = size >> 3
         let from = d.need(extra + 1)?
         let to = whole_number(data, from, d.at) + (match extra { 3 => 0, _ => (size & 7) << 8 * (extra + 1) }) + [0u64, 2048, 526336, 0][extra]
-        let back = d.at
         // 指した先がまた指し示しであることは、仕様が禁じている。
         if to >= d.end - d.base || data[d.base + to] >> 5 == 1 { fail .Malformed { at: start } }
-        d.at = d.base + to
-        let v = decode(data, mut d, depth + 1)?
-        d.at = back
-        return v
+        return (1, d.base + to)
     }
     if kind == 0 {
         kind = data[d.need(1)?].to_u64() + 7
@@ -205,6 +219,58 @@ priv fn decode(data: [u8], mut d: Decoder, depth: u64) -> Value fails { Error } 
     if size > 28 {
         let from = d.need(size - 28)?
         size = whole_number(data, from, d.at) + [29u64, 285, 65821][size - 29]
+    }
+    (kind, size)
+}
+
+// 値を 1 つ、中身を見ずに飛ばす。指す先へは行かないので、どんな入力でも前に進むだけで終わる。
+priv fn Decoder.skip(mut d: Decoder, data: [u8]) fails { Error } {
+    let left: u64 = 1
+    while left > 0 {
+        left -= 1
+        let (kind, size) = d.head(data)?
+        match kind { 1 | 14 => {}, 7 => left += 2 * size, 11 => left += size, _ => { let _ = d.need(size)? } }
+    }
+}
+
+// マップの鍵か配列の番号の指す値へ進む。
+priv fn Decoder.enter(mut d: Decoder, data: [u8], step: str) -> bool fails { Error } {
+    let (kind, size) = d.head(data)?
+    if kind == 1 { d.at = size; let (k, n) = d.head(data)?; kind = k; size = n }
+    if kind == 11 {
+        let index = std.num.parse_u64(step) ?? return false
+        if index >= size { return false }
+        for _ in 0..index { d.skip(data)? }
+        return true
+    }
+    if kind != 7 { return false }
+    let name: [u8] = step
+    for _ in 0..size {
+        let start = d.at
+        let (k, n) = d.head(data)?
+        let after = d.at
+        if k == 1 { d.at = n; let (kind, size) = d.head(data)?; k = kind; n = size }
+        if k != 2 { fail .Malformed { at: start } }
+        let from = d.need(n)?
+        let found = n == name.len() && std.bytes.eq(data[from..from + n], name)
+        // 鍵が指し示しなら、読む位置は元の場所のすぐ後に戻る。
+        if data[start] >> 5 == 1 { d.at = after }
+        if found { return true }
+        d.skip(data)?
+    }
+    false
+}
+
+priv fn decode(data: [u8], mut d: Decoder, depth: u64) -> Value fails { Error } {
+    let start = d.at
+    if depth > 512 { fail .TooLarge }
+    let (kind, size) = d.head(data)?
+    if kind == 1 {
+        let back = d.at
+        d.at = size
+        let v = decode(data, mut d, depth + 1)?
+        d.at = back
+        return v
     }
     if kind == 2 && size <= d.bytes {
         let from = d.need(size)?

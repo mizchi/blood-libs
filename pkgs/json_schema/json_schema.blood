@@ -31,10 +31,10 @@ pub enum Error {
 pub struct Problem { value: str, rule: str, missing: Option<str> }
 
 /// A schema made ready by `compile`.
-pub struct Schema { nodes: Vec<Node>, remembers: bool }
+pub struct Schema { nodes: Vec<Node>, remembers: bool, dynamic: bool }
 
-// home は、$id で区切られた文書のどれに属すか。
-priv struct Node { home: u64, tests: Vec<Test>, parts: Vec<Part> }
+// home は、$id で区切られた文書のどれに属すか。stays なら、同じ値を別の節にも調べさせる。
+priv struct Node { home: u64, tests: Vec<Test>, parts: Vec<Part>, stays: bool }
 
 // 値そのものだけを見る規則。
 priv struct Test { at: str, rule: Rule }
@@ -105,7 +105,61 @@ pub fn compile(schema: std.json.Value) -> Schema fails { Error } {
         connect(mut b, schema, done)?
         done += 1
     }
-    Schema { nodes: move b.nodes, remembers: b.remembers }
+    shorten(mut b)
+    let dynamic = false
+    for i in 0..b.nodes.len() {
+        for p in b.nodes[i].parts {
+            match p.step {
+                .Fields { .. } | .Names { .. } | .Items { .. } | .Contains { .. } | .Rest { .. } => {}
+                .Refer { inner, .. } => { b.nodes[i].stays = true; dynamic = dynamic || !inner.is_empty() }
+                _ => b.nodes[i].stays = true
+            }
+        }
+    }
+    Schema { nodes: move b.nodes, remembers: b.remembers, dynamic }
+}
+
+// 値の中へ入る先が $ref だけの節なら、その指す先へじかに行く。
+// 同じ値にとどまる行き先は、参照が輪になっているのを見つけられるように、そのままにする。
+priv fn shorten(mut b: Build) {
+    let ends: Vec<u64> = [end_of(b, id) for id in 0..b.nodes.len()]
+    for node in 0..b.nodes.len() {
+        let parts: Vec<Part> = []
+        for p in move std.mem.take(mut b.nodes[node].parts) {
+            let Part { at, step } = move p
+            parts.push(Part { at, step: shortened(move step, ends) })
+        }
+        b.nodes[node].parts = parts
+    }
+}
+
+priv fn shortened(move step: Step, ends: [u64]) -> Step {
+    match move step {
+        .Fields { named, patterns, others } => {
+            let known: Map<str, u64> = Map.new()
+            for (name, id) in move named.entries() { known.insert(name, ends[id]) }
+            let also: Vec<(Pattern, u64)> = []
+            for (pattern, id) in move patterns { also.push((pattern, ends[id])) }
+            .Fields { named: known, patterns: also, others: others.map({ move id => ends[id] }) }
+        }
+        .Names { node } => .Names { node: ends[node] }
+        .Items { first, rest } => .Items { first: [ends[id] for id in first], rest: rest.map({ move id => ends[id] }) }
+        .Contains { node, least, most } => .Contains { node: ends[node], least, most }
+        .Rest { of, node } => .Rest { of, node: ends[node] }
+        same => same
+    }
+}
+
+priv fn end_of(b: Build, id: u64) -> u64 {
+    let at = id
+    // 輪になった参照は、たどり切れないので元のまま残す。
+    for _ in 0..16 {
+        let n = b.nodes[at]
+        if !n.tests.is_empty() || n.parts.len() != 1 { return at }
+        let next: u64 = match n.parts[0].step { .Refer { node, inner } => if inner.is_empty() && b.nodes[node].home == n.home { node } else { return at }, _ => return at }
+        at = next
+    }
+    id
 }
 
 priv fn under(path: str, name: str) -> str { "$path/${name.replace("~", "~0").replace("/", "~1")}" }
@@ -122,7 +176,7 @@ priv fn add(mut b: Build, v: std.json.Value, path: str, home: u64, depth: u64) -
     if depth == MAX_DEPTH { fail .TooDeep }
     let id = b.nodes.len()
     b.places.insert(path.clone(), id)
-    b.nodes.push(Node { home, tests: [], parts: [] })
+    b.nodes.push(Node { home, tests: [], parts: [], stays: false })
     match v {
         .Bool { value } => if !value { b.nodes[id].tests.push(Test { at: path.clone(), rule: .Never }) }
         .Object { .. } => read_object(mut b, v, path, id, depth)?
@@ -584,21 +638,24 @@ priv fn holds_all(node: Node, v: std.json.Value, seen: u64, mut w: Walk) -> bool
     fine
 }
 
+@inline(never)
+priv fn leaf(node: Node, v: std.json.Value, mut w: Walk) -> bool fails { Error } { holds_all(node, v, 0, mut w)? }
+
 priv fn run(s: Schema, id: u64, v: std.json.Value, mut seen: Vec<bool>, mut w: Walk) -> bool fails { Error } {
     let node = s.nodes[id]
     let fine = holds_all(node, v, seen.len(), mut w)?
     if node.parts.is_empty() || !fine && !w.loud { return fine }
     w.depth += 1
-    w.open.push(id)
-    w.homes.push(node.home)
+    if node.stays { w.open.push(id) }
+    if s.dynamic { w.homes.push(node.home) }
     for p in node.parts {
         if !follow(s, p, v, mut seen, mut w)? {
             fine = false
             if !w.loud { break }
         }
     }
-    w.homes.truncate(w.homes.len() - 1)
-    w.open.truncate(w.open.len() - 1)
+    if s.dynamic { w.homes.truncate(w.homes.len() - 1) }
+    if node.stays { w.open.truncate(w.open.len() - 1) }
     w.depth -= 1
     fine
 }
@@ -652,6 +709,7 @@ priv fn alone(s: Schema, id: u64, v: std.json.Value, mut w: Walk) -> bool fails 
 
 // 同じ値を、守らなければならない別の節で調べる。守られていなくても、そこで見たものを、見ていないとは言わない。
 priv fn beside(s: Schema, id: u64, v: std.json.Value, mut seen: Vec<bool>, mut w: Walk) -> bool fails { Error } {
+    if seen.is_empty() && s.nodes[id].parts.is_empty() { return leaf(s.nodes[id], v, mut w)? }
     let own: Vec<bool> = std.Vec.filled(seen.len(), false)
     let fine = run(s, id, v, mut own, mut w)?
     merge(mut seen, own)
@@ -660,9 +718,14 @@ priv fn beside(s: Schema, id: u64, v: std.json.Value, mut seen: Vec<bool>, mut w
 
 // 同じ値が別の節に合うかを調べ、合えば、そこで見たものも見たことにする。違反は集めない。
 priv fn fits(s: Schema, id: u64, v: std.json.Value, mut seen: Vec<bool>, mut w: Walk) -> bool fails { Error } {
-    let own: Vec<bool> = std.Vec.filled(seen.len(), false)
     let loud = w.loud
     w.loud = false
+    if seen.is_empty() && s.nodes[id].parts.is_empty() {
+        let fine = leaf(s.nodes[id], v, mut w)?
+        w.loud = loud
+        return fine
+    }
+    let own: Vec<bool> = std.Vec.filled(seen.len(), false)
     let fine = run(s, id, v, mut own, mut w)?
     w.loud = loud
     if fine { merge(mut seen, own) }
@@ -866,7 +929,7 @@ priv fn digest(v: std.json.Value) -> u64 {
 
 priv fn is_whole(text: str) -> bool {
     let b: [u8] = text
-    for i in 0..b.len() { if !std.text.is_ascii_digit(b[i]) && (i > 0 || b[i] != '-') { return decimal(text).1 >= 0 } }
+    for i in 0..b.len() { if (b[i] < '0' || b[i] > '9') && (i > 0 || b[i] != '-') { return decimal(text).1 >= 0 } }
     true
 }
 
