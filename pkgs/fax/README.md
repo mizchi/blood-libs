@@ -22,8 +22,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `decode` | 512 x 400 pixels, Group 4 | `fax` 0.2.7 | 2.91 |
-| `encode` | 512 x 400 pixels, Group 4 | `fax` 0.2.7 | 2.06 |
+| `decode` | 512 x 400 pixels, Group 4 | `fax` 0.2.7 | 2.53 |
+| `encode` | 512 x 400 pixels, Group 4 | `fax` 0.2.7 | 2.16 |
 <!-- /speed -->
 
 ## Differences from the crate

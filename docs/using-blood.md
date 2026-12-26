@@ -223,6 +223,7 @@ priv fn fill(mut v: Vec<u64>, n: u64) {
 | `if` in a binary search | Multiply the step by the result of the comparison, with `.black_box()`. The jump cannot be predicted, and the compiler puts it back without `black_box` | 5,000 searches in 5,000 pairs | 303 → 114 µs |
 | A width or a mode as a variable of the inner loop | One `match` outside, with an arm for each value that calls an `@inline(always)` function with a constant | Unpacking bits, `bit_packing` | 6.3 → 3.8 µs |
 | A sum in which every vector waits for the one before | Add up inside each vector first, then add the sum so far. `from_array` with `lane` calls becomes a shuffle | `bit_packing` | 3.8 → 2.1 µs |
+| `a.wrapping_add(b)` on SIMD vectors | `a + b` in a function with `@overflow(wrap)`. The method can stay a call in a large program, even if it is inlined in a small one | `bit_packing`, among 148 packages | 11.6 → 2.1 µs |
 | Return a pair of `u32` from a function in a hot loop | Return one and give the other through a `mut` parameter. The pair is packed into one register, so the next load waits for both | `aho_corasick` | 553 → 455 µs |
 | `if c >= 'a' && c <= 'z' { … } else if …` to get the value of a digit | A `const` table with 256 entries, and one value in it that means "not a digit" | `sourcemap` | 238 → 119 µs |
 | An enum that can own a `Vec`, cloned onto a stack | A `Copy` enum that holds the index of the parameter | `terminfo` | 223 → 80 µs |

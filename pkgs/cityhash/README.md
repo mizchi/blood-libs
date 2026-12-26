@@ -19,7 +19,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `128` | 64 KiB, version 1.1.0 | `cityhash-rs` 1.0.1 | 0.98 |
+| `128` | 64 KiB, version 1.1.0 | `cityhash-rs` 1.0.1 | 1.03 |
 <!-- /speed -->
 
 ## Licence

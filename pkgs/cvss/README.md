@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `score` | 500 vectors | `cvss` 3.0.0 | 2.53 |
+| `score` | 500 vectors | `cvss` 3.0.0 | 3.05 |
 <!-- /speed -->
 
 ## Differences from the crate

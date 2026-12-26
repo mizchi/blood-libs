@@ -20,7 +20,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `demangle` | 1,000 symbols, old and new | `rustc-demangle` 0.1.28 | 1.25 |
+| `demangle` | 1,000 symbols, old and new | `rustc-demangle` 0.1.28 | 1.35 |
 <!-- /speed -->
 
 ## Differences from the crate

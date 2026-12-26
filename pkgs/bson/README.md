@@ -21,8 +21,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `decode` | 300 records | `bson` 3.1.0 | 2.57 |
-| `encode` | 300 records | `bson` 3.1.0 | 1.11 |
+| `decode` | 300 records | `bson` 3.1.0 | 2.72 |
+| `encode` | 300 records | `bson` 3.1.0 | 1.12 |
 <!-- /speed -->
 
 ## Differences from the crate

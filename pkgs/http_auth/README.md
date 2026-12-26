@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | 500 headers | `http-auth` 0.1.10 | 1.52 |
+| `parse` | 500 headers | `http-auth` 0.1.10 | 2.47 |
 <!-- /speed -->
 
 ## Differences from the crate

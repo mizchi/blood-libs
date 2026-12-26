@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `totp` | 500 codes with SHA-1 | `totp-rs` 6.0.0 | 1.35 |
+| `totp` | 500 codes with SHA-1 | `totp-rs` 6.0.0 | 1.29 |
 <!-- /speed -->
 
 ## Licence

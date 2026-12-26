@@ -20,7 +20,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `unescape` | 64 KiB with an escape in most sentences | `unescaper` 0.2.0 | 3.45 |
+| `unescape` | 64 KiB with an escape in most sentences | `unescaper` 0.2.0 | 6.34 |
 <!-- /speed -->
 
 ## Differences from the crate

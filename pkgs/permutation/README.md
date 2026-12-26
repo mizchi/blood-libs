@@ -18,6 +18,14 @@ order.apply(ages) // => [25, 47, 31]
 `sort_by_key` and `sort_by` sort by a part of each element, and `sort_keys` sorts elements that are not in one slice. `apply_in_place` moves the elements and does not copy them.
 
 <!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `apply` | Move 5,000 numbers to an order and back | `permutation` 0.4.1 | 1.26 |
+| `sort` | The order that sorts 5,000 numbers | `permutation` 0.4.1 | 1.19 |
 <!-- /speed -->
 
 ## Differences from the crate

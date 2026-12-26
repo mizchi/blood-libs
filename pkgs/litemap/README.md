@@ -23,9 +23,9 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `build` | Collect 5,000 pairs in any order | `litemap` 0.8.3 | 0.49 |
-| `get` | Look up 5,000 keys in a map of 5,000 | `litemap` 0.8.3 | 0.67 |
-| `insert` | Insert 1,000 pairs one by one | `litemap` 0.8.3 | 0.47 |
+| `build` | Collect 5,000 pairs in any order | `litemap` 0.8.3 | 0.79 |
+| `get` | Look up 5,000 keys in a map of 5,000 | `litemap` 0.8.3 | 0.75 |
+| `insert` | Insert 1,000 pairs one by one | `litemap` 0.8.3 | 0.48 |
 <!-- /speed -->
 
 ## Differences from the crate

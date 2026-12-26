@@ -20,7 +20,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `end` | 1,000 names to 12 columns | `unicode-truncate` 2.0.1 | 1.27 |
+| `end` | 1,000 names to 12 columns | `unicode-truncate` 2.0.1 | 1.10 |
 <!-- /speed -->
 
 ## Differences from the crate

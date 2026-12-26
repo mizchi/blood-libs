@@ -20,7 +20,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `levels` | 64 KiB of Hebrew, Arabic and English | `unicode-bidi` 0.3.18 | 1.64 |
+| `levels` | 64 KiB of Hebrew, Arabic and English | `unicode-bidi` 0.3.18 | 1.84 |
 <!-- /speed -->
 
 ## Differences from the crate

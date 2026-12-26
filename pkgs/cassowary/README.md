@@ -24,7 +24,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `layout` | A row of 30 boxes, resized 20 times | `cassowary` 0.3.0 | 2.07 |
+| `layout` | A row of 30 boxes, resized 20 times | `cassowary` 0.3.0 | 2.60 |
 <!-- /speed -->
 
 ## Differences from the crate

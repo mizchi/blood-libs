@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `build` | Build a filter of 50,000 numbers | `xorf` 0.13.0 | 0.79 |
+| `build` | Build a filter of 50,000 numbers | `xorf` 0.13.0 | 0.85 |
 | `contains` | Ask for 50,000 numbers | `xorf` 0.13.0 | 1.00 |
 <!-- /speed -->
 
