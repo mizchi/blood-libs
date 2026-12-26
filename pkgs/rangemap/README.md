@@ -22,7 +22,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `insert` | Insert 2,000 ranges, look up 2,000 keys | `rangemap` 1.10.0 | 0.85 |
+| `insert` | Insert 2,000 ranges, look up 2,000 keys | `rangemap` 1.10.0 | 0.92 |
 <!-- /speed -->
 
 ## Differences from the crate

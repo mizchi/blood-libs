@@ -19,7 +19,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `saslprep` | 1,000 names in many scripts | `stringprep` 0.1.5 | 1.14 |
+| `saslprep` | 1,000 names in many scripts | `stringprep` 0.1.5 | 1.16 |
 <!-- /speed -->
 
 ## Licence

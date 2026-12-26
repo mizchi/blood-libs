@@ -23,8 +23,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `plural` | 1,000 words | `Inflector` 0.11.4 | 2.45 |
-| `table_case` | 1,000 names | `Inflector` 0.11.4 | 1.33 |
+| `plural` | 1,000 words | `Inflector` 0.11.4 | 2.56 |
+| `table_case` | 1,000 names | `Inflector` 0.11.4 | 2.02 |
 <!-- /speed -->
 
 ## Differences from the crate

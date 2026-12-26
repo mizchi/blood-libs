@@ -19,7 +19,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `hash` | 64 KiB | `seahash` 4.1.0 | 0.99 |
+| `hash` | 64 KiB | `seahash` 4.1.0 | 1.00 |
 <!-- /speed -->
 
 ## Licence

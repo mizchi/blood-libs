@@ -1,8 +1,8 @@
 /// Borsh, the binary format of NEAR and Solana: every value has one encoding, so it can be hashed.
 ///
-/// Integers are little-endian: write them with `out.push_u32_le(x)` and the like. An option is a `bool` and then
-/// the value, an enum one byte with the number of the variant, a list its length and then the items, and a map
-/// or a set a list in the order of the keys.
+/// Integers are little-endian. An option is a `bool` and then the value, an enum one byte with the number of the
+/// variant, a list its length and then the items, and a map or a set a list in the order of the keys.
+/// [[Writer]] is the fast way to write many values. `push_str` and the like append single ones to a `Vec<u8>`.
 namespace borsh
 
 @derive(Copy, Eq, Show)
@@ -37,6 +37,82 @@ pub fn push_f32(mut out: Vec<u8>, x: f32) fails { Error } {
 pub fn push_f64(mut out: Vec<u8>, x: f64) fails { Error } {
     if x != x { fail .NaN { at: out.len() } }
     out.push_u64_le(x.to_bits())
+}
+
+// 書いたのは out の at まで。先に広げておくと、数を 8 バイトのまま置いて at だけを進められる。
+/// Writes values one after another.
+pub struct Writer { priv out: Vec<u8>, priv at: u64 }
+
+pub fn Writer.new() -> Writer { Writer { out: Vec.new(), at: 0 } }
+
+pub fn Writer.finish(move w: Writer) -> Vec<u8> {
+    w.out.truncate(w.at)
+    w.out
+}
+
+@inline(always)
+pub fn Writer.u8(mut w: Writer, x: u8) { w.put(x.to_u64(), 1) }
+@inline(always)
+pub fn Writer.u16(mut w: Writer, x: u16) { w.put(x.to_u64(), 2) }
+@inline(always)
+pub fn Writer.u32(mut w: Writer, x: u32) { w.put(x.to_u64(), 4) }
+@inline(always)
+pub fn Writer.u64(mut w: Writer, x: u64) { w.put(x, 8) }
+@inline(always)
+pub fn Writer.bool(mut w: Writer, x: bool) { w.put(if x { 1 } else { 0 }, 1) }
+
+/// How many items follow.
+@inline(always)
+pub fn Writer.len(mut w: Writer, n: u64) requires n <= 0xffffffff { w.put(n, 4) }
+
+@inline(always)
+pub fn Writer.f32(mut w: Writer, x: f32) fails { Error } {
+    if x != x { fail .NaN { at: w.at } }
+    w.put(x.to_bits().to_u64(), 4)
+}
+
+@inline(always)
+pub fn Writer.f64(mut w: Writer, x: f64) fails { Error } {
+    if x != x { fail .NaN { at: w.at } }
+    w.put(x.to_bits(), 8)
+}
+
+@inline(always) @overflow(wrap)
+pub fn Writer.bytes(mut w: Writer, data: [u8]) requires data.len() <= 0xffffffff {
+    let n = data.len()
+    let at = w.at
+    if at > w.out.len() || w.out.len() - at < n + 12 { w.out = grown(std.mem.replace(mut w.out, []), n + 12) }
+    w.out.put_u32_le(at, n.to_u32())
+    // 短い名前は、重なりを許した 2 回の読み書きで済む。
+    if n > 16 || n < 4 { w.out.copy_from_slice(at + 4, data, 0, n) }
+        else if n < 8 {
+            w.out.put_u32_le(at + 4, std.bytes.load_u32_le(data, 0))
+            w.out.put_u32_le(at + n, std.bytes.load_u32_le(data, n - 4))
+        } else {
+            w.out.put_u64_le(at + 4, std.bytes.load_u64_le(data, 0))
+            w.out.put_u64_le(at + n - 4, std.bytes.load_u64_le(data, n - 8))
+        }
+    w.at = at + 4 + n
+}
+
+@inline(always)
+pub fn Writer.str(mut w: Writer, s: str) requires s.len() <= 0xffffffff { w.bytes(s) }
+
+// w を渡すと、書くたびに at をメモリへ戻すことになる。
+@cold
+priv fn grown(move out: Vec<u8>, room: u64) -> Vec<u8> {
+    let out = move out
+    out.resize_u8(2 * out.len() + room + 1024, 0)
+    out
+}
+
+/// Writes the lowest `size` bytes, up to eight.
+@inline(always) @overflow(wrap)
+priv fn Writer.put(mut w: Writer, x: u64, size: u64) {
+    let at = w.at
+    if at > w.out.len() || w.out.len() - at < 8 { w.out = grown(std.mem.replace(mut w.out, []), 8) }
+    w.out.put_u64_le(at, x)
+    w.at = at + size
 }
 
 /// Reads values in the order they were written. End with [[Reader.finish]] to be sure nothing was left out.

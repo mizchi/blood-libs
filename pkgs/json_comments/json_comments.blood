@@ -25,11 +25,11 @@ pub fn strip(text: str) -> str fails { Error } {
             ' ' | '\t' | '\n' | '\r' => i += 1
             '/' | '#' => {
                 let end = comment_end(text, i)?
-                for k in i..end { if out[k] != '\n' { out[k] = ' ' } }
+                blank(mut out, i, end)
                 i = end
             }
             '"' => {
-                i = string_end(text, i)?
+                i = string_end(b, i)?
                 comma = .None
                 after_value = true
             }
@@ -44,10 +44,21 @@ pub fn strip(text: str) -> str fails { Error } {
     out.into_str() catch { std.Malformed { .. } => text.clone() }
 }
 
-priv fn string_end(text: str, from: u64) -> u64 fails { Error } {
-    let b: [u8] = text
+// 改行だけを残して空白にする。
+priv fn blank(mut out: [u8], from: u64, to: u64) {
+    for k in from..to { out[k] = if out[k] == '\n' { '\n' } else { ' ' } }
+}
+
+@inline
+priv fn string_end(b: [u8], from: u64) -> u64 fails { Error } {
     let i = from + 1
     while i < b.len() {
+        if b.len() - i >= 32 {
+            let v = std.simd.u8x32.load_slice(b, i)
+            let stops = ((v == '"') | (v == '\\')).bitmask()
+            if stops == 0 { i += 32; continue }
+            i += stops.trailing_zeros().to_u64()
+        }
         let c = b[i]
         if c == '"' { return i + 1 }
         i += if c == '\\' { 2 } else { 1 }

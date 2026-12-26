@@ -5,7 +5,7 @@ The Ogg container. Takes out and writes the packets of Opus, Vorbis and others.
 A port of the Rust crate [`ogg`](https://crates.io/crates/ogg) 0.9.2. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@ogg-v0.1.0 --path pkgs/ogg
+blood pkg add github:mizchi/blood_libs@ogg-v0.1.1 --path pkgs/ogg
 ```
 
 ```blood
@@ -24,8 +24,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `read` | 200 packets, 120 KiB | `ogg` 0.9.2 | 1.00 |
-| `write` | 200 packets, 120 KiB | `ogg` 0.9.2 | 1.04 |
+| `read` | 200 packets, 120 KiB | `ogg` 0.9.2 | 3.10 |
+| `write` | 200 packets, 120 KiB | `ogg` 0.9.2 | 3.33 |
 <!-- /speed -->
 
 ## Differences from the crate
