@@ -237,6 +237,22 @@ It is not a guarantee. Blood can compile one package as several object files, an
 - **Start threads once per step.** Forking for every small phase cost the physics engines 20–60 µs each time. One fork with neighbours waiting for each other was better.
 - **Give each thread the same data every time.** When threads took whatever was next, data moved between cores and the total work grew by 20%.
 
+### Make WebAssembly small
+
+[`wasm_bind`](../pkgs/wasm_bind/README.md#size) wrote a module of 48,098 bytes for a handful of functions and two types with `--opt z`. It is 33,809 now, and 29,247 after `wasm-opt`. `--symbols` keeps the names of the functions, so any tool that lists them by size shows where the bytes are. These helped, in this order:
+
+| Change | Bytes |
+| --- | ---: |
+| `--lto full` in place of `thin`, which is the default for WebAssembly | −6,286 |
+| `wasm-opt -Oz` from Binaryen on the finished module | −4,562 |
+| One enum for the objects of all types, in place of a generic table for each type, and `@inline(never)` on the functions that use it | −4,231 |
+| `from_utf8_slice` where the text is known to be good, in place of `from_utf8_lossy` | −2,165 |
+| A key for `std.hot` that the compiler works out. `box_new` brings BLAKE3 along to do it when the program runs | −1,572 |
+
+- **Generic functions are written out again for each type.** This is what makes them fast, and what makes a module grow with every type.
+- **Leave SIMD on.** With `BLOOD_CPU=-mno-simd128` the same module took 74,333 bytes in place of 41,812, because the vectors of the standard library are then taken apart lane by lane.
+- **Look at what the standard library brings.** A `Map` costs about 6 KB, the check for UTF-8 about 4 KB, and JSON much more.
+
 ### Keep it fast
 
 - `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` on a helper in a test makes the test fail if someone adds an allocation. Put it on the helper, not on the hot function, because it stops inlining.

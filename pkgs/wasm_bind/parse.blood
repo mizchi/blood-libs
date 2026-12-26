@@ -331,16 +331,18 @@ priv fn Parser.record(mut p: Parser, doc: Doc, linear: bool) -> Def fails { Refu
     let hidden = linear
     let why = ""
     let borrows = p.is("{") && p.has_view()
+    let unread = false
     let fields: Vec<Param> = if p.eat("{") {
         // 番号で渡すなら中身は見せないので、欄の型が読めなくてもよい。
         let from = p.i
         try { p.fields("}", mut hidden)? } catch { e => {
             p.i = from
+            unread = true
             if p.has_private() { hidden = true } else { why = e.reason.clone() }
             []
         } }
     } else { [] }
-    p.settled(Def { name, path: "${p.space}.$name", doc: doc.text.clone(), form: .Record, fields, source: p.source, at, big: doc.big, borrows }, doc, linear, hidden, why)
+    p.settled(Def { name, path: "${p.space}.$name", doc: doc.text.clone(), form: .Record, fields, source: p.source, at, big: doc.big, unread, borrows }, doc, linear, hidden, why)
 }
 
 /// `d` as an object, when something about how it is declared says so.
@@ -445,6 +447,14 @@ priv fn Parser.service(mut p: Parser, doc: Doc) -> Service fails { Refused } {
     Service { name, path: "${p.space}.$name", doc: doc.text.clone(), ops, source: p.source, at }
 }
 
+/// The type `name` that stands ahead, refused when it can't be read.
+priv fn Parser.definition(mut p: Parser, doc: Doc, linear: bool, name: str) -> Def {
+    let choice = p.is("enum")
+    try { if choice { p.choice(doc, linear)? } else { p.record(doc, linear)? } } catch { e => Def {
+        name: name.clone(), path: "${p.space}.$name", doc: "", form: .Class, source: p.source, at: e.at, refused: e.reason
+    } }
+}
+
 /// Adds what the file holds to `out`.
 priv fn read(mut out: Module, text: str, source: u64) fails { Refused } {
     let p = Parser { text: text.clone(), tokens: scan(text), source }
@@ -464,6 +474,7 @@ priv fn read(mut out: Module, text: str, source: u64) fails { Refused } {
             continue
         }
         let public = p.eat("pub")
+        let _ = p.eat("priv")
         let linear = p.eat("linear")
         let _ = p.eat("copy")
         if public && !doc.skip {
@@ -479,10 +490,7 @@ priv fn read(mut out: Module, text: str, source: u64) fails { Refused } {
                     } })
                 }
             } else if p.is("struct") || p.is("enum") {
-                let choice = p.is("enum")
-                out.types.push(try { if choice { p.choice(doc, linear)? } else { p.record(doc, linear)? } } catch { e => Def {
-                    name, path: "${p.space}.$name", doc: "", form: .Class, source, at: e.at, refused: e.reason
-                } })
+                out.types.push(p.definition(doc, linear, name))
             } else if p.is("service") {
                 out.services.push(p.service(doc)?)
             } else if p.is("const") {
@@ -495,6 +503,13 @@ priv fn read(mut out: Module, text: str, source: u64) fails { Refused } {
                     if !kind.is_empty() { out.constants.push(Constant { name, value, type: kind, doc: doc.text.clone() }) }
                 }
             }
+        }
+        if (!public || doc.skip) && (p.is("struct") || p.is("enum")) {
+            let from = p.i
+            p.step()
+            let name = p.path() ?? ""
+            p.i = from
+            out.hidden.push(p.definition(doc, linear, name))
         }
         if p.i == start || !(p.peek().first || p.peek().kind == .End) { p.skip_item() }
     }

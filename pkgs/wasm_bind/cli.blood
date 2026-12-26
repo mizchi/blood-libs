@@ -1,13 +1,14 @@
 /// The command that writes what lets JavaScript call Blood files, and builds it.
 namespace wasm_bind.cli
 
-priv const USAGE: str = "usage: wasm-bind FILE.blood... --out DIR [--build] [--package NAME] [--caps NAME] [--skip] [--opt 3|z|s]
-       wasm-bind --finish FILE.wasm
+priv const USAGE: str = "usage: wasm-bind FILE.blood... --out DIR [--build] [--package NAME] [--caps NAME] [--skip] [--opt 3|z|s] [--wasm-opt]
+       wasm-bind --finish FILE.wasm [--opt 3|z|s] [--wasm-opt]
        wasm-bind --list FILE.blood...
 
 Writes into DIR a package that lets JavaScript call the public functions of the files, the JavaScript and its types.
   --build    also builds DIR/NAME.wasm with `blood build`: DIR must be a member of the workspace
   --opt      what `--build` optimises for: the speed (3, the default), the size (z) or some of both (s)
+  --wasm-opt puts the module through `wasm-opt` of Binaryen as well, which makes it smaller and has to be installed
   --package  the package that holds the files, when their namespace doesn't begin with its name
   --caps     something that the package may do, such as Scheduler; once for each
   --skip     leaves out the functions that can't cross, and says why
@@ -22,6 +23,7 @@ priv struct Wanted {
     options: wasm_bind.Options = wasm_bind.Options {}
     level: str = "3"
     build: bool = false
+    shrink: bool = false
     finish: bool = false
     list: bool = false
     wrong: bool = false
@@ -36,6 +38,7 @@ priv fn read_args(args: [str]) -> Wanted {
         let value = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
         match arg {
             "--build" => w.build = true,
+            "--wasm-opt" => w.shrink = true,
             "--finish" => w.finish = true,
             "--list" => w.list = true,
             "--skip" => w.options.skip = true,
@@ -52,15 +55,30 @@ priv fn read_args(args: [str]) -> Wanted {
     w
 }
 
-priv fn finish(path: str) needs { std.sys.Fs } fails { std.sys.IoError, wasm_bind.BadModule } {
+/// What the modules of `blood build` use beyond the first version of WebAssembly.
+priv const FEATURES: [str; 7] = [
+    "simd", "bulk-memory", "sign-ext", "mutable-globals", "nontrapping-float-to-int", "multivalue", "reference-types"
+]
+
+priv fn finish(path: str, w: Wanted) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, wasm_bind.BadModule } {
     let done = wasm_bind.finish(std.sys.Fs.read(path)?)?
     std.sys.Fs.write(path, done.into_vec())?
+    if !w.shrink { return }
+    let words: Vec<str> = [path.clone(), "-O${w.level}", "-o", path.clone()]
+    for f in FEATURES { words.push("--enable-$f") }
+    let _ = std.sys.Process.run(command("wasm-opt", words))?
+}
+
+priv fn command(name: str, words: [str]) -> std.sys.Command {
+    let c = std.sys.command(name)
+    for a in words { std.sys.arg(mut c, a) }
+    c
 }
 
 priv fn run(w: Wanted) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, wasm_bind.Error, wasm_bind.BadModule } {
     if w.finish {
-        for f in w.files { finish(f)? }
+        for f in w.files { finish(f, w)? }
         return
     }
     let sources: Vec<wasm_bind.Source> = []
@@ -77,15 +95,13 @@ priv fn run(w: Wanted) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
     }
     for e in made.skipped { std.sys.Stdio.write_err_bytes("${e.path}:${e.line}:${e.column}: left out: ${e.reason}\n")? }
     let wasm = "${w.out}/$name.wasm"
-    let words: Vec<str> = ["build", made.package.clone(), "--emit", "cdylib", "--target", "wasm32-unknown-unknown", "--release", "--opt", w.level.clone(), "-o", wasm.clone()]
+    let words: Vec<str> = ["build", made.package.clone(), "--emit", "cdylib", "--target", "wasm32-unknown-unknown", "--release", "--opt", w.level.clone(), "--lto", "full", "-o", wasm.clone()]
     if !w.build {
-        std.sys.Stdio.write_out("blood ${std.text.join(words, " ")}\nwasm-bind --finish $wasm\n")?
+        std.sys.Stdio.write_out("blood ${std.text.join(words, " ")}\nwasm-bind --finish $wasm${if w.shrink { " --opt ${w.level} --wasm-opt" } else { "" }}\n")?
         return
     }
-    let c = std.sys.command("blood")
-    for a in words { std.sys.arg(mut c, a) }
-    let _ = std.sys.Process.run(c)?
-    finish(wasm)?
+    let _ = std.sys.Process.run(command("blood", words))?
+    finish(wasm, w)?
     std.sys.Stdio.write_out("$wasm\n")?
 }
 

@@ -45,7 +45,7 @@ def build(name):
     wasm = next(out.glob('*.js')).with_suffix('.wasm')
     libdir = run('rustc', '--print', 'target-libdir').stdout.strip()
     env = {**os.environ, 'BLOOD_WASM_LD': os.environ.get('BLOOD_WASM_LD', f'{libdir}/../bin/gcc-ld/wasm-ld')}
-    run('blood', 'build', glue.stem, '--emit', 'cdylib', '--target', 'wasm32-unknown-unknown', '--release', '--opt', '3', '-o', wasm, cwd=WORK, env=env)
+    run('blood', 'build', glue.stem, '--emit', 'cdylib', '--target', 'wasm32-unknown-unknown', '--release', '--opt', '3', '--lto', 'full', '-o', wasm, cwd=WORK, env=env)
     run(TOOL, '--finish', wasm)
 
 

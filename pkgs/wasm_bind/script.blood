@@ -69,7 +69,7 @@ priv fn descriptor(mut s: Script, t: Type) -> str {
 }
 
 priv fn describe(mut s: Script, d: Def, t: Type) -> str {
-    if d.form == .Class { return "{ r: () => $$wrap(${d.name}, $$own_${d.name}, $$u32.r()) }" }
+    if d.form == .Class { return "{ r: () => $$wrap(${d.name}, $$u32.r()) }" }
     if d.form == .Record {
         let reads: Vec<str> = []
         let writes = ""
@@ -125,7 +125,7 @@ priv fn received(mut s: Script, t: Type, value: str) -> str {
     }
     if is_plain(s.module, t) { return "${descriptor(mut s, t)}.at[$value]" }
     if t.shape == .Char { return "$$String.fromCodePoint($value)" }
-    if is_class(s.module, t) { return "$$wrap(${s.module.types[t.def].name}, $$own_${s.module.types[t.def].name}, $value)" }
+    if is_class(s.module, t) { return "$$wrap(${s.module.types[t.def].name}, $value)" }
     match t.number {
         .U8 | .U16 | .U32 => "$value >>> 0",
         .U64 if t.big => "$$BigInt.asUintN(64, $value)",
@@ -199,7 +199,7 @@ priv fn call_text(mut s: Script, f: Function, names: Vec<str>, same: bool, mut b
         } else if is_class(m, t) {
             let class = m.types[t.def].name
             args.push("$$id($name, $class, ${quoted(class)})")
-            if f.params[i].mode == .Move { after.push("$$moved($name, $$own_$class); ") }
+            if f.params[i].mode == .Move { after.push("$$moved($name); ") }
         } else if t.shape == .Call { args.push("$$fn($name)") }
         else { writes.push("${descriptor(mut s, t)}.w($name); ") }
     }
@@ -228,7 +228,7 @@ priv fn call_body(mut s: Script, f: Function, names: Vec<str>, makes: bool, by: 
     if direct {
         let once = after.is_empty() && !checks && twins(m, f) is .None
         let value = if once { call.clone() } else { "$$r" }
-        let given = if makes { "$$adopt(this, $$own_${m.types[f.result.def].name}, $value)" } else { received(mut s, f.result, value) }
+        let given = if makes { "$$adopt(this, $value)" } else { received(mut s, f.result, value) }
         line = "${if once { "" } else { "const $$r = $call; $after$check" }}return $given;"
     } else if f.result.shape == .Unit {
         line = std.text.trim_end("$call; $after$check")
@@ -282,11 +282,10 @@ priv fn names_of(f: Function, this: bool) -> Vec<str> {
     out
 }
 
-priv fn write_class(mut s: Script, i: u64, number: Option<u64>) {
+priv fn write_class(mut s: Script, i: u64) {
     let m = s.module.clone()
     let d = m.types[i]
     let class = d.name
-    let free = if number is .Some(n) { "bg__free_$n" } else { "" }
     let body = ""
     let made = false
     for f in m.functions {
@@ -299,7 +298,7 @@ priv fn write_class(mut s: Script, i: u64, number: Option<u64>) {
         body.push("  $head(${parameters(f, names)}) {\n${call_body(mut s, f, names, maker, "    ")}  }\n")
     }
     if !made { body.push("  constructor() { throw new $$TypeError(${quoted("a $class comes from Blood: it has no constructor")}); }\n") }
-    s.body.push("\nexport class $class {\n$body  free() { $$free(this, $class, ${quoted(class)}, $$own_$class, ${quoted(free)}); }\n  [$$Symbol.dispose ?? '$$dispose']() { this.free(); }\n}\nconst $$own_$class = $$registry(${quoted(free)});\n")
+    s.body.push("\nexport class $class {\n$body  free() { $$free(this, $class, ${quoted(class)}); }\n  [$$Symbol.dispose ?? '$$dispose']() { this.free(); }\n}\n")
 }
 
 /// Whether `text` names `name`, and not only a longer name.
@@ -322,9 +321,7 @@ priv fn write_script(g: Glue, name: str, from: str) -> str {
     for c in m.constants { s.body.push("export const ${c.name} = ${c.value};\n") }
     for i in 0..m.types.len() {
         if m.types[i].form != .Class { continue }
-        let number: Option<u64> = .None
-        for k in 0..g.classes.len() { if g.classes[k] == i { number = .Some(k) } }
-        if number is .Some(_) { write_class(mut s, i, number) }
+        if g.classes.contains(i) { write_class(mut s, i) }
     }
     // 型の名前の下に置く関数と、そのまま出す関数。
     let owners: Vec<str> = []

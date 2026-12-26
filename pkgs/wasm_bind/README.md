@@ -66,7 +66,7 @@ blood run my_tools.bind.main -- shapes.blood --out web --build
 | --- | --- |
 | `web/shapes.js` | The module to import. It runs in browsers and Node.js, with no bundler |
 | `web/shapes.d.ts` | Its types, with the `///` comments of the Blood code |
-| `web/shapes.wasm` | The program. `--opt z` makes it smaller, and slower |
+| `web/shapes.wasm` | The program, which [can be made smaller](#size) |
 | `web/shapes_wasm.blood`, `web/package.blood` | The Blood side: the exports that the JavaScript calls |
 
 `--build` needs `wasm-ld`. Blood looks for it on `PATH`, or where `BLOOD_WASM_LD` says. The one that comes with Rust is `$(rustc --print target-libdir)/../bin/gcc-ld/wasm-ld`.
@@ -171,24 +171,43 @@ The same functions behind both, called from Node.js 22 on an Intel Xeon at 2.80 
 
 | What crosses | `wasm_bind` | `wasm-bindgen` | Speed |
 | --- | ---: | ---: | ---: |
-| A call with two numbers | 8 ns | 8 ns | 1.00 |
-| A string of 6 letters each way | 316 ns | 258 ns | 0.82 |
-| A string of 10,500 letters in | 8,053 ns | 41,457 ns | 5.1 |
-| A string of 1,500 kana in | 7,458 ns | 5,745 ns | 0.77 |
-| 8 floats in | 88 ns | 41 ns | 0.47 |
-| 1,000 floats in | 1,412 ns | 1,313 ns | 0.93 |
-| 1,000 integers out | 2,636 ns | 1,593 ns | 0.60 |
-| A method of an object | 64 ns | 9 ns | 0.14 |
-| An object made and freed | 313 ns | 229 ns | 0.73 |
-| 100 calls of a JavaScript function | 1,066 ns | 12,319 ns | 12 |
-| A failure caught in JavaScript | 6,155 ns | 4,485 ns | 0.73 |
-| A word looked up in a map | 194 ns | 138 ns | 0.71 |
+| A call with two numbers | 6 ns | 6 ns | 1.00 |
+| A string of 6 letters each way | 200 ns | 148 ns | 0.74 |
+| A string of 10,500 letters in | 6,516 ns | 24,616 ns | 3.8 |
+| A string of 1,500 kana in | 4,863 ns | 3,944 ns | 0.81 |
+| 8 floats in | 104 ns | 51 ns | 0.49 |
+| 1,000 floats in | 643 ns | 604 ns | 0.94 |
+| 1,000 integers out | 2,149 ns | 1,633 ns | 0.76 |
+| A method of an object | 44 ns | 6 ns | 0.14 |
+| An object made and freed | 213 ns | 149 ns | 0.70 |
+| 100 calls of a JavaScript function | 708 ns | 7,889 ns | 11 |
+| A failure caught in JavaScript | 4,231 ns | 2,897 ns | 0.68 |
+| A word looked up in a map | 108 ns | 106 ns | 0.98 |
 
-- **A method of an object** costs about 60 ns, whatever it does. The object is taken out of a table for the length of the call and put back after it, so that a stop in the middle loses only that object. For something called for every pixel, pass a list in one call.
+- **A method of an object** costs about 45 ns, whatever it does. The object is taken out of a table for the length of the call and put back after it, so that a stop in the middle loses only that object. For something called for every pixel, pass a list in one call.
 - **Text** that is long and ASCII crosses much faster than with `wasm-bindgen`, and text in other scripts slower.
 - **Calls into JavaScript** are cheap, because a function given as a parameter stays on the JavaScript side.
 
-The `.wasm` of this comparison is 55,563 bytes, and that of `wasm-bindgen` 33,530. The JavaScript is 12,726 and 16,492. With `--opt z`, the `.wasm` are 48,116 and 35,712.
+### Size
+
+`--opt z` makes the module smaller, and slower. `--wasm-opt` also puts it through `wasm-opt` of [Binaryen](https://github.com/WebAssembly/binaryen), which has to be installed. It takes away another 10 to 20%.
+
+```sh
+blood run my_tools.bind.main -- shapes.blood --out web --build --opt z --wasm-opt
+```
+
+The size of the `.wasm` in bytes with `--opt z`, against Rust with `opt-level = "z"`, `lto` and no names of functions. `just wasm-bind-bench --sizes` measures it again.
+
+| What the module has | `wasm_bind` | `wasm-bindgen` | `wasm_bind`, `wasm-opt` | `wasm-bindgen`, `wasm-opt` |
+| --- | ---: | ---: | ---: | ---: |
+| One function of numbers | 1,836 | 12,873 | 1,609 | 1,027 |
+| One function of text | 11,199 | 14,785 | 9,962 | 13,673 |
+| One type with a method | 10,492 | 13,620 | 8,929 | 12,648 |
+| All that the table of speeds calls | 33,809 | 24,952 | 29,247 | 23,322 |
+
+The JavaScript for the last one is 12,509 bytes, and 16,492 with `wasm-bindgen`. Neither is minified.
+
+What a module pays for once is the check that text is UTF-8 (about 4 KB), the table of objects (about 5 KB) and the allocator (2 KB). A `Map` adds about 6 KB, and `std.json.Value` far more. After that, a function takes 200 to 500 bytes, and more when it carries structs or lists of them.
 
 ## Licence
 

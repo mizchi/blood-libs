@@ -64,6 +64,37 @@ priv fn label(m: Module, t: Type) -> str {
 priv fn is_class(m: Module, t: Type) -> bool { t.shape == .Named && m.types[t.def].form == .Class }
 priv fn is_plain(m: Module, t: Type) -> bool { t.shape == .Named && m.types[t.def].form == .Choice && m.types[t.def].plain }
 
+/// Whether the type `i` is certain to be `std.Portable`: it holds only plain values, all the way down.
+priv fn is_portable(m: Module, i: u64) -> bool {
+    let seen: Set<u64> = []
+    all_plain(m, i, mut seen)
+}
+
+priv fn all_plain(m: Module, i: u64, mut seen: Set<u64>) -> bool {
+    if !seen.insert(i) { return true }
+    let d = if i < m.types.len() { m.types[i] } else { m.hidden[i - m.types.len()] }
+    if d.unread || !d.refused.is_empty() { return false }
+    for f in d.fields { if !is_plain_value(m, f.type, mut seen) { return false } }
+    for v in d.variants { for f in v.fields { if !is_plain_value(m, f.type, mut seen) { return false } } }
+    true
+}
+
+priv fn is_plain_value(m: Module, t: Type, mut seen: Set<u64>) -> bool {
+    if t.shape == .Call || t.slice || t.view { return false }
+    for a in t.args { if !is_plain_value(m, a, mut seen) { return false } }
+    if t.shape == .Named { return all_plain(m, t.def, mut seen) }
+    if t.shape != .Name { return true }
+    // 欄の型は名前のまま。同じ名前の型が複数あれば、どれであってもよいことを確かめる。
+    let found = false
+    for i in 0..m.types.len() + m.hidden.len() {
+        let d = if i < m.types.len() { m.types[i] } else { m.hidden[i - m.types.len()] }
+        if d.path != t.name && d.name != t.name { continue }
+        found = true
+        if !all_plain(m, i, mut seen) { return false }
+    }
+    found
+}
+
 /// Whether `t` holds an object that JavaScript is to own.
 priv fn holds_class(m: Module, t: Type) -> bool {
     is_class(m, t) || ((t.shape == .List || t.shape == .Maybe || t.shape == .Tuple) && t.args.any { a => holds_class(m, a) })
@@ -205,16 +236,16 @@ priv fn giver(mut g: Glue, t: Type) -> str {
     if !g.once(name) { return name }
     let b = ""
     match t.shape {
-        .List => b.push("w.push_u32_le(v.len().to_u32())\n    for x in move v { ${giver(mut g, t.args[0])}(mut w, mut o, move x) }"),
-        .Maybe => b.push("match move v {\n        .Some(x) => { w.push_byte(1); ${giver(mut g, t.args[0])}(mut w, mut o, move x) },\n        .None => w.push_byte(0),\n    }"),
+        .List => b.push("w.push_u32_le(v.len().to_u32())\n    for x in move v { ${giver(mut g, t.args[0])}(mut w, bg, move x) }"),
+        .Maybe => b.push("match move v {\n        .Some(x) => { w.push_byte(1); ${giver(mut g, t.args[0])}(mut w, bg, move x) },\n        .None => w.push_byte(0),\n    }"),
         .Tuple => {
             b.push("let (${commas(["x$i" for i in 0..t.args.len()])}) = move v")
-            for i in 0..t.args.len() { b.push("\n    ${giver(mut g, t.args[i])}(mut w, mut o, move x$i)") }
+            for i in 0..t.args.len() { b.push("\n    ${giver(mut g, t.args[i])}(mut w, bg, move x$i)") }
         },
-        _ if is_class(g.module, t) => b.push("w.push_u32_le(add(mut o[0].${slot(mut g, t)}, move v))"),
+        _ if is_class(g.module, t) => b.push("w.push_u32_le(add(bg, ${variant(mut g, t)}(move v)))"),
         _ => b.push("${encoder(mut g, t)}(mut w, v)"),
     }
-    g.helpers.push("priv fn $name(mut w: std.bytes.Bytes, mut o: Vec<Objects>, move v: ${spell(g.module, t)}) {\n    $b\n}\n")
+    g.helpers.push("priv fn $name(mut w: std.bytes.Bytes, bg: u64, move v: ${spell(g.module, t)}) {\n    $b\n}\n")
     name
 }
 
@@ -247,7 +278,7 @@ priv fn decoder(mut g: Glue, t: Type, kind: str = "dec") -> str {
             .F32 => b.push("f32.from_bits(${dec_number(mut g, .U32)}(d, mut at))"),
             .F64 => b.push("f64.from_bits(${dec_number(mut g, .U64)}(d, mut at))"),
         },
-        .Text => b.push("let n = ${dec_number(mut g, .U32)}(d, mut at).to_u64()\n    let v = std.text.from_utf8_lossy(d[at..at + n])\n    at += n\n    v"),
+        .Text => b.push("let n = ${dec_number(mut g, .U32)}(d, mut at).to_u64()\n    let v = ${reader(mut g)}(d[at..at + n])\n    at += n\n    v"),
         .Char => b.push("std.text.Char(${dec_number(mut g, .U32)}(d, mut at))"),
         .Json => b.push("let text = ${decoder(mut g, Type { shape: .Text })}(d, mut at)\n    loop {\n        if (try std.json.Value.parse(text)) is .Ok(v) { return v }\n        assert false\n    }"),
         .Bytes => b.push("let n = ${dec_number(mut g, .U32)}(d, mut at).to_u64()\n    let v = std.bytes.Bytes.from_vec(d[at..at + n].to_vec())\n    at += n\n    v"),
@@ -295,13 +326,21 @@ priv fn decoder(mut g: Glue, t: Type, kind: str = "dec") -> str {
     name
 }
 
+/// The name of the function that makes text of bytes.
+priv fn reader(mut g: Glue) -> str {
+    if g.once("text_of") {
+        g.helpers.push("// TextEncoder only writes UTF-8.\n@inline(never)\npriv fn text_of(b: [u8]) -> str {\n    loop {\n        if (try std.text.from_utf8_slice(b)) is .Ok(v) { return v }\n        assert false\n    }\n}\n")
+    }
+    "text_of"
+}
+
 priv fn dec_number(mut g: Glue, number: Number) -> str { decoder(mut g, Type { shape: .Number, number }) }
 
-/// The field of the table that holds the objects of the class `t`.
-priv fn slot(mut g: Glue, t: Type) -> str {
-    for i in 0..g.classes.len() { if g.classes[i] == t.def { return "s$i" } }
+/// The variant of `Object` that holds the objects of the class `t`.
+priv fn variant(mut g: Glue, t: Type) -> str {
+    for i in 0..g.classes.len() { if g.classes[i] == t.def { return ".O$i" } }
     g.classes.push(t.def)
-    "s${g.classes.len() - 1}"
+    ".O${g.classes.len() - 1}"
 }
 
 priv fn index_of(mut types: Vec<Type>, m: Module, t: Type) -> u64 {
@@ -412,8 +451,8 @@ priv fn asker(mut g: Glue, id: str, lead: str, params: Vec<Param>, result: Type,
             g.helpers.push("priv fn fetch(n: u64) -> std.bytes.Bytes needs { Js } {\n    let d = std.bytes.Bytes.zeroed(n)\n    Js.fetch(mut d.slice_mut(0, n))\n    d\n}\n")
         }
         body.push("    let n = $call\n")
-        if !fails.is_empty() { body.push("    if n < 0 { fail $fail_type { message: std.text.from_utf8_lossy(fetch((-(n + 1)).to_u64())) } }\n") }
-        if result.shape == .Text { body.push("    std.text.from_utf8_lossy(fetch(n.to_u64()))\n") }
+        if !fails.is_empty() { body.push("    if n < 0 { fail $fail_type { message: ${reader(mut g)}(fetch((-(n + 1)).to_u64())) } }\n") }
+        if result.shape == .Text { body.push("    ${reader(mut g)}(fetch(n.to_u64()))\n") }
         else if result.shape != .Unit { body.push("    let at: u64 = 0\n    ${decoder(mut g, result)}(fetch(n.to_u64()), mut at)\n") }
     }
     g.extern_op("ask_$id", commas(border_params), back)
@@ -468,7 +507,7 @@ priv fn export(mut g: Glue, f: Function, same: bool) {
             args.push(inward(mut g, t, name))
         } else if t.shape == .Text {
             outer.push("$name: [u8]")
-            body.push("let $given = std.text.from_utf8_lossy($name)\n")
+            body.push("let $given = ${reader(mut g)}($name)\n")
             args.push("${if p.mode == .Move { "move " } else { "" }}$given")
         } else if is_numbers(t) {
             let n = number_name(item_number(t))
@@ -514,12 +553,16 @@ priv fn export(mut g: Glue, f: Function, same: bool) {
     let head = ""
     if !objects.is_empty() {
         g.extern_op("refuse", "k: u32, data: [u8]")
-        head.push("let (l, o) = lease(bg)\n")
-        for i in objects { head.push("let t$i = take(mut o[0].${slot(mut g, f.params[i].type)}, p$i)\n") }
-        head.push("if ${std.text.join(["t$i is .None" for i in objects], " || ")} {\n")
-        if objects.len() > 1 { for i in objects { head.push("    if move t$i is .Some(v) { put(mut o[0].${slot(mut g, f.params[i].type)}, p$i, move v) }\n") } }
-        head.push("    std.hot.box_restore(move l, move o)\n    Js.refuse(0, [])\n    $leave\n}\nstd.hot.box_restore(move l, move o)\n")
-        for i in objects { head.push("let .Some(v$i) = move t$i else { $leave }\n") }
+        if objects.len() == 1 {
+            let i = objects[0]
+            head.push("let ${variant(mut g, f.params[i].type)}(v$i) = take(bg, p$i) else {\n    Js.refuse(0, [])\n    $leave\n}\n")
+        } else {
+            for i in objects { head.push("let t$i = take(bg, p$i)\n") }
+            head.push("if ${std.text.join(["t$i is .Free(_)" for i in objects], " || ")} {\n")
+            for i in objects { head.push("    put(bg, p$i, move t$i)\n") }
+            head.push("    Js.refuse(0, [])\n    $leave\n}\n")
+            for i in objects { head.push("let ${variant(mut g, f.params[i].type)}(v$i) = move t$i else { $leave }\n") }
+        }
     }
     let call = "${f.path}(${commas(args)})"
     let failing = !f.fails.is_empty()
@@ -527,16 +570,14 @@ priv fn export(mut g: Glue, f: Function, same: bool) {
     let type = spell(m, f.result)
     let put_back = ""
     for i in objects {
-        let s = slot(mut g, f.params[i].type)
-        put_back.push(if f.params[i].mode == .Move { "o[0].$s.free.push(p$i)\n" } else { "put(mut o[0].$s, p$i, move v$i)\n" })
+        put_back.push(if f.params[i].mode == .Move { "leave(bg, p$i)\n" } else { "put(bg, p$i, ${variant(mut g, f.params[i].type)}(move v$i))\n" })
     }
     if gives {
         body.push(if failing { "let r: Option<$type> = try { .Some($call) } catch {\n${indented(arms(mut g, f.fails, ".None"), "    ")}}\n" } else { "let r = $call\n" })
-        body.push("let (l, o) = lease(bg)\n$put_back")
-        let give = if is_class(m, f.result) { "out = add(mut o[0].${slot(mut g, f.result)}, move r)" } else { "${giver(mut g, f.result)}(mut w, mut o, move r)" }
+        body.push(put_back)
+        let give = if is_class(m, f.result) { "out = add(bg, ${variant(mut g, f.result)}(move r))" } else { "${giver(mut g, f.result)}(mut w, bg, move r)" }
         if is_class(m, f.result) { body.push("let out: u32 = 0\n") } else { body.push("let w = std.bytes.Bytes.new()\n") }
         body.push(if failing { "if move r is .Some(r) { $give }\n" } else { "$give\n" })
-        body.push("std.hot.box_restore(move l, move o)\n")
         if is_class(m, f.result) { body.push("out\n") } else {
             g.extern_op("result", "k: u32, data: [u8]")
             body.push("Js.result(${index_of(mut g.results, m, f.result)}, w)\n")
@@ -551,7 +592,7 @@ priv fn export(mut g: Glue, f: Function, same: bool) {
         } else {
             body.push(if last { "let r = $call\nlet out: $direct = $done\n" } else { lines })
         }
-        if !put_back.is_empty() { body.push("let (l, o) = lease(bg)\n${put_back}std.hot.box_restore(move l, move o)\n") }
+        if !put_back.is_empty() { body.push(put_back) }
         if last { body.push("out\n") }
     }
     let signature = "(${commas(outer)})${if direct.is_empty() { "" } else { " -> $direct" }}"
@@ -589,33 +630,66 @@ priv fn serve(mut g: Glue, s: Service) {
 }
 
 priv const OBJECTS: str = r#"
-// The objects that JavaScript holds, by number.
-priv struct Slots<T> { items: Vec<Option<T>>, free: Vec<u32> }
-// One table in a list, so that a lease moves only the head of the list.
-priv const KEY: std.hot.BoxKey<Vec<Objects>> = std.hot.box_key<Vec<Objects>>()
+// The objects that JavaScript holds, by number. A place without one names the next free place, and place 0 the first.
+// One type for all of them, and functions that aren't written out where they are called, keep the module small.
+priv enum Object { Free(u32), VARIANTS }
+priv const KEY: std.hot.BoxKey<Vec<Object>> = std.hot.box_key<Vec<Object>>()
+@export("bg__open")
+pub fn x__open() -> u64 { OPEN }
 
-priv fn slots<T>() -> Slots<T> { Slots { items: [], free: [] } }
-priv fn add<T>(mut s: Slots<T>, move value: T) -> u32 {
-    if s.free.is_empty() {
-        s.items.push(.Some(move value))
-        return (s.items.len() - 1).to_u32()
-    }
-    let id = s.free.pop() ?? 0
-    s.items[id.to_u64()] = .Some(move value)
-    id
-}
-// An object is out of the table while Blood uses it, so a call from inside can't use it as well.
-priv fn take<T: std.Storable>(mut s: Slots<T>, id: u32) -> Option<T> {
-    let i = id.to_u64()
-    if i < s.items.len() { std.mem.take(mut s.items[i]) } else { .None }
-}
-priv fn put<T>(mut s: Slots<T>, id: u32, move value: T) { s.items[id.to_u64()] = .Some(move value) }
-priv fn lease(bg: u64) -> (std.hot.BoxLease<Vec<Objects>>, Vec<Objects>) {
-    let claim = std.hot.try_box_lease<Vec<Objects>>(bg, KEY)
+priv fn lease(bg: u64) -> (std.hot.BoxLease<Vec<Object>>, Vec<Object>) {
+    let claim = std.hot.try_box_lease<Vec<Object>>(bg, KEY)
     loop {
         if move claim is .Claimed(pair) { return move pair }
         assert false
     }
+}
+priv fn next(o: Object) -> u32 { if o is .Free(n) { n } else { 0 } }
+@inline(never)
+priv fn add(bg: u64, move v: Object) -> u32 {
+    let (l, o) = lease(bg)
+    let id = next(o[0])
+    if id == 0 {
+        id = o.len().to_u32()
+        o.push(move v)
+    } else {
+        o[0] = .Free(next(o[id.to_u64()]))
+        o[id.to_u64()] = move v
+    }
+    std.hot.box_restore(move l, move o)
+    id
+}
+// An object is out of the table while Blood uses it, so a call from inside can't use it as well.
+@inline(never)
+priv fn take(bg: u64, id: u32) -> Object {
+    let (l, o) = lease(bg)
+    let i = id.to_u64()
+    if i < o.len() && !(o[i] is .Free(_)) {
+        let out = std.mem.replace(mut o[i], .Free(0))
+        std.hot.box_restore(move l, move o)
+        return out
+    }
+    std.hot.box_restore(move l, move o)
+    .Free(0)
+}
+@inline(never)
+priv fn put(bg: u64, id: u32, move v: Object) {
+    if v is .Free(_) { return }
+    let (l, o) = lease(bg)
+    o[id.to_u64()] = move v
+    std.hot.box_restore(move l, move o)
+}
+// The place of an object that was taken and won't come back.
+@inline(never)
+priv fn leave(bg: u64, id: u32) {
+    let (l, o) = lease(bg)
+    o[id.to_u64()] = .Free(next(o[0]))
+    o[0] = .Free(id)
+    std.hot.box_restore(move l, move o)
+}
+@export("bg__free")
+pub fn x__free(bg: u64, id: u32) {
+    if take(bg, id) is .Free(_) { provide { Js } { Js.refuse(0, []) } } else { leave(bg, id) }
 }
 "#
 
@@ -631,15 +705,12 @@ priv fn write_glue(mut g: Glue, package: str, from: str) -> str {
     let out = "// Written by wasm_bind from $from. Changes are lost when it is written again.\nnamespace $package\n"
     if !g.classes.is_empty() {
         g.extern_op("refuse", "k: u32, data: [u8]")
-        out.push(OBJECTS)
-        let fields: Vec<str> = []
-        let empty: Vec<str> = []
-        for i in 0..g.classes.len() {
-            fields.push("s$i: Slots<${g.module.types[g.classes[i]].path}>")
-            empty.push("s$i: slots()")
-            g.exports.push("\n@export(\"bg__free_$i\")\npub fn x__free_$i(bg: u64, id: u32) {\n    let (l, o) = lease(bg)\n    let gone = take(mut o[0].s$i, id) is .Some(_)\n    if gone { o[0].s$i.free.push(id) }\n    std.hot.box_restore(move l, move o)\n    if !gone { provide { Js } { Js.refuse(0, []) } }\n}\n")
-        }
-        out.push("priv struct Objects { ${commas(fields)} }\n@export(\"bg__open\")\npub fn x__open() -> u64 { std.hot.box_new<Vec<Objects>>([Objects { ${commas(empty)} }]) }\n")
+        let variants = commas(["O$i(${g.module.types[g.classes[i]].path})" for i in 0..g.classes.len()])
+        // KEY はコンパイラが計算する。box_new では、その計算が 1.5 KB ほど wasm に入る。
+        let open = if (g.classes.all { i => is_portable(g.module, i) }) {
+            "match std.hot.try_box_new_shared_with_key<Vec<Object>>([.Free(0)], KEY) { .Ok(bg) => bg, .Err(_) => 0 }"
+        } else { "std.hot.box_new<Vec<Object>>([.Free(0)])" }
+        out.push(std.text.replace(std.text.replace(OBJECTS, "VARIANTS", variants), "OPEN", open))
     }
     if !g.externs.is_empty() { out.push("\nextern service Js {\n${g.externs}}\n") }
     out.push("\n${g.helpers}${g.exports}")

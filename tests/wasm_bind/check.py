@@ -2,6 +2,7 @@
 
     python3 tests/wasm_bind/check.py            すべて
     python3 tests/wasm_bind/check.py --keep     ビルドを飛ばして node と TypeScript だけ
+    python3 tests/wasm_bind/check.py --opt z --wasm-opt     wasm-bind に渡すことばを足す
 
 作業は dist/wasm_bind/ で行う。node、tsc、wasm-ld (rustc に付いてくる) が要る。
 """
@@ -32,7 +33,7 @@ def build():
     shutil.copy(HERE / 'demo.blood', WORK)
     (WORK / 'package.blood').write_text('Package { name: "demo", version: "0.1.0" }\n')
     (WORK / 'workspace.blood').write_text('Workspace { members: [".", "glue"], toolchain: "0.0.23" }\n')
-    run(tool, 'demo.blood', '--out', 'glue', '--build', cwd=WORK, env=linker())
+    run(tool, 'demo.blood', '--out', 'glue', '--build', *[a for a in sys.argv[1:] if a != '--keep'], cwd=WORK, env=linker())
     run('blood', 'check', cwd=WORK)
     print(f'glue/demo.wasm: {(WORK / "glue/demo.wasm").stat().st_size:,} バイト、glue/demo.js: {(WORK / "glue/demo.js").stat().st_size:,} バイト')
 
