@@ -23,8 +23,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `count` | Count 10,000 numbers of 1,000 kinds | `hashbag` 0.1.13 | 2.05 |
-| `difference` | What one bag of 5,000 has more than another | `hashbag` 0.1.13 | 2.60 |
+| `count` | Count 10,000 numbers of 1,000 kinds | `hashbag` 0.1.13 | 1.67 |
+| `difference` | What one bag of 5,000 has more than another | `hashbag` 0.1.13 | 1.98 |
 <!-- /speed -->
 
 ## Differences from the crate

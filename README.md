@@ -4,7 +4,7 @@ My personal collection of libraries for [Blood](https://blood-lang.org/) 0.0.23.
 
 | | [My picks](#my-picks) | [Ports of the top crates](#ports-of-the-top-crates) |
 |---|---|---|
-| What is in it | 14 packages | 172 crates from crates.io, as 148 packages |
+| What is in it | 14 packages | 177 crates from crates.io, as 153 packages |
 | How they were chosen | By hand: libraries I keep reaching for, and that seemed to suit Blood | By rank: from the most downloaded crates, those that Blood does not already cover |
 | How they were made | Ported from my MoonBit libraries, or written here | Ported mechanically, going down the ranking |
 
@@ -162,7 +162,7 @@ just plan examples/build.json
 
 These were not picked by taste. They come from the 3000 most downloaded crates of crates.io, leaving out what the standard library and the official packages of Blood already provide, and what is tied to Rust, an operating system or a remote service. The interfaces follow the conventions of Blood, not those of the original. The same input is given to the original crate and to the port, and the outputs are compared.
 
-[CRATES.md](CRATES.md) lists all 172 crates by rank, with how they were selected, what was left out and how they are compared. By field, the packages are:
+[CRATES.md](CRATES.md) lists all 177 crates by rank, with how they were selected, what was left out and how they are compared. By field, the packages are:
 
 | Field | Packages |
 |---|---|
@@ -178,7 +178,7 @@ These were not picked by taste. They come from the 3000 most downloaded crates o
 | Random numbers and identifiers | [`distr`](pkgs/distr), [`nanoid`](pkgs/nanoid), [`rng`](pkgs/rng), [`ulid`](pkgs/ulid) |
 | Images, fonts, sound and video | [`atlas`](pkgs/atlas), [`color_quant`](pkgs/color_quant), [`fax`](pkgs/fax), [`lab`](pkgs/lab), [`ogg`](pkgs/ogg), [`tiff`](pkgs/tiff), [`ttf`](pkgs/ttf), [`y4m`](pkgs/y4m) |
 | Numbers and statistics | [`approx`](pkgs/approx), [`bm25`](pkgs/bm25), [`cassowary`](pkgs/cassowary), [`complex`](pkgs/complex), [`ddsketch`](pkgs/ddsketch), [`half`](pkgs/half), [`hdr`](pkgs/hdr), [`js_number`](pkgs/js_number), [`ndarray`](pkgs/ndarray), [`primes`](pkgs/primes), [`robust`](pkgs/robust), [`smawk`](pkgs/smawk), [`stats`](pkgs/stats), [`unit_prefix`](pkgs/unit_prefix) |
-| Data structures | [`aho_corasick`](pkgs/aho_corasick), [`arraydeque`](pkgs/arraydeque), [`bimap`](pkgs/bimap), [`bit_packing`](pkgs/bit_packing), [`bit_vec`](pkgs/bit_vec), [`double_array`](pkgs/double_array), [`ego_tree`](pkgs/ego_tree), [`fst`](pkgs/fst), [`fuse_filter`](pkgs/fuse_filter), [`grid`](pkgs/grid), [`hashbag`](pkgs/hashbag), [`interval_tree`](pkgs/interval_tree), [`itertools`](pkgs/itertools), [`litemap`](pkgs/litemap), [`min_max_heap`](pkgs/min_max_heap), [`ordered_multimap`](pkgs/ordered_multimap), [`permutation`](pkgs/permutation), [`priority_queue`](pkgs/priority_queue), [`rangemap`](pkgs/rangemap), [`rtree`](pkgs/rtree), [`smallvec`](pkgs/smallvec), [`union_find`](pkgs/union_find), [`zerotrie`](pkgs/zerotrie) |
+| Data structures | [`aho_corasick`](pkgs/aho_corasick), [`arraydeque`](pkgs/arraydeque), [`bimap`](pkgs/bimap), [`bit_packing`](pkgs/bit_packing), [`bit_vec`](pkgs/bit_vec), [`double_array`](pkgs/double_array), [`ego_tree`](pkgs/ego_tree), [`fst`](pkgs/fst), [`fuse_filter`](pkgs/fuse_filter), [`grid`](pkgs/grid), [`hashbag`](pkgs/hashbag), [`interval_tree`](pkgs/interval_tree), [`itertools`](pkgs/itertools), [`linked_list`](pkgs/linked_list), [`litemap`](pkgs/litemap), [`min_max_heap`](pkgs/min_max_heap), [`ordered_multimap`](pkgs/ordered_multimap), [`permutation`](pkgs/permutation), [`priority_queue`](pkgs/priority_queue), [`rangemap`](pkgs/rangemap), [`ranked_set`](pkgs/ranked_set), [`rtree`](pkgs/rtree), [`segment_tree`](pkgs/segment_tree), [`smallvec`](pkgs/smallvec), [`succinct`](pkgs/succinct), [`suffix_array`](pkgs/suffix_array), [`union_find`](pkgs/union_find), [`zerotrie`](pkgs/zerotrie) |
 | Dates, versions and other notations | [`cvss`](pkgs/cvss), [`demangle`](pkgs/demangle), [`humantime`](pkgs/humantime), [`iso8601`](pkgs/iso8601), [`spdx`](pkgs/spdx), [`version`](pkgs/version) |
 
 Seven more packages hold parts that these ports share: [`cff`](pkgs/cff), [`http_text`](pkgs/http_text), [`ifd`](pkgs/ifd), [`json_place`](pkgs/json_place), [`json_value`](pkgs/json_value), [`outline`](pkgs/outline) and [`packed`](pkgs/packed). They come along with the packages that need them.

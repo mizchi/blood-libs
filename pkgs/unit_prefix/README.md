@@ -20,7 +20,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `decimal` | 10,000 numbers | `unit-prefix` 0.5.2 | 0.93 |
+| `decimal` | 10,000 numbers | `unit-prefix` 0.5.2 | 1.01 |
 <!-- /speed -->
 
 ## Licence

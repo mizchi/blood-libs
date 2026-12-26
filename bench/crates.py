@@ -163,7 +163,7 @@ def listed(text, packages):
         rows = packages.get(match[2], [])
         speed = ratio(statistics.median(r["speedup"] for r in rows)) if rows else "–"
         return f"{match[1]} {speed} |"
-    return re.sub(r"^(\| \d+ \| \[[^]]*\]\(pkgs/(\w+)\) \| `\w+` \|) [\d.–]+ \|", row, text, flags=re.M)
+    return re.sub(r"^(\| \d+\+? \| \[[^]]*\]\(pkgs/(\w+)\) \| `\w+` \|) [\d.–]+ \|", row, text, flags=re.M)
 
 
 def between(path, new):
@@ -178,7 +178,7 @@ def index():
     for name, *scene in scenes:
         packages.setdefault(name, []).append(scene)
     # 1 つのパッケージが、説明の違う crate をいくつか兼ねることがある。
-    for name, speed, does in re.findall(r"^\| \d+ \| \[[^]]*\]\(pkgs/(\w+)\) \| `\w+` \| ([\d.–]+) \| (.*) \|$", LIST.read_text(), re.M):
+    for name, speed, does in re.findall(r"^\| \d+\+? \| \[[^]]*\]\(pkgs/(\w+)\) \| `\w+` \| ([\d.–]+) \| (.*) \|$", LIST.read_text(), re.M):
         found = about.setdefault(name, (speed, []))[1]
         if does not in found:
             found.append(does)

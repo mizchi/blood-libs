@@ -1,0 +1,88 @@
+namespace oracle.bench
+
+// src/bin/bench/structures.rs と対になる。
+
+priv fn packed(xs: [u64]) -> u64 fails { succinct.NotSorted } {
+    let e = succinct.EliasFano.new(xs)?
+    let s = 0u64
+    e.for_range(0, e.len()) { x => s = mix(s, x) }
+    for x in xs[..5000] { s = mix(mix(s, e.get(x % 10000) ?? 0), e.rank(x + 1000)) }
+    s
+}
+
+priv fn listed(xs: [u64]) -> u64 fails { linked_list.Gone } {
+    let l: linked_list.LinkedList<u64> = linked_list.LinkedList.new()
+    let all = [l.push_back(k) for k in 0..xs.len()]
+    for k in 0..xs.len() { if k != xs[k] { l.move_after(all[k], all[xs[k]])? } }
+    for k in 0..xs.len() / 2 { let _ = l.remove(all[2 * k]) }
+    let s = 0u64
+    l.for_each { x => s = mix(s, x) }
+    s
+}
+
+fn structures(op: str, i: [Input], mut c: Clock, mut o: Out) -> bool {
+    match op {
+        "linked_list.move" => o.num(time(mut c, i) { i => listed(i.xs.view_of())? } catch { _ => return false })
+        "segment_tree.lazy" => o.num(time(mut c, i) { i =>
+            let start = [segment_tree.Stats.of(x.to_i64()) for x in i.xs[..4096]]
+            let tree: segment_tree.LazySegmentTree<segment_tree.Stats, segment_tree.Assign> = segment_tree.LazySegmentTree.from_vec(move start)
+            let s = 0u64
+            for k in 0..i.xs.len() / 3 {
+                let (a, b) = (std.num.min(i.xs[3 * k], i.xs[3 * k + 1]), std.num.max(i.xs[3 * k], i.xs[3 * k + 1]))
+                tree.apply_range(a, b, segment_tree.Assign { value: .Some(i.xs[3 * k + 2].to_i64()) })
+                let all = tree.join(b / 2, b)
+                s = mix(mix(mix(s, all.sum.to_u64()), all.min.to_u64()), all.max.to_u64())
+            }
+            s
+        })
+        "segment_tree.join" => o.num(time(mut c, i) { i =>
+            let tree = segment_tree.SegmentTree.from_vec([segment_tree.Min { value: x.to_i64() } for x in i.xs[..4096]])
+            let s = 0u64
+            for k in 0..i.xs.len() {
+                let x = i.xs[k]
+                tree.set(x, segment_tree.Min { value: k.to_i64() })
+                s = mix(s, tree.join(x / 2, x + 1).value.to_u64())
+            }
+            s
+        })
+        "segment_tree.fenwick" => o.num(time(mut c, i) { i =>
+            let w: segment_tree.Fenwick<u64> = segment_tree.Fenwick.new(4096)
+            let s = 0u64
+            for x in i.xs { w.add(x, x); s = mix(s, w.prefix(x / 2)) }
+            s
+        })
+        "ranked_set.insert" => o.num(time(mut c, i) { i =>
+            let r: ranked_set.RankedSet<u64> = ranked_set.RankedSet.new()
+            for x in i.xs { let _ = r.insert(x) }
+            let s = 0u64
+            for x in i.xs { s = mix(mix(s, r.index_of(x) ?? 0), if r.get(x % r.len()) is .Some(y) { y + 0 } else { 0 }) }
+            s
+        })
+        "suffix_array.sort" => {
+            let order = time(mut c, i) { i => suffix_array.sort(i.s) }
+            for k in 0..(order.len() + 99) / 100 { o.num(order[100 * k].to_u64()) }
+        }
+        "succinct.rank_select" => {
+            let b = succinct.RankBits.from_fn(1 << 18) { k => k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 62 != 0 }
+            o.num(time(mut c, i) { i =>
+                let s = 0u64
+                for x in i.xs { s = mix(mix(s, b.rank1(x)), b.select1(x) ?? 0) }
+                s
+            })
+        }
+        "succinct.elias_fano" => o.num(time(mut c, i) { i => packed(i.xs.view_of())? } catch { _ => return false })
+        "succinct.wavelet" => {
+            let w = succinct.WaveletMatrix.new(i[0].xs.view_of())
+            o.num(time(mut c, i) { i =>
+                let s = 0u64
+                for k in 0..2000 {
+                    let x = i.xs[k]
+                    s = mix(mix(mix(s, w.rank(5 * k, x)), w.select(0, x) ?? 0), w.quantile(k, k + 101, 50) ?? 0)
+                }
+                s
+            })
+        }
+        _ => return false
+    }
+    true
+}

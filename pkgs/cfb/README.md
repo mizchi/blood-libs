@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `read` | 40 streams, 105 KiB | `cfb` 0.17.0 | 1.73 |
+| `read` | 40 streams, 105 KiB | `cfb` 0.17.0 | 1.63 |
 <!-- /speed -->
 
 ## Differences from the crate

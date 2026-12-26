@@ -8,6 +8,7 @@ mod math;
 mod media;
 mod select;
 mod strings;
+mod structures;
 mod text;
 mod web;
 
@@ -495,7 +496,7 @@ fn run(c: &Case) -> String {
         }
         "strsim.dice" => bits(strsim::sorensen_dice(&c.a, &c.b)),
         other => {
-            let groups: &[fn(&Case) -> Option<String>] = &[text::run, math::run, crypto::run, formats::run, strings::run, data::run, media::run, web::run];
+            let groups: &[fn(&Case) -> Option<String>] = &[text::run, math::run, crypto::run, formats::run, strings::run, data::run, media::run, web::run, structures::run];
             groups.iter().find_map(|run| run(c)).unwrap_or_else(|| panic!("unknown op {other}"))
         }
     }

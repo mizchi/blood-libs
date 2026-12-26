@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
 | `format` | 1,000 identifiers | `ulid` 3.0.0 | 1.31 |
-| `parse` | 1,000 identifiers | `ulid` 3.0.0 | 1.10 |
+| `parse` | 1,000 identifiers | `ulid` 3.0.0 | 1.18 |
 <!-- /speed -->
 
 ## Differences from the crate

@@ -23,8 +23,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `build` | Heap order for 10,000 numbers | `min-max-heap` 1.3.0 | 1.09 |
-| `push_pop` | Push 5,000 and pop from both ends | `min-max-heap` 1.3.0 | 1.72 |
+| `build` | Heap order for 10,000 numbers | `min-max-heap` 1.3.0 | 1.06 |
+| `push_pop` | Push 5,000 and pop from both ends | `min-max-heap` 1.3.0 | 1.60 |
 <!-- /speed -->
 
 ## Differences from the crate

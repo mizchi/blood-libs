@@ -20,7 +20,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `print` | 300 records | `serde_json_canonicalizer` 0.4.1 | 4.35 |
+| `print` | 300 records | `serde_json_canonicalizer` 0.4.1 | 4.48 |
 <!-- /speed -->
 
 ## Licence

@@ -1,6 +1,6 @@
 # What it is like to use Blood
 
-Notes from writing about 108,000 lines of Blood, first on 0.0.22 and now on 0.0.23, in this repository: a KV store, a rewrite of SQLite, physics engines, a Wasm runtime, and ports of 172 crates and 4 MoonBit libraries. They cover what helped, what got in the way, how to design for the language, and how to make code fast.
+Notes from writing about 140,000 lines of Blood, first on 0.0.22 and now on 0.0.23, in this repository: a KV store, a rewrite of SQLite, physics engines, a Wasm runtime, and ports of 177 crates and 4 MoonBit libraries. They cover what helped, what got in the way, how to design for the language, and how to make code fast.
 
 **In short.** Blood is at its best for libraries and tools that read untrusted bytes, have to be right, and have to be fast. Failures and side effects are part of a function's signature, so crash recovery and parallelism can be tested, not just hoped for. The price is paid at the borders of strings and views, in a few errors that point at the wrong thing, and in features you may expect from Rust that are not there. Good speed is the default. Great speed comes from the same work as in C: laying out data, SIMD, and looking at the machine code.
 
@@ -77,7 +77,7 @@ pub fn spaced_part(t: str) -> str {
 
 **Conversions wrap silently, although arithmetic traps.** `300u64.to_u8()` is 44. Check or clamp first when the value may not fit.
 
-**Code that relies on wrapping has to say so.** Hashes, ciphers and random number generators trap until they are marked with `@overflow(wrap)`. It appears 125 times here.
+**Code that relies on wrapping has to say so.** Hashes, ciphers and random number generators trap until they are marked with `@overflow(wrap)`. It appears about 270 times here.
 
 **Some things are not there.**
 
@@ -106,7 +106,7 @@ pub fn spaced_part(t: str) -> str {
 
 ## Designing for Blood
 
-**Keep effects at the edge.** Of about 108,000 lines, only 164 mention `needs`. Parsing, planning and computing are plain functions from input to output. A thin layer reads files and starts threads.
+**Keep effects at the edge.** Of about 140,000 lines, about 400 declare `needs`. Parsing, planning and computing are plain functions from input to output. A thin layer reads files and starts threads.
 
 **Return owned data or positions, not views.** A view is right for looking something up and using it at once. As soon as a result is stored, or lives next to something that changes, borrowing gets hard. [The HTML tree](../pkgs/html_parser/html_parser.blood) is a `Vec` of nodes that refer to each other by index, and functions return indexes. This also avoids an allocation per node.
 
@@ -131,7 +131,7 @@ priv fn depth_of(b: [u8], mut at: u64, depth: u64) -> u64 fails { Error } {
 
 **Divide parallel work by the data, not by the number of threads.** If the bands or chunks are the same for any number of threads, so is the result, bit for bit. A test can then compare 1 thread with 4, and a bug can be reproduced.
 
-**Compare with something that is known to be right.** The type checker catches misuse of memory, not a wrong rule. The ports were compared with the original crates on about 1.37 million inputs, SQLite with the recorded results of about 5.9 million cases of sqllogictest, and the two translators of the Wasm runtime with each other on random modules. This found bugs that neither the compiler nor the hand-written tests had shown.
+**Compare with something that is known to be right.** The type checker catches misuse of memory, not a wrong rule. The ports were compared with the original crates on about 1.39 million inputs, SQLite with the recorded results of about 5.9 million cases of sqllogictest, and the two translators of the Wasm runtime with each other on random modules. This found bugs that neither the compiler nor the hand-written tests had shown.
 
 **Use linear types for the few things that must be closed.** [`Store`](../pkgs/kv_store/kv.blood) in the KV store is the only `linear struct` here. Forgetting to close it, or closing it twice, does not compile. For ordinary data, plain ownership is enough.
 

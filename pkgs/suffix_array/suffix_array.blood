@@ -1,0 +1,113 @@
+/// Sorts all suffixes of a text, so that any piece of it can be found at once, and repeated pieces too. Works on bytes, and takes a time that grows in step with the text.
+namespace suffix_array
+
+/// A text and the starts of its suffixes in sorted order.
+pub struct SuffixArray { priv text: Vec<u8>, priv order: Vec<u32> }
+
+pub fn SuffixArray.new(text: [u8]) -> SuffixArray { SuffixArray { text: text.to_vec(), order: sort(text) } }
+pub fn SuffixArray.text(s: SuffixArray) -> [u8] from { s } { s.text.view_of() }
+/// The starts of all suffixes, in the order of the suffixes.
+pub fn SuffixArray.view_of(s: SuffixArray) -> [u32] from { s } { s.order.view_of() }
+
+/// The places where `pattern` occurs, in no particular order.
+pub fn SuffixArray.find(s: SuffixArray, pattern: [u8]) -> [u32] from { s } {
+    let from = s.boundary(pattern, false)
+    s.order.view_of()[from..s.boundary(pattern, true)]
+}
+/// How often `pattern` occurs, counting places that overlap.
+pub fn SuffixArray.count(s: SuffixArray, pattern: [u8]) -> u64 { s.find(pattern).len() }
+pub fn SuffixArray.contains(s: SuffixArray, pattern: [u8]) -> bool { !s.find(pattern).is_empty() }
+
+// pattern より小さい接尾辞の数。past なら、pattern で始まるものも数える。
+priv fn SuffixArray.boundary(s: SuffixArray, pattern: [u8], past: bool) -> u64 {
+    let (from, to) = (0u64, s.order.len())
+    while from < to {
+        let middle = (from + to) / 2
+        let at = s.order[middle].to_u64()
+        let piece = s.text.view_of()[at..std.num.min(at + pattern.len(), s.text.len())]
+        let below = match piece.cmp(pattern) { .Less => true, .Equal => past, .Greater => false }
+        if below { from = middle + 1 } else { to = middle }
+    }
+    from
+}
+
+/// How many bytes each suffix shares with the one before it in sorted order. The first number is 0.
+pub fn SuffixArray.shared(s: SuffixArray) -> Vec<u32> { shared(s.text.view_of(), s.order.view_of()) }
+
+/// The longest piece that occurs more than once: one place where it starts, and its length. The places may overlap.
+pub fn SuffixArray.longest_repeat(s: SuffixArray) -> (u64, u64) {
+    let (at, len) = (0u64, 0u32)
+    let both = s.shared()
+    for i in 0..both.len() { if both[i] > len { len = both[i]; at = s.order[i].to_u64() } }
+    (at, len.to_u64())
+}
+
+/// How many bytes each suffix shares with the one before it, for a text and what `sort` gave for it.
+@overflow(wrap)
+pub fn shared(text: [u8], order: [u32]) -> Vec<u32> requires order.len() == text.len() {
+    let n = text.len()
+    // 接尾辞ごとに、整列した順で 1 つ前にあるもの。長さをこの順に求めると、1 つ進むごとに 1 しか減らない。
+    let before: Vec<u32> = Vec.filled(n, NONE)
+    for i in 1..n { before[order[i].to_u64()] = order[i - 1] }
+    let same = 0u64
+    for i in 0..n {
+        if before[i] == NONE { before[i] = 0; same = 0; continue }
+        let j = before[i].to_u64()
+        while i + same < n && j + same < n && text[i + same] == text[j + same] { same += 1 }
+        before[i] = same.to_u32()
+        if same > 0 { same -= 1 }
+    }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for x in order { out.push(before[x.to_u64()]) }
+    out
+}
+
+const NONE: u32 = 0xffff_ffff
+
+/// The starts of all suffixes of a text, in the order of the suffixes.
+pub fn sort(text: [u8]) -> Vec<u32> requires text.len() < 0x8000_0000 {
+    let n = text.len()
+    if n < 2 { return [i.to_u32() for i in 0..n] }
+    let order: Vec<i32> = Vec.filled(n, 0)
+    sort_letters(text, mut order.view_of_mut(), 256)
+    [i.to_u32() for i in order]
+}
+
+/// The text after the Burrows–Wheeler transform, which brings alike bytes together, and the row that `unwind` needs.
+pub fn wind(text: [u8]) -> (Vec<u8>, u64) {
+    let n = text.len()
+    let (order, out, row): (Vec<u32>, Vec<u8>, u64) = (sort(text), Vec.with_capacity(n), 0)
+    if n == 0 { return (move out, 0) }
+    // 終わりの印だけの接尾辞が先頭に来るので、その 1 つ前の文字は最後の文字。
+    out.push(text[n - 1])
+    for i in 0..n { if order[i] == 0 { row = i + 1 } else { out.push(text[order[i].to_u64() - 1]) } }
+    (move out, row)
+}
+
+/// Turns the result of `wind` back into the text. Returns nothing if `row` can't be right.
+pub fn unwind(bytes: [u8], row: u64) -> Option<Vec<u8>> {
+    let n = bytes.len()
+    if n == 0 { return if row == 0 { .Some([]) } else { .None } }
+    if row == 0 || row > n { return .None }
+    let starts: [u32; 257] = [0; 257]
+    for b in bytes { starts[b.to_u64() + 1] += 1 }
+    starts[0] = 1
+    for i in 1..257 { starts[i] += starts[i - 1] }
+    // 行ごとに、その行の最後の文字を先頭に持つ行。row の行の最後は、終わりの印。
+    let next: Vec<u32> = Vec.with_capacity(n + 1)
+    for i in 0..n + 1 {
+        if i == row { next.push(0); continue }
+        let b = bytes[if i < row { i } else { i - 1 }].to_u64()
+        next.push(starts[b])
+        starts[b] += 1
+    }
+    let (out, at): (Vec<u8>, u64) = (Vec.with_capacity(n), 0)
+    for _ in 0..n {
+        if at == row { return .None }
+        out.push(bytes[if at < row { at } else { at - 1 }])
+        at = next[at].to_u64()
+    }
+    if at != row { return .None }
+    out.reverse()
+    .Some(move out)
+}

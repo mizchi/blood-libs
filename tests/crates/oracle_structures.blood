@@ -1,0 +1,141 @@
+namespace oracle
+
+priv fn linked(c: Case, mut out: str) {
+    let l: linked_list.LinkedList<u64> = linked_list.LinkedList.new()
+    let made: Vec<linked_list.Handle> = []
+    each_step(c, 3) { s =>
+        let x = made.len()
+        let result = 0u64
+        if s[0] < 2 || made.is_empty() {
+            made.push(if s[0] == 0 { l.push_front(x) } else { l.push_back(x) })
+        } else {
+            let (a, b) = (made[s[1] % made.len()], made[s[2] % made.len()])
+            match s[0] {
+                2 => if (try l.insert_after(a, x)) is .Ok(h) { made.push(h) }
+                3 => if (try l.insert_before(a, x)) is .Ok(h) { made.push(h) }
+                4 | 5 => result = maybe(l.remove(a))
+                6 => result = flag((try l.move_after(a, b)) is .Ok(_))
+                7 => result = flag((try l.move_before(a, b)) is .Ok(_))
+                8 => result = maybe(if s[1] % 2 == 0 { l.pop_front() } else { l.pop_back() })
+                _ => l.retain { y => y % 5 != s[2] % 5 }
+            }
+            let next: Option<u64> = if l.next(a) is .Some(h) { .Some(seen(l.get(h))) } else { .None }
+            let prev: Option<u64> = if l.prev(a) is .Some(h) { .Some(seen(l.get(h))) } else { .None }
+            put_row(mut out, [result, seen(l.get(a)), maybe(next), maybe(prev)])
+        }
+        put_row(mut out, [l.len(), seen(l.front()), seen(l.back())])
+        put_row(mut out, l.to_vec())
+    }
+}
+
+// 新しい行や列。表が空のときは、長さを自由に決められる。
+
+priv fn put_stats(mut out: str, s: segment_tree.Stats) { out.push("[${s.sum},${s.min},${s.max}]") }
+priv fn stats_of(xs: [u64]) -> Vec<segment_tree.Stats> { [segment_tree.Stats.of(x.to_i64() - 50) for x in xs] }
+
+priv fn segments(c: Case, mut out: str) {
+    let t = segment_tree.SegmentTree.from_vec(stats_of(c.ys))
+    let w = segment_tree.Fenwick.from_vec(c.ys.clone())
+    let (add, assign): (segment_tree.LazySegmentTree<segment_tree.Stats, segment_tree.Add>, segment_tree.LazySegmentTree<segment_tree.Stats, segment_tree.Assign>) = (segment_tree.LazySegmentTree.from_vec(stats_of(c.ys)), segment_tree.LazySegmentTree.from_vec(stats_of(c.ys)))
+    let n = c.ys.len()
+    each_step(c, 4) { s =>
+        let (from, to, x) = (std.num.min(s[1] % (n + 1), s[2] % (n + 1)), std.num.max(s[1] % (n + 1), s[2] % (n + 1)), s[3].to_i64() - 50)
+        match s[0] {
+            0 => if from < n {
+                t.set(from, segment_tree.Stats.of(x))
+                add.set(from, segment_tree.Stats.of(x))
+                assign.set(from, segment_tree.Stats.of(x))
+                w.add(from, s[3])
+            }
+            1 | 2 => { add.apply_range(from, to, segment_tree.Add { value: x }); assign.apply_range(from, to, segment_tree.Assign { value: .Some(x) }) }
+            3 => if from < n { add.apply(from, segment_tree.Add { value: x }) }
+            _ => {}
+        }
+        put_stats(mut out, t.join(from, to))
+        put_stats(mut out, add.join(from, to))
+        put_stats(mut out, assign.join(from, to))
+        put_stats(mut out, add.all())
+        if from < n { put_stats(mut out, assign.get(from)) }
+        put_row(mut out, [t.max_right(from) { y => y.max <= x }, add.max_right(from) { y => y.max <= x }, assign.max_right(from) { y => y.min >= x }])
+        put_row(mut out, [t.min_left(to) { y => y.max <= x }, add.min_left(to) { y => y.max <= x }, assign.min_left(to) { y => y.min >= x }])
+        put_row(mut out, [w.sum(from, to), w.prefix(to), w.search(s[3])])
+    }
+}
+
+priv fn ranks(c: Case, mut out: str) {
+    let r = ranked_set.RankedSet.from_vec(c.ys.clone())
+    each_step(c, 2) { s =>
+        let x = s[1]
+        let result: u64 = match s[0] {
+            0 => flag(r.insert(x))
+            1 => flag(r.remove(x))
+            2 => maybe(r.remove_at(x))
+            3 => maybe(r.pop_first())
+            4 => maybe(r.pop_last())
+            _ => { for y in x..x + 200 { let _ = r.insert(y * 3 % 1009) }; r.len() }
+        }
+        put_row(mut out, [result, r.len(), r.rank(x), maybe(r.index_of(x)), flag(r.contains(x)), seen(r.get(x)), seen(r.first()), seen(r.last())])
+        r.for_range(x, 3) { y => out.push("$y ") }
+    }
+    let all: Vec<u64> = []
+    r.for_each { y => all.push(y + 0) }
+    put_row(mut out, all)
+}
+
+priv fn suffixes(c: Case, mut out: str) {
+    let s = suffix_array.SuffixArray.new(c.p.view_of())
+    put_row(mut out, [i.to_u64() for i in s.view_of()])
+    put_row(mut out, [i.to_u64() for i in s.shared()])
+    let at = s.find(c.q.view_of()).to_vec()
+    at.sort()
+    put_row(mut out, [i.to_u64() for i in at])
+    let (bytes, row) = suffix_array.wind(c.p.view_of())
+    put_row(mut out, [b.to_u64() for b in bytes])
+    out.push(if suffix_array.unwind(bytes, row) is .Some(back) && back == c.p { "same" } else { "different" })
+}
+
+priv fn bits_of(c: Case, mut out: str) {
+    let b = succinct.RankBits.from_fn(c.xs.len()) { i => c.xs[i] == 1 }
+    let last = b.len()
+    for y in c.ys {
+        put_row(mut out, [if y <= last { b.rank1(y) } else { 99 }, if y <= last { b.rank0(y) } else { 99 }, maybe(b.select1(y)), maybe(b.select0(y)), maybe(b.next1(y)), maybe(b.next0(y)), maybe(b.prev1(y)), maybe(b.prev0(y))])
+    }
+    put_row(mut out, [b.ones(), b.zeros()])
+}
+
+priv fn elias(c: Case, mut out: str) {
+    if (try succinct.EliasFano.new(c.xs.view_of())) is .Ok(e) {
+        put_row(mut out, [maybe(e.get(i)) for i in 0..e.len()])
+        for y in c.ys { put_row(mut out, [e.rank(y), maybe(e.next(y)), maybe(e.prev(y)), flag(e.find(y).is_some()), maybe(e.gap(y))]) }
+        e.for_range(c.ys[0] % (e.len() + 1), 50) { x => out.push("$x ") }
+    }
+    let p = succinct.PackedNumbers.from_slice(c.xs.view_of())
+    put_row(mut out, [p.width()])
+    put_row(mut out, [p.get(i) for i in 0..p.len()])
+}
+
+priv fn wavelets(c: Case, mut out: str) {
+    let w = succinct.WaveletMatrix.new(c.xs.view_of())
+    put_row(mut out, [maybe(w.get(i)) for i in 0..w.len()])
+    let parts: Vec<(u64, u64)> = []
+    for i in 0..c.ys.len() / 4 {
+        let (from, to, x, k) = (c.ys[4 * i], c.ys[4 * i + 1], c.ys[4 * i + 2], c.ys[4 * i + 3])
+        parts.push((from, to))
+        put_row(mut out, [w.rank(to, x), w.count(from, to, x), maybe(w.select(k, x)), maybe(w.quantile(from, to, k)), w.count_below(from, to, x)])
+        put_row(mut out, w.common(parts.view_of(), k + 1))
+    }
+}
+
+priv fn structures(c: Case, mut out: str) -> bool {
+    match c.op {
+        "linked_list" => linked(c, mut out)
+        "segment_tree" => segments(c, mut out)
+        "ranked_set" => ranks(c, mut out)
+        "suffix_array" => suffixes(c, mut out)
+        "rank_bits" => bits_of(c, mut out)
+        "elias_fano" => elias(c, mut out)
+        "wavelet" => wavelets(c, mut out)
+        _ => return false
+    }
+    true
+}

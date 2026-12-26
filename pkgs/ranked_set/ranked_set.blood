@@ -1,0 +1,210 @@
+/// A sorted set that also counts: it tells how many items are below one, and finds the item at any position. For leaderboards, percentiles and pages of sorted results.
+namespace ranked_set
+
+// 項目を小さい順に、長さ MOST までの列に分けて持つ。空の列はない。
+pub struct RankedSet<T> {
+    priv runs: Vec<Vec<T>>
+    // 列の長さの Fenwick 木。前の列までの項目数を、すぐに求める。
+    priv sizes: Vec<u64>
+    priv len: u64
+}
+
+const MOST: u64 = 128
+
+pub fn RankedSet.new<T>() -> RankedSet<T> { RankedSet { runs: [], sizes: [], len: 0 } }
+
+/// Takes items in any order. Of equal items, one stays.
+pub fn RankedSet.from_vec<T: Ord + Storable>(move items: Vec<T>) -> RankedSet<T> {
+    let sorted = move items
+    sorted.sort()
+    sorted.dedup_by { a, b => !(a < b) && !(b < a) }
+    let s: RankedSet<T> = RankedSet { runs: Vec.with_capacity(sorted.len() / 96 + 1), sizes: [], len: sorted.len() }
+    let run: Vec<T> = Vec.with_capacity(MOST)
+    for x in move sorted {
+        if run.len() == MOST * 3 / 4 { s.runs.push(std.mem.replace(mut run, Vec.with_capacity(MOST))) }
+        run.push(move x)
+    }
+    if !run.is_empty() { s.runs.push(move run) }
+    s.recount()
+    s
+}
+
+pub fn RankedSet.len<T>(s: RankedSet<T>) -> u64 { s.len }
+pub fn RankedSet.is_empty<T>(s: RankedSet<T>) -> bool { s.len == 0 }
+pub fn RankedSet.clear<T>(mut s: RankedSet<T>) { s.runs.clear(); s.sizes.clear(); s.len = 0 }
+
+priv fn RankedSet.recount<T>(mut s: RankedSet<T>) {
+    let n = s.runs.len()
+    s.sizes.clear()
+    for r in s.runs { s.sizes.push(r.len()) }
+    for i in 1..n + 1 {
+        let up = (i | i - 1) + 1
+        if up <= n { s.sizes[up - 1] += s.sizes[i - 1] }
+    }
+}
+
+// k 番目の列の長さが 1 変わったことを、木に伝える。
+@overflow(wrap)
+priv fn RankedSet.count<T>(mut s: RankedSet<T>, k: u64, by: u64) {
+    let (at, n) = (k + 1, s.sizes.len())
+    while at <= n { s.sizes[at - 1] += by; at = (at | at - 1) + 1 }
+    s.len += by
+}
+
+@overflow(wrap)
+priv fn RankedSet.before<T>(s: RankedSet<T>, k: u64) -> u64 {
+    let (at, n) = (k, 0u64)
+    while at > 0 { n += s.sizes[at - 1]; at &= at - 1 }
+    n
+}
+
+// x があるか、入るべき列。すべての項目より大きければ、最後の列。
+@inline
+priv fn RankedSet.run_of<T: Ord>(s: RankedSet<T>, x: T) -> u64 {
+    let (from, to) = (0u64, s.runs.len() - 1)
+    while from < to {
+        let middle = (from + to) / 2
+        let run = s.runs[middle]
+        if run[run.len() - 1] < x { from = middle + 1 } else { to = middle }
+    }
+    from
+}
+
+// 列の中で x より小さい項目の数。そこにある項目は x 以上なので、x より大きくなければ x と等しい。
+@inline @overflow(wrap)
+priv fn place<T: Ord>(run: Vec<T>, x: T) -> u64 {
+    let (from, n) = (0u64, run.len())
+    while n > 1 {
+        let half = n / 2
+        // どちらへ進むかは予測できないので、分岐ではなく足す数で選ぶ。
+        let go = (if run[from + half - 1] < x { 1u64 } else { 0u64 }).black_box()
+        from += half & 0 - go
+        n -= half
+    }
+    if run[from] < x { from + 1 } else { from }
+}
+
+pub fn RankedSet.contains<T: Ord>(s: RankedSet<T>, x: T) -> bool {
+    if s.len == 0 { return false }
+    let k = s.run_of(x)
+    let i = place(s.runs[k], x)
+    i < s.runs[k].len() && !(s.runs[k][i] > x)
+}
+
+/// The number of items below `x`, whether or not `x` is in the set.
+pub fn RankedSet.rank<T: Ord>(s: RankedSet<T>, x: T) -> u64 {
+    if s.len == 0 { return 0 }
+    let k = s.run_of(x)
+    s.before(k) + place(s.runs[k], x)
+}
+
+/// The position of an item that is in the set.
+pub fn RankedSet.index_of<T: Ord>(s: RankedSet<T>, x: T) -> Option<u64> {
+    if s.len == 0 { return .None }
+    let k = s.run_of(x)
+    let i = place(s.runs[k], x)
+    if i < s.runs[k].len() && !(s.runs[k][i] > x) { .Some(s.before(k) + i) } else { .None }
+}
+
+// 位置 i の項目がある列と、その中の場所。
+@overflow(wrap)
+priv fn RankedSet.find<T>(s: RankedSet<T>, i: u64) -> (u64, u64) {
+    let (at, rest, step, n) = (0u64, i, 1u64, s.sizes.len())
+    while 2 * step <= n { step *= 2 }
+    while step > 0 {
+        if at + step <= n && s.sizes[at + step - 1] <= rest { at += step; rest -= s.sizes[at - 1] }
+        step /= 2
+    }
+    (at, rest)
+}
+
+/// The item at position `i`, counting from the smallest.
+pub fn RankedSet.get<T>(s: RankedSet<T>, i: u64) -> Option<view T> from { s } {
+    if i >= s.len { return .None }
+    let (k, at) = s.find(i)
+    .Some(s.runs[k][at])
+}
+pub fn RankedSet.first<T>(s: RankedSet<T>) -> Option<view T> from { s } { if s.len == 0 { .None } else { .Some(s.runs[0][0]) } }
+pub fn RankedSet.last<T>(s: RankedSet<T>) -> Option<view T> from { s } {
+    if s.len == 0 { return .None }
+    let run = s.runs[s.runs.len() - 1]
+    .Some(run[run.len() - 1])
+}
+
+/// Adds an item. Tells whether it was new.
+pub fn RankedSet.insert<T: Ord>(mut s: RankedSet<T>, move x: T) -> bool {
+    if s.runs.is_empty() { s.runs.push([move x]); s.len = 1; s.recount(); return true }
+    let k = s.run_of(x)
+    let i = place(s.runs[k], x)
+    let n = s.runs[k].len()
+    if i < n && !(s.runs[k][i] > x) { return false }
+    if n < MOST { put(mut s.runs[k], i, move x); s.count(k, 1); return true }
+    // 列がいっぱいなら 2 つに分ける。後ろへ足し続けるときは、前の列をいっぱいのまま残す。
+    let tail: Vec<T> = Vec.with_capacity(MOST)
+    if i < n || k + 1 < s.runs.len() {
+        for _ in 0..MOST / 2 { if (try s.runs[k].pop()) is .Ok(y) { tail.push(y) } }
+        tail.reverse()
+    }
+    if i > MOST / 2 && i < n || i == n { let at = if tail.is_empty() { 0 } else { i - MOST / 2 }; put(mut tail, at, move x) } else { put(mut s.runs[k], i, move x) }
+    put(mut s.runs, k + 1, move tail)
+    s.len += 1
+    s.recount()
+    true
+}
+
+@inline
+priv fn put<T>(mut v: Vec<T>, i: u64, move x: T) {
+    let n = v.len()
+    v.push(move x)
+    std.slice.rotate(mut v.view_of_mut(), i, n, n + 1)
+}
+
+/// Takes an item out. Tells whether it was there.
+pub fn RankedSet.remove<T: Ord>(mut s: RankedSet<T>, x: T) -> bool {
+    if s.len == 0 { return false }
+    let k = s.run_of(x)
+    let i = place(s.runs[k], x)
+    if i == s.runs[k].len() || s.runs[k][i] > x { return false }
+    let _ = s.cut(k, i)
+    true
+}
+
+/// Takes the item at position `i` out.
+pub fn RankedSet.remove_at<T>(mut s: RankedSet<T>, i: u64) -> Option<T> {
+    if i >= s.len { return .None }
+    let (k, at) = s.find(i)
+    s.cut(k, at)
+}
+pub fn RankedSet.pop_first<T>(mut s: RankedSet<T>) -> Option<T> { s.remove_at(0) }
+pub fn RankedSet.pop_last<T>(mut s: RankedSet<T>) -> Option<T> { if s.len == 0 { .None } else { s.remove_at(s.len - 1) } }
+
+priv fn RankedSet.cut<T>(mut s: RankedSet<T>, k: u64, i: u64) -> Option<T> {
+    let out = (try s.runs[k].remove(i)).ok()
+    s.count(k, 0u64.wrapping_sub(1))
+    // 短くなった列は、次の列につなぐ。
+    let n = s.runs[k].len()
+    if n < MOST / 4 && k + 1 < s.runs.len() && n + s.runs[k + 1].len() <= MOST * 3 / 4 {
+        if (try s.runs.remove(k + 1)) is .Ok(next) { s.runs[k].append_move(next) }
+        s.recount()
+    } else if n == 0 {
+        let _ = try s.runs.remove(k)
+        s.recount()
+    }
+    out
+}
+
+/// Calls `f` for up to `count` items, starting at position `from`.
+@inline
+pub fn RankedSet.for_range<T>(s: RankedSet<T>, from: u64, count: u64, f: |T| -> () fails E) fails E {
+    if from >= s.len { return }
+    let (k, i) = s.find(from)
+    for _ in 0..std.num.min(count, s.len - from) {
+        f(s.runs[k][i])?
+        i += 1
+        if i == s.runs[k].len() { k += 1; i = 0 }
+    }
+}
+
+/// Calls `f` for each item, from the smallest to the largest.
+@inline
+pub fn RankedSet.for_each<T>(s: RankedSet<T>, f: |T| -> () fails E) fails E { for run in s.runs { for x in run { f(x)? } } }

@@ -1,0 +1,110 @@
+namespace succinct
+
+/// A list of numbers that answers questions about any part of it: how often a number comes there, where, and which number is in the middle. Takes the bits of the numbers and a third more.
+pub struct WaveletMatrix {
+    // 上のビットから順に 1 段ずつ。どの段でも、その桁が 0 の数を前に、1 の数を後ろに、順を変えずに寄せて次の段にする。
+    priv layers: Vec<RankBits>
+    priv len: u64
+}
+
+pub fn WaveletMatrix.new(numbers: [u64]) -> WaveletMatrix {
+    let all = 0u64
+    for x in numbers { all |= x }
+    let width = 64 - all.leading_zeros()
+    let (now, layers): (Vec<u64>, Vec<RankBits>) = (numbers.to_vec(), [])
+    for depth in 0..width {
+        let shift = width - 1 - depth
+        let words: Vec<u64> = Vec.filled((now.len() + 63) / 64, 0)
+        let (zeros, ones): (Vec<u64>, Vec<u64>) = (Vec.with_capacity(now.len()), [])
+        for i in 0..now.len() { if now[i] >> shift & 1 == 1 { words[i / 64] |= 1u64 << i % 64; ones.push(now[i]) } else { zeros.push(now[i]) } }
+        layers.push(RankBits.from_words(move words, now.len()))
+        zeros.append_copy(ones)
+        now = move zeros
+    }
+    WaveletMatrix { layers: move layers, len: numbers.len() }
+}
+
+pub fn WaveletMatrix.len(w: WaveletMatrix) -> u64 { w.len }
+/// The number of bits for each number.
+pub fn WaveletMatrix.width(w: WaveletMatrix) -> u64 { w.layers.len() }
+
+/// The number at position `i`.
+pub fn WaveletMatrix.get(w: WaveletMatrix, i: u64) -> Option<u64> {
+    if i >= w.len { return .None }
+    let (at, x) = (i, 0u64)
+    for d in 0..w.layers.len() {
+        let before = w.layers[d].rank1(at)
+        if w.layers[d].get(at) { x = x << 1 | 1; at = w.layers[d].zeros() + before } else { x <<= 1; at -= before }
+    }
+    .Some(x)
+}
+
+// from..to のうち x と同じ数が、最後の段で並ぶ範囲。
+priv fn WaveletMatrix.narrow(w: WaveletMatrix, from: u64, to: u64, x: u64) -> (u64, u64) {
+    let (a, b, width) = (from, to, w.layers.len())
+    if width < 64 && x >> width != 0 { return (0, 0) }
+    for d in 0..width {
+        let (p, q) = (w.layers[d].rank1(a), w.layers[d].rank1(b))
+        if x >> width - 1 - d & 1 == 1 { a = w.layers[d].zeros() + p; b = w.layers[d].zeros() + q } else { a -= p; b -= q }
+    }
+    (a, b)
+}
+
+/// How often `x` comes before position `i`.
+pub fn WaveletMatrix.rank(w: WaveletMatrix, i: u64, x: u64) -> u64 requires i <= w.len { w.count(0, i, x) }
+/// How often `x` comes in the positions from `from` up to `to`.
+pub fn WaveletMatrix.count(w: WaveletMatrix, from: u64, to: u64, x: u64) -> u64 requires from <= to && to <= w.len { let (a, b) = w.narrow(from, to, x); b - a }
+/// The position of the `x` that has `k` others before it.
+pub fn WaveletMatrix.select(w: WaveletMatrix, k: u64, x: u64) -> Option<u64> {
+    let (a, b) = w.narrow(0, w.len, x)
+    if k >= b - a { return .None }
+    let (at, width) = (a + k, w.layers.len())
+    for i in 0..width {
+        let d = width - 1 - i
+        at = if x >> i & 1 == 1 { place_of(w.layers[d], at - w.layers[d].zeros(), true) } else { place_of(w.layers[d], at, false) }
+    }
+    .Some(at)
+}
+
+/// The number that would be at position `k` if the numbers from `from` up to `to` were sorted.
+pub fn WaveletMatrix.quantile(w: WaveletMatrix, from: u64, to: u64, k: u64) -> Option<u64> requires from <= to && to <= w.len {
+    if k >= to - from { return .None }
+    let (a, b, left, x) = (from, to, k, 0u64)
+    for d in 0..w.layers.len() {
+        let (p, q) = (w.layers[d].rank1(a), w.layers[d].rank1(b))
+        let zeros = b - q - (a - p)
+        if left < zeros { x <<= 1; a -= p; b -= q } else { left -= zeros; x = x << 1 | 1; a = w.layers[d].zeros() + p; b = w.layers[d].zeros() + q }
+    }
+    .Some(x)
+}
+/// How many of the numbers from `from` up to `to` are below `x`.
+pub fn WaveletMatrix.count_below(w: WaveletMatrix, from: u64, to: u64, x: u64) -> u64 requires from <= to && to <= w.len {
+    let (a, b, n, width) = (from, to, 0u64, w.layers.len())
+    if width < 64 && x >> width != 0 { return to - from }
+    for d in 0..width {
+        let (p, q) = (w.layers[d].rank1(a), w.layers[d].rank1(b))
+        if x >> width - 1 - d & 1 == 1 { n += b - q - (a - p); a = w.layers[d].zeros() + p; b = w.layers[d].zeros() + q } else { a -= p; b -= q }
+    }
+    n
+}
+
+/// The numbers that come in at least `least` of these parts, from the smallest to the greatest. A part goes from its first position up to its second.
+pub fn WaveletMatrix.common(w: WaveletMatrix, parts: [(u64, u64)], least: u64) -> Vec<u64> {
+    let (out, some): (Vec<u64>, Vec<(u64, u64)>) = ([], [])
+    for p in parts { if p.0 < p.1 { some.push(p) } }
+    if some.len() >= std.num.max(least, 1) { w.common_below(some, std.num.max(least, 1), 0, 0, mut out) }
+    out
+}
+priv fn WaveletMatrix.common_below(w: WaveletMatrix, parts: Vec<(u64, u64)>, least: u64, depth: u64, x: u64, mut out: Vec<u64>) {
+    if depth == w.layers.len() { out.push(x); return }
+    let (zeros, ones): (Vec<(u64, u64)>, Vec<(u64, u64)>) = ([], [])
+    let base = w.layers[depth].zeros()
+    for part in parts {
+        let (a, b) = part
+        let (p, q) = (w.layers[depth].rank1(a), w.layers[depth].rank1(b))
+        if a - p < b - q { zeros.push((a - p, b - q)) }
+        if p < q { ones.push((base + p, base + q)) }
+    }
+    if zeros.len() >= least { w.common_below(zeros, least, depth + 1, x << 1, mut out) }
+    if ones.len() >= least { w.common_below(ones, least, depth + 1, x << 1 | 1, mut out) }
+}

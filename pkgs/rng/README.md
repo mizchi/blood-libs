@@ -20,7 +20,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `pcg64` | 10,000 numbers | `rand_pcg` 0.10.3 | 1.02 |
+| `pcg64` | 10,000 numbers | `rand_pcg` 0.10.3 | 1.00 |
 | `xoshiro256` | 10,000 numbers | `rand_xoshiro` 0.8.2 | 0.99 |
 <!-- /speed -->
 

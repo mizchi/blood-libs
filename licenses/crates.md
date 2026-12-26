@@ -4,6 +4,7 @@ The copyright and licence are those of the original crate. Where a crate offers 
 
 | Crate | Version | Licence | Copyright notice |
 | --- | --- | --- | --- |
+| ac-library-rs | 0.2.0 | CC0-1.0 | Authors: the ac-library-rs contributors |
 | aes | 0.9.4 | MIT OR Apache-2.0 | Copyright (c) 2018-2024 The RustCrypto Project Developers<br>Copyright (c) 2018 Artyom Pavlov |
 | aes-gcm-siv | 0.12.1 | MIT OR Apache-2.0 | Copyright (c) 2019-2026 The RustCrypto Project Developers |
 | aes-kw | 0.3.1 | MIT OR Apache-2.0 | Copyright (c) 2021-2022 RustCrypto Developers |
@@ -46,6 +47,8 @@ The copyright and licence are those of the original crate. Where a crate offers 
 | deltae | 0.3.2 | MIT | Copyright 2019 Ryan O'Beirne |
 | des | 0.9.0 | MIT OR Apache-2.0 | Copyright 2017 Gulshan Singh<br>Copyright (c) 2017-2024 The RustCrypto Project Developers<br>Copyright (c) 2017 Gulshan Singh, Antoni Boucher, Artyom Pavlov |
 | deunicode | 1.6.2 | BSD-3-Clause | Copyright (c) 2015, Amit Chowdhury<br>Copyright (c) 2018-2021, Kornel Lesinski<br>Copyright (c) 2020-2021, Hunter WB |
+| divsufsort | 2.0.0 | MIT | Copyright (c) 2019 Amos Wenger. All rights reserved. |
+| dlv-list | 0.6.0 | MIT OR Apache-2.0 | Copyright (c) 2022 Scott Godwin |
 | ecb | 0.2.1 | MIT OR Apache-2.0 | Copyright (c) 2026 RustCrypto Developers |
 | ego-tree | 0.11.1 | ISC | Copyright © 2016, June McEnroe <june@causal.agency><br>Copyright © 2024-2025, rust-scraper Contributors |
 | email-encoding | 0.4.4 | MIT OR Apache-2.0 | Copyright (c) 2021-2026 Paolo Barbolini |
@@ -134,6 +137,7 @@ The copyright and licence are those of the original crate. Where a crate offers 
 | shlex | 2.0.1 | MIT OR Apache-2.0 | Copyright 2015 Nicholas Allegra (comex).<br>Copyright (c) 2015 Nicholas Allegra (comex). |
 | sif-itree | 0.4.1 | MIT OR Apache-2.0 | Copyright (c) 2020 Adam Reichold |
 | sketches-ddsketch | 0.4.2 | Apache-2.0 | Authors: Mike Heffner |
+| skiplist | 2.0.1 | MIT | Copyright (c) 2015-2025 Joshua Ellis |
 | slug | 0.1.6 | MIT/Apache-2.0 | Copyright (c) 2015 Steven Allen |
 | smallvec | 1.16.7 | MIT OR Apache-2.0 | Copyright (c) 2018 The Servo Project Developers |
 | smawk | 0.3.3 | MIT | Copyright (c) 2017 Martin Geisler |
@@ -143,6 +147,7 @@ The copyright and licence are those of the original crate. Where a crate offers 
 | string-interner | 0.20.0 | MIT/Apache-2.0 | Copyright 2020 Robin Freyler<br>Copyright (c) 2020 by Robin Freyler |
 | stringprep | 0.1.5 | MIT/Apache-2.0 | Copyright (c) 2017 The rust-stringprep Developers |
 | strsim | 0.11.1 | MIT | Copyright (c) 2015 Danny Guo<br>Copyright (c) 2016 Titus Wormer<br>Copyright (c) 2018 Akash Kurdekar |
+| sucds | 0.11.0 | MIT OR Apache-2.0 | Copyright (c) 2021 Shunsuke Kanda |
 | terminfo | 0.9.0 | WTFPL | Authors: meh. |
 | termtree | 1.0.0 | MIT | Copyright (c) Individual contributors |
 | textwrap | 0.16.4 | MIT | Copyright (c) 2016 Martin Geisler |
