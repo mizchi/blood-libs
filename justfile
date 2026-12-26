@@ -168,10 +168,10 @@ _build-wasm name:
         fi
     fi
     if [[ "$1" == checker ]]; then
-        blood build wal_model --emit cdylib --target wasm32-unknown-unknown --release --opt z -o web/checker.wasm
+        blood build wal_model --emit cdylib --target wasm32-unknown-unknown --release --opt z --lto full -o web/checker.wasm
     else
         mkdir -p dist
-        blood build blood_libs.kv.wasm.main --target wasm32-wasip1 --release --opt z -o dist/kv.wasm
+        blood build blood_libs.kv.wasm.main --target wasm32-wasip1 --release --opt z --lto full -o dist/kv.wasm
     fi
 
 wasm-demo: wasm
@@ -259,6 +259,10 @@ wasm-bind-test:
 
 wasm-bind-bench *args:
     python3 bench/wasm_bind/run.py "$@"
+
+# .wasm の大きさを、標準ライブラリを書き換える前と後で比べる（docs/blood-wasm-size.md）。
+wasm-size *args:
+    python3 bench/wasm_size/run.py "$@"
 
 # WIT から Blood の型と接着コードを作り、WebAssembly のコンポーネントにする（pkgs/wit_bind/README.md）。
 wit-bind *args:
