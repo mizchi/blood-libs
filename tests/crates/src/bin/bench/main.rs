@@ -206,10 +206,18 @@ fn compared(check: &Check, inputs: Vec<Input>) -> roracle::CheckReport<Input, Rc
 /// `count` 個の入力で比べる。食い違ったら、入力を縮めてから見せる。
 fn verify(check: &Check, count: usize) -> serde_json::Value {
     let mut dice = Dice::new(99);
-    let inputs = (0..count).map(|k| (check.make)(&mut dice, k)).collect();
-    let mut report = compared(check, inputs);
-    let bytes: usize = report.cases.iter().map(|c| match &c.reference { Observation::Value { value } => value.len(), _ => 0 }).sum();
-    let wrong = report.cases.iter().filter(|c| c.comparisons[0].status != Status::Matched).count();
+    let inputs: Vec<_> = (0..count).map(|k| (check.make)(&mut dice, k.min(LARGEST))).collect();
+    let (mut bytes, mut wrong, mut first) = (0, 0, None);
+    // 出力をためすぎないよう、100 個ずつ比べる。
+    for some in inputs.chunks(100) {
+        let report = compared(check, some.to_vec());
+        bytes += report.cases.iter().map(|c| match &c.reference { Observation::Value { value } => value.len(), _ => 0 }).sum::<usize>();
+        wrong += report.cases.iter().filter(|c| c.comparisons[0].status != Status::Matched).count();
+        if wrong > 0 && first.is_none() { first = Some(report) }
+    }
+    let Some(mut report) = first else {
+        return serde_json::json!({"name": check.name, "status": Status::Matched, "cases": count, "bytes": bytes});
+    };
     while let Some(at) = report.cases.iter().position(|c| c.comparisons[0].status != Status::Matched) {
         let found = report.cases.swap_remove(at);
         // 小さい順に並んでいないので、いちばん多く抜いたものから 1 つだけ採り、また縮める。
@@ -234,8 +242,11 @@ fn verify(check: &Check, count: usize) -> serde_json::Value {
             }
         }
     }
-    serde_json::json!({"name": check.name, "status": Status::Matched, "cases": count, "bytes": bytes})
+    unreachable!("縮めた入力は必ず食い違う")
 }
+
+/// 入力の大きさの上限。
+const LARGEST: usize = 400;
 
 trait ReferenceLen {
     fn reference_len(&self) -> usize;

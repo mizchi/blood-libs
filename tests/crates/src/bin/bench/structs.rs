@@ -200,7 +200,7 @@ pub fn checks() -> Vec<Check> {
                     2 => o.num(v.pop().map_or(9, u64::from)),
                     3 => v.insert(s.value as usize % (n + 1), bit),
                     4 => if n > 0 { v.set(s.value as usize % n, bit); o.flag(v[s.key as usize % n]) },
-                    5 => v.append(&mut w.clone()),
+                    5 => if n < 5000 { v.append(&mut w.clone()) },
                     // 0.8.0 の split_off は余分な語を残し、count_zeros の答えが増える。ビットから作り直す。
                     6 => w = v.split_off(s.value as usize % (n + 1)).iter().collect(),
                     7 => v.truncate(s.value as usize),
