@@ -10,9 +10,22 @@ pub enum Error {
     Checksum
 }
 
-priv fn words() -> Vec<str> {
-    let out: Vec<str> = []
-    for line in WORDS { for w in line.split(" ") { out.push(w.clone()) } }
+// 語は長くても 8 文字なので、先頭の文字を上にして u64 に詰める。大小は辞書順のまま。
+priv const LIST: [u64; 2048] = make_list()
+priv fn make_list() -> [u64; 2048] {
+    let out: [u64; 2048] = [0; 2048]
+    let n: u64 = 0
+    for line in WORDS { for w in line.split(" ") { out[n] = packed(w); n += 1 } }
+    out
+}
+
+// 9 文字以上か、詰め物と見分けられない 0 を含むなら 0。
+priv fn packed(word: str) -> u64 {
+    let out: u64 = 0
+    for i in 0..word.len() {
+        if i == 8 || word.byte(i) == 0 { return 0 }
+        out |= word.byte(i).to_u64() << 56 - 8 * i
+    }
     out
 }
 
@@ -21,33 +34,40 @@ priv fn bit(data: [u8], at: u64) -> u64 { (data[at / 8] >> (7 - at % 8).to_u8() 
 /// The phrase for these random bytes. They must come from a secure source.
 pub fn encode(entropy: [u8]) -> str fails { Error } {
     if entropy.len() < 16 || entropy.len() > 32 || entropy.len() % 4 != 0 { fail .Length }
-    let data: Vec<u8> = entropy.to_vec()
-    data.push(std.crypto.sha256(entropy)[0])
-    let list = words()
-    let out: str = ""
-    for w in 0..entropy.len() / 4 * 3 {
-        let n: u64 = 0
-        for k in 0..11 { n = n << 1 | bit(data, 11 * w + k) }
-        if w > 0 { out.push(" ") }
-        out.push(list[n])
+    let data: [u8; 33] = [0; 33]
+    for i in 0..entropy.len() { data[i] = entropy[i] }
+    data[entropy.len()] = std.crypto.sha256(entropy)[0]
+    let count = entropy.len() / 4 * 3
+    let text = Vec.zeroed_u8(9 * count)
+    let at: u64 = 0
+    let (held, bits) = (0u64, 0u64)
+    for b in data[..entropy.len() + 1] {
+        held = held << 8 & 0x3ffff | b.to_u64()
+        bits += 8
+        if bits < 11 { continue }
+        bits -= 11
+        let word = LIST[held >> bits & 2047]
+        text.put_u64_be(at, word)
+        at += 9 - word.trailing_zeros() / 8
+        text[at - 1] = ' '
     }
-    out
+    text.truncate(at - 1)
+    text.into_str() ?? ""
 }
 
 /// The bytes behind a phrase in lower case, after checking its words and checksum.
 pub fn decode(phrase: str) -> Vec<u8> fails { Error } {
-    let list = words()
     let bits: Vec<u8> = []
     let count: u64 = 0
     for w in phrase.split_whitespace() {
+        let word = packed(w)
         // 辞書順なので二分探索できる。
-        let low: u64 = 0
-        let high = list.len()
+        let (low, high) = (0u64, LIST.len())
         while low < high {
             let mid = (low + high) / 2
-            if list[mid] < w { low = mid + 1 } else { high = mid }
+            if LIST[mid] < word { low = mid + 1 } else { high = mid }
         }
-        if low == list.len() || list[low] != w { fail .UnknownWord { at: count } }
+        if low == LIST.len() || LIST[low] != word { fail .UnknownWord { at: count } }
         for k in 0..11 { bits.push((low >> 10 - k & 1).to_u8()) }
         count += 1
     }

@@ -5,7 +5,7 @@ The density, cumulative probability, quantiles, mean and variance of 22 distribu
 A port of the Rust crate [`statrs`](https://crates.io/crates/statrs) 0.19.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@stats-v0.1.0 --path pkgs/stats
+blood pkg add github:mizchi/blood_libs@stats-v0.1.1 --path pkgs/stats
 ```
 
 ```blood
@@ -15,6 +15,18 @@ let coins = stats.Distribution.Binomial { n: 10, p: 0.5 }
 coins.quantile(0.5) // => 5.0
 stats.gamma(5.0) // => 24.0
 ```
+
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `gamma_p` | 1,000 values | `statrs` 0.19.1 | 0.92 |
+| `normal_cdf` | 2,000 values | `statrs` 0.19.1 | 0.49 |
+| `student_quantile` | 200 values | `statrs` 0.19.1 | 1.08 |
+<!-- /speed -->
 
 ## Differences from the crate
 

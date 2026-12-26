@@ -38,11 +38,11 @@ pub enum Token {
 /// A token and the bytes it was read from.
 pub struct Piece { token: Token, start: u64, end: u64 }
 
-priv struct Scanner { text: str, at: u64 }
+priv struct Scanner { text: view str, b: [u8], at: u64 }
 
 /// All tokens of a text, comments included.
 pub fn tokenize(text: str) -> Vec<Piece> {
-    let s = Scanner { text: text.clone(), at: 0 }
+    let s = Scanner { text, b: text, at: 0 }
     let out: Vec<Piece> = []
     while s.at < text.len() {
         let start = s.at
@@ -59,19 +59,26 @@ priv fn is_newline(c: u8) -> bool { c == '\n' || c == '\r' || c == 12 }
 
 priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || is_newline(c) }
 
+@inline
 priv fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 128 }
 
 // 終わりを越えたら空白として読む。NUL は U+FFFD の代わりなので、名前に使える。
+@inline
 priv fn Scanner.byte(s: Scanner, ahead: u64) -> u8 {
-    let b: [u8] = s.text
-    if s.at + ahead >= b.len() { return ' ' }
-    if b[s.at + ahead] == 0 { 128 } else { b[s.at + ahead] }
+    if s.at + ahead >= s.b.len() { return ' ' }
+    let c = s.b[s.at + ahead]
+    if c == 0 { 128 } else { c }
 }
 
-priv fn Scanner.left(s: Scanner) -> u64 { s.text.len() - s.at }
+@inline
+priv fn Scanner.left(s: Scanner) -> u64 { s.b.len() - s.at }
 
-priv fn Scanner.starts(s: Scanner, prefix: str) -> bool { s.text[s.at..s.text.len()].starts_with(prefix) }
+priv fn Scanner.starts(s: Scanner, prefix: str) -> bool { std.bytes.starts_with(s.b[s.at..], prefix) }
 
+// from から今の場所までの文字。
+priv fn Scanner.since(s: Scanner, from: u64) -> str { s.text[from..s.at].clone() }
+
+@inline
 priv fn Scanner.at_escape(s: Scanner, ahead: u64) -> bool { ahead < s.left() && s.byte(ahead) == '\\' && !(ahead + 1 < s.left() && is_newline(s.byte(ahead + 1))) }
 
 priv fn Scanner.at_name(s: Scanner) -> bool {
@@ -89,21 +96,20 @@ priv fn Scanner.at_number(s: Scanner) -> bool {
 priv fn Scanner.token(mut s: Scanner) -> Token {
     let c = s.byte(0)
     if is_space(c) {
-        while s.left() > 0 && is_space(s.byte(0)) { s.at += 1 }
+        s.spaces()
         return .Space
     }
-    if s.starts("/*") {
+    if c == '/' && s.byte(1) == '*' {
         let from = s.at + 2
-        s.at = from
-        while s.left() > 0 && !s.starts("*/") { s.step() }
-        let comment = s.text[from..s.at].clone()
-        s.at = std.num.min(s.at + 2, s.text.len())
+        s.at = std.bytes.find(s.b, from, s.b.len(), "*/")
+        let comment = s.since(from)
+        s.at = std.num.min(s.at + 2, s.b.len())
         return .Comment(comment)
     }
     if c == '"' || c == '\'' { return s.quoted(c) }
-    if s.at_number() { return s.numeric() }
-    if s.starts("-->") { s.at += 3; return .Cdc }
-    if s.at_name() {
+    if (c >= '+' && c <= '9') && s.at_number() { return s.numeric() }
+    if c == '-' && s.starts("-->") { s.at += 3; return .Cdc }
+    if is_letter(c) || (c == '-' || c == '\\') && s.at_name() {
         let name = s.name()
         if s.left() == 0 || s.byte(0) != '(' { return .Ident(name) }
         s.at += 1
@@ -111,11 +117,11 @@ priv fn Scanner.token(mut s: Scanner) -> Token {
         let ahead: u64 = 0
         while ahead < s.left() && is_space(s.byte(ahead)) { ahead += 1 }
         let quote = s.byte(ahead)
-        if !std.text.eq_ignore_ascii_case(name, "url") || quote == '"' || quote == '\'' { return .Function(name) }
+        if name.len() != 3 || !std.text.eq_ignore_ascii_case(name, "url") || quote == '"' || quote == '\'' { return .Function(name) }
         s.at += ahead
         return s.url()
     }
-    if s.starts("<!--") { s.at += 4; return .Cdo }
+    if c == '<' && s.starts("<!--") { s.at += 4; return .Cdo }
     s.at += 1
     match c {
         '#' => if s.at_name() { .Hash { name: s.name(), id: true } } else if s.left() > 0 && is_name(s.byte(0)) { .Hash { name: s.name(), id: false } } else { .Delim('#') }
@@ -130,6 +136,21 @@ priv fn Scanner.token(mut s: Scanner) -> Token {
 }
 
 priv fn is_name(c: u8) -> bool { is_letter(c) || c == '-' || std.text.is_ascii_digit(c) }
+
+// 名前に使えて、そのまま写せるもの。
+priv const PLAIN: [bool; 256] = plain()
+
+priv fn plain() -> [bool; 256] {
+    let t: [bool; 256] = [false; 256]
+    for i in 0..256 { t[i] = is_name(i.to_u8()) }
+    t
+}
+
+priv fn Scanner.spaces(mut s: Scanner) {
+    let at = s.at
+    while at < s.b.len() && is_space(s.b[at]) { at += 1 }
+    s.at = at
+}
 
 // 1 文字進む。
 priv fn Scanner.step(mut s: Scanner) {
@@ -168,7 +189,12 @@ priv fn Scanner.escape(mut s: Scanner, mut out: str) {
 }
 
 priv fn Scanner.name(mut s: Scanner) -> str {
-    let out: str = ""
+    let from = s.at
+    let at = from
+    while at < s.b.len() && PLAIN[s.b[at]] { at += 1 }
+    s.at = at
+    let out = s.since(from)
+    if at == s.b.len() || s.b[at] != 0 && s.b[at] != '\\' { return out }
     while s.left() > 0 {
         if is_name(s.byte(0)) { s.keep(mut out) } else if s.at_escape(0) { s.escape(mut out) } else { break }
     }
@@ -176,8 +202,11 @@ priv fn Scanner.name(mut s: Scanner) -> str {
 }
 
 priv fn Scanner.quoted(mut s: Scanner, quote: u8) -> Token {
-    s.at += 1
-    let out: str = ""
+    let from = s.at + 1
+    let at = from
+    while at < s.b.len() && s.b[at] != quote && s.b[at] != '\\' && s.b[at] >= 14 { at += 1 }
+    s.at = at
+    let out = s.since(from)
     while s.left() > 0 {
         let c = s.byte(0)
         if c == quote { s.at += 1; return .Text(out) }
@@ -197,7 +226,11 @@ priv fn Scanner.quoted(mut s: Scanner, quote: u8) -> Token {
     .Text(out)
 }
 
-priv fn Scanner.digits(mut s: Scanner) { while s.left() > 0 && std.text.is_ascii_digit(s.byte(0)) { s.at += 1 } }
+priv fn Scanner.digits(mut s: Scanner) {
+    let at = s.at
+    while at < s.b.len() && std.text.is_ascii_digit(s.b[at]) { at += 1 }
+    s.at = at
+}
 
 priv fn Scanner.numeric(mut s: Scanner) -> Token {
     let from = s.at
@@ -208,19 +241,22 @@ priv fn Scanner.numeric(mut s: Scanner) -> Token {
         let sign: u64 = if s.byte(1) == '+' || s.byte(1) == '-' { 1 } else { 0 }
         if std.text.is_ascii_digit(s.byte(1 + sign)) { s.at += 1 + sign; s.digits() }
     }
-    let number = s.text[from..s.at].clone()
+    let number = s.since(from)
     if s.byte(0) == '%' { s.at += 1; return .Percentage(number) }
     if s.at_name() { .Dimension { number, unit: s.name() } } else { .Number(number) }
 }
 
 priv fn Scanner.url(mut s: Scanner) -> Token {
     let from = s.at
-    let out: str = ""
+    let at = from
+    while at < s.b.len() && (PLAIN[s.b[at]] || s.b[at] == '/' || s.b[at] == '.' || s.b[at] == ':') { at += 1 }
+    s.at = at
+    let out = s.since(from)
     while s.left() > 0 {
         let c = s.byte(0)
         if c == ')' { s.at += 1; return .Url(out) }
         if is_space(c) {
-            while s.left() > 0 && is_space(s.byte(0)) { s.at += 1 }
+            s.spaces()
             if s.left() == 0 || s.byte(0) == ')' { continue }
             return s.bad_url(from)
         }
@@ -235,7 +271,7 @@ priv fn Scanner.bad_url(mut s: Scanner, from: u64) -> Token {
         if s.byte(0) == '\\' && s.left() > 1 { s.at += 1 }
         s.step()
     }
-    let raw = s.text[from..s.at].clone()
+    let raw = s.since(from)
     if s.left() > 0 { s.at += 1 }
     .BadUrl(raw)
 }
@@ -446,23 +482,41 @@ pub enum Item { Declaration(Declaration), Rule(Rule) }
 // 入れ子の深さの上限。越えた中身は読み飛ばす。
 priv const DEEPEST: u64 = 100
 
-priv struct Parser { tokens: Vec<Token>, at: u64, depth: u64 = 0 }
+// token は start から始まる字句で、注釈は飛ばしてある。最後まで読めば ended になる。
+priv struct Parser { s: Scanner, token: Token, start: u64, ended: bool, depth: u64 = 0 }
 
 priv fn parser(text: str) -> Parser {
-    let tokens: Vec<Token> = []
-    for p in tokenize(text) { if !(p.token is .Comment(_)) { tokens.push(p.token.clone()) } }
-    Parser { tokens, at: 0 }
+    let p = Parser { s: Scanner { text, b: text, at: 0 }, token: .Space, start: 0, ended: false }
+    p.go(0)
+    p
+}
+
+// from から読み直す。
+priv fn Parser.go(mut p: Parser, from: u64) {
+    p.s.at = from
+    p.ended = false
+    p.next()
+}
+
+priv fn Parser.next(mut p: Parser) {
+    while p.s.left() > 0 {
+        p.start = p.s.at
+        p.token = p.s.token()
+        if !(p.token is .Comment(_)) { return }
+    }
+    p.token = .Space
+    p.ended = true
 }
 
 /// The rules of a style sheet.
 pub fn parse(text: str) -> Vec<Rule> {
     let p = parser(text)
     let out: Vec<Rule> = []
-    while p.at < p.tokens.len() {
-        match p.tokens[p.at] {
-            .Space | .Cdo | .Cdc => p.at += 1
-            .At(name) => { let name = name.clone(); p.at += 1; out.push(p.at_rule(move name)) }
-            _ => if p.qualified(false) is .Some(rule) { out.push(rule) }
+    while !p.ended {
+        match p.token {
+            .Space | .Cdo | .Cdc => { p.next() }
+            .At(name) => { let name = name.clone(); p.next(); out.push(p.at_rule(move name)) }
+            _ => if p.qualified(false) is .Some(rule) { out.push(move rule) }
         }
     }
     out
@@ -476,90 +530,98 @@ pub fn parse_items(text: str) -> Vec<Item> {
 
 priv fn trimmed(tokens: Vec<Token>) -> Vec<Token> {
     let from: u64 = 0
-    let to = tokens.len()
-    while from < to && tokens[from] == .Space { from += 1 }
-    while to > from && tokens[to - 1] == .Space { to -= 1 }
-    tokens[from..to].to_vec()
+    while from < tokens.len() && tokens[from] is .Space { from += 1 }
+    tokens[from..std.num.max(from, end(tokens, tokens.len()))].to_vec()
+}
+
+// to までの字句の、最後の空白を除いた終わり。
+priv fn end(tokens: [Token], to: u64) -> u64 {
+    let to = to
+    while to > 0 && tokens[to - 1] is .Space { to -= 1 }
+    to
 }
 
 priv fn closer(t: Token) -> u8 { match t { .Function(_) => ')', .Open(c) => if c == '(' { ')' } else { c + 2 }, _ => 0 } }
 
-// 括弧をひとまとまりとして、止まるべき印の手前まで読む。
+// 括弧をひとまとまりとして、止まるべき印の手前まで読む。両端の空白は除く。
 priv fn Parser.values(mut p: Parser, semicolon: bool, brace: bool) -> Vec<Token> {
     let nested = p.depth > 0
-    let out: Vec<Token> = []
+    let out: Vec<Token> = Vec.with_capacity(8)
     let open: Vec<u8> = []
-    while p.at < p.tokens.len() {
-        let t = p.tokens[p.at]
-        if open.is_empty() {
-            if semicolon && t == .Semicolon || brace && t == .Open('{') || nested && t == .Close('}') { break }
-        } else if t == .Close(open[open.len() - 1]) {
-            open.truncate(open.len() - 1)
+    while p.token is .Space && !p.ended { p.next() }
+    while !p.ended {
+        match p.token {
+            .Semicolon => if semicolon && open.is_empty() { break }
+            .Close(c) => if open.is_empty() { if nested && c == '}' { break } } else if c == open[open.len() - 1] { open.truncate(open.len() - 1) }
+            .Open(c) => {
+                if brace && c == '{' && open.is_empty() { break }
+                open.push(closer(p.token))
+            }
+            .Function(_) => open.push(')')
+            _ => {}
         }
-        if closer(t) != 0 { open.push(closer(t)) }
-        out.push(t.clone())
-        p.at += 1
+        out.push(std.mem.replace(mut p.token, .Space))
+        p.next()
     }
     while !open.is_empty() {
         out.push(.Close(open[open.len() - 1]))
         open.truncate(open.len() - 1)
     }
-    trimmed(out)
+    out.truncate(end(out, out.len()))
+    out
 }
 
 priv fn Parser.at_rule(mut p: Parser, move name: str) -> Rule {
     let prelude = p.values(true, true)
     let body: Option<Vec<Item>> = .None
-    if p.at < p.tokens.len() && p.tokens[p.at] == .Open('{') { body = .Some(p.block()) } else if p.at < p.tokens.len() && p.tokens[p.at] == .Semicolon { p.at += 1 }
+    if !p.ended { if p.token is .Semicolon { p.next() } else if p.token is .Open(_) { body = .Some(p.block()) } }
     Rule { at: .Some(move name), prelude, body }
 }
 
 // { から } まで。
 priv fn Parser.block(mut p: Parser) -> Vec<Item> {
-    p.at += 1
+    p.next()
     p.depth += 1
     let items: Vec<Item> = []
     if p.depth <= DEEPEST { items = p.items() } else { let _ = p.values(false, false) }
     p.depth -= 1
-    if p.at < p.tokens.len() { p.at += 1 }
+    if !p.ended { p.next() }
     items
 }
 
 priv fn Parser.items(mut p: Parser) -> Vec<Item> {
     let out: Vec<Item> = []
-    while p.at < p.tokens.len() {
-        let t = p.tokens[p.at].clone()
-        // 外側では、相手のない } を飛ばして続ける。
-        if t == .Close('}') && p.depth > 0 { break }
-        if t == .Space || t == .Semicolon || t == .Close('}') { p.at += 1; continue }
-        if t is .At(name) { let name = name.clone(); p.at += 1; out.push(.Rule(p.at_rule(move name))); continue }
-        let start = p.at
-        if p.declaration() is .Some(d) { out.push(.Declaration(d)); continue }
+    while !p.ended {
+        match p.token {
+            .Space | .Semicolon => { p.next(); continue }
+            // 外側では、相手のない } を飛ばして続ける。
+            .Close(c) if c == '}' => { if p.depth > 0 { break }; p.next(); continue }
+            .At(name) => { let name = name.clone(); p.next(); out.push(.Rule(p.at_rule(move name))); continue }
+            _ => {}
+        }
+        let start = p.start
+        if p.declaration() is .Some(d) { out.push(.Declaration(move d)); continue }
         // a:hover { … } のように、宣言に見えて規則だったもの。
-        p.at = start
-        if p.qualified(true) is .Some(rule) { out.push(.Rule(rule)) }
+        p.go(start)
+        if p.qualified(true) is .Some(rule) { out.push(.Rule(move rule)) }
     }
     out
 }
 
 priv fn Parser.declaration(mut p: Parser) -> Option<Declaration> {
-    let name = match p.tokens[p.at] { .Ident(name) => name.clone(), _ => return .None }
-    p.at += 1
-    while p.at < p.tokens.len() && p.tokens[p.at] == .Space { p.at += 1 }
-    if p.at >= p.tokens.len() || p.tokens[p.at] != .Colon { return .None }
-    p.at += 1
+    let name = match p.token { .Ident(name) => name.clone(), _ => return .None }
+    p.next()
+    while !p.ended && p.token is .Space { p.next() }
+    if p.ended || !(p.token is .Colon) { return .None }
+    p.next()
     let value = p.values(true, false)
     let important = false
     // ! important。間に空白があってもよい。
-    let marks: Vec<u64> = [i for i in 0..value.len() if value[i] != .Space]
-    if marks.len() > 1 {
-        let last = value[marks[marks.len() - 1]]
-        if last is .Ident(word) {
-            if std.text.eq_ignore_ascii_case(word, "important") && value[marks[marks.len() - 2]] == .Delim('!') {
-                important = true
-                value.truncate(marks[marks.len() - 2])
-                value = trimmed(value)
-            }
+    if !value.is_empty() && value[value.len() - 1] is .Ident(word) && std.text.eq_ignore_ascii_case(word, "important") {
+        let mark = end(value, value.len() - 1)
+        if mark > 0 && value[mark - 1] == .Delim('!') {
+            important = true
+            value.truncate(end(value, mark - 1))
         }
     }
     // {} を含む値は、それだけでできているか、独自の属性でなければならない。
@@ -579,9 +641,10 @@ priv fn Parser.declaration(mut p: Parser) -> Option<Declaration> {
 
 // from にある字句の次。括弧なら、対になる括弧の次。
 priv fn end_of(value: [Token], from: u64) -> u64 {
+    if closer(value[from]) == 0 { return from + 1 }
     let open: Vec<u8> = []
     for i in from..value.len() {
-        if !open.is_empty() && value[i] == .Close(open[open.len() - 1]) { open.truncate(open.len() - 1) }
+        if !open.is_empty() && value[i] is .Close(c) && c == open[open.len() - 1] { open.truncate(open.len() - 1) }
         if closer(value[i]) != 0 { open.push(closer(value[i])) }
         if open.is_empty() { return i + 1 }
     }
@@ -590,12 +653,15 @@ priv fn end_of(value: [Token], from: u64) -> u64 {
 
 priv fn Parser.qualified(mut p: Parser, inside: bool) -> Option<Rule> {
     let prelude = p.values(inside, true)
-    if p.at >= p.tokens.len() { return .None }
-    if p.tokens[p.at] == .Close('}') && p.depth > 0 { return .None }
-    if p.tokens[p.at] == .Semicolon { p.at += 1; return .None }
+    if p.ended || p.token is .Close(_) { return .None }
+    if p.token is .Semicolon { p.next(); return .None }
     // --x:hover { … } は壊れた宣言と見なす。
-    let marks: Vec<u64> = [i for i in 0..prelude.len() if prelude[i] != .Space]
-    let custom = marks.len() > 1 && prelude[marks[1]] == .Colon && (match prelude[marks[0]] { .Ident(name) => name.starts_with("--"), _ => false })
+    let custom = false
+    if !prelude.is_empty() && prelude[0] is .Ident(name) && name.starts_with("--") {
+        let next: u64 = 1
+        while next < prelude.len() && prelude[next] is .Space { next += 1 }
+        custom = next < prelude.len() && prelude[next] is .Colon
+    }
     if custom && inside { let _ = p.values(true, false); return .None }
     let body = p.block()
     if custom { .None } else { .Some(Rule { at: .None, prelude, body: .Some(body) }) }

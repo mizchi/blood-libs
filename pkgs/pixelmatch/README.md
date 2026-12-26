@@ -38,6 +38,17 @@ provide { std.tasks.PoolTasks } {
 
 It runs on a single thread if the input has fewer than 65,536 pixels or only 1 row, or if the pool is 1 wide. The whole input is shared read-only, so the pixels needed to detect anti-aliasing can be read above and below the rows of a task as well. The outputs of the tasks do not overlap. See also [the results of `just ports-bench` and how they are measured](../../bench/PORTS.md).
 
+## Speed
+
+With the RGBA8 function of the original in MoonBit as 1, on one thread and an image of 1920 × 1080 (Apple M5). Above 1, the port is faster.
+
+| What is measured | Speed |
+| --- | ---: |
+| Count the pixels that differ | 1.1–2.9 |
+| Draw them too | 1.9–4.1 |
+
+[How it was measured](../../bench/PORTS.md).
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE).

@@ -19,6 +19,8 @@ priv struct Leaf { section: Section, exception: bool }
 /// The rules, keyed by their labels from the right.
 pub struct Rules {
     priv children: Vec<Map<str, u64>>
+    // * の子。無ければ 0。
+    priv stars: Vec<u64>
     priv rules: Vec<Option<Leaf>>
 }
 
@@ -27,7 +29,7 @@ priv struct Match { start: u64, section: Option<Section> }
 
 /// Reads the list in the form it is published in.
 pub fn Rules.parse(text: str) -> Rules fails { Error } {
-    let list = Rules { children: [], rules: [] }
+    let list = Rules { children: [], stars: [], rules: [] }
     list.grow()
     let section: Option<Section> = .None
     let line: u64 = 0
@@ -55,6 +57,7 @@ pub fn Rules.parse(text: str) -> Rules fails { Error } {
 
 priv fn Rules.grow(mut list: Rules) {
     list.children.push(Map.new<str, u64>())
+    list.stars.push(0)
     list.rules.push(.None)
 }
 
@@ -71,6 +74,7 @@ priv fn Rules.add(mut list: Rules, rule: str, section: Section) -> bool {
             .Ok(next) => node = next
             .Err(_) => {
                 let next = list.children.len()
+                if label == "*" { list.stars[node] = next }
                 list.children[node].insert(label.clone(), next)
                 list.grow()
                 node = next
@@ -81,37 +85,49 @@ priv fn Rules.add(mut list: Rules, rule: str, section: Section) -> bool {
     true
 }
 
-priv fn dot(host: str) -> u64 { if host.ends_with(".") { 1 } else { 0 } }
+priv fn dot(host: [u8]) -> u64 { if host.len() > 0 && host[host.len() - 1] == '.' { 1 } else { 0 } }
 
 // 規則の * は途中にも書けるので、合いうる節をすべて並べて右から進める。
 priv fn Rules.find(list: Rules, host: str, private: bool) -> Option<Match> {
     let b: [u8] = host
     let end = b.len() - dot(host)
     let best = Match { start: 0, section: .None }
+    // from から先が、今の区切りまでに合った節。
     let nodes: Vec<u64> = [0]
+    let from: u64 = 0
     let after = end + 1
     let first = true
     while after > 0 {
         let start = after - 1
-        while start > 0 && b[start - 1] != '.' { start -= 1 }
+        // 小文字にしても変わらないことが分かっているか。
+        let low = true
+        while start > 0 && b[start - 1] != '.' {
+            start -= 1
+            if b[start] >= 128 || std.text.is_ascii_upper(b[start]) { low = false }
+        }
         if start + 1 == after { return .None }
-        let label = std.text.lower(host[start..after - 1])
         // どの規則にも合わなければ、一番右の区切りだけが登録先になる。
         if first { best.start = start }
         first = false
-        let next: Vec<u64> = []
-        for node in nodes {
-            for key in [label.clone(), "*"] { if (try list.children[node].get(key)) is .Ok(n) { next.push(n) } }
+        let next = nodes.len()
+        if from < next {
+            let lowered = if low { "" } else { std.text.lower(host[start..after - 1]) }
+            let label: view str = if low { host[start..after - 1] } else { lowered }
+            for i in from..next {
+                let node = nodes[i]
+                if (try list.children[node].get(label)) is .Ok(n) { nodes.push(n) }
+                if list.stars[node] > 0 { nodes.push(list.stars[node]) }
+            }
         }
-        for node in next {
-            if list.rules[node] is .Some(rule) {
+        for i in next..nodes.len() {
+            if list.rules[nodes[i]] is .Some(rule) {
                 if !private && rule.section == .Private { continue }
                 // 例外は、自分より 1 つ短いところで切れることを言う。
                 if rule.exception { return .Some(Match { start: after, section: .Some(rule.section) }) }
                 best = Match { start, section: .Some(rule.section) }
             }
         }
-        nodes = next
+        from = next
         after = start
     }
     .Some(best)

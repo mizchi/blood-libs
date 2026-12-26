@@ -16,6 +16,16 @@ f.stream("/data/SHORT")? // => b"hello".to_vec()
 f.entries.len() // => 3
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `read` | 40 streams, 105 KiB | `cfb` 0.17.0 | 1.80 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Takes and makes whole files. An open file cannot be changed in part, and nothing can be deleted. Faults that do no harm to reading (the order of siblings, colours and so on) are let through, and there is no strict check like `open_strict` in the crate. Storages can be up to 100 deep.

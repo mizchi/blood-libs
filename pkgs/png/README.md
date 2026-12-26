@@ -49,6 +49,17 @@ When decoding, if 4 RGBA rows in a row use Paeth, they are processed together, e
 
 `just png-test` checks reading and writing against both the published MoonBit package and libpng. It needs Python 3.9 or later, `moon`, `cc`, `pkg-config` and the development files of libpng. See also [the measurements and output sizes](../../bench/PNG.md).
 
+## Speed
+
+With the other library as 1, and 10 threads for this package to use (Apple M5). Above 1, this package is faster.
+
+| What is measured | mizchi/image (MoonBit) | libpng (C) |
+| --- | ---: | ---: |
+| Read | 2.5–10 | 1.2–4.9 |
+| Write, by default | 5.0–71 | 3.3–55 |
+
+[How it was measured](../../bench/PNG.md).
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE).

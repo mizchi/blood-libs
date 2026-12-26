@@ -5,7 +5,7 @@ Looks up the country or organization of an IP address in `.mmdb` files such as G
 A port of the Rust crate [`maxminddb`](https://crates.io/crates/maxminddb) 0.34.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@maxminddb-v0.1.0 --path pkgs/maxminddb
+blood pkg add github:mizchi/blood_libs@maxminddb-v0.1.1 --path pkgs/maxminddb
 ```
 
 ```blood
@@ -17,6 +17,16 @@ let found = maxminddb.read(file)?.lookup(std.sys.IpAddr.parse("200.1.2.3")?)?
 let .Some(place) = found.value else { assert false; return }
 (place.get("iso_code") is .Some(.Text("JP"))) // => true
 ```
+
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `lookup` | 1,000 addresses, 200 networks | `maxminddb` 0.34.1 | 0.39 |
+<!-- /speed -->
 
 ## Differences from the crate
 

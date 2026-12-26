@@ -5,7 +5,7 @@ A histogram that counts values over a wide range with a fixed number of signific
 A port of the Rust crate [`hdrhistogram`](https://crates.io/crates/hdrhistogram) 7.6.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@hdr-v0.1.0 --path pkgs/hdr
+blood pkg add github:mizchi/blood_libs@hdr-v0.1.1 --path pkgs/hdr
 ```
 
 ```blood
@@ -15,6 +15,17 @@ h.quantile(0.5) // => 500223
 let back = hdr.decode(h.encode_compressed())?
 back.quantile(0.99) // => 990207
 ```
+
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `encode` | Write a histogram of 10,000 values | `hdrhistogram` 7.6.0 | 1.44 |
+| `record` | Record 10,000 values, read 4 quantiles | `hdrhistogram` 7.6.0 | 1.46 |
+<!-- /speed -->
 
 ## Differences from the crate
 

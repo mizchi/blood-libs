@@ -1,0 +1,154 @@
+namespace oracle.bench
+
+// src/bin/bench/media.rs と対になる。
+
+priv fn film(data: [u8]) -> Vec<u8> fails { y4m.Error } {
+    let r = y4m.read(data)?
+    let all: Vec<u8> = []
+    r.header.write(mut all)
+    while r.next()? is .Some(f) { r.header.write_frame(mut all, f)? }
+    all
+}
+
+priv fn packets(data: [u8]) -> Vec<Vec<u8>> fails { ogg.Error } {
+    let r = ogg.Reader.new(data)
+    let all: Vec<Vec<u8>> = []
+    while r.next()? is .Some(p) { all.push(move p.data) }
+    all
+}
+
+priv fn streams(data: [u8]) -> Vec<Vec<u8>> fails { cfb.Error } {
+    let f = cfb.read(data.to_vec())?
+    let all: Vec<Vec<u8>> = []
+    for e in f.entries { if e.kind is .Stream { .. } { all.push(f.stream(e.path)?) } }
+    all
+}
+
+priv fn outlines(data: [u8]) -> (u64, u64) fails { ttf.Error } {
+    let f = ttf.read(data.to_vec(), 0)?
+    let (s, n) = (0u64, 0u64)
+    for k in 0..199 {
+        for part in f.outline(f.glyph(0x4E00 + k.to_u32()) ?? 0)? {
+            n += 1
+            match part {
+                .Move { x, y } | .Line { x, y } => s = mixed(s, [x, y])
+                .Quad { x1, y1, x, y } => s = mixed(s, [x1, y1, x, y])
+                .Curve { x1, y1, x2, y2, x, y } => s = mixed(s, [x1, y1, x2, y2, x, y])
+                .Close => {}
+            }
+        }
+    }
+    (s, n)
+}
+priv fn mixed(s: u64, points: [f32]) -> u64 {
+    let s = s
+    for x in points { s = mix(s, (x + 0.0).to_bits().to_u64()) }
+    s
+}
+
+fn media(op: str, i: [Input], mut c: Clock, mut o: Out) -> bool {
+    match op {
+        "y4m.copy" => { let r = time(mut c, i) { i => film(i.b)? } ?? return false; o.bytes(r) }
+        "ogg.read" => {
+            let r = time(mut c, i) { i => packets(i.b)? } ?? return false
+            for p in r { o.bytes(p) }
+        }
+        "ogg.write" => {
+            let r = time(mut c, i) { i =>
+                let w = ogg.Writer.new()
+                for k in 0..200 { w.push(7, i.b[..300 + 3 * k], k * 960, if k % 8 == 7 { .Page } else { .Packet }) }
+                w.finish()
+            }
+            o.bytes(r)
+        }
+        "cvss.score" => { let r = time(mut c, i) { i => [(cvss.parse(s)?.score() * 10.0).round().to_u64() for s in i.ss] } ?? return false; o.nums(r) }
+        "spdx.allows" => {
+            let r = time(mut c, i) { i =>
+                let accepted = [spdx.term("MIT")?, spdx.term("Apache-2.0")?, spdx.term("ISC")?]
+                [if spdx.parse(s)?.allows(accepted) { 1u64 } else { 0u64 } for s in i.ss]
+            } ?? return false
+            o.nums(r)
+        }
+        "terminfo.parse" => {
+            let e = time(mut c, i) { i => terminfo.parse(i.b)? } ?? return false
+            for name in ["cup", "smcup", "cols", "bold"] {
+                match e.get(name) {
+                    .Some(.Text(s)) => o.text(std.text.from_utf8_lossy(s))
+                    .Some(.Number(n)) => o.text("$n")
+                    .Some(.Flag) => o.text("yes")
+                    .None => o.text("-")
+                }
+            }
+        }
+        "terminfo.expand" => {
+            let r = time(mut c, i) { i =>
+                let all: Vec<u8> = []
+                for k in 0..i.xs.len() / 2 {
+                    let p: Vec<terminfo.Param> = [.Number(i.xs[2 * k].to_i32()), .Number(i.xs[2 * k + 1].to_i32())]
+                    all.push_bytes(terminfo.expand("\x1b[%i%p1%d;%p2%dH", p)?)
+                    all.push_bytes(terminfo.expand("\x1b[%?%p1%{8}%<%t3%p1%d%e%p1%{16}%<%t9%p1%{8}%-%d%e38;5;%p1%d%;m", p)?)
+                }
+                all
+            } ?? return false
+            o.bytes(r)
+        }
+        "maxminddb.lookup" => {
+            let db = maxminddb.read(i[0].b.clone()) ?? return false
+            let addresses: Vec<std.sys.IpAddr> = [std.sys.IpAddr.parse(s) ?? .V6(std.sys.Ipv6Addr.UNSPECIFIED) for s in i[0].ss]
+            let r = time(mut c, [(move db, move addresses)]) { p =>
+                let all: Vec<str> = []
+                for a in p.1 {
+                    let code = "-"
+                    if p.0.lookup(a)?.value is .Some(v) && v.get("country") is .Some(country) && country.get("iso_code") is .Some(.Text(s)) { code = s }
+                    all.push(move code)
+                }
+                all
+            } ?? return false
+            o.texts(r)
+        }
+        "iso8601.parse" => {
+            let r = time(mut c, i) { i =>
+                let s = 0u64
+                for x in i.ss {
+                    let m = iso8601.parse(x)?
+                    s = mix(mix(mix(s, m.date.year.to_u64()), m.date.month.to_u64()), m.date.day.to_u64())
+                    if m.time is .Some(t) { s = mix(mix(mix(mix(s, t.hour.to_u64()), t.minute.to_u64()), t.second.to_u64()), t.nano.to_u64()) }
+                }
+                s
+            } ?? return false
+            o.num(r)
+        }
+        "sourcemap.parse" => {
+            let m = time(mut c, i) { i => sourcemap.parse(i.s)? } ?? return false
+            for x in m.mappings {
+                o.num(x.line.to_u64())
+                o.num(x.column.to_u64())
+                if x.origin is .Some(at) { o.num(at.line.to_u64()); o.num(at.column.to_u64()) }
+            }
+        }
+        "sourcemap.lookup" => {
+            let m = sourcemap.parse(i[0].s) ?? return false
+            o.num(time(mut c, [(move m, i[0].xs.clone())]) { p =>
+                let s = 0u64
+                for k in 0..p.1.len() / 2 {
+                    if p.0.lookup(p.1[2 * k].to_u32(), p.1[2 * k + 1].to_u32()) is .Some(x) && x.origin is .Some(at) { s = mix(mix(s, at.line.to_u64()), at.column.to_u64()) }
+                }
+                s
+            })
+        }
+        "zopfli.deflate" => { let r = time(mut c, i) { i => zopfli.deflate(i.s, zopfli.Options { iterations: 5 }) }; o.bytes(r) }
+        "tiff.read" => {
+            let r = time(mut c, i) { i => tiff.read(i.b.clone())?.image(0, 1000000)?.samples } ?? return false
+            o.bytes([x.to_u8() for x in r])
+        }
+        "fax.encode" => { let r = time(mut c, i) { i => fax.encode_g4(i.b, 512) }; o.bytes(r) }
+        "fax.decode" => { let r = time(mut c, i) { i => fax.decode_g4(i.b, 512, 400)? } ?? return false; o.bytes(r) }
+        "cfb.read" => {
+            let r = time(mut c, i) { i => streams(i.b)? } ?? return false
+            for d in r { o.bytes(d) }
+        }
+        "ttf.outline" => { let (s, n) = time(mut c, i) { i => outlines(i.b)? } ?? return false; o.num(s); o.num(n) }
+        _ => return false
+    }
+    true
+}

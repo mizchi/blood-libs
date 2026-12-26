@@ -42,7 +42,7 @@ priv fn positive(x: f64) -> bool { x > 0.0 && x < INF }
 
 priv fn Distribution.sound(d: Distribution) -> bool {
     match d {
-        .Normal { mean, deviation } | .LogNormal { mean, deviation } => mean.is_finite() && positive(deviation)
+        .Normal { mean, deviation } | .LogNormal { mean, deviation } => bell(mean, deviation)
         .Uniform { min, max } => min.is_finite() && max.is_finite() && min < max
         .Triangular { min, max, mode } => min.is_finite() && max.is_finite() && min < max && min <= mode && mode <= max
         .Exponential { rate } => positive(rate)
@@ -60,6 +60,9 @@ priv fn Distribution.sound(d: Distribution) -> bool {
         .Hypergeometric { population, marked, draws } => population.to_f64() <= MOST && marked <= population && draws <= population
     }
 }
+
+@inline(always)
+priv fn bell(mean: f64, deviation: f64) -> bool { mean.is_finite() && positive(deviation) }
 
 priv fn Distribution.discrete(d: Distribution) -> bool {
     match d { .Poisson { .. } | .Binomial { .. } | .Geometric { .. } | .NegativeBinomial { .. } | .Hypergeometric { .. } => true, _ => false }
@@ -148,7 +151,9 @@ pub fn Distribution.ln_density(d: Distribution, x: f64) -> f64 {
 pub fn Distribution.density(d: Distribution, x: f64) -> f64 { d.ln_density(x).exp() }
 
 priv fn swapped(pair: (f64, f64)) -> (f64, f64) { (pair.1, pair.0) }
-priv fn halves(z: f64) -> (f64, f64) { ((-z / ROOT2).erfc() / 2.0, (z / ROOT2).erfc() / 2.0) }
+// 標準正規分布の z より上の割合。片側しか要らない所では、もう片側を計算しない。
+priv fn above(z: f64) -> f64 { (z / ROOT2).erfc() / 2.0 }
+priv fn halves(z: f64) -> (f64, f64) { (above(-z), above(z)) }
 // ln で表した、x より上の割合から、両側の割合を作る。
 priv fn beyond(ln: f64) -> (f64, f64) { (-ln.expm1(), ln.exp()) }
 
@@ -214,9 +219,9 @@ priv fn Distribution.tails(d: Distribution, at: f64) -> (f64, f64) {
 }
 
 /// The share of the distribution at or below `x`.
-pub fn Distribution.cdf(d: Distribution, x: f64) -> f64 { d.tails(x).0 }
+pub fn Distribution.cdf(d: Distribution, x: f64) -> f64 { if d is .Normal { mean, deviation } && bell(mean, deviation) { above((mean - x) / deviation) } else { d.tails(x).0 } }
 /// The share above `x`, exact even where it is tiny.
-pub fn Distribution.survival(d: Distribution, x: f64) -> f64 { d.tails(x).1 }
+pub fn Distribution.survival(d: Distribution, x: f64) -> f64 { if d is .Normal { mean, deviation } && bell(mean, deviation) { above((x - mean) / deviation) } else { d.tails(x).1 } }
 
 // 自由度 freedom の t で、外側の片方が p になる所。p は 1/2 以下。
 priv fn student_inverse(p: f64, freedom: f64) -> f64 {

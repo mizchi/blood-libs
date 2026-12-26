@@ -1,0 +1,139 @@
+namespace oracle.bench
+
+// src/bin/bench/strings.rs と対になる。
+
+priv fn document(ops: [str]) -> pretty.Doc {
+    let stack: Vec<pretty.Doc> = []
+    for op in ops {
+        let rest = op[1..op.len()].clone()
+        let doc: pretty.Doc = match op.byte(0) {
+            't' => .Text(rest), 'l' => .Line, 'b' => .Break
+            'g' => .Group([popped(mut stack)])
+            'n' => .Nest(std.num.parse_i64(rest) ?? 0, [popped(mut stack)])
+            _ => {
+                let from = stack.len() - (std.num.parse_u64(rest) ?? 0)
+                let docs: Vec<pretty.Doc> = stack[from..].to_vec()
+                stack.truncate(from)
+                .Concat(docs)
+            }
+        }
+        stack.push(doc)
+    }
+    popped(mut stack)
+}
+priv fn popped(mut stack: Vec<pretty.Doc>) -> pretty.Doc { stack.pop() ?? .Break }
+
+priv fn grown(xs: [u64], ss: [str], mut at: u64) -> tree.Tree {
+    let depth = xs[at]
+    let t = tree.Tree.new(ss[at])
+    at += 1
+    while at < xs.len() && xs[at] > depth { t.leaves.push(grown(xs, ss, mut at)) }
+    t
+}
+
+fn strings(op: str, i: [Input], mut c: Clock, mut o: Out) -> bool {
+    match op {
+        "natord.sort" => {
+            let r = time(mut c, i) { i =>
+                let all: Vec<str> = i.ss.clone()
+                all.sort_by { a, b => natord.compare(a, b) }
+                all
+            }
+            o.texts(r)
+        }
+        "version.compare" => {
+            let r = time(mut c, i) { i =>
+                let s = 0u64
+                for k in 0..i.ss.len() / 2 { s = mix(s, match version.compare(i.ss[2 * k], i.ss[2 * k + 1])? { .Less => 0, .Equal => 1, .Greater => 2 }) }
+                s
+            } ?? return false
+            o.num(r)
+        }
+        "wildmatch.matches" => o.num(time(mut c, i) { i =>
+            let n = 0u64
+            for s in i.ss {
+                if wildmatch.matches("*er*o?*", s) { n += 1 }
+                if wildmatch.matches("*-*-*e*r", s) { n += 1 }
+            }
+            n
+        })
+        "unescaper.unescape" => { let r = time(mut c, i) { i => unescaper.unescape(i.s)? } ?? return false; o.text(r) }
+        "shellexpand.expand" => {
+            let r = time(mut c, i) { i => [shellexpand.expand(s, .Some("/home/someone")) { name => if name == "NAME" { .Some("value") } else { .None } }? for s in i.ss] } ?? return false
+            o.texts(r)
+        }
+        "slug.slugify" => { let r = time(mut c, i) { i => [slug.slugify(s) for s in i.ss] }; o.texts(r) }
+        "deunicode.ascii" => { let r = time(mut c, i) { i => deunicode.ascii(i.s, "?") }; o.text(r) }
+        "inflector.plural" => { let r = time(mut c, i) { i => [inflector.plural(s) for s in i.ss] }; o.texts(r) }
+        "inflector.table_case" => { let r = time(mut c, i) { i => [inflector.table_case(s) for s in i.ss] }; o.texts(r) }
+        "num_format.integer" => {
+            let german = num_format.locale("de") ?? return false
+            let r = time(mut c, [(move german, i[0].xs.clone())]) { p => [num_format.integer(x.to_i64() * 1000 - 9, p.0) for x in p.1] }
+            o.texts(r)
+        }
+        "pretty_hex.dump" => { let r = time(mut c, i) { i => pretty_hex.dump(i.b) }; o.text(r) }
+        "tree.show" => {
+            let at: u64 = 0
+            let t = grown(i[0].xs, i[0].ss, mut at)
+            let r = time(mut c, [move t]) { t => "$t" }
+            o.text(r)
+        }
+        "roff.render" => {
+            let r = time(mut c, i) { i =>
+                let r = roff.Roff.new()
+                r.control("TH", ["TOOL", "1"])
+                for k in 0..i.ss.len() / 20 {
+                    let line: Vec<roff.Inline> = [match n % 5 { 0 => .Bold(i.ss[20 * k + n].clone()), 1 => .Italic(i.ss[20 * k + n].clone()), _ => .Roman(i.ss[20 * k + n].clone()) } for n in 0..20]
+                    r.text(line)
+                }
+                r.render()
+            }
+            o.text(r)
+        }
+        "linkify.links" => {
+            let r = time(mut c, i) { i => linkify.links(i.s) }
+            for l in r { o.num(l.start); o.num(l.end) }
+        }
+        "caseless.fold" => { let r = time(mut c, i) { i => caseless.fold(i.s) }; o.text(r) }
+        "caseless.compatibility" => { let r = time(mut c, i) { i => caseless.compatibility_matches(i.s, i.ss[0]) }; o.num(if r { 1 } else { 0 }) }
+        "security.skeleton" => { let r = time(mut c, i) { i => security.skeleton(i.s) }; o.text(r) }
+        "security.level" => {
+            let r = time(mut c, i) { i => [security.level(s) for s in i.ss] }
+            for l in r { o.num(match l { .Ascii => 0, .SingleScript => 1, .HighlyRestrictive => 2, .ModeratelyRestrictive => 3, .MinimallyRestrictive => 4, .Unrestricted => 5 }) }
+        }
+        "stemmer.english" => { let r = time(mut c, i) { i => [stemmer.stem(w, .English) for w in i.ss] }; o.texts(r) }
+        "tinytemplate.render" => {
+            let all = tinytemplate.Templates.new()
+            all.add("main", i[0].ss[0]) ?? return false
+            let data = std.json.Value.parse(i[0].ss[1]) ?? return false
+            let r = time(mut c, [(move all, move data)]) { p => p.0.render("main", p.1)? } ?? return false
+            o.text(r)
+        }
+        "handlebars.render" => {
+            let all = handlebars.Handlebars.new()
+            all.add("main", i[0].ss[0]) ?? return false
+            let data = std.json.Value.parse(i[0].ss[1]) ?? return false
+            let r = time(mut c, [(move all, move data)]) { p => p.0.render("main", p.1)? } ?? return false
+            o.text(r)
+        }
+        "pretty.render" => {
+            let doc = document(i[0].ss)
+            let r = time(mut c, [move doc]) { doc => pretty.render(doc, 100) }
+            o.text(r)
+        }
+        "diagnostic.render" => {
+            let r = time(mut c, i) { i =>
+                let labels: Vec<diagnostic.Label> = [
+                    diagnostic.Label { start: 8, end: 15, text: "defined here" }
+                    diagnostic.Label { start: 18, end: 22, text: "called here", kind: .Context }
+                    diagnostic.Label { start: 300, end: 304, text: "and here", kind: .Context }
+                ]
+                let code = diagnostic.Excerpt { source: i.s.clone(), labels: labels, path: "src/main.rs", line: 1, whole: false }
+                diagnostic.render([diagnostic.Group { level: .Error, title: "the value is never used", code: "E0001", parts: [.Code(code)] }])
+            }
+            o.text(r)
+        }
+        _ => return false
+    }
+    true
+}

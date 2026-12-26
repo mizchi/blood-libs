@@ -73,31 +73,26 @@ pub fn push_percent(mut out: str, b: u8) {
 
 /// Turns every `%` with two hexadecimal digits after it into a byte; any other `%` stays.
 pub fn percent_decode(s: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = []
+    // ほとんどの短い語には % が無い。
+    if std.bytes.find_byte(s, 0, s.len(), '%') == s.len() { return s.to_vec() }
+    let out: Vec<u8> = Vec.with_capacity(s.len())
     let i: u64 = 0
     while i < s.len() {
-        if s[i] == '%' && i + 2 < s.len() && std.enc.hex_nibble(s[i + 1]) is .Some(high) && std.enc.hex_nibble(s[i + 2]) is .Some(low) {
+        let next = std.bytes.find_byte(s, i, s.len(), '%')
+        out.push_bytes(s[i..next])
+        if next == s.len() { break }
+        i = next + 1
+        if i + 1 < s.len() && std.enc.hex_nibble(s[i]) is .Some(high) && std.enc.hex_nibble(s[i + 1]) is .Some(low) {
             out.push(high << 4 | low)
-            i += 3
-        } else {
-            out.push(s[i])
-            i += 1
-        }
+            i += 2
+        } else { out.push('%') }
     }
     out
 }
 
 /// Decodes Base64 whose `=` at the end are already gone. Bits left over at the end are ignored, as most readers do.
 pub fn base64_decode(s: [u8]) -> Option<Vec<u8>> {
-    if s.len() % 4 == 1 { return .None }
-    let out: Vec<u8> = []
-    let held: u32 = 0
-    for i in 0..s.len() {
-        let c = s[i]
-        let v: u8 = if c >= 'A' && c <= 'Z' { c - 'A' } else if c >= 'a' && c <= 'z' { c - 'a' + 26 } else if c >= '0' && c <= '9' { c - '0' + 52 }
-            else if c == '+' { 62 } else if c == '/' { 63 } else { return .None }
-        held = (held << 6 | v.to_u32()) & 0xffffff
-        if i % 4 > 0 { out.push((held >> 6 - 2 * (i % 4).to_u32() & 255).to_u8()) }
-    }
-    .Some(out)
+    // Lenient は余ったビットを見逃すが、最初の = で読むのもやめてしまう。
+    if std.bytes.find_byte(s, 0, s.len(), '=') < s.len() { return .None }
+    (try std.enc.base64_decode_vec_with(s, .StandardNoPad, .Lenient)).ok()
 }

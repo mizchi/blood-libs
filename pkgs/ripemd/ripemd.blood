@@ -24,6 +24,7 @@ priv const RIGHT_TURNS: [u8; 80] = [
 priv const LEFT_KEYS: [u32; 5] = [0, 0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xa953fd4e]
 priv const RIGHT_KEYS: [u32; 5] = [0x50a28be6, 0x5c4dd124, 0x6d703ef3, 0x7a6d76e9, 0]
 
+@inline(always)
 priv fn mixed(round: u64, x: u32, y: u32, z: u32) -> u32 {
     match round {
         0 => x ^ y ^ z
@@ -34,16 +35,46 @@ priv fn mixed(round: u64, x: u32, y: u32, z: u32) -> u32 {
     }
 }
 
-@overflow(wrap)
-priv fn line(start: [u32; 5], words: [u32; 16], order: [u8; 80], turns: [u8; 80], keys: [u32; 5], flipped: bool) -> [u32; 5] {
+priv fn left(start: [u32; 5], words: [u32; 16]) -> [u32; 5] {
     let s = start
-    for i in 0..80 {
-        let round = i / 16
-        let f = mixed(if flipped { 4 - round } else { round }, s[1], s[2], s[3])
-        let t = (s[0] + f + words[order[i].to_u64()] + keys[round]).rotate_left(turns[i].to_u32()) + s[4]
-        s = [s[4], t, s[1], s[2].rotate_left(10), s[3]]
-    }
+    sixteen(mut s, words, LEFT, LEFT_TURNS, LEFT_KEYS[0], 0, 0)
+    sixteen(mut s, words, LEFT, LEFT_TURNS, LEFT_KEYS[1], 16, 1)
+    sixteen(mut s, words, LEFT, LEFT_TURNS, LEFT_KEYS[2], 32, 2)
+    sixteen(mut s, words, LEFT, LEFT_TURNS, LEFT_KEYS[3], 48, 3)
+    sixteen(mut s, words, LEFT, LEFT_TURNS, LEFT_KEYS[4], 64, 4)
     s
+}
+
+priv fn right(start: [u32; 5], words: [u32; 16]) -> [u32; 5] {
+    let s = start
+    sixteen(mut s, words, RIGHT, RIGHT_TURNS, RIGHT_KEYS[0], 0, 4)
+    sixteen(mut s, words, RIGHT, RIGHT_TURNS, RIGHT_KEYS[1], 16, 3)
+    sixteen(mut s, words, RIGHT, RIGHT_TURNS, RIGHT_KEYS[2], 32, 2)
+    sixteen(mut s, words, RIGHT, RIGHT_TURNS, RIGHT_KEYS[3], 48, 1)
+    sixteen(mut s, words, RIGHT, RIGHT_TURNS, RIGHT_KEYS[4], 64, 0)
+    s
+}
+
+// 5 語を入れ替える代わりに、名前の方をずらす。15 段で元に戻る。
+@inline(always)
+priv fn sixteen(mut s: [u32; 5], words: [u32; 16], order: [u8; 80], turns: [u8; 80], key: u32, from: u64, f: u64) {
+    let (a, b, c, d, e) = (s[0], s[1], s[2], s[3], s[4])
+    for k in 0..3 {
+        let i = from + 5 * k
+        a = turned(a, mixed(f, b, c, d), words, order[i], key, turns[i], e); c = c.rotate_left(10)
+        e = turned(e, mixed(f, a, b, c), words, order[i + 1], key, turns[i + 1], d); b = b.rotate_left(10)
+        d = turned(d, mixed(f, e, a, b), words, order[i + 2], key, turns[i + 2], c); a = a.rotate_left(10)
+        c = turned(c, mixed(f, d, e, a), words, order[i + 3], key, turns[i + 3], b); e = e.rotate_left(10)
+        b = turned(b, mixed(f, c, d, e), words, order[i + 4], key, turns[i + 4], a); d = d.rotate_left(10)
+    }
+    a = turned(a, mixed(f, b, c, d), words, order[from + 15], key, turns[from + 15], e); c = c.rotate_left(10)
+    s = [e, a, b, c, d]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn turned(a: u32, f: u32, words: [u32; 16], at: u8, key: u32, by: u8, e: u32) -> u32 {
+    (a + f + words[at.to_u64() & 15] + key).rotate_left(by.to_u32()) + e
 }
 
 pub fn ripemd160(data: [u8]) -> [u8; 20] {
@@ -64,7 +95,7 @@ pub fn ripemd160(data: [u8]) -> [u8; 20] {
 priv fn folded(h: [u32; 5], data: [u8], at: u64) -> [u32; 5] {
     let words: [u32; 16] = [0; 16]
     for i in 0..16 { words[i] = std.bytes.load_u32_le(data, at + 4 * i) }
-    let a = line(h, words, LEFT, LEFT_TURNS, LEFT_KEYS, false)
-    let b = line(h, words, RIGHT, RIGHT_TURNS, RIGHT_KEYS, true)
+    let a = left(h, words)
+    let b = right(h, words)
     [h[1] + a[2] + b[3], h[2] + a[3] + b[4], h[3] + a[4] + b[0], h[4] + a[0] + b[1], h[0] + a[1] + b[2]]
 }

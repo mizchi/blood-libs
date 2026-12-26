@@ -5,7 +5,7 @@ The binary data that Rust programs write with serde. Reads and writes bincode 1,
 A port of the Rust crates [`bincode`](https://crates.io/crates/bincode) 2.0.1 and [`postcard`](https://crates.io/crates/postcard) 1.2.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@bincode-v0.1.0 --path pkgs/bincode
+blood pkg add github:mizchi/blood_libs@bincode-v0.1.1 --path pkgs/bincode
 ```
 
 ```blood
@@ -18,6 +18,18 @@ let r = bincode.Reader.new(data, .Postcard)
 (r.u32()?, r.str()?) // => (300, "hi")
 r.finish()?
 ```
+
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `postcard` | Write 1,000 records | `postcard` 1.2.0 | 0.84 |
+| `read` | 1,000 records in the standard format of version 2 | `bincode` 2.0.1 | 1.26 |
+| `write` | 1,000 records in the standard format of version 2 | `bincode` 2.0.1 | 0.69 |
+<!-- /speed -->
 
 ## Differences from the crates
 

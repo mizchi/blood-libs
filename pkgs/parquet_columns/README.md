@@ -35,6 +35,10 @@ just parquet "$sample" amount id   # print JSON, one column at a time
 - For [writing](parquet_writer.blood), pass `encode` integer columns with the same number of rows. `bits` in [the JSON example](../../examples/columns.json) is 32 or 64, and 64 if left out. A column that contains NULL becomes optional. The output is 1 row group with 1 page per column, uncompressed PLAIN.
 - Only flat schemas are supported. Integer columns can be read even if there are string or floating point columns too. Nesting, repeated columns, restoring values other than integers, and other compression formats such as Gzip are not supported.
 
+## Speed
+
+With the original in MoonBit as 1, reading 100,000 rows of one column is 3.02 (Apple M5): above 1, the port is faster. [How it was measured](../../bench/PORTS.md#ripple-and-parquet).
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE).

@@ -6,7 +6,7 @@
 Ports of the Rust crates [`json-patch`](https://crates.io/crates/json-patch) 4.2.0 and [`jsonptr`](https://crates.io/crates/jsonptr) 0.7.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@json_patch-v0.1.0 --path pkgs/json_patch
+blood pkg add github:mizchi/blood_libs@json_patch-v0.1.1 --path pkgs/json_patch
 ```
 
 ## json-patch
@@ -26,6 +26,17 @@ Differences: `test` compares numbers by value, so `1` and `1.0` are equal (as th
 let doc = std.json.decode<std.json.Value>("{\"a\": [1, {\"b/c\": 2}]}")?
 "${json_patch.find(doc, "/a/1/b~1c")? ?? .Null}" // => "2"
 ```
+
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `apply` | 600 changes to 200 records | `json-patch` 4.2.0 | 1.21 |
+| `merge` | One object of 200 members onto another | `json-patch` 4.2.0 | 1.12 |
+<!-- /speed -->
 
 ## Licence
 

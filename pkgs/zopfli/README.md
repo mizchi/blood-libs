@@ -5,7 +5,7 @@ Takes its time to make Deflate, zlib or gzip data as small as it can.
 A port of the Rust crate [`zopfli`](https://crates.io/crates/zopfli) 0.8.4. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@zopfli-v0.1.0 --path pkgs/zopfli
+blood pkg add github:mizchi/blood_libs@zopfli-v0.1.1 --path pkgs/zopfli
 ```
 
 ```blood
@@ -15,6 +15,16 @@ let packed = zopfli.deflate(text, options)
 packed.len() // => 30
 std.compress.deflate.inflate_raw(packed, 1000)?.len() // => 1000
 ```
+
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `deflate` | 8 KiB of text, 5 iterations | `zopfli` 0.8.4 | 0.95 |
+<!-- /speed -->
 
 ## Differences from the crate
 

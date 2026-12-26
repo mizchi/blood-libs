@@ -22,92 +22,137 @@ pub enum Error {
     TooDeep
 }
 
-priv struct Entry { path: Vec<str>, append: bool, value: Option<str> }
+// 名前の部分は names の from から to まで。next は、同じ名前の下にある次のものの番号。
+priv struct Entry { from: u64, to: u64, append: bool, value: Option<str>, next: u64 }
+
+priv const LAST: u64 = std.u64.MAX
+
+priv struct Form { names: Vec<str>, entries: Vec<Entry> }
 
 /// Always an object, with the names in the order in which they first came.
 pub fn parse(text: str) -> std.json.Value fails { Error } {
-    let entries: Vec<Entry> = []
-    let which: Vec<u64> = []
+    let f = Form { names: Vec.with_capacity(16), entries: Vec.with_capacity(8) }
     let at: u64 = 0
     while at < text.len() {
         if text.byte(at) == '&' { at += 1; continue }
-        let e = Entry { path: [], append: false, value: .None }
-        read_name(text, mut at, mut e)?
+        let from = f.names.len()
+        let append = read_name(text, mut at, mut f.names)?
+        let value: Option<str> = .None
         if at < text.len() && text.byte(at) == '=' {
-            let from = at + 1
-            at = std.bytes.find_byte(text, from, text.len(), '&')
-            e.value = .Some(decode(text, from, at)?)
+            let start = at + 1
+            at = std.bytes.find_byte(text, start, text.len(), '&')
+            value = .Some(decode(text, start, at)?)
         }
-        which.push(entries.len())
-        entries.push(e)
+        f.entries.push(Entry { from, to: f.names.len(), append, value, next: f.entries.len() + 1 })
     }
-    build(entries, which, 0)?
+    if f.entries.is_empty() { return .Object { keys: std.buf.new(), values: std.buf.new() } }
+    let last = f.entries.len() - 1
+    f.entries[last].next = LAST
+    f.build(0, 0)?
 }
 
-priv fn read_name(text: str, mut at: u64, mut e: Entry) fails { Error } {
+/// Whether it ends in `[]`.
+priv fn read_name(text: str, mut at: u64, mut names: Vec<str>) -> bool fails { Error } {
     let from = at
+    let append = false
     while at < text.len() && text.byte(at) != '&' && text.byte(at) != '=' && text.byte(at) != '[' { at += 1 }
     let nested = at < text.len() && text.byte(at) == '['
-    if at > from || !nested { e.path.push(decode(text, from, at)?) }
+    let named = at > from || !nested
+    if named { names.push(decode(text, from, at)?) }
     let depth: u64 = 0
     while at < text.len() && text.byte(at) == '[' {
         let open = at
         if depth == DEPTH && at + 1 < text.len() && text.byte(at + 1) != ']' {
             at = std.bytes.find_byte2(text, at, text.len(), '&', '=')
-            e.path.push(decode(text, open, at)?)
-            return
+            names.push(decode(text, open, at)?)
+            return append
         }
         at = std.bytes.find_byte(text, open, text.len(), ']')
         if at == text.len() { fail .Unclosed { at: open } }
         at += 1
-        if at == open + 2 { e.append = true } else { e.path.push(decode(text, open + 1, at - 1)?) }
+        if at == open + 2 { append = true } else { names.push(decode(text, open + 1, at - 1)?); named = true }
         let next = if at < text.len() { text.byte(at) } else { '&' }
-        if next != '&' && next != '=' && (e.append || next != '[') { fail .Bracket { at } }
+        if next != '&' && next != '=' && (append || next != '[') { fail .Bracket { at } }
         depth += 1
     }
-    if e.path.is_empty() { fail .Bracket { at: from } }
+    if !named { fail .Bracket { at: from } }
+    append
 }
 
 priv fn decode(text: str, from: u64, end: u64) -> str fails { Error } {
     let part = text[from..end].clone()
+    if std.bytes.find_byte2(part, 0, part.len(), '+', '%') == part.len() { return part }
     let spaced = part.replace("+", " ")
     http_text.percent_decode(spaced).into_str() catch { std.Malformed { .. } => fail Error.Text { at: from } }
 }
 
-// entries のうち which の番号のものが、同じ名前の下に集まっている。path の先頭 depth 個はもう読んだ。
-priv fn build(entries: Vec<Entry>, which: Vec<u64>, depth: u64) -> std.json.Value fails { Error } {
+// 名前がこれより多ければ、端から比べずに表で探す。
+priv const FEW: u64 = 8
+
+priv fn Entry.json(e: Entry) -> std.json.Value { if e.value is .Some(s) { .Str { value: s.clone() } } else { .Null } }
+
+// 名前の depth 番目。そこまでで終わっていれば空。
+priv fn Form.name(f: Form, i: u64, depth: u64) -> view str {
+    let at = f.entries[i].from + depth
+    if at < f.entries[i].to { f.names[at] } else { "" }
+}
+
+/// The group with the same name as entry `i`, or the number of groups.
+priv fn Form.group(f: Form, groups: [(u64, u64)], table: Map<str, u64>, i: u64, depth: u64) -> u64 {
+    let name: view str = f.name(i, depth)
+    if groups.len() > FEW { return table.lookup_str(name) ?? groups.len() }
+    for g in 0..groups.len() { if f.name(groups[g].0, depth) == name { return g } }
+    groups.len()
+}
+
+// first から next をたどって着くものが、同じ名前の下に集まっている。名前の先頭 depth 個はもう読んだ。
+priv fn Form.build(mut f: Form, first: u64, depth: u64) -> std.json.Value fails { Error } {
+    let one: view Entry = f.entries[first]
+    if one.next == LAST && one.to - one.from <= depth && !one.append { return one.json() }
     let values: buf<std.json.Value> = std.buf.new()
     let list = false
-    let names: Map<str, u64> = Map.new()
-    let groups: Vec<Vec<u64>> = []
-    for i in which {
-        let e = entries[i]
-        let ends = e.path.len() <= depth
+    // 名前ごとの、初めと終わりの番号。
+    let groups: Vec<(u64, u64)> = []
+    let table: Map<str, u64> = Map.new()
+    let i = first
+    while i != LAST {
+        let e: view Entry = f.entries[i]
+        let (next, from, ends, append) = (e.next, e.from, e.to - e.from <= depth, e.append)
         if ends && groups.is_empty() {
-            if e.append && !list && values.len() == 1 { fail .Mixed { name: e.path[0].clone() } }
-            list = list || e.append || values.len() == 1
-            values.push(match e.value { .Some(s) => .Str { value: s.clone() }, .None => .Null })
+            if append && !list && values.len() == 1 { fail .Mixed { name: f.names[from].clone() } }
+            list = list || append || values.len() == 1
+            values.push(e.json())
+            i = next
             continue
         }
-        if values.len() > 0 || (ends && e.append) { fail .Mixed { name: e.path[0].clone() } }
-        let name = if ends { "" } else { e.path[depth].clone() }
-        if names.lookup_str(name) is .Some(g) { groups[g].push(i) } else {
-            names.insert(name, groups.len())
-            groups.push([i])
+        if values.len() > 0 || (ends && append) { fail .Mixed { name: f.names[from].clone() } }
+        f.entries[i].next = LAST
+        let g = f.group(groups, table, i, depth)
+        if g < groups.len() {
+            f.entries[groups[g].1].next = i
+            groups[g].1 = i
+        } else {
+            if g == FEW { for k in 0..g { table.insert(f.name(groups[k].0, depth).to_owned(), k) } }
+            if g >= FEW { table.insert(f.name(i, depth).to_owned(), g) }
+            groups.push((i, i))
         }
+        i = next
     }
     if list { return .List { items: values } }
-    if values.len() == 1 { return values.get(0).clone() }
+    if values.len() == 1 { return values.pop() }
     let keys: buf<str> = std.buf.new()
+    keys.reserve(groups.len())
+    values.reserve(groups.len())
     // 0 から続く番号だけが並んでいれば、一覧にする。
     let order: Vec<(u64, u64)> = []
-    for name in names.keys_view() {
+    for (i, _) in groups {
+        let name: view str = f.name(i, depth)
         if depth > 0 && index(name) is .Some(n) { order.push((n, order.len())) }
-        keys.push(name.clone())
+        keys.push(name.to_owned())
     }
     order.sort()
     let all = order.len() == groups.len() && !order.is_empty() && order[order.len() - 1].0 + 1 == order.len()
-    for g in 0..groups.len() { values.push(build(entries, groups[if all { order[g].1 } else { g }], depth + 1)?) }
+    for g in 0..groups.len() { values.push(f.build(groups[if all { order[g].1 } else { g }].0, depth + 1)?) }
     if all { .List { items: values } } else { .Object { keys, values } }
 }
 
@@ -115,7 +160,8 @@ priv fn build(entries: Vec<Entry>, which: Vec<u64>, depth: u64) -> std.json.Valu
 priv fn index(name: str) -> Option<u64> {
     if name.is_empty() || name.len() > 10 || (name.len() > 1 && name.byte(0) == '0') { return .None }
     let n: u64 = 0
-    for b in std.bytes.of_str(name) {
+    let digits: [u8] = name
+    for b in digits {
         if b < '0' || b > '9' { return .None }
         n = n * 10 + (b - '0').to_u64()
     }

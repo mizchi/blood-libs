@@ -1,0 +1,90 @@
+namespace oracle.bench
+
+// src/bin/bench/crypto.rs と対になる。
+
+priv const KEY: [u8; 32] = b"0123456789abcdefFEDCBA9876543210"
+priv const IV: [u8; 16] = b"initial-vector-1"
+
+fn crypto(op: str, i: [Input], mut c: Clock, mut o: Out) -> bool {
+    match op {
+        "aes.ctr" => { let r = time(mut c, i) { i => cipher.ctr<aes.Aes>(aes.Aes.new(KEY[..16])?, IV, i.b)? } ?? return false; o.bytes(r) }
+        "cipher.cbc_encrypt" => { let r = time(mut c, i) { i => cipher.cbc_encrypt<aes.Aes>(aes.Aes.new(KEY)?, IV, i.b)? } ?? return false; o.bytes(r) }
+        "cipher.cbc_decrypt" => { let r = time(mut c, i) { i => cipher.cbc_decrypt<aes.Aes>(aes.Aes.new(KEY)?, IV, i.b)? } ?? return false; o.bytes(r) }
+        "cipher.cmac" => { let r = time(mut c, i) { i => cipher.cmac<aes.Aes>(aes.Aes.new(KEY[..16])?, i.b) } ?? return false; o.bytes(r) }
+        "cipher.ccm" => { let r = time(mut c, i) { i => cipher.ccm_seal<aes.Aes>(aes.Aes.new(KEY[..16])?, IV[..12], [], i.b, 16)? } ?? return false; o.bytes(r) }
+        "cipher.key_wrap" => {
+            let r = time(mut c, i) { i =>
+                let key = aes.Aes.new(KEY[..16])?
+                [cipher.wrap<aes.Aes>(key, i.b[32 * k..32 * k + 32])? for k in 0..i.b.len() / 32]
+            } ?? return false
+            for w in r { o.bytes(w) }
+        }
+        "gcm_siv.seal" => { let r = time(mut c, i) { i => gcm_siv.seal(KEY, IV[..12], [], i.b)? } ?? return false; o.bytes(r) }
+        "des.triple_cbc" => { let r = time(mut c, i) { i => cipher.cbc_encrypt<des.TripleDes>(des.TripleDes.new(KEY[..24])?, IV[..8], i.b)? } ?? return false; o.bytes(r) }
+        "twofish.cbc" => { let r = time(mut c, i) { i => cipher.cbc_encrypt<twofish.Twofish>(twofish.Twofish.new(KEY)?, IV, i.b)? } ?? return false; o.bytes(r) }
+        "blowfish.cbc" => { let r = time(mut c, i) { i => cipher.cbc_encrypt<blowfish.Blowfish>(blowfish.Blowfish.new(KEY[..16])?, IV[..8], i.b)? } ?? return false; o.bytes(r) }
+        "blowfish.bcrypt" => { let r = time(mut c, i) { i => blowfish.bcrypt(i.s, IV, 5)? } ?? return false; o.text(r) }
+        "salsa20.stream" => { let r = time(mut c, i) { i => salsa20.salsa20(KEY, IV[..8], i.b)? } ?? return false; o.bytes(r) }
+        "salsa20.secretbox" => { let r = time(mut c, i) { i => salsa20.seal(KEY, KEY[..24], i.b)? } ?? return false; o.bytes(r) }
+        "ripemd.hash" => { let r = time(mut c, i) { i => ripemd.ripemd160(i.b) }; o.bytes(r) }
+        "murmur3.32" => o.num(time(mut c, i) { i => murmur3.hash32(i.b, 7) }.to_u64())
+        "murmur3.128" => { let r = time(mut c, i) { i => murmur3.hash128(i.b, 7) }; o.num(r.0); o.num(r.1) }
+        "cityhash.128" => { let r = time(mut c, i) { i => cityhash.hash128(i.b, .V110) }; o.num(r.0); o.num(r.1) }
+        "bech32.encode" => { let r = time(mut c, i) { i => [bech32.encode("key", i.b[32 * k..32 * k + 32], .Bech32m)? for k in 0..i.b.len() / 32] } ?? return false; o.texts(r) }
+        "bech32.decode" => {
+            let r = time(mut c, i) { i => [bech32.decode(s)? for s in i.ss] } ?? return false
+            for k in r { o.bytes(k.data) }
+        }
+        "z85.encode" => { let r = time(mut c, i) { i => z85.encode(i.b) }; o.text(r) }
+        "z85.decode" => { let r = time(mut c, i) { i => z85.decode(i.s)? } ?? return false; o.bytes(r) }
+        "multibase.base32" => { let r = time(mut c, i) { i => multibase.encode(i.b, .Base32) }; o.text(r) }
+        "multibase.base32_decode" => { let r = time(mut c, i) { i => multibase.decode(i.s)?.data } ?? return false; o.bytes(r) }
+        "multibase.varint" => {
+            let r = time(mut c, i) { i =>
+                let all: Vec<u8> = []
+                for x in i.xs { multibase.push_varint(mut all, x) }
+                let s = 0u64
+                let at = 0u64
+                while at < all.len() {
+                    let (x, size) = multibase.read_varint(all[at..])?
+                    s = mix(s, x)
+                    at += size
+                }
+                s
+            } ?? return false
+            o.num(r)
+        }
+        "multibase.base62" => { let r = time(mut c, i) { i => [multibase.base62(x) for x in i.xs] }; o.texts(r) }
+        "otp.totp" => {
+            let r = time(mut c, i) { i =>
+                let totp = otp.Totp { secret: KEY[..20].to_vec() }
+                [totp.code(x) for x in i.xs]
+            }
+            o.texts(r)
+        }
+        "ulid.format" => { let r = time(mut c, i) { i => [ulid.Ulid { high: i.xs[2 * k], low: i.xs[2 * k + 1] }.to_str() for k in 0..i.xs.len() / 2] }; o.texts(r) }
+        "ulid.parse" => {
+            let r = time(mut c, i) { i =>
+                let s = 0u64
+                for x in i.ss { let u = ulid.parse(x)?; s = mix(mix(s, u.high), u.low) }
+                s
+            } ?? return false
+            o.num(r)
+        }
+        "nanoid.generate" => {
+            let r = time(mut c, i) { i =>
+                [nanoid.generate(21, "_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") { mut buffer =>
+                    let _ = std.slice.copy_from(mut buffer, i.b[60 * n..60 * n + buffer.len()])
+                } for n in 0..1000]
+            }
+            o.texts(r)
+        }
+        "bip39.encode" => { let r = time(mut c, i) { i => [bip39.encode(i.b[32 * k..32 * k + 32])? for k in 0..i.b.len() / 32] } ?? return false; o.texts(r) }
+        "bip39.seed" => { let r = time(mut c, i) { i => bip39.seed(i.s, "pass") }; o.bytes(r) }
+        "quoted_printable.encode" => { let r = time(mut c, i) { i => quoted_printable.encode(i.s, false) }; o.text(r) }
+        "quoted_printable.decode" => { let r = time(mut c, i) { i => quoted_printable.decode(i.b, true)? } ?? return false; o.bytes(r) }
+        "mail_word.encode" => { let r = time(mut c, i) { i => [mail_word.encode(s, 1) for s in i.ss] }; o.texts(r) }
+        _ => return false
+    }
+    true
+}

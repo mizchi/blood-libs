@@ -46,13 +46,20 @@ priv fn write(v: Value, mut out: Vec<u8>) {
     match v {
         .Bytes { data } => {
             if data.len() != 1 || data[0] >= 0x80 { write_head(0x80, data.len(), mut out) }
-            for b in data { out.push(b) }
+            out.push_bytes(data)
         }
         .List { items } => {
-            let body: Vec<u8> = []
-            for x in items { write(x, mut body) }
-            write_head(0xc0, body.len(), mut out)
-            out.append_copy(body)
+            // 中身の長さは書き終えるまで分からないので、1 バイト空けておき、足りなければずらす。
+            let at = out.len()
+            out.push(0)
+            for i in 0..items.len() { write(items[i], mut out) }
+            let len = out.len() - at - 1
+            if len < 56 { out[at] = 0xc0 + len.to_u8(); return }
+            let size = (71 - len.leading_zeros()) / 8
+            for _ in 0..size { out.push(0) }
+            out.copy_within(at + 1 + size, at + 1, len)
+            out[at] = (0xf7 + size).to_u8()
+            for k in 0..size { out[at + size - k] = (len >> 8 * k & 255).to_u8() }
         }
     }
 }

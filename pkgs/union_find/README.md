@@ -18,6 +18,16 @@ u.rollback(move before)
 u.same(a, b) // => false
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `union` | 10,000 unions of 10,000 keys, then find each | `ena` 0.14.4 | 1.11 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 How to combine values is passed as a closure, not as a trait.

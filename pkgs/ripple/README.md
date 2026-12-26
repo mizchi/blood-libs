@@ -51,6 +51,10 @@ For the `Database<K, V>` of [`ripple`](ripple.blood), the key type implements `Q
 
 One database has a single key type and a single value type. Of the original, these are not ported: fallback values for cycles, interning of values, gathering diagnostics, and skipping checks by durability.
 
+## Speed
+
+With the original in MoonBit as 1, updating one input and getting a query two levels deep is 6.26 (Apple M5): above 1, the port is faster. [How it was measured](../../bench/PORTS.md#ripple-and-parquet).
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE).

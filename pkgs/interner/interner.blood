@@ -5,31 +5,35 @@ pub struct Interner {
     priv text: str,
     // 番号ごとの、text の中の終わりの位置。
     priv ends: Vec<u64>,
-    // 開番地法の表。0 は空き、それ以外は番号に 1 を足した値。
-    priv table: Vec<u32>,
+    // 番号ごとのハッシュ。広げるときに計算し直さずに済む。
+    priv hashes: Vec<u32>,
+    // 開番地法の表。16 枠を 1 度に見られるよう、ハッシュの一部だけを別に並べる。0 は空き。
+    priv tags: Vec<u8>,
+    priv ids: Vec<u32>,
 }
 
-pub fn Interner.new() -> Interner { Interner { text: "", ends: [], table: Vec.filled(16, 0u32) } }
+pub fn Interner.new() -> Interner { Interner { text: "", ends: [], hashes: [], tags: Vec.filled(16, 0u8), ids: Vec.filled(16, 0u32) } }
 
 pub fn Interner.len(i: Interner) -> u64 { i.ends.len() }
 pub fn Interner.is_empty(i: Interner) -> bool { i.ends.is_empty() }
 
 /// The number of the string: the same as before when it is known, otherwise the next one, counting from zero.
 pub fn Interner.intern(mut i: Interner, s: str) -> u32 {
-    let slot = i.seek(s)
-    if i.table[slot] > 0 { return i.table[slot] - 1 }
-    let id = i.ends.len()
+    let hash = hashed(s)
+    let slot = i.seek(s, hash)
+    if i.tags[slot] > 0 { return i.ids[slot] }
+    let id = i.ends.len().to_u32()
     i.text.push(s)
     i.ends.push(i.text.len())
-    i.table[slot] = id.to_u32() + 1
-    if i.ends.len() * 4 > i.table.len() * 3 { i.grow() }
-    id.to_u32()
+    i.hashes.push(hash)
+    if i.ends.len() * 4 > i.tags.len() * 3 { i.grow() } else { i.tags[slot] = tag(hash); i.ids[slot] = id }
+    id
 }
 
 /// The number of a string that was interned before.
 pub fn Interner.get(i: Interner, s: str) -> Option<u32> {
-    let held = i.table[i.seek(s)]
-    if held > 0 { .Some(held - 1) } else { .None }
+    let slot = i.seek(s, hashed(s))
+    if i.tags[slot] > 0 { .Some(i.ids[slot]) } else { .None }
 }
 
 pub fn Interner.resolve(i: Interner, id: u32) -> Option<view str> from { i } {
@@ -37,17 +41,70 @@ pub fn Interner.resolve(i: Interner, id: u32) -> Option<view str> from { i } {
     if at < i.ends.len() { .Some(i.text[if at == 0 { 0 } else { i.ends[at - 1] }..i.ends[at]]) } else { .None }
 }
 
+@inline
+priv fn hashed(b: [u8]) -> u32 {
+    if b.len() < 8 || b.len() > 32 { return (std.hash.wyhash(b, 0) >> 32).to_u32() }
+    let w = words(b)
+    ((mixed(w.0 ^ b.len(), w.1) ^ mixed(w.2, w.3 ^ 0xa0761d6478bd642f)) >> 32).to_u32()
+}
+
+// 8 から 32 バイトの文字列を、重なりを許して 4 つの 8 バイトで読む。名前の多くはこの長さで、長さごとの分岐は予測が外れる。
+@inline @overflow(wrap)
+priv fn words(b: [u8]) -> (u64, u64, u64, u64) {
+    let last = b.len() - 8
+    (std.bytes.load_u64_le(b, 0), std.bytes.load_u64_le(b, std.num.min(last, 8)), std.bytes.load_u64_le(b, std.num.max(last, 8) - 8), std.bytes.load_u64_le(b, last))
+}
+
+@inline(always)
+priv fn mixed(a: u64, b: u64) -> u64 { let p = a.mul_wide(b ^ 0xe7037ed1a0b428db); p.lo ^ p.hi }
+
+@inline
+priv fn tag(hash: u32) -> u8 { (hash >> 25 | 0x80).to_u8() }
+
 // s の入っている枠か、入れるべき空きの枠。
-priv fn Interner.seek(i: Interner, s: str) -> u64 {
-    let mask = i.table.len() - 1
-    let at = std.hash.wyhash(s, 0) & mask
-    while i.table[at] > 0 && !(i.resolve(i.table[at] - 1) is .Some(t) && t == s) { at = at + 1 & mask }
-    at
+@inline @overflow(wrap)
+priv fn Interner.seek(i: Interner, s: str, hash: u32) -> u64 {
+    let last = i.tags.len() / 16 - 1
+    let group = hash.to_u64() & last
+    loop {
+        let tags = std.simd.u8x16.load_slice(i.tags, group * 16)
+        let same = (tags == tag(hash)).bitmask()
+        while same != 0 {
+            let at = group * 16 + same.trailing_zeros().to_u64()
+            if i.holds(i.ids[at].to_u64(), s) { return at }
+            same &= same - 1
+        }
+        let free = (tags == 0).bitmask()
+        if free != 0 { return group * 16 + free.trailing_zeros().to_u64() }
+        group = group + 1 & last
+    }
+}
+
+@inline
+priv fn Interner.holds(i: Interner, id: u64, s: str) -> bool {
+    let from = if id == 0 { 0 } else { i.ends[id - 1] }
+    let all: [u8] = i.text
+    let held = all[from..i.ends[id]]
+    if held.len() != s.len() { return false }
+    if s.len() < 8 || s.len() > 32 { return std.bytes.eq(held, s) }
+    let (x, y) = (words(held), words(s))
+    (x.0 ^ y.0) | (x.1 ^ y.1) | (x.2 ^ y.2) | (x.3 ^ y.3) == 0
 }
 
 priv fn Interner.grow(mut i: Interner) {
-    i.table = Vec.filled(i.table.len() * 2, 0u32)
-    for id in 0..i.ends.len() {
-        if i.resolve(id.to_u32()) is .Some(s) { let slot = i.seek(s); i.table[slot] = id.to_u32() + 1 }
+    let size = i.tags.len() * 2
+    i.tags = Vec.filled(size, 0u8)
+    i.ids = Vec.filled(size, 0u32)
+    for id in 0..i.hashes.len() {
+        let hash = i.hashes[id]
+        // 同じものはないので、中身を比べずに空きへ入れる。
+        let at = hash.to_u64() * 16 & (size - 1)
+        loop {
+            let free = (std.simd.u8x16.load_slice(i.tags, at) == 0).bitmask()
+            if free != 0 { at += free.trailing_zeros().to_u64(); break }
+            at = at + 16 & (size - 1)
+        }
+        i.tags[at] = tag(hash)
+        i.ids[at] = id.to_u32()
     }
 }

@@ -23,43 +23,46 @@ pub enum Error {
 pub struct Decoded { prefix: str, data: Vec<u8>, variant: Variant }
 
 priv const DIGITS: [u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+// 文字の値。大文字も同じ値で、使わない文字は 255。
+priv const VALUES: [u8; 256] = values()
 priv const STEPS: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+// あふれた 5 ビットごとに、足す STEPS をまとめたもの。
+priv const CARRIES: [u32; 32] = carries()
 
-priv fn check(prefix: [u8], values: [u8]) -> u32 {
+priv fn values() -> [u8; 256] {
+    let out: [u8; 256] = [255; 256]
+    for i in 0..32 {
+        let c = DIGITS[i]
+        out[c.to_u64()] = i.to_u8()
+        if c >= 'a' { out[(c - 32).to_u64()] = i.to_u8() }
+    }
+    out
+}
+
+priv fn carries() -> [u32; 32] {
+    let out: [u32; 32] = [0; 32]
+    for i in 0u64..32 { for k in 0u64..5 { if i >> k & 1 == 1 { out[i] ^= STEPS[k] } } }
+    out
+}
+
+priv fn started(prefix: [u8]) -> u32 {
     let sum: u32 = 1
     for c in prefix { sum = stepped(sum, lower(c) >> 5) }
     sum = stepped(sum, 0)
     for c in prefix { sum = stepped(sum, lower(c) & 31) }
-    for v in values { sum = stepped(sum, v) }
     sum
 }
 
-priv fn stepped(sum: u32, v: u8) -> u32 {
-    let next = (sum & 0x1ffffff) << 5 ^ v.to_u32()
-    for i: u32 in 0..5 { if sum >> 25 + i & 1 == 1 { next ^= STEPS[i.to_u64()] } }
-    next
-}
+@inline
+priv fn stepped(sum: u32, v: u8) -> u32 { (sum & 0x1ffffff) << 5 ^ v.to_u32() ^ CARRIES[(sum >> 25 & 31).to_u64()] }
 
 priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
 
 priv fn Variant.mark(v: Variant) -> u32 { match v { .Bech32 => 1, .Bech32m => 0x2bc830a3 } }
 
-// 8 ビットの列を 5 ビットずつに分け直す。
-priv fn fives(data: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let held: u32 = 0
-    let bits: u32 = 0
-    for b in data {
-        held = (held << 8 | b.to_u32()) & 0xfff
-        bits += 8
-        while bits >= 5 { bits -= 5; out.push((held >> bits & 31).to_u8()) }
-    }
-    if bits > 0 { out.push((held << 5 - bits & 31).to_u8()) }
-    out
-}
-
+// 5 ビットずつの列を 8 ビットに分け直す。
 priv fn eights(values: [u8]) -> Vec<u8> fails { Error } {
-    let out: Vec<u8> = []
+    let out = Vec.with_capacity<u8>(values.len() * 5 / 8)
     let held: u32 = 0
     let bits: u32 = 0
     for v in values {
@@ -78,27 +81,42 @@ priv fn is_prefix(s: str) -> bool {
     true
 }
 
-priv fn written(prefix: str, values: [u8], variant: Variant) -> str {
-    let all: Vec<u8> = values.to_vec()
-    for _ in 0..6 { all.push(0) }
-    let sum = check(prefix, all) ^ variant.mark()
-    let out: str = ""
-    let p: [u8] = prefix
-    for c in p { out.push_char(std.text.Char(lower(c).to_u32())) }
-    out.push("1")
-    for i in 0..all.len() {
-        let v = if i < values.len() { all[i] } else { (sum >> 5 * (all.len() - 1 - i).to_u32() & 31).to_u8() }
-        out.push_char(std.text.Char(DIGITS[v.to_u64()].to_u32()))
+// 8 ビットの列を 5 ビットずつに分けたときの数。
+priv fn fives(len: u64) -> u64 { (len * 8 + 4) / 5 }
+
+// first は data の前に置く 5 ビットの値。
+priv fn written(prefix: [u8], first: [u8], data: [u8], variant: Variant) -> str {
+    let out = Vec.zeroed_u8(prefix.len + 1 + first.len + fives(data.len) + 6)
+    for i in 0..prefix.len { out[i] = lower(prefix[i]) }
+    out[prefix.len] = '1'
+    let at = prefix.len + 1
+    let sum = started(prefix)
+    for v in first { sum = stepped(sum, v); out[at] = DIGITS[v.to_u64()]; at += 1 }
+    let from: u64 = 0
+    while from < data.len {
+        // 5 バイトがちょうど 8 文字になる。最後の足りない分は 0 で埋める。
+        let n = std.num.min(data.len - from, 5)
+        let word: u64 = 0
+        for k in 0..n { word |= data[from + k].to_u64() << (32 - 8 * k) }
+        for k in 0..fives(n) {
+            let v = word >> (35 - 5 * k) & 31
+            sum = stepped(sum, v.to_u8())
+            out[at + k] = DIGITS[v]
+        }
+        at += fives(n)
+        from += n
     }
-    out
+    for _ in 0..6 { sum = stepped(sum, 0) }
+    sum ^= variant.mark()
+    for k in 0u64..6 { out[at + k] = DIGITS[(sum >> (25 - 5 * k.to_u32()) & 31).to_u64()] }
+    out.into_str() ?? ""
 }
 
 /// The result is in lower case.
 pub fn encode(prefix: str, data: [u8], variant: Variant = .Bech32m) -> str fails { Error } {
     if !is_prefix(prefix) || mixed(prefix) { fail .Prefix }
-    let values = fives(data)
-    if prefix.len() + 7 + values.len() > 1023 { fail .TooLong }
-    written(prefix, values, variant)
+    if prefix.len() + 7 + fives(data.len()) > 1023 { fail .TooLong }
+    written(prefix, [], data, variant)
 }
 
 pub fn decode(s: str) -> Decoded fails { Error } {
@@ -124,14 +142,15 @@ priv fn read(s: str) -> (u64, Vec<u8>, Variant) fails { Error } {
     for i in 0..b.len() { if b[i] == '1' { at = i } }
     if at == s.len() || !is_prefix(s[0..at]) { fail .Prefix }
     if mixed(s) { fail .MixedCase }
-    let values: Vec<u8> = []
+    let values = Vec.with_capacity<u8>(b.len() - at - 1)
+    let sum = started(b[0..at])
     for i in at + 1..b.len() {
-        let v = std.bytes.find_byte(DIGITS, 0, 32, lower(b[i]))
-        if v == 32 { fail .Invalid { at: i } }
-        values.push(v.to_u8())
+        let v = VALUES[b[i].to_u64()]
+        if v == 255 { fail .Invalid { at: i } }
+        sum = stepped(sum, v)
+        values.push(v)
     }
     if values.len() < 6 { fail .Checksum }
-    let sum = check(b[0..at], values)
     let variant: Variant = if sum == 1 { .Bech32 } else if sum == 0x2bc830a3 { .Bech32m } else { fail .Checksum }
     values.truncate(values.len() - 6)
     (at, values, variant)
@@ -153,10 +172,8 @@ pub fn decode_segwit(s: str) -> Address fails { Error } {
 pub fn encode_segwit(prefix: str, version: u8, program: [u8]) -> str fails { Error } {
     if !is_prefix(prefix) || mixed(prefix) { fail .Prefix }
     if !fits(version, program.len()) { fail .Program }
-    let values: Vec<u8> = [version]
-    for v in fives(program) { values.push(v) }
-    if prefix.len() + 7 + values.len() > 90 { fail .TooLong }
-    written(prefix, values, if version == 0 { .Bech32 } else { .Bech32m })
+    if prefix.len() + 8 + fives(program.len()) > 90 { fail .TooLong }
+    written(prefix, [version], program, if version == 0 { .Bech32 } else { .Bech32m })
 }
 
 priv fn fits(version: u8, len: u64) -> bool { version <= 16 && len >= 2 && len <= 40 && (version != 0 || len == 20 || len == 32) }

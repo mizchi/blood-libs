@@ -1,0 +1,70 @@
+namespace oracle.bench
+
+// src/bin/bench/main.rs がつなぐ静的ライブラリ。移植を 1 つ選び、本物の crate と同じ入力で動かして時間を測る。
+
+struct Input {
+    s: str
+    ss: Vec<str>
+    b: Vec<u8>
+    xs: Vec<u64>
+    fs: Vec<f64>
+    n: u64
+}
+
+struct Clock { passes: u64, ns: u64 = 0 }
+
+// `work` を何周もして時間を測り、結果を 1 つ返す。main.rs の Clock::time と同じ形にする。
+fn time<P, T>(mut c: Clock, held: [P], work: |P| -> T fails E) -> T fails E {
+    let zero = 0u64
+    let kept: Vec<T> = [work(held[zero.black_box()])?, work(held[zero.black_box()])?]
+    let from = std.perf.now_ns()
+    // 読む場所と書く場所を隠し、計算をループの外へ出させない。
+    for i in 0..c.passes { kept[(i & 1).black_box()] = work(held[zero.black_box()])? }
+    c.ns = std.perf.now_ns() - from
+    kept.pop() ?? work(held[0])?
+}
+
+// 比べる結果を並べる。書き方は main.rs の Out とそろえる。
+struct Out { data: std.bytes.Bytes }
+
+fn Out.bytes(mut o: Out, data: [u8]) { o.data.push_bytes(data) }
+fn Out.text(mut o: Out, s: str) { o.data.push_str(s); o.data.push_byte('\n') }
+fn Out.texts(mut o: Out, all: [str]) { for s in all { o.text(s) } }
+fn Out.num(mut o: Out, x: u64) { o.data.push_u64(x); o.data.push_byte('\n') }
+fn Out.nums(mut o: Out, all: [u64]) { for x in all { o.num(x) } }
+fn Out.float(mut o: Out, x: f64) { o.num(x.to_bits()) }
+// 数学ライブラリごとに違う最後の数桁を落とす。
+fn Out.near(mut o: Out, x: f64) { o.num((x + 0.0).to_f32().to_bits().to_u64()) }
+
+// FNV と同じ混ぜ方。並びの全体を 1 つの数にする。
+@inline
+fn mix(sum: u64, x: u64) -> u64 { (sum ^ x).wrapping_mul(0x100000001b3) }
+
+// done には結果の長さと時間を入れる。知らない名前や失敗なら false。
+@export("ports_bench")
+pub fn ports_bench(op: [u8], s: [u8], ss: [u8], b: [u8], xs: [u64], fs: [f64], n: u64, passes: u64, mut out: [u8], mut done: [u64]) -> bool {
+    let texts: Vec<str> = []
+    let from = 0u64
+    for i in 0..ss.len() {
+        if ss[i] == 0 {
+            texts.push(std.text.from_utf8_slice(ss[from..i]) ?? return false)
+            from = i + 1
+        }
+    }
+    let i: Vec<Input> = [Input {
+        s: std.text.from_utf8_slice(s) ?? return false
+        ss: move texts, b: b.to_vec(), xs: xs.to_vec(), fs: fs.to_vec(), n
+    }]
+    let op = std.text.from_utf8_slice(op) ?? return false
+    let c = Clock { passes }
+    let o = Out { data: std.bytes.Bytes.with_capacity(1 << 16) }
+    let found = basic(op, i, mut c, mut o) || crypto(op, i, mut c, mut o) || data(op, i, mut c, mut o) || formats(op, i, mut c, mut o)
+        || strings(op, i, mut c, mut o) || media(op, i, mut c, mut o) || web(op, i, mut c, mut o)
+    if !found { return false }
+    let data = o.data.view_of()
+    if data.len() > out.len() { return false }
+    for k in 0..data.len() { out[k] = data[k] }
+    done[0] = data.len()
+    done[1] = c.ns
+    true
+}

@@ -37,13 +37,27 @@ pub fn eof(mut i: Input) fails { Miss } { if i.at < i.src.len() { fail i.miss("e
 
 /// Exactly this text.
 pub fn literal(mut i: Input, s: str) fails { Miss } {
-    if !i.src[i.at..].starts_with(s) { fail i.miss("`$s`") }
-    i.at += s.len()
+    let text: [u8] = i.src
+    let want: [u8] = s
+    if want.len() > text.len() - i.at { fail unmatched(i, s) }
+    for k in 0..want.len() { if text[i.at + k] != want[k] { fail unmatched(i, s) } }
+    i.at += want.len()
+}
+
+@cold
+priv fn unmatched(i: Input, s: str) -> Miss {
+    let expected = str.with_capacity(s.len() + 2)
+    expected.push_byte('`')
+    expected.push(s)
+    expected.push_byte('`')
+    Miss { at: i.at, expected }
 }
 
 /// One character that passes `ok`.
 pub fn one_of(mut i: Input, expected: str, ok: std.text.Char -> bool) -> std.text.Char fails { Miss } {
-    for c in i.src[i.at..].chars() {
+    // 束縛しないと、残りの文字列を丸ごと写す。
+    let rest: view str = i.src[i.at..]
+    for c in rest.chars() {
         if !ok(c) { break }
         i.at += std.text.from_scalar(c).len()
         return c
@@ -56,7 +70,8 @@ pub fn take_while(mut i: Input, min: u64, expected: str, ok: std.text.Char -> bo
     let start = i.at
     let end = i.src.len()
     let n: u64 = 0
-    for (at, c) in i.src[start..].char_indices() {
+    let rest: view str = i.src[start..]
+    for (at, c) in rest.char_indices() {
         if !ok(c) { end = start + at; break }
         n += 1
     }
@@ -68,8 +83,7 @@ pub fn take_while(mut i: Input, min: u64, expected: str, ok: std.text.Char -> bo
 /// The text before the next `stop`, which stays in the input.
 pub fn take_until(mut i: Input, stop: str) -> view str fails { Miss } {
     let start = i.at
-    let found = i.src[start..].find(stop) ?? fail i.miss("text ended by `$stop`")
-    i.at += found
+    i.at = i.src.find_from(stop, start) ?? fail i.miss("text ended by `$stop`")
     i.src[start..i.at]
 }
 
@@ -81,15 +95,12 @@ pub fn space(mut i: Input) {
 
 /// An unsigned decimal number. As in winnow a leading `0` stands alone: `07` reads as 0 and leaves the 7.
 pub fn uint(mut i: Input) -> u64 fails { Miss } {
-    let here = i
-    let digits: [u8] = take_while(mut i, 1, "a number", { c => c >= '0' && c <= '9' })?
-    if digits[0] == '0' { i.at = here.at + 1; return 0 }
-    let n: u64 = 0
-    for d in digits {
-        n = n.checked_mul(10) ?? fail here.miss("a number below 2^64")
-        n = n.checked_add((d - '0').to_u64()) ?? fail here.miss("a number below 2^64")
+    let text: [u8] = i.src
+    if i.at < text.len() && text[i.at] == '0' { i.at += 1; return 0 }
+    std.bytes.parse_u64(text, 10, mut i.at) catch {
+        std.Malformed { .. } => fail i.miss("a number")
+        std.Overflow { .. } => fail i.miss("a number below 2^64")
     }
-    n
 }
 
 /// The text that a parser consumed, in place of its result.

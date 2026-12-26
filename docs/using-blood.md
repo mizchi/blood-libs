@@ -1,6 +1,6 @@
 # What it is like to use Blood
 
-Notes from writing about 108,000 lines of Blood 0.0.22 in this repository: a KV store, a rewrite of SQLite, physics engines, a Wasm runtime, and ports of 156 crates and 4 MoonBit libraries. They cover what helped, what got in the way, how to design for the language, and how to make code fast.
+Notes from writing about 108,000 lines of Blood, first on 0.0.22 and now on 0.0.23, in this repository: a KV store, a rewrite of SQLite, physics engines, a Wasm runtime, and ports of 156 crates and 4 MoonBit libraries. They cover what helped, what got in the way, how to design for the language, and how to make code fast.
 
 **In short.** Blood is at its best for libraries and tools that read untrusted bytes, have to be right, and have to be fast. Failures and side effects are part of a function's signature, so crash recovery and parallelism can be tested, not just hoped for. The price is paid at the borders of strings and views, in a few errors that point at the wrong thing, and in features you may expect from Rust that are not there. Good speed is the default. Great speed comes from the same work as in C: laying out data, SIMD, and looking at the machine code.
 
@@ -9,7 +9,7 @@ Notes from writing about 108,000 lines of Blood 0.0.22 in this repository: a KV 
 - [Designing for Blood](#designing-for-blood)
 - [Making it fast](#making-it-fast)
 
-Most of this code was written by an AI agent (Claude Code), and the error counts below come from its logs. A person may trip over other things. Everything about how the compiler behaves was tried again with small programs on 0.0.22.
+Most of this code was written by an AI agent (Claude Code), and the error counts below come from its logs. A person may trip over other things. Everything about how the compiler behaves was tried again with small programs on 0.0.23. Speeds are from 0.0.22 unless a line says otherwise.
 
 ## What helps
 
@@ -35,7 +35,7 @@ This was the most valuable feature here. With `SimDisk` in place of the disk, [t
 
 **Mistakes stop the program where they happen.** Arithmetic that overflows and indexes out of range trap, in release builds too, with the file and line. One bug in the port of `mail_word` was a search that started past the end of the input `=?x?q`. It showed up as a trap at that line, not as a wrong result later.
 
-**Everything is one command.** Checking, tests, seeds, fuzzing, sanitizers, benchmarks, a profiler, lint and the manual (`blood guide`) all come with `blood`. After the first check of this repository (13.5 s), checking again after adding a function took 1.1 s.
+**Everything is one command.** Checking, tests, seeds, fuzzing, sanitizers, benchmarks, a profiler, lint and the manual (`blood guide`) all come with `blood`. After the first check of this repository (18 s), checking again after adding a function took 1.5 s.
 
 **The standard library is wide.** JSON, deflate, Zstandard, cryptography, Unicode, SIMD and thread pools are included. The code here needs only three official packages (`regex`, `verify` and `xml`). The 156 crates ported here are what was left over.
 
@@ -96,11 +96,13 @@ pub fn spaced_part(t: str) -> str {
 - A test shares its namespace with functions, so `test "parse"` clashes with `fn parse`. Use a sentence as the name.
 - `sin`, `exp` and the like can differ from the C library in the last bit. Allow for it when comparing with another implementation.
 
-**Tests that use services run every time.** Results of pure and seeded tests are cached, but tests with a `provide` run again even if nothing changed. In this repository 190 of the 540 tests ran on every `blood test`, which takes 33 s, against 53 s for the first run (4 cores).
+**Tests that use services run every time.** Results of pure and seeded tests are cached, but tests with a `provide` run again even if nothing changed. In this repository 191 of the 545 tests ran on every `blood test`, which takes 38 s, against 103 s for the first run (4 cores).
 
-**The build store grows.** `.blood` was 137 MB after the first check of a fresh clone and 380 MB after the first tests. In a checkout used for a day of work the main store had reached 1.3 GB. `blood cache prune --max-gb N` limits the shared cache.
+**The build store grows.** Since 0.0.23 it is in `~/.cache/blood`, not in the `.blood` directory of the repository. The old directory is ignored and can be deleted. The cache was 148 MB after the first check of a fresh clone and 649 MB after the first tests. After an afternoon of builds it had reached 4.2 GB. `blood cache prune --max-gb N` limits it.
 
-**It is easy to believe something wrong.** The notes kept while porting said that conversions trap, that a closure cannot pass on a failure, and that there is no `let … else`. All three were wrong for 0.0.22. A test of five lines settles such a question faster than reading.
+**A new version can refuse code that used to compile.** Moving from 0.0.22 to 0.0.23 took changes to 3 functions here. One of them is in `ndarray`, which was already released, so `ndarray-v0.1.0` does not compile on 0.0.23 and needs a new version. New official packages can also take a name that you use: [`html`](../pkgs/html/README.md#clash-with-an-official-package) can no longer be added next to `http`.
+
+**It is easy to believe something wrong.** The notes kept while porting said that conversions trap, that a closure cannot pass on a failure, and that there is no `let … else`. All three were wrong. A test of five lines settles such a question faster than reading.
 
 ## Designing for Blood
 
@@ -165,6 +167,17 @@ Medians of 9 runs of [`bench/habits.blood`](../bench/habits.blood), on an Intel 
 
 **`Map.get` and `Vec.get` copy.** Texts of up to 23 bytes are stored in place, so with short ones the cost stays hidden. Use `get_view` or `v[i]`.
 
+**A loop over a slice of a text copies the slice.** `for c in s[at..].chars()` looks as if it borrowed, but it copies everything from `at` to the end each time. A parser that does this for every token takes time that grows with the square of its input. Giving the slice a name avoids the copy. Reading 1 character at each of 1,000 places in 64 KiB took 1.7 ms with the first form and 2.6 µs with the second, on 0.0.23.
+
+```blood
+for c in s[at..].chars() { … }   // copies the rest of `s`
+
+let rest: view str = s[at..]
+for c in rest.chars() { … }      // borrows it
+```
+
+`std.bytes.of_str(s)` copies the whole text as well. [Comparing the ports with the original crates](../bench/CRATES.md) is what brought this to light: the results were right, only slow.
+
 **Take a buffer out before filling it.** Pushing through a `mut` parameter writes the length back to memory every time. A local variable keeps it in a register.
 
 ```blood
@@ -176,19 +189,69 @@ priv fn fill(mut v: Vec<u64>, n: u64) {
 }
 ```
 
+### What brought the ports up to the crates
+
+[The comparison with the crates](../bench/CRATES.md) showed which ports were slow. These are the changes that helped, each with one case where it was measured. The times are from single runs while working on it, so read them as rough sizes.
+
+| Instead of | Write | Case | Before → after |
+|---|---|---|---:|
+| `s[at..].starts_with(x)`, `s[at..].find(x)` | `s.matches_at(at, x)`, `s.find_from(x, at)`: the slice is a copy of the rest | `winnow` | 845 → 135 µs |
+| `std.bytes.of_str(text)` | `let b: [u8] = text`, which borrows | `ron` | 6,522 → 429 µs |
+| A table built when it is needed | `const TABLE: [u8; 256] = make_table()`, which is computed when compiling | `cvss` | 1,287 → 109 µs |
+| `match v { .List(items) => … items[i] … }` on a value to keep, `opt ?? []` | Borrow: a `match` on a parameter, or `if let` with a view. These forms clone | JSON values | 308 → 151 µs |
+| `for c in s.chars()` over text that is mostly ASCII | Go through the bytes, and decode only from 128 up | `caseless` | 0.7 → 1.3 times the speed of the crate |
+| A list from a comprehension over a slice | `Vec.with_capacity(n)` and `push`: the comprehension does not reserve | `strsim` | 132 → 85 µs |
+| `if c { n += 1 }` in a hot loop | `n += if c { 1 } else { 0 }`: the overflow check keeps the first one a jump | Counting | 264 → 212 µs |
+| Error texts with `"${…}"` inside a hot function | A `@cold` function that makes the text | A parser | 109 → 91 µs |
+| `std.f64.is_finite`, `std.text.is_ascii_alnum` for every element | The comparison itself, or a table. These are calls | Numbers | 34 → 14 µs |
+| `x.min(y)` and `x.max(y)` on `f64` | `if y < x { y } else { x }`, which is one instruction. The methods call `is_nan` | `rtree` | A third of the time |
+| `let node = nodes[n]` on a large struct of plain values | Pass `nodes[n]` as a parameter. The `let` copies all of it, 712 bytes here | `rtree` | Part of 0.08 → over 2 times the speed of the crate |
+| An exact `ln` for each value | A short series, and the exact one only near an edge | `ddsketch` | 0.5 → 1.1 times the speed of the crate |
+| A heap to merge sorted lists | A tournament, with one comparison a level | `itertools` | 0.4 → 0.9 times the speed of the crate |
+| Going through text one character at a time to count | `std.simd` masks, 32 bytes at a time | `rope` | 0.07 → 2 times the speed of the crate |
+| A new `Vec` for each part, then appended | Write into the output, and fill in the length afterwards | `rlp` | 0.8 → 2.5 times the speed of the crate |
+
+**A closure is only free when it is inlined.** Passed to a generic function that is used in two places of the program, it becomes a call through a pointer: 1.5–2 ns per element, against less than 0.5 ns. The same happens when a closure is called from inside another closure.
+
+**A recursive function keeps the closures it is given as calls.** `smawk` handed a function that computes a cell down through its recursion, and each cell cost two calls. As a loop with its own stack of levels, the compiler could put everything in one place, and it went from 0.63 to 0.84 times the speed of the crate. `@inline(always)` is no way out, because it is refused for a function that calls a closure in several places.
+
+**A `mut` argument stays in memory.** As long as a function that isn't inlined takes `mut x`, every change to `x` is written back. Return the new value, or make the helper `@inline(always)`. For AES in modes where each block depends on the one before, that alone was 6 times as fast.
+
+**A `match` on a number inside a loop is decided again in every round.** `ripemd` picked its function and its tables by the round, 80 times per block. Five calls of an `@inline(always)` function with a constant for the round are twice as fast.
+
+**A branch that depends on the data comes back.** Even when both sides are cheap, the compiler may turn `if a < b { x } else { y }` in a hot loop into a jump, and with random data half of those are guessed wrong. In `itertools.kmerge`, passing the result of the comparison through `black_box` and using it as a mask took 335 → 260 µs. This is a last resort. `@cold` on the rare side is the first thing to try: it gave 120 → 92 µs in `ddsketch`.
+
+**`@inline(always)` can also make things slower.** On the helper that grows a buffer it did, because the rare case then sits in the middle of the loop.
+
 ### Look at the machine code
 
 `blood profile ENTRY --fn NAME --asm` shows what a function became. It settled questions that guessing got wrong in both directions. Building an `f32x8` with `from_array` from the lanes of two others was compiled into a single `vunpcklps` in a small test. In [the physics engines](../pkgs/rigid/lanes.blood), which rearrange more vectors at once, the same style was broken up lane by lane and took about 3 times as many instructions, until it was written as `u8x32.swizzle`.
 
 `@inline(always)` helps when a small function is called for every element. In [PERFORMANCE.md](../PERFORMANCE.md#5-try-inlining-where-calls-remain) it saved 25–30%. Measure each use, because it also makes the code larger.
 
-It is not a guarantee. Blood can compile one package as several object files, and a function that lands in another object stays a call even with `@inline(always)`. The split changes with things like the package name: when `rigid` became its own package, two small helpers of the innermost loop became calls and 2D physics took 1.2–2 times as long. `--lto thin` removed the calls. So did writing the two helpers out where they are used, which is what the package does now, because the people who build it may not turn LTO on. After moving code between packages, compare the speed again.
+It is not a guarantee. Blood can compile one package as several object files, and a function that lands in another object stays a call even with `@inline(always)`. The split changes with things like the package name: when `rigid` became its own package, two small helpers of the innermost loop became calls and 2D physics took 1.2–2 times as long. `--lto thin` removed the calls. So did writing the two helpers out where they are used, which is what the package does now, because the people who build it may not turn LTO on. After moving code between packages, compare the speed again. The same goes for a new version of Blood. With 0.0.23, 6 of the 201 scenes in [the comparison with the crates](../bench/CRATES.md#how-much-the-version-and-the-options-matter) took 1.5–2.4 times as long as with 0.0.22, from the same source. `--lto thin` undid that for 4 of them.
 
 ### Threads
 
 - **Small work does not pay.** In a one-off test on the same machine, splitting a loop into 4 chunks with `par_for_chunks_mut` started to pay at about 15 µs of work. At 600 µs it was about 3 times as fast.
 - **Start threads once per step.** Forking for every small phase cost the physics engines 20–60 µs each time. One fork with neighbours waiting for each other was better.
 - **Give each thread the same data every time.** When threads took whatever was next, data moved between cores and the total work grew by 20%.
+
+### Make WebAssembly small
+
+[`wasm_bind`](../pkgs/wasm_bind/README.md#size) wrote a module of 48,098 bytes for a handful of functions and two types with `--opt z`. It is 33,809 now, and 29,247 after `wasm-opt`. `--symbols` keeps the names of the functions, so any tool that lists them by size shows where the bytes are. These helped, in this order:
+
+| Change | Bytes |
+| --- | ---: |
+| `--lto full` in place of `thin`, which is the default for WebAssembly | −6,286 |
+| `wasm-opt -Oz` from Binaryen on the finished module | −4,562 |
+| One enum for the objects of all types, in place of a generic table for each type, and `@inline(never)` on the functions that use it | −4,231 |
+| `from_utf8_slice` where the text is known to be good, in place of `from_utf8_lossy` | −2,165 |
+| A key for `std.hot` that the compiler works out. `box_new` brings BLAKE3 along to do it when the program runs | −1,572 |
+
+- **Generic functions are written out again for each type.** This is what makes them fast, and what makes a module grow with every type.
+- **Leave SIMD on.** With `BLOOD_CPU=-mno-simd128` the same module took 74,333 bytes in place of 41,812, because the vectors of the standard library are then taken apart lane by lane.
+- **Look at what the standard library brings.** A `Map` costs about 6 KB, the check for UTF-8 about 4 KB, and JSON much more.
 
 ### Keep it fast
 

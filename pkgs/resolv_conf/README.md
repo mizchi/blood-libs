@@ -5,7 +5,7 @@ Reads `/etc/resolv.conf`: which name servers to ask, and how.
 A port of the Rust crate [`resolv-conf`](https://crates.io/crates/resolv-conf) 0.7.6. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@resolv_conf-v0.1.0 --path pkgs/resolv_conf
+blood pkg add github:mizchi/blood_libs@resolv_conf-v0.1.1 --path pkgs/resolv_conf
 ```
 
 ```blood
@@ -16,6 +16,16 @@ config.suffixes() // => ["corp.example"]
 let (_, problems) = resolv_conf.read("nameserver x")
 problems[0].line // => 1
 ```
+
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `parse` | One file of 12 lines | `resolv-conf` 0.7.6 | 0.71 |
+<!-- /speed -->
 
 ## Differences from the crate
 

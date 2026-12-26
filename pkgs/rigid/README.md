@@ -1,6 +1,6 @@
 # rigid
 
-Rigid bodies in 2D and 3D, and breakable voxels in 3D, with SIMD and threads. It needs only the standard library of Blood.
+Rigid bodies in 2D and 3D, and breakable voxels in 3D, with SIMD and threads. It needs only the standard library of Blood. It is not a port of an engine.
 
 Written for [Blood](https://blood-lang.org/) 0.0.23. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
@@ -107,6 +107,20 @@ w.step(1.0 / 60.0)
 - Rigid bodies can only be boxes, circles and capsules (2D) or boxes and balls (3D). There are no convex polygons or meshes. There are no joints in 3D.
 - Blowing up and splitting off voxels runs on 1 thread. `Bands2.pin` puts a world divided into bands back into one first, so calling it every step is slow. Bodies joined together and bodies in a `VoxelWorld` are not put to rest.
 - Speed was confirmed with AVX2 on x86-64. It has not been measured on other CPUs.
+
+## Speed
+
+With the other engine as 1, on one thread. Above 1, this package is faster.
+
+| What is measured | Compared with | Speed |
+| --- | --- | ---: |
+| 2D | Rapier (Rust) | 9.3–12.9 |
+| 2D | Box2D v3 (C) | 3.0–9.4 |
+| 3D | Rapier (Rust) | 9.8–11.8 |
+| 3D | Box3D (C) | 4.0–13.1 |
+| Voxels | Voxel shapes in Rapier (Rust) | 190 |
+
+[How it was measured](../../bench/PHYSICS.md).
 
 ## Licence
 

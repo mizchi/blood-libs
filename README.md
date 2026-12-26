@@ -4,7 +4,7 @@ My personal collection of libraries for [Blood](https://blood-lang.org/) 0.0.23.
 
 | | [My picks](#my-picks) | [Ports of the top crates](#ports-of-the-top-crates) |
 |---|---|---|
-| What is in it | 12 packages | 156 crates from crates.io, as 132 packages |
+| What is in it | 13 packages | 156 crates from crates.io, as 132 packages |
 | How they were chosen | By hand: libraries I keep reaching for, and that seemed to suit Blood | By rank: from the most downloaded crates, those that Blood does not already cover |
 | How they were made | Ported from my MoonBit libraries, or written here | Ported mechanically, going down the ranking |
 
@@ -18,12 +18,12 @@ My personal collection of libraries for [Blood](https://blood-lang.org/) 0.0.23.
 
 ## Adding a package to your project
 
-Every library of either kind is a package of its own in [`pkgs/`](pkgs), with a README that says how to use it.
+Every library of either kind is a package of its own in [`pkgs/`](pkgs), with a README that says how to use it, where it comes from and how fast it is next to the original.
 
 To add one to your project, name its tag and its folder. The packages it needs from this repository come along.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@heck-v0.1.0 --path pkgs/heck
+blood pkg add github:mizchi/blood_libs@heck-v0.1.1 --path pkgs/heck
 ```
 
 **Packages that depend on each other, directly or through another package, are released together with one version.** Blood does not accept two packages that bring the same dependency from different commits, even if its contents are the same. So when you use `css` and `html`, for example, take the same version of both. All other packages have versions of their own, and any versions of them can be mixed.
@@ -39,6 +39,7 @@ The libraries I reach for out of habit, as far as they seemed to suit Blood.
 | [`png`](pkgs/png) | Reads and writes PNG images | My MoonBit library [mizchi/image](https://mooncakes.io/docs/mizchi/image@0.5.0) |
 | [`parquet_columns`](pkgs/parquet_columns) | Reads and writes the integer columns of Parquet files | My MoonBit library [mizchi/parquet](https://github.com/mizchi/parquet-mbt) |
 | [`wasm`](pkgs/wasm) | Turns WebAssembly modules and components into native executables, and runs them | Written here |
+| [`wasm_bind`](pkgs/wasm_bind) | Writes the JavaScript and TypeScript to call Blood from JavaScript and back | Written here, after [wasm-bindgen](https://crates.io/crates/wasm-bindgen) |
 | [`sqlite`](pkgs/sqlite) | Reads and writes SQLite databases | A rewrite of [SQLite](https://www.sqlite.org/) 3.55.0 |
 | [`rigid`](pkgs/rigid) | Rigid bodies in 2D and 3D, and breakable voxels | Written here |
 | [`sand`](pkgs/sand) | Falling particles in the style of Noita | Written here |
@@ -83,6 +84,16 @@ just wasm-rt-bench-async                    # compare async calls and streams wi
 ```
 
 [What it supports and how it works](pkgs/wasm/README.md), and [measurement results](bench/WASM.md).
+
+### Calling Blood from JavaScript
+
+[`wasm_bind`](pkgs/wasm_bind) reads the public functions, types and services of Blood files. It writes the code on both sides of the calls, and the TypeScript types. Text, lists, structs, enums and failures arrive as ordinary JavaScript values, and types with private parts as classes.
+
+```sh
+just wasm-bind app.blood --build   # app.wasm, app.js and app.d.ts
+just wasm-bind-test                # run the generated modules in Node.js
+just wasm-bind-bench               # compare with wasm-bindgen
+```
 
 ### Physics engines
 
@@ -168,8 +179,11 @@ page.text(found[0]) // "2"
 ```sh
 just crates-test                     # tests, the examples in the READMEs, and comparison with the original crates
 python3 tests/crates/check.py html   # compare only the ones you pick
+just crates-bench                    # compare the speed with the original crates
 just crates-tables                   # regenerate the *_data.blood files, such as character tables
 ```
+
+[Speed of the ports against the original crates](bench/CRATES.md) has the measurements, and says what made ports slow and what fixed them.
 
 ## Working on this repository
 

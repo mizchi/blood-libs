@@ -16,6 +16,16 @@ let best = index.search(["cat", "slept"])[0]
 best.0 // => short
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `search` | 20 searches among 300 documents | `bm25` 2.3.2 | 2.94 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Splitting text into words is up to the caller. The average document length is taken from the documents present after each insertion or removal (it can also be fixed). Scores are `f64`.

@@ -13,6 +13,16 @@ truncate.start("日本語", 5) // => "日本"
 truncate.fit("ab", 5, .Right) // => "   ab"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `end` | 1,000 names to 12 columns | `unicode-truncate` 2.0.1 | 1.25 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Inputs that make the crate panic when cutting out the middle work here.

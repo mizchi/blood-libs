@@ -5,17 +5,32 @@ namespace caseless
 /// Replaces every character by its case-folded form. For comparing, not for showing.
 pub fn fold(s: str) -> str {
     let out = str.with_capacity(s.len())
-    for c in s.chars() {
-        match (try KEYS.binary_search_by({ k => k.cmp(c) })).ok() {
-            .Some(k) => {
-                // 21 ビットずつ、先の文字から詰めてある。
-                let rest = FOLDED[k]
-                while rest != 0 { out.push_char(std.text.Char.check((rest & 0x1f_ffff).to_u32()) ?? c); rest >>= 21 }
-            }
-            .None => out.push_char(std.text.fold_char(c))
+    let at: u64 = 0
+    while at < s.len() {
+        let end = std.text.skip_bytes(s, at) { b => b < 128 }
+        if end > at { out.push(std.text.ascii_lower_str(s[at..end].clone())) }
+        at = end
+        while at < s.len() && s.byte(at) >= 128 {
+            let next = std.text.decode_char(s, at)
+            at += next.len
+            push_folded(mut out, next.c)
         }
     }
     out
+}
+
+priv fn push_folded(mut out: str, c: std.text.Char) {
+    // 2 文字以上になるものは、256 文字ごとに分けて 7 か所にしかない。
+    let page = c >> 8
+    if !(page < 6 || page == 0x1e || page == 0x1f || page == 0xfb) { out.push_char(std.text.fold_char(c)); return }
+    match (try KEYS.binary_search_by({ k => k.cmp(c) })).ok() {
+        .Some(k) => {
+            // 21 ビットずつ、先の文字から詰めてある。
+            let rest = FOLDED[k]
+            while rest != 0 { out.push_char(std.text.Char.check((rest & 0x1f_ffff).to_u32()) ?? c); rest >>= 21 }
+        }
+        .None => out.push_char(std.text.fold_char(c))
+    }
 }
 
 pub fn matches(a: str, b: str) -> bool { fold(a) == fold(b) }

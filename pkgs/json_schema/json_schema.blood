@@ -43,7 +43,8 @@ priv enum Rule {
     Never
     Types { mask: u64 }
     Among { values: Vec<std.json.Value> }
-    Bound { by: std.json.Number, low: bool, strict: bool }
+    // near は by に等しい小さな数。大きくて f64 では確かめられなければ NaN。
+    Bound { by: std.json.Number, near: f64, low: bool, strict: bool }
     MultipleOf { by: u64, exponent: i64 }
     Size { of: Sized, low: bool, by: u64 }
     Matches { pattern: Pattern }
@@ -233,7 +234,7 @@ priv fn read_test(name: str, v: std.json.Value, at: str) -> Option<Rule> fails {
         "const" => return .Some(.Among { values: [v.clone()] })
         "enum" => if v is .List { items } { return .Some(.Among { values: [items.get(i).clone() for i in 0..items.len()] }) }
         "minimum" | "exclusiveMinimum" | "maximum" | "exclusiveMaximum" => if v is .Number { value } {
-            return .Some(.Bound { by: value.clone(), low: name == "minimum" || name == "exclusiveMinimum", strict: name.starts_with("e") })
+            return .Some(.Bound { by: value.clone(), near: near(value), low: name == "minimum" || name == "exclusiveMinimum", strict: name.starts_with("e") })
         }
         "multipleOf" => if v is .Number { value } {
             let (digits, exponent) = decimal(value.text)
@@ -298,6 +299,8 @@ priv fn read_count(v: std.json.Value) -> Option<u64> {
     .Some(std.num.parse_u64("${digits}${"0".repeat(exponent.to_u64())}") ?? if digits.is_empty() { 0 } else { std.u64.MAX })
 }
 
+priv const NUMBER: u64 = 1 << 5
+priv const INTEGER: u64 = 1 << 6
 priv const TYPES: [str; 7] = ["null", "boolean", "string", "array", "object", "number", "integer"]
 
 priv fn read_types(v: std.json.Value) -> Option<u64> {
@@ -505,84 +508,93 @@ priv fn value_at(root: std.json.Value, path: str) -> Option<view std.json.Value>
 
 /// Whether `v` keeps every rule.
 pub fn Schema.accepts(s: Schema, v: std.json.Value) -> bool fails { Error } {
-    let w = Walk { steps: MAX_STEPS, depth: 0, homes: [], open: [], since: 0, problems: [] }
+    let w = Walk { steps: MAX_STEPS, depth: 0, homes: [], open: [], since: 0, loud: false, at: "", problems: [] }
     let seen = blank(s, v)
-    run(s, 0, v, "", false, mut seen, mut w)?
+    run(s, 0, v, mut seen, mut w)?
 }
 
 /// Every rule that `v` breaks. Of `anyOf`, `oneOf` and `not` only the keyword itself is named.
 /// If an object has a name twice, both values have to keep the rules.
 pub fn Schema.check(s: Schema, v: std.json.Value) -> Vec<Problem> fails { Error } {
-    let w = Walk { steps: MAX_STEPS, depth: 0, homes: [], open: [], since: 0, problems: [] }
+    let w = Walk { steps: MAX_STEPS, depth: 0, homes: [], open: [], since: 0, loud: true, at: "", problems: [] }
     let seen = blank(s, v)
-    run(s, 0, v, "", true, mut seen, mut w)?
+    run(s, 0, v, mut seen, mut w)?
     move w.problems
 }
 
 // homes は通ってきた文書、open[since..] は同じ値をいま調べている節。
+// loud なら違反をすべて集め、いま見ている値の場所を at に持つ。そうでなければ、最初の違反で止まる。
 priv struct Walk {
     steps: u64
     depth: u64
     homes: Vec<u64>
     open: Vec<u64>
     since: u64
+    loud: bool
+    at: str
     problems: Vec<Problem>
 }
 
+@inline
 priv fn Walk.spend(mut w: Walk, n: u64) fails { Error } {
     if w.steps < n { fail .TooManySteps }
     w.steps -= n
 }
 
-priv fn Walk.report(mut w: Walk, value: str, rule: str, move missing: Option<str>) fails { Error } {
+priv fn Walk.report(mut w: Walk, rule: str, move missing: Option<str>) fails { Error } {
+    if !w.loud { return }
     w.spend(64)?
-    w.problems.push(Problem { value: value.clone(), rule: rule.clone(), missing })
+    w.problems.push(Problem { value: w.at.clone(), rule: rule.clone(), missing })
 }
 
 // 値の中の、どれをもう見たか。unevaluated… がなければ覚えない。
+@inline
 priv fn blank(s: Schema, v: std.json.Value) -> Vec<bool> {
-    let size = if s.remembers && (v is .List { .. } || v is .Object { .. }) { v.len() } else { 0 }
-    std.Vec.filled(size, false)
+    if !s.remembers { return [] }
+    std.Vec.filled(if v is .List { .. } || v is .Object { .. } { v.len() } else { 0 }, false)
 }
 
 priv fn mark(mut seen: Vec<bool>, i: u64) { if i < seen.len() { seen[i] = true } }
 
-// at は loud のときだけ使う。loud でなければ、最初の違反で止まる。
-priv fn run(s: Schema, id: u64, v: std.json.Value, at: str, loud: bool, mut seen: Vec<bool>, mut w: Walk) -> bool fails { Error } {
+// node の、値そのものだけを見る規則。seen は覚えている数。
+@inline(always)
+priv fn holds_all(node: Node, v: std.json.Value, seen: u64, mut w: Walk) -> bool fails { Error } {
     // 長い文字列や大きな入れ物は、見るだけでも時間がかかる。
-    let size = match v {
-        .Str { value } => value.len()
-        .List { items } => items.len()
-        .Object { keys, .. } => keys.len()
-        _ => 0
+    let (kind, size): (u64, u64) = match v {
+        .Null => (1, 0)
+        .Bool { .. } => (2, 0)
+        .Str { value } => (4, value.len())
+        .List { items } => (8, items.len())
+        .Object { keys, .. } => (16, keys.len())
+        .Number { .. } => (NUMBER, 0)
     }
-    w.spend(1 + seen.len() + size / 16)?
+    w.spend(1 + seen + size / 16)?
     if w.depth == MAX_DEPTH { fail .TooDeep }
-    let node = s.nodes[id]
     let fine = true
     for t in node.tests {
+        if t.rule is .Types { mask } && mask & kind > 0 { continue }
         if t.rule is .Required { given, names } {
-            if v is .Object { .. } && (given is .None || given is .Some(name) && v.get_view(name) is .Some(_)) {
-                for name in names {
-                    if v.get_view(name) is .None {
-                        fine = false
-                        if loud { w.report(at, t.at, .Some(name.clone()))? }
-                    }
-                }
-            }
+            fine = has_all(v, given, names, t.at, mut w)? && fine
         } else if !holds(t.rule, v, mut w)? {
             fine = false
-            if loud { w.report(at, t.at, .None)? }
+            w.report(t.at, .None)?
         }
-        if !fine && !loud { return false }
+        if !fine && !w.loud { return false }
     }
+    fine
+}
+
+priv fn run(s: Schema, id: u64, v: std.json.Value, mut seen: Vec<bool>, mut w: Walk) -> bool fails { Error } {
+    let node = s.nodes[id]
+    let fine = holds_all(node, v, seen.len(), mut w)?
+    if node.parts.is_empty() || !fine && !w.loud { return fine }
     w.depth += 1
     w.open.push(id)
     w.homes.push(node.home)
     for p in node.parts {
-        if !follow(s, p, v, at, loud, mut seen, mut w)? {
+        if !follow(s, p, v, mut seen, mut w)? {
             fine = false
-            if !loud { break }
+            if !w.loud { break }
         }
     }
     w.homes.truncate(w.homes.len() - 1)
@@ -591,93 +603,138 @@ priv fn run(s: Schema, id: u64, v: std.json.Value, at: str, loud: bool, mut seen
     fine
 }
 
-priv fn inside(s: Schema, id: u64, v: std.json.Value, at: str, loud: bool, mut w: Walk) -> bool fails { Error } {
+priv fn has_all(v: std.json.Value, given: Option<str>, names: [str], rule: str, mut w: Walk) -> bool fails { Error } {
+    let .Object { keys, .. } = v else { return true }
+    if given is .Some(name) && !has(keys, name) { return true }
+    let fine = true
+    for name in names {
+        if has(keys, name) { continue }
+        fine = false
+        if !w.loud { break }
+        w.report(rule, .Some(name.clone()))?
+    }
+    fine
+}
+
+priv fn has(keys: buf<str>, name: str) -> bool {
+    let want: [u8] = name
+    for i in 0..keys.len() {
+        let key: [u8] = keys[i]
+        if key.len() == want.len() && key == want { return true }
+    }
+    false
+}
+
+// v の i 番目の中身を調べる。
+@inline(always)
+priv fn inside(s: Schema, id: u64, v: std.json.Value, i: u64, mut w: Walk) -> bool fails { Error } {
+    let part: view std.json.Value = match v { .Object { values, .. } => values[i], .List { items } => items[i], _ => return true }
+    if !w.loud { return if s.nodes[id].parts.is_empty() && !s.remembers { holds_all(s.nodes[id], part, 0, mut w)? } else { alone(s, id, part, mut w)? } }
+    alone_at(s, id, part, if v is .Object { keys, .. } { keys[i].clone() } else { "$i" }, mut w)?
+}
+
+priv fn alone_at(s: Schema, id: u64, v: std.json.Value, name: str, mut w: Walk) -> bool fails { Error } {
+    let outer = std.mem.take(mut w.at)
+    w.at = under(outer, name)
+    let fine = alone(s, id, v, mut w)?
+    w.at = outer
+    fine
+}
+
+priv fn alone(s: Schema, id: u64, v: std.json.Value, mut w: Walk) -> bool fails { Error } {
     let since = w.since
     w.since = w.open.len()
     let seen = blank(s, v)
-    let fine = run(s, id, v, at, loud, mut seen, mut w)?
+    let fine = run(s, id, v, mut seen, mut w)?
     w.since = since
     fine
 }
 
 // 同じ値を、守らなければならない別の節で調べる。守られていなくても、そこで見たものを、見ていないとは言わない。
-priv fn beside(s: Schema, id: u64, v: std.json.Value, at: str, loud: bool, mut seen: Vec<bool>, mut w: Walk) -> bool fails { Error } {
+priv fn beside(s: Schema, id: u64, v: std.json.Value, mut seen: Vec<bool>, mut w: Walk) -> bool fails { Error } {
     let own: Vec<bool> = std.Vec.filled(seen.len(), false)
-    let fine = run(s, id, v, at, loud, mut own, mut w)?
+    let fine = run(s, id, v, mut own, mut w)?
     merge(mut seen, own)
     fine
 }
 
-// 同じ値が別の節に合うかを調べ、合えば、そこで見たものも見たことにする。
+// 同じ値が別の節に合うかを調べ、合えば、そこで見たものも見たことにする。違反は集めない。
 priv fn fits(s: Schema, id: u64, v: std.json.Value, mut seen: Vec<bool>, mut w: Walk) -> bool fails { Error } {
     let own: Vec<bool> = std.Vec.filled(seen.len(), false)
-    let fine = run(s, id, v, "", false, mut own, mut w)?
+    let loud = w.loud
+    w.loud = false
+    let fine = run(s, id, v, mut own, mut w)?
+    w.loud = loud
     if fine { merge(mut seen, own) }
     fine
 }
 
 priv fn merge(mut seen: Vec<bool>, more: Vec<bool>) { for i in 0..more.len() { if more[i] { seen[i] = true } } }
 
-priv fn follow(s: Schema, p: Part, v: std.json.Value, at: str, loud: bool, mut seen: Vec<bool>, mut w: Walk) -> bool fails { Error } {
+priv fn follow(s: Schema, p: Part, v: std.json.Value, mut seen: Vec<bool>, mut w: Walk) -> bool fails { Error } {
     let fine = true
     match p.step {
-        .Fields { named, patterns, others } => if v is .Object { keys, values } {
+        .Fields { named, patterns, others } => if v is .Object { keys, .. } {
+            let names = named.keys_view()
+            // 値の名前は、たいてい規則と同じ順に並ぶ。
+            let next: u64 = 0
             for i in 0..keys.len() {
-                let key = keys.get(i)
-                let value = values.get(i)
-                let place: str = if loud { under(at, key) } else { "" }
                 let known = false
-                if named.lookup(key) is .Some(node) {
+                let at = if next < names.len() && names[next] == keys[i] { next } else { named.index_of_str_opt(keys[i]) ?? names.len() }
+                if at < names.len() {
+                    next = at + 1
                     known = true
-                    fine = inside(s, node, value, place, loud, mut w)? && fine
+                    fine = inside(s, named.values_view()[at], v, i, mut w)? && fine
                 }
                 for q in patterns {
-                    if matches(q.0, key)? {
+                    if matches(q.0, keys[i])? {
                         known = true
-                        fine = inside(s, q.1, value, place, loud, mut w)? && fine
+                        fine = inside(s, q.1, v, i, mut w)? && fine
                     }
                 }
-                if !known && others is .Some(node) { fine = inside(s, node, value, place, loud, mut w)? && fine }
+                if !known && others is .Some(node) { fine = inside(s, node, v, i, mut w)? && fine }
                 if known || others is .Some(_) { mark(mut seen, i) }
-                if !fine && !loud { return false }
+                if !fine && !w.loud { return false }
             }
         }
         .Names { node } => if v is .Object { keys, .. } {
             for i in 0..keys.len() {
-                let key = keys.get(i)
-                fine = inside(s, node, .Str { value: key.clone() }, if loud { under(at, key) } else { "" }, loud, mut w)? && fine
-                if !fine && !loud { return false }
+                fine = alone_at(s, node, .Str { value: keys[i].clone() }, keys[i], mut w)? && fine
+                if !fine && !w.loud { return false }
             }
         }
         .Items { first, rest } => if v is .List { items } {
             for i in 0..items.len() {
                 let node = if i < first.len() { first[i] } else { rest ?? break }
-                fine = inside(s, node, items.get(i), if loud { "$at/$i" } else { "" }, loud, mut w)? && fine
+                fine = inside(s, node, v, i, mut w)? && fine
                 mark(mut seen, i)
-                if !fine && !loud { return false }
+                if !fine && !w.loud { return false }
             }
         }
         .Contains { node, least, most } => if v is .List { items } {
             let count: u64 = 0
+            let loud = w.loud
+            w.loud = false
             for i in 0..items.len() {
-                if inside(s, node, items.get(i), "", false, mut w)? {
+                if inside(s, node, v, i, mut w)? {
                     count += 1
                     mark(mut seen, i)
                 }
             }
+            w.loud = loud
             if count < (least ?? 1) {
                 fine = false
-                if loud { w.report(at, "${p.at}/${if least is .None { "contains" } else { "minContains" }}", .None)? }
+                w.report("${p.at}/${if least is .None { "contains" } else { "minContains" }}", .None)?
             }
             if count > (most ?? count) {
                 fine = false
-                if loud { w.report(at, "${p.at}/maxContains", .None)? }
+                w.report("${p.at}/maxContains", .None)?
             }
         }
-        .Given { name, node } => if v is .Object { .. } && v.get_view(name) is .Some(_) { fine = beside(s, node, v, at, loud, mut seen, mut w)? }
+        .Given { name, node } => if v is .Object { keys, .. } && has(keys, name) { fine = beside(s, node, v, mut seen, mut w)? }
         .All { nodes } => for node in nodes {
-            fine = beside(s, node, v, at, loud, mut seen, mut w)? && fine
-            if !fine && !loud { return false }
+            fine = beside(s, node, v, mut seen, mut w)? && fine
+            if !fine && !w.loud { return false }
         }
         .Any { nodes } => {
             fine = false
@@ -686,7 +743,7 @@ priv fn follow(s: Schema, p: Part, v: std.json.Value, at: str, loud: bool, mut s
                 // あとで残りを調べるなら、どの節が何を見たかをすべて知る必要がある。
                 if fine && seen.is_empty() { break }
             }
-            if !fine && loud { w.report(at, p.at, .None)? }
+            if !fine { w.report(p.at, .None)? }
         }
         .One { nodes } => {
             let count: u64 = 0
@@ -696,16 +753,16 @@ priv fn follow(s: Schema, p: Part, v: std.json.Value, at: str, loud: bool, mut s
                 if count > 1 { break }
             }
             fine = count == 1
-            if fine { merge(mut seen, picked) } else if loud { w.report(at, p.at, .None)? }
+            if fine { merge(mut seen, picked) } else { w.report(p.at, .None)? }
         }
         .Not { node } => {
             let none = blank(s, v)
             fine = !fits(s, node, v, mut none, mut w)?
-            if !fine && loud { w.report(at, p.at, .None)? }
+            if !fine { w.report(p.at, .None)? }
         }
         .If { when, then, other } => {
             let next = if fits(s, when, v, mut seen, mut w)? { then } else { other }
-            if next is .Some(node) { fine = beside(s, node, v, at, loud, mut seen, mut w)? }
+            if next is .Some(node) { fine = beside(s, node, v, mut seen, mut w)? }
         }
         .Refer { node, inner } => {
             let to = node
@@ -718,18 +775,14 @@ priv fn follow(s: Schema, p: Part, v: std.json.Value, at: str, loud: bool, mut s
                 }
             }
             for i in w.since..w.open.len() { if w.open[i] == to { fail .Loop { at: p.at.clone() } } }
-            fine = beside(s, to, v, at, loud, mut seen, mut w)?
+            fine = beside(s, to, v, mut seen, mut w)?
         }
         .Rest { of, node } => {
+            if !(of == .List && v is .List { .. } || of == .Object && v is .Object { .. }) { return true }
             for i in 0..seen.len() {
                 if seen[i] { continue }
-                fine = match v {
-                    .List { items } if of == .List => inside(s, node, items.get(i), if loud { "$at/$i" } else { "" }, loud, mut w)?
-                    .Object { keys, values } if of == .Object =>
-                        inside(s, node, values.get(i), if loud { under(at, keys.get(i)) } else { "" }, loud, mut w)?
-                    _ => break
-                } && fine
-                if !fine && !loud { return false }
+                fine = inside(s, node, v, i, mut w)? && fine
+                if !fine && !w.loud { return false }
                 seen[i] = true
             }
         }
@@ -745,12 +798,16 @@ priv fn pick(inner: Vec<(u64, u64)>, home: u64) -> Option<u64> {
 priv fn holds(rule: Rule, v: std.json.Value, mut w: Walk) -> bool fails { Error } {
     match rule {
         .Never => false
-        .Types { mask } => mask & type_of(v) > 0
+        // ほかの型は、呼ぶ前に確かめてある。
+        .Types { mask } => if v is .Number { value } { mask & INTEGER > 0 && is_whole(value.text) } else { false }
         .Among { values } => {
             for x in values { if json_value.equal(x, v) { return true } }
             false
         }
-        .Bound { by, low, strict } => if v is .Number { value } {
+        .Bound { by, near: limit, low, strict } => if v is .Number { value } {
+            let x = near(value)
+            if x == limit { return !strict }
+            if x < limit || x > limit { return low == (x > limit) }
             match json_value.compare(value, by) {
                 .Some(.Equal) => !strict
                 .Some(.Greater) => low
@@ -807,15 +864,16 @@ priv fn digest(v: std.json.Value) -> u64 {
     }
 }
 
-priv fn type_of(v: std.json.Value) -> u64 {
-    match v {
-        .Null => 1
-        .Bool { .. } => 2
-        .Str { .. } => 4
-        .List { .. } => 8
-        .Object { .. } => 16
-        .Number { value } => if decimal(value.text).1 >= 0 { 96 } else { 32 }
-    }
+priv fn is_whole(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len() { if !std.text.is_ascii_digit(b[i]) && (i > 0 || b[i] != '-') { return decimal(text).1 >= 0 } }
+    true
+}
+
+// この範囲の整数はどれも f64 で書けて、比べた答えも変わらない。
+priv fn near(n: std.json.Number) -> f64 {
+    let x = std.num.parse_f64(n.text) ?? return std.f64.NAN
+    if x.abs() < 9007199254740992.0 { x } else { std.f64.NAN }
 }
 
 // text = a × 10^p が by × 10^q で割り切れるか。a は 10 で割り切れないので、p < q なら割り切れない。

@@ -5,7 +5,7 @@ Finds nodes in a tree with CSS selectors. Any tree that implements `Tree` will d
 A port of the Rust crate [`selectors`](https://crates.io/crates/selectors) 0.38.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@selectors-v0.1.0 --path pkgs/selectors
+blood pkg add github:mizchi/blood_libs@selectors-v0.1.1 --path pkgs/selectors
 ```
 
 ```blood
@@ -25,6 +25,16 @@ impl selectors.Tree for Items {
     fn has_text(_: Items, _: u64) -> bool { false }
 }
 ```
+
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `select` | Four selectors on a page of 40 KiB | `scraper` 0.27.0 | 0.77 |
+<!-- /speed -->
 
 ## Differences from the crate
 

@@ -13,3 +13,35 @@ test "cobs round-trips without zeros" (seed: u64, mut t: std.Tape) {
     for b in packet { assert b != 0 }
     assert decode(packet)? == data
 }
+
+// 定義どおり 1 バイトずつ書く。
+priv fn plain(data: [u8]) -> Vec<u8> {
+    let (out, head) = ([1u8].to_vec(), 0u64)
+    for i in 0..data.len() {
+        if data[i] == 0 { head = out.len(); out.push(1); continue }
+        out.push(data[i])
+        out[head] += 1
+        if out[head] == 255 && i + 1 < data.len() { head = out.len(); out.push(1) }
+    }
+    out
+}
+
+test "0 の混み方と長さによらず、1 バイトずつ書いた結果と同じ" (seed: u64, mut t: std.Tape) {
+    let rare = 1 + t.pick(400)
+    let data: Vec<u8> = [if t.pick(rare) == 0 { 0 } else { 1 + t.pick(255).to_u8() } for _ in 0..t.pick(1100)]
+    assert encode(data) == plain(data)
+    for len in 0..std.num.min(data.len(), 20) { assert encode(data[0..len]) == plain(data[0..len]) }
+    let out = b"before".to_vec()
+    encode_into(data, mut out)
+    assert out[0..6] == b"before" && out[6..out.len()] == plain(data)
+}
+
+test "254 バイトの区切りの前後" {
+    let data: Vec<u8> = Vec.filled(600, 9)
+    for len in 250..600 {
+        assert encode(data[0..len]) == plain(data[0..len])
+        data[len - 1] = 0
+        assert encode(data[0..len]) == plain(data[0..len])
+        data[len - 1] = 9
+    }
+}

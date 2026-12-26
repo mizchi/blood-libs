@@ -16,6 +16,16 @@ let index = palette.indices(pixels)
 index[0] == index[2] && index[0] != index[1] // => true
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `learn` | 256 colours for 128 x 128 pixels | `color_quant` 1.1.0 | 1.22 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 The search always picks the nearest colour (the crate stops early based on green, and can pick one slightly further away).

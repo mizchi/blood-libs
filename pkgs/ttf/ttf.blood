@@ -50,16 +50,20 @@ pub struct Name {
 
 priv fn number(d: [u8], at: u64, bytes: u64) -> u64 fails { Error } {
     if at + bytes > d.len { fail .Malformed }
+    if bytes == 4 { return std.bytes.load_u32_be(d, at).to_u64() }
     let n = 0u64
     for k in at..at + bytes { n = n << 8 | d[k].to_u64() }
     n
 }
 
-priv fn half(d: [u8], at: u64) -> u64 fails { Error } { number(d, at, 2)? }
+priv fn half(d: [u8], at: u64) -> u64 fails { Error } {
+    if at + 2 > d.len { fail .Malformed }
+    std.bytes.load_u16_be(d, at).to_u64()
+}
 
 priv fn signed(d: [u8], at: u64) -> i64 fails { Error } {
-    let n = number(d, at, 2)?.to_i64()
-    if n < 32768 { n } else { n - 65536 }
+    if at + 2 > d.len { fail .Malformed }
+    std.bytes.load_i16_be(d, at).to_i64()
 }
 
 priv fn tag(name: [u8; 4]) -> u64 {
@@ -335,15 +339,17 @@ const DEEPEST: u64 = 32
 const MOST_PARTS: u64 = 4096
 const MOST_SEGMENTS: u64 = 1_000_000
 
-priv fn Font.place(f: Font, glyph: u64) -> u64 fails { Error } {
+// glyf の表での始めと終わり。
+priv fn Font.place(f: Font, glyph: u64) -> (u64, u64) fails { Error } {
     let loca = f.table(b"loca")
-    if f.long { number(loca, 4 * glyph, 4)? } else { 2 * half(loca, 2 * glyph)? }
+    if f.long { (number(loca, 4 * glyph, 4)?, number(loca, 4 * glyph + 4, 4)?) }
+    else { (2 * half(loca, 2 * glyph)?, 2 * half(loca, 2 * glyph + 2)?) }
 }
 
 priv fn Font.shape(f: Font, glyph: u64, m: Matrix, depth: u64, mut parts: u64, mut out: Vec<outline.Segment>) fails { Error } {
     parts += 1
     if glyph >= f.glyphs || depth == DEEPEST || parts > MOST_PARTS || out.len() > MOST_SEGMENTS { fail .Malformed }
-    let (start, end) = (f.place(glyph)?, f.place(glyph + 1)?)
+    let (start, end) = f.place(glyph)?
     let glyf = f.table(b"glyf")
     if start == end { return }
     if start > end || end > glyf.len { fail .Malformed }
@@ -386,78 +392,87 @@ priv fn byte(n: u64) -> f32 { if n < 128 { n.to_f32() } else { n.to_f32() - 256.
 priv fn fraction(d: [u8], at: u64) -> f32 fails { Error } { signed(d, at)?.to_f32() / 16384.0 }
 
 priv fn simple(d: [u8], contours: u64, m: Matrix, mut out: Vec<outline.Segment>) fails { Error } {
-    let ends: Vec<u64> = []
+    let ends: Vec<u64> = Vec.with_capacity(contours)
     for k in 0..contours { ends.push(half(d, 10 + 2 * k)? + 1) }
     let count = ends[contours - 1]
     // 1 点だけのものは、部品を重ねる目印で、線はない。
     if count == 1 { return }
     let at = 12 + 2 * contours + half(d, 10 + 2 * contours)?
-    let flags: Vec<u64> = []
-    while flags.len() < count {
-        let flag = number(d, at, 1)?
+    let points: Vec<Point> = Vec.with_capacity(count)
+    while points.len() < count {
+        if at >= d.len { fail .Malformed }
+        let flag = d[at]
         at += 1
-        flags.push(flag)
+        points.push(Point { flag })
         if flag & 8 != 0 {
-            for _ in 0..number(d, at, 1)? { flags.push(flag) }
+            for _ in 0..number(d, at, 1)? { points.push(Point { flag }) }
             at += 1
         }
     }
-    if flags.len() > count { fail .Malformed }
-    let xs = axis(d, mut at, flags, 2, 16)?
-    let ys = axis(d, mut at, flags, 4, 32)?
+    if points.len() > count { fail .Malformed }
+    axis(d, mut at, mut points, false)?
+    axis(d, mut at, mut points, true)?
+    out.reserve(count + 2 * contours)
     let start = 0u64
     for end in ends {
         if end <= start || end > count { fail .Malformed }
-        contour([Point { x: xs[k], y: ys[k], on: flags[k] & 1 != 0 } for k in start..end], m, mut out)
+        contour(points[start..end], m, mut out)
         start = end
     }
 }
 
+// flag の最下位のビットは、線の上にあること。
+@derive(Copy)
+priv struct Point { x: f32 = 0.0, y: f32 = 0.0, flag: u8 }
+
+@inline(always)
+priv fn Point.on(p: Point) -> bool { p.flag & 1 != 0 }
+
 // 前の点からの差で書かれた座標。short のビットは 1 バイトの印で、same はその符号か、前と同じ印。
-priv fn axis(d: [u8], mut at: u64, flags: [u64], short: u64, same: u64) -> Vec<f32> fails { Error } {
-    let out: Vec<f32> = []
-    let n = 0i64
-    for flag in flags {
-        if flag & short != 0 {
-            let step = number(d, at, 1)?.to_i64()
+// 点は 65536 個までなので、16 ビットの差を足しても 32 ビットをあふれない。
+@inline(always)
+@overflow(wrap)
+priv fn axis(d: [u8], mut at: u64, mut points: [Point], vertical: bool) fails { Error } {
+    let (short, same): (u8, u8) = if vertical { (4, 32) } else { (2, 16) }
+    let n = 0i32
+    for p in mut points {
+        if p.flag & short != 0 {
+            if at >= d.len { fail .Malformed }
+            let step = d[at].to_i32()
             at += 1
-            n += if flag & same != 0 { step } else { 0 - step }
-        } else if flag & same == 0 {
-            n += signed(d, at)?
+            n += if p.flag & same != 0 { step } else { 0 - step }
+        } else if p.flag & same == 0 {
+            if at + 2 > d.len { fail .Malformed }
+            n += std.bytes.load_i16_be(d, at).to_i32()
             at += 2
         }
-        out.push(n.to_f32())
+        if vertical { p.y = n.to_f32() } else { p.x = n.to_f32() }
     }
-    out
 }
 
-@derive(Copy)
-priv struct Point { x: f32, y: f32, on: bool }
-
-priv fn middle(p: Point, q: Point) -> Point { Point { x: p.x + 0.5 * (q.x - p.x), y: p.y + 0.5 * (q.y - p.y), on: true } }
+priv fn middle(p: Point, q: Point) -> Point { Point { x: p.x + 0.5 * (q.x - p.x), y: p.y + 0.5 * (q.y - p.y), flag: 1 } }
 
 priv fn contour(points: [Point], m: Matrix, mut out: Vec<outline.Segment>) {
-    if points.len == 1 && !points[0].on { return }
+    let count = points.len
+    let zero = points[0]
+    if count == 1 && !zero.on() { return }
     // 線の上の点から始める。線の外の点が続くところでは、その真ん中が線の上にある。
-    let (first, rest) = if points[0].on { (points[0], points[1..].to_vec()) }
-        else if points[1].on { (points[1], points[2..].to_vec()) }
-        else { (middle(points[0], points[1]), points[1..].to_vec()) }
-    if !points[0].on { rest.push(points[0]) }
-    rest.push(first)
+    let (first, from): (Point, u64) = if zero.on() { (zero, 1) } else if points[1].on() { (points[1], 2) } else { (middle(zero, points[1]), 1) }
     let (x, y) = m.apply(first.x, first.y)
     out.push(.Move { x, y })
-    let off: Option<Point> = .None
-    for p in rest {
-        match off {
-            .None => if p.on { let (x, y) = m.apply(p.x, p.y); out.push(.Line { x, y }) }
-            .Some(q) => {
-                let (x1, y1) = m.apply(q.x, q.y)
-                let to = if p.on { p } else { middle(q, p) }
-                let (x, y) = m.apply(to.x, to.y)
-                out.push(.Quad { x1, y1, x, y })
-            }
-        }
-        off = if p.on { .None } else { .Some(p) }
+    // 線の外の点は、次の点と一緒に書く。
+    let last = first
+    // 始めの点が線の外なら、最後にもう 1 度通る。
+    let extra: u64 = if zero.on() { 0 } else { 1 }
+    for k in from..count + extra + 1 {
+        let p = if k < count { points[k] } else if k < count + extra { zero } else { first }
+        if !last.on() {
+            let (x1, y1) = m.apply(last.x, last.y)
+            let to = if p.on() { p } else { middle(last, p) }
+            let (x, y) = m.apply(to.x, to.y)
+            out.push(.Quad { x1, y1, x, y })
+        } else if p.on() { let (x, y) = m.apply(p.x, p.y); out.push(.Line { x, y }) }
+        last = p
     }
     out.push(.Close)
 }

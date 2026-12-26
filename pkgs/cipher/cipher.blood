@@ -2,11 +2,22 @@
 /// For new formats prefer the standard library's AEADs; these are for talking to existing systems.
 namespace cipher
 
-/// A cipher over blocks of `size()` bytes. Both functions work on one block in place.
+/// A cipher over blocks of `size()` bytes, 8 or 16. All functions work in place.
 pub trait Block {
     fn size() -> u64
     fn encrypt(c: Self, mut block: [u8])
     fn decrypt(c: Self, mut block: [u8])
+
+    /// Encrypts whole blocks, each on its own. Worth writing for a cipher that is faster at several blocks together.
+    fn encrypt_all(c: Self, mut blocks: [u8]) {
+        let n = Self.size()
+        for at in 0..blocks.len() / n { c.encrypt(mut blocks[at * n..at * n + n]) }
+    }
+
+    fn decrypt_all(c: Self, mut blocks: [u8]) {
+        let n = Self.size()
+        for at in 0..blocks.len() / n { c.decrypt(mut blocks[at * n..at * n + n]) }
+    }
 }
 
 @derive(Copy)
@@ -20,7 +31,7 @@ pub enum Error {
 }
 
 priv fn counted<C: Block>(iv: [u8]) -> [u8; 16] fails { Error } {
-    if iv.len() != C.size() { fail .Length }
+    if iv.len() != C.size() || iv.len() != 8 && iv.len() != 16 { fail .Length }
     let out: [u8; 16] = [0; 16]
     for i in 0..iv.len() { out[i] = iv[i] }
     out
@@ -32,9 +43,9 @@ pub fn cbc_encrypt<C: Block>(c: C, iv: [u8], data: [u8]) -> Vec<u8> fails { Erro
     let last = counted<C>(iv)?
     let out = padded(data, n)
     for at in 0..out.len() / n {
-        for i in 0..n { last[i] ^= out[at * n + i] }
+        mix(mut last[0..n], out[at * n..at * n + n])
         c.encrypt(mut last[0..n])
-        for i in 0..n { out[at * n + i] = last[i] }
+        out.copy_from_slice(at * n, last, 0, n)
     }
     out
 }
@@ -43,13 +54,11 @@ pub fn cbc_decrypt<C: Block>(c: C, iv: [u8], data: [u8]) -> Vec<u8> fails { Erro
     let n = C.size()
     let last = counted<C>(iv)?
     if data.len() % n != 0 { fail .Partial }
-    let out: Vec<u8> = []
-    for at in 0..data.len() / n {
-        let block: [u8; 16] = [0; 16]
-        for i in 0..n { block[i] = data[at * n + i] }
-        c.decrypt(mut block[0..n])
-        for i in 0..n { out.push(block[i] ^ last[i]); last[i] = data[at * n + i] }
-    }
+    if data.is_empty() { fail .Mismatch }
+    let out: Vec<u8> = data.to_vec()
+    c.decrypt_all(mut out[..])
+    mix(mut out[0..n], last)
+    mix(mut out[n..], data)
     unpad(mut out, n)?
     out
 }
@@ -58,7 +67,7 @@ pub fn cbc_decrypt<C: Block>(c: C, iv: [u8], data: [u8]) -> Vec<u8> fails { Erro
 pub fn ecb_encrypt<C: Block>(c: C, data: [u8]) -> Vec<u8> {
     let n = C.size()
     let out = padded(data, n)
-    for at in 0..out.len() / n { c.encrypt(mut out[at * n..at * n + n]) }
+    c.encrypt_all(mut out[..])
     out
 }
 
@@ -66,9 +75,16 @@ pub fn ecb_decrypt<C: Block>(c: C, data: [u8]) -> Vec<u8> fails { Error } {
     let n = C.size()
     if data.len() % n != 0 { fail .Partial }
     let out: Vec<u8> = data.to_vec()
-    for at in 0..out.len() / n { c.decrypt(mut out[at * n..at * n + n]) }
+    c.decrypt_all(mut out[..])
     unpad(mut out, n)?
     out
+}
+
+// a の長さだけ b を足す。b の方が長くてもよい。
+priv fn mix(mut a: [u8], b: [u8]) {
+    let n = a.len()
+    for k in 0..n / 8 { std.bytes.store_u64_le_slice(mut a, 8 * k, std.bytes.load_u64_le(a, 8 * k) ^ std.bytes.load_u64_le(b, 8 * k)) }
+    for i in n / 8 * 8..n { a[i] = a[i] ^ b[i] }
 }
 
 priv fn padded(data: [u8], n: u64) -> Vec<u8> {
@@ -94,32 +110,29 @@ priv fn unpad(mut out: Vec<u8>, n: u64) fails { Error } {
 
 /// CTR with the whole block as a big-endian counter that starts at `iv`. The same call decrypts.
 pub fn ctr<C: Block>(c: C, iv: [u8], data: [u8]) -> Vec<u8> fails { Error } {
-    let counter = counted<C>(iv)?
+    let first = counted<C>(iv)?
     let out: Vec<u8> = data.to_vec()
-    stream(c, mut counter, mut out, C.size())
+    stream(c, first, mut out, C.size())
     out
 }
 
-// counter の下位 wide バイトだけを数え上げる。
-priv fn stream<C: Block>(c: C, mut counter: [u8; 16], mut data: Vec<u8>, wide: u64) {
+// first の下位 wide バイトだけを数え上げ、暗号にしたものを data に足す。
+@overflow(wrap)
+priv fn stream<C: Block>(c: C, first: [u8; 16], mut data: Vec<u8>, wide: u64) {
     let n = C.size()
-    let key: [u8; 16] = [0; 16]
-    for i in 0..data.len() {
-        if i % n == 0 {
-            key = counter
-            c.encrypt(mut key[0..n])
-            bump(mut counter, n, wide)
-        }
-        data[i] = data[i] ^ key[i % n]
+    let high = std.bytes.load_u64_be(first, 0)
+    let low = std.bytes.load_u64_be(first, n - 8)
+    let moving = if wide >= 8 { 0xffffffffffffffff } else { (1 << 8 * wide) - 1 }
+    let key: Vec<u8> = []
+    key.reserve(data.len() + n)
+    for _ in 0..(data.len() + n - 1) / n {
+        if n == 16 { key.push_u64_be(high) }
+        key.push_u64_be(low)
+        low = low & (0xffffffffffffffff ^ moving) | low + 1 & moving
+        if wide == 16 && low == 0 { high += 1 }
     }
-}
-
-priv fn bump(mut counter: [u8; 16], n: u64, wide: u64) {
-    for k in 0..wide {
-        let i = n - 1 - k
-        if counter[i] < 255 { counter[i] += 1; return }
-        counter[i] = 0
-    }
+    c.encrypt_all(mut key[..])
+    mix(mut data[..], key)
 }
 
 /// CFB with whole-block feedback.
@@ -130,12 +143,21 @@ pub fn cfb_decrypt<C: Block>(c: C, iv: [u8], data: [u8]) -> Vec<u8> fails { Erro
 priv fn feedback<C: Block>(c: C, iv: [u8], data: [u8], encrypting: bool) -> Vec<u8> fails { Error } {
     let n = C.size()
     let last = counted<C>(iv)?
-    let out: Vec<u8> = []
-    for i in 0..data.len() {
-        if i % n == 0 { c.encrypt(mut last[0..n]) }
-        let x = data[i] ^ last[i % n]
-        last[i % n] = if encrypting { x } else { data[i] }
-        out.push(x)
+    let out: Vec<u8> = data.to_vec()
+    if encrypting {
+        for at in 0..(out.len() + n - 1) / n {
+            let end = std.num.min(at * n + n, out.len())
+            c.encrypt(mut last[0..n])
+            mix(mut out[at * n..end], last)
+            for i in 0..end - at * n { last[i] = out[at * n + i] }
+        }
+    } else {
+        // 1 つ前の暗号文を暗号にしたものを足すので、まとめて計算できる。
+        let key: Vec<u8> = last[0..n].to_vec()
+        key.push_bytes(data)
+        key.truncate((data.len() + n - 1) / n * n)
+        c.encrypt_all(mut key[..])
+        mix(mut out[..], key)
     }
     out
 }
@@ -150,15 +172,15 @@ pub fn cmac<C: Block>(c: C, data: [u8]) -> Vec<u8> {
     let whole = data.len() > 0 && data.len() % n == 0
     if !whole { double(mut key, n) }
     let blocks = if data.is_empty() { 1 } else { (data.len() + n - 1) / n }
-    for at in 0..blocks {
-        for i in 0..n {
-            let k = at * n + i
-            if k < data.len() { last[i] ^= data[k] }
-            if k == data.len() { last[i] ^= 0x80 }
-            if at + 1 == blocks { last[i] ^= key[i] }
-        }
+    for at in 0..blocks - 1 {
+        mix(mut last[0..n], data[at * n..at * n + n])
         c.encrypt(mut last[0..n])
     }
+    let rest = data[(blocks - 1) * n..]
+    for i in 0..rest.len() { last[i] ^= rest[i] }
+    if !whole { last[rest.len()] ^= 0x80 }
+    mix(mut last[0..n], key)
+    c.encrypt(mut last[0..n])
     last[0..n].to_vec()
 }
 
@@ -175,8 +197,8 @@ pub fn ccm_seal<C: Block>(c: C, nonce: [u8], extra: [u8], data: [u8], tag: u64 =
     let mac = ccm_mac<C>(c, nonce, extra, data, tag)?
     let counter = ccm_counter(nonce)
     let out: Vec<u8> = mac.to_vec()
-    for x in data { out.push(x) }
-    stream(c, mut counter, mut out, 15 - nonce.len())
+    out.push_bytes(data)
+    stream(c, counter, mut out, 15 - nonce.len())
     let sealed: Vec<u8> = out[16..out.len()].to_vec()
     for i in 0..tag { sealed.push(out[i]) }
     sealed
@@ -188,9 +210,9 @@ pub fn ccm_open<C: Block>(c: C, nonce: [u8], extra: [u8], sealed: [u8], tag: u64
     let n = sealed.len() - tag
     let out: Vec<u8> = [0 for _ in 0..16]
     for i in 0..tag { out[i] = sealed[n + i] }
-    for x in sealed[0..n] { out.push(x) }
+    out.push_bytes(sealed[0..n])
     let counter = ccm_counter(nonce)
-    stream(c, mut counter, mut out, 15 - nonce.len())
+    stream(c, counter, mut out, 15 - nonce.len())
     let data: Vec<u8> = out[16..out.len()].to_vec()
     let mac = ccm_mac<C>(c, nonce, extra, data, tag)?
     if !std.crypto.ct_eq(mac[0..tag], out[0..tag]) { fail .Mismatch }
@@ -232,10 +254,14 @@ priv fn ccm_mac<C: Block>(c: C, nonce: [u8], extra: [u8], data: [u8], tag: u64) 
 
 // 足りない分は 0 で埋めたものとして、CBC でまとめる。
 priv fn absorb<C: Block>(c: C, mut mac: [u8; 16], data: [u8]) {
-    for i in 0..data.len() {
-        mac[i % 16] ^= data[i]
-        if i % 16 == 15 || i + 1 == data.len() { c.encrypt(mut mac) }
+    for at in 0..data.len() / 16 {
+        mix(mut mac, data[16 * at..16 * at + 16])
+        c.encrypt(mut mac)
     }
+    let rest = data[data.len() / 16 * 16..]
+    if rest.is_empty() { return }
+    for i in 0..rest.len() { mac[i] ^= rest[i] }
+    c.encrypt(mut mac)
 }
 
 /// Wraps a key under another (RFC 3394): the result is 8 bytes longer. The key's length is a multiple of 8, 16 or more.

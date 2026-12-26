@@ -50,24 +50,64 @@ priv enum Waiting { And, Or, Open { at: u64 } }
 pub struct License { id: str, name: str, fsf_libre: bool, osi_approved: bool, deprecated: bool, copyleft: bool, gnu: bool }
 
 pub fn license(id: str) -> Option<License> {
-    let i = search(id, LICENSES.len()) { i => LICENSES[i].0 } ?? return .None
+    let i = listed(id) ?? return .None
     let (id, name, flags) = LICENSES[i]
     .Some(License {
         id: id.clone(), name: name.clone(), fsf_libre: flags & 1 != 0, osi_approved: flags & 2 != 0,
-        deprecated: flags & 4 != 0, copyleft: flags & 8 != 0, gnu: flags & 16 != 0,
+        deprecated: flags & DEPRECATED != 0, copyleft: flags & 8 != 0, gnu: flags & GNU != 0,
     })
 }
 
-priv fn search(id: str, count: u64, name: |u64| -> str) -> Option<u64> {
-    let wanted = std.text.ascii_lower_str(id)
-    let (low, high) = (0u64, count)
+// 初めの 8 文字を、小文字にして上から詰めたもの。大小の順は文字列としての順と同じ。
+priv fn head(id: [u8]) -> u64 {
+    let k: u64 = 0
+    for i in 0..8 { k = k << 8 | (if i < id.len() { std.text.ascii_lower(id[i]) } else { 0 }).to_u64() }
+    k
+}
+
+priv const LICENSE_HEADS: [u64; 747] = license_heads()
+priv const EXCEPTION_HEADS: [u64; 86] = exception_heads()
+
+priv fn license_heads() -> [u64; 747] {
+    let t: [u64; 747] = [0; 747]
+    for i in 0..747 { t[i] = head(LICENSES[i].0) }
+    t
+}
+
+priv fn exception_heads() -> [u64; 86] {
+    let t: [u64; 86] = [0; 86]
+    for i in 0..86 { t[i] = head(EXCEPTIONS[i]) }
+    t
+}
+
+priv fn listed(id: view str) -> Option<u64> {
+    let i = place(id, LICENSE_HEADS) { i => precedes(LICENSES[i].0, id) }
+    if i < LICENSES.len() && std.text.eq_ignore_ascii_case(LICENSES[i].0, id) { .Some(i) } else { .None }
+}
+
+priv fn listed_exception(id: view str) -> Option<u64> {
+    let i = place(id, EXCEPTION_HEADS) { i => precedes(EXCEPTIONS[i], id) }
+    if i < EXCEPTIONS.len() && std.text.eq_ignore_ascii_case(EXCEPTIONS[i], id) { .Some(i) } else { .None }
+}
+
+// id より前にあるものの数。初めの 8 文字が同じときだけ、名前を見に行く。
+priv fn place(id: [u8], heads: [u64], precedes: |u64| -> bool) -> u64 {
+    let key = head(id)
+    let (low, high) = (0u64, heads.len())
     while low < high {
         let mid = (low + high) / 2
-        let here = std.text.ascii_lower_str(name(mid))
-        if here == wanted { return .Some(mid) }
-        if here < wanted { low = mid + 1 } else { high = mid }
+        if heads[mid] < key || (heads[mid] == key && precedes(mid)) { low = mid + 1 } else { high = mid }
     }
-    .None
+    low
+}
+
+// 初めの 8 文字が同じ 2 つの、大文字と小文字を区別しない順で a が先か。
+priv fn precedes(a: [u8], b: [u8]) -> bool {
+    for i in 8..std.num.min(a.len(), b.len()) {
+        let (x, y) = (std.text.ascii_lower(a[i]), std.text.ascii_lower(b[i]))
+        if x != y { return x < y }
+    }
+    a.len() < b.len()
 }
 
 priv fn is_name(c: u8) -> bool { std.text.is_ascii_digit(c) || (c | 32) >= 'a' && (c | 32) <= 'z' || c == '-' || c == '.' }
@@ -103,7 +143,8 @@ priv fn loose(s: str, at: u64) -> Option<(str, u64)> {
     .None
 }
 
-priv enum Token { And, Or, With, Open, Close, Plus, License(str), Reference(str), Addition(str) }
+// License は一覧での番号。
+priv enum Token { And, Or, With, Open, Close, Plus, License(u64), Reference(str), Addition(str) }
 
 // 空白を飛ばした後の at から 1 語を読み、at をその後ろへ進める。
 priv fn token(s: str, mut at: u64, lax: bool) -> Token fails { Error } {
@@ -125,14 +166,14 @@ priv fn token(s: str, mut at: u64, lax: bool) -> Token fails { Error } {
         "WITH" | "with" => return .With
         _ => {}
     }
-    if license(word) is .Some(l) { return .License(l.id) }
-    if search(word, EXCEPTIONS.len(), { i => EXCEPTIONS[i] }) is .Some(i) { return .Addition(EXCEPTIONS[i].clone()) }
+    if listed(word) is .Some(i) { return .License(i) }
+    if listed_exception(word) is .Some(i) { return .Addition(EXCEPTIONS[i].clone()) }
     if is_reference(word, "LicenseRef-") { return .Reference(word.clone()) }
     if is_reference(word, "AdditionRef-") { return .Addition(word.clone()) }
     if !lax { fail .Unknown { at: start } }
     let (id, end) = loose(s, start) ?? fail .Unknown { at: start }
     at = end
-    .License(id)
+    .License(listed(id) ?? fail .Unknown { at: start })
 }
 
 // 直前に読んだもの。Operator は式の初めと開き括弧の後も含む。
@@ -165,11 +206,11 @@ pub fn parse(s: str, lax: bool = false) -> Expression fails { Error } {
             _ => before != .Operator && before != .With
         }
         if !fits { fail .Unexpected { at: start } }
-        before = match next {
-            .License(id) => { terms.push(listed(id, lax, start)?); steps.push(.Term); .License }
-            .Reference(id) => { terms.push(Term { id: id.clone(), later: false, addition: .None }); steps.push(.Term); .Reference }
+        before = match move next {
+            .License(i) => { terms.push(asked(i, lax, start)?); steps.push(.Term); .License }
+            .Reference(id) => { terms.push(Term { id: id, later: false, addition: .None }); steps.push(.Term); .Reference }
             .Open => { waiting.push(.Open { at: start }); .Operator }
-            .Addition(id) => { terms[terms.len() - 1].addition = .Some(id.clone()); .Whole }
+            .Addition(id) => { terms[terms.len() - 1].addition = .Some(id); .Whole }
             .Plus => {
                 if spaced { fail .Plus { at: start } }
                 add_later(mut terms[terms.len() - 1], lax, start)?
@@ -201,16 +242,24 @@ priv fn close(mut steps: Vec<Step>, mut waiting: Vec<Waiting>) -> bool {
     false
 }
 
-priv fn listed(id: str, lax: bool, at: u64) -> Term fails { Error } {
-    let l = license(id) ?? fail .Unknown { at }
-    if l.deprecated && !lax { fail .Deprecated { at } }
-    let only = "${id}-only"
-    Term { id: if lax && l.gnu && license(only) is .Some(_) { only } else { l.id }, later: false, addition: .None }
+// 旗のうち、廃止と GNU。
+priv const DEPRECATED: u8 = 4
+priv const GNU: u8 = 16
+
+priv fn asked(i: u64, lax: bool, at: u64) -> Term fails { Error } {
+    let flags = LICENSES[i].2
+    if flags & DEPRECATED != 0 && !lax { fail .Deprecated { at } }
+    let t = Term { id: LICENSES[i].0.clone(), later: false, addition: .None }
+    if lax && flags & GNU != 0 {
+        let only = "${t.id}-only"
+        if listed(only) is .Some(_) { t.id = only }
+    }
+    t
 }
 
 priv fn add_later(mut t: Term, lax: bool, at: u64) fails { Error } {
-    let l = license(t.id) ?? return
-    if !l.gnu { t.later = true; return }
+    let i = listed(t.id) ?? return
+    if LICENSES[i].2 & GNU == 0 { t.later = true; return }
     if !lax || !t.id.ends_with("-only") { fail .Plus { at } }
     t.id = "${t.id[0..t.id.len() - 5]}-or-later"
 }
@@ -224,9 +273,9 @@ pub fn term(s: str) -> Term fails { Error } {
 
 /// Whether accepting this license meets what an expression asks for: the same license, or a later version where `+` allows it.
 pub fn Term.satisfies(accepted: Term, asked: Term) -> bool {
+    if accepted.id != asked.id && !asked.later { return false }
     if accepted.addition != asked.addition { return false }
     if accepted.id == asked.id { return true }
-    if !asked.later { return false }
     // LPPL だけは、版に文字が付く。
     if accepted.id.starts_with("LPPL-") && asked.id.starts_with("LPPL-") { return accepted.id > asked.id }
     let have = accepted.id.split("-")

@@ -36,6 +36,10 @@ crates-test:
 crates-tables *args:
     cd tests/crates && cargo run --release --locked --bin tables -- "$@"
 
+# 移植と元の crate の速さを、出力が同じことを確かめながら比べる
+crates-bench *args:
+    python3 bench/crates.py "$@"
+
 ports-bench *args:
     python3 bench/ports.py "$@"
 
@@ -238,6 +242,18 @@ wasm-rt-bench *args:
 
 wasm-rt-bench-async *args:
     python3 bench/wasm_async.py "$@"
+
+# Blood の公開関数を JavaScript から呼ぶための接着コード（pkgs/wasm_bind/README.md）。
+wasm-bind *args:
+    blood run --release blood_libs.wasm_bind.main -- "$@"
+
+wasm-bind-test:
+    python3 tests/wasm_bind/check.py
+    python3 tests/wasm_bind/declarations.py dist/wasm-bind
+    python3 tests/wasm_bind/packages.py
+
+wasm-bind-bench *args:
+    python3 bench/wasm_bind/run.py "$@"
 
 # 公開用のタグ。引数なしでは前の公開からの変化を示すだけで、--bump で版を上げ、--push でタグを付ける。
 tags *args:

@@ -4,10 +4,17 @@ namespace distr
 priv const PI: f64 = 3.141592653589793
 priv const SCALE: f64 = 0.00000000000000011102230246251565
 
+// ここから standard_exponential までは必ず展開させる。生成器を渡す呼び出しが 1 つでも残ると、その状態がレジスターに載らない。
+@inline(always)
 priv fn unit<R: rng.Source>(mut r: R) -> f64 { rng.unit(mut r) }
 
 // 0 も 1 も含まない。
-priv fn open<R: rng.Source>(mut r: R) -> f64 { ((r.next() >> 12).to_f64() * 2.0 + 1.0) * SCALE }
+@inline(always)
+priv fn open<R: rng.Source>(mut r: R) -> f64 { centered(r.next()) }
+
+// 上位の 52 ビットを仮数に置いて 1 以上 2 未満の数を作り、目盛りの真ん中が 0 と 1 の間に来るようにずらす。丸めは起きない。
+@inline(always)
+priv fn centered(bits: u64) -> f64 { std.f64.from_bits(bits >> 12 | 0x3ff0000000000000) - (1.0 - SCALE) }
 
 // 0 は含まず、1 は含む。
 priv fn positive<R: rng.Source>(mut r: R) -> f64 { ((r.next() >> 11) + 1).to_f64() * SCALE }
@@ -34,11 +41,13 @@ priv fn steps(edge: f64, area: f64, density: (f64) -> f64, inverse: (f64) -> f64
 }
 
 /// The standard normal distribution: mean 0, standard deviation 1.
+@inline(always)
 pub fn standard_normal<R: rng.Source>(mut r: R) -> f64 {
     loop {
         let bits = r.next()
         let i = bits & 255
-        let u = (bits >> 12).to_f64() * 4.0 * SCALE - 1.0
+        // 2 以上 4 未満の数を作り、-1 以上 1 未満へずらす。
+        let u = std.f64.from_bits(bits >> 12 | 0x4000000000000000) - 3.0
         let x = u * NORMAL.x[i]
         if x.abs() < NORMAL.x[i + 1] { return x }
         if i == 0 {
@@ -56,12 +65,12 @@ pub fn standard_normal<R: rng.Source>(mut r: R) -> f64 {
 }
 
 /// The exponential distribution of rate 1.
+@inline(always)
 pub fn standard_exponential<R: rng.Source>(mut r: R) -> f64 {
     loop {
         let bits = r.next()
         let i = bits & 255
-        let u = ((bits >> 12).to_f64() * 2.0 + 1.0) * SCALE
-        let x = u * EXPONENTIAL.x[i]
+        let x = centered(bits) * EXPONENTIAL.x[i]
         if x < EXPONENTIAL.x[i + 1] { return x }
         if i == 0 { return EXPONENTIAL_EDGE - unit(mut r).ln() }
         if EXPONENTIAL.f[i + 1] + (EXPONENTIAL.f[i] - EXPONENTIAL.f[i + 1]) * unit(mut r) < (0.0 - x).exp() { return x }

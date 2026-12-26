@@ -1,0 +1,166 @@
+namespace wasm_bind
+
+priv fn one(text: str, options: Options = Options {}) -> Output fails { Error } { bind([Source { path: "src/demo.blood", text: "namespace demo\n$text" }], options)? }
+
+/// なぜ渡せないかと、その場所。
+priv fn refusal(text: str) -> str {
+    try {
+        let _ = one(text)?
+        "渡せた"
+    } catch { e => "${e.line}:${e.column} ${e.reason}" }
+}
+
+test "渡せない宣言は、場所と理由を挙げて断る" {
+    assert refusal("pub fn f(x: u32) -> u32 { x }") == "渡せた"
+    assert refusal("pub fn f<T>(x: T) -> T { x }") == "2:5 `f` is generic: wrap it in a function with types"
+    assert refusal("pub fn f(x: Other) {}") == "2:13 `Other` isn't a type of the files given"
+    assert refusal("pub fn f(x: u32,\n  y: simd<u8, 16>) {}") == "3:6 a type `simd` can't cross"
+    assert refusal("pub struct P { x: f64 }\npub fn f(mut p: P) {}") == "渡せた"
+    assert refusal("/// @value\npub struct P { x: f64 }\npub fn f(mut p: P) {}") == "4:17 a change to `p` would be lost: only lists of numbers and objects go back. Return the new value instead"
+    assert refusal("pub fn f(xs: Option<Option<u8>>) {}") == "2:14 JavaScript can't tell `.None` from what's inside this `Option`"
+    assert refusal("pub struct K { x: u8 }\npub fn f(m: Map<K, u8>) {}") == "3:13 JavaScript compares keys by identity: they can only be numbers, `str` or `bool`"
+    assert refusal("pub struct C { priv x: u8 }\npub fn f(cs: [C]) {}") == "3:15 `demo.C` crosses as an object (it has private parts): it can only be a parameter by itself, or part of a result"
+    assert refusal("pub fn f() needs { std.sys.Clock } {}") == "2:5 `demo.f` needs `std.sys.Clock`, which isn't a service of the files given: declare one that JavaScript can give"
+    assert refusal("pub struct C { priv x: u8 }\npub fn C.free(move c: C) {}") == "3:5 `demo.C.free` would hide the `free` that every object has"
+    assert refusal("pub fn f_a() {}\npub fn fA() {}") == "3:5 another function is also called `fA` in JavaScript"
+    assert refusal("pub struct BloodError { x: u8 }\npub fn f(e: BloodError) {}") == "3:13 `demo.BloodError`: something else is also called `BloodError` in JavaScript"
+    assert refusal("pub enum E { A { tag: u8 } }\npub fn f(e: E) {}") == "3:13 `demo.E`: the field `tag` of `A` would hide the name of the variant"
+}
+
+test "値で渡せない型は、オブジェクトになる" {
+    assert !one("pub struct A { x: u8 }\npub fn f(a: A) {}")?.script.contains("class A")
+    for text in ["pub struct A { x: u8 }\npub fn A.f(mut a: A) {}", "/// @object\npub struct A { x: u8 }\npub fn f(a: A) {}", "pub struct A { f: fn() -> () }\npub fn f(a: A) {}", "pub struct A { x: u8, priv y: u8 }\npub fn f(a: A) {}"] {
+        assert one(text)?.script.contains("export class A")
+    }
+    // ほかの値の中にもあるなら、値のまま。
+    assert refusal("pub struct A { x: u8 }\npub struct B { a: A }\npub fn f(mut a: A, b: B) {}").contains("a change to `a` would be lost")
+}
+
+test "渡せない型を含む型も渡せない" {
+    assert refusal("/// @value\npub struct A { b: B }\n/// @value\npub struct B { a: Vec<A>, f: fn() -> () }\npub fn f(a: A) {}") == "6:13 `demo.A`: `demo.B`: a type `fn` can't cross"
+    assert refusal("pub struct V { priv x: [u8] }\npub struct A { v: V }\npub fn f(a: A) {}") == "4:13 `demo.A`: it keeps a view of what it was made from, which is gone after the call"
+    assert refusal("pub linear struct L { x: u8 }\npub fn f(l: L) {}") == "3:13 `demo.L`: it is linear, and JavaScript can't be made to use it up"
+    assert refusal("pub fn f(x: Option<view str>) {}") == "2:25 a view can't be kept: use the type itself"
+    assert refusal("pub struct A { next: Option<A> }\npub fn f(a: A) {}") == "渡せた"
+}
+
+test "JavaScript の関数は、読むだけで失敗しないものに限る" {
+    assert refusal("pub fn f(g: u32 -> u32) {}") == "渡せた"
+    assert refusal("pub fn f(g: Vec<u32 -> u32>) {}") == "2:17 a function can only be a parameter"
+    assert refusal("pub fn f() -> u32 -> u32 {}").contains("a function can only be a parameter")
+    assert refusal("pub service S { fn f() fails { std.NotFound }; }").contains("can only fail with a struct whose one field is `message: str`")
+}
+
+test "飛ばすように言えば、渡せるものだけを書く" {
+    let out = one("pub fn f<T>(x: T) {}\npub fn g() {}", Options { skip: true })?
+    assert out.skipped.len() == 1 && out.skipped[0].path == "src/demo.blood" && out.skipped[0].line == 2
+    assert out.script.contains("export function g()") && !out.script.contains("function f(")
+}
+
+test "オブジェクトの表は、中身が値だけだと分かるときに、鍵を計算しない形で開く" {
+    let known = "pub struct A { priv b: B, priv next: Vec<A> }\npriv struct B { x: Map<str, C> }\npriv enum C { D(f64), E { n: u8 } }\npub fn f(a: A) {}"
+    assert one(known)?.glue.contains("try_box_new_shared_with_key")
+    for text in ["pub struct A { priv f: u8 -> u8 }", "pub struct A { priv b: B }\npriv struct B { f: Option<u8 -> u8> }", "pub struct A { priv b: B }\npriv struct B<T> { x: T }", "pub struct A { priv b: other.B }", "pub struct A { priv x: simd<u8, 16> }"] {
+        let glue = one("$text\npub fn f(a: A) {}")?.glue
+        assert glue.contains("std.hot.box_new<") && !glue.contains("shared")
+    }
+}
+
+test "使う部品だけを書く" {
+    let out = one("pub fn add(a: f64, b: f64) -> f64 { a + b }")?
+    assert !out.script.contains("TextDecoder") && !out.script.contains("$$enter") && !out.script.contains("BloodError")
+    assert !out.glue.contains("Object") && !out.glue.contains("Js")
+    assert out.types.contains("export function add(a: number, b: number): number;")
+    assert out.script.len() < 5000
+}
+
+test "書いたパッケージの名前と、元のパッケージへの依存" {
+    let out = one("pub fn f() {}")?
+    assert out.package == "demo_wasm" && out.manifest.contains("Dep { name: \"demo\", caps: [] }") && out.glue.contains("namespace demo_wasm\n")
+    let nested = bind([Source { path: "a.blood", text: "namespace shop.cart\npub fn f() {}" }], Options { package: "store" })?
+    assert nested.package == "shop_cart_wasm" && nested.manifest.contains("Dep { name: \"store\", caps: [] }") && nested.glue.contains("shop.cart.f()")
+}
+
+test "名前空間の無いファイルは断る" {
+    assert (try bind([Source { path: "a.blood", text: "pub fn f() {}" }])).ok() is .None
+}
+
+test "途中で切れたファイルでも、読むのを止めない" {
+    let text = r#"
+/// d @skip
+@derive(Copy)
+pub struct S { priv x: u8 = 1, y: Vec<(u8, [f32; 3])> = [] }
+pub enum E { A(u8), B { x: str = "a $b \" }, C }
+pub fn S.f(mut s: S, g: (u8, E) -> Option<E> = { a, b => .None }) -> [u8] from { s } needs { P } fails { E, std.NotFound } { /* } */ s.x }
+pub service P { fn q(x: r#str) -> u8 fails { S }; }
+pub const N: u64 = 0x10_u64"#
+    for n in 0..text.len() { assert !refusal(text[..n]).is_empty() }
+}
+
+test "JavaScript での名前" {
+    assert camel("snake_case_name") == "snakeCaseName" && camel("_private") == "_private" && camel("x") == "x" && camel("a_1") == "a1"
+    assert variable("class") == "class_" && variable("r#if") == "if_" && variable("in_") == "in_" && variable("item") == "item"
+    assert quoted("it's\\\n") == "'it\\'s\\\\\\n'"
+    assert mentions("a $$b1 c", "$$b") == false && mentions("a $$b1 $$b", "$$b")
+}
+
+test "宣言を一覧にする" {
+    let text = "namespace demo\npub fn f() {}\npriv fn g() {}\npub struct A { x: u8 }\npub fn A.go(a: A) {}\npub service S { fn h(); }\n"
+    assert declarations([Source { path: "a", text }])? == "fn demo.f\nfn demo.A.go\ntype demo.A\nservice demo.S\n"
+}
+
+/// 大域変数が `global`、輸出が `names` の関数のモジュール。
+priv fn tiny(global: [u8], names: [str]) -> std.bytes.Bytes {
+    let w = std.bytes.Bytes.from_vec(b"\0asm\x01\0\0\0".to_vec())
+    w.push_bytes(b"\x06")
+    push_number(mut w, global.len() + 1)
+    w.push_byte(1)
+    w.push_bytes(global)
+    let e = std.bytes.Bytes.new()
+    push_number(mut e, names.len())
+    for n in names {
+        push_number(mut e, n.len())
+        e.push_str(n)
+        e.push_bytes(b"\0\0")
+    }
+    w.push_byte(7)
+    push_number(mut w, e.len())
+    w.push_bytes(e.view_of())
+    w.push_bytes(b"\x0a\x01\0")
+    w
+}
+
+test "仕上げは、輸出の表に 1 つ足す" {
+    let stack = b"\x7f\x01\x41\x80\x80\xc0\0\x0b"
+    let before = tiny(stack, ["f", "a_name"])
+    let after = finish(before.view_of())?
+    assert after.len() == before.len() + 1 + 15 + 2
+    let expected = tiny(stack, ["f", "a_name", "__stack_pointer"])
+    // 足した項目は、関数 (0) ではなく大域変数 (3) の 0 番。
+    let end = expected.len() - 5
+    assert after.view_of()[..end] == expected.view_of()[..end] && after.view_of()[end] == 3 && after.view_of()[end + 1..] == expected.view_of()[end + 1..]
+    assert finish(after.view_of())?.view_of() == after.view_of()
+}
+
+test "表が 128 バイトを超えても、長さを書き直せる" {
+    let names: Vec<str> = []
+    for i in 0..20 { names.push("name_$i") }
+    let before = tiny(b"\x7f\x01\x41\0\x0b", names)
+    let after = finish(before.view_of())?
+    assert after.len() == before.len() + 18 && finish(after.view_of())?.view_of() == after.view_of()
+}
+
+test "仕上げられないモジュールは断る" {
+    assert reason(b"not wasm") == "it isn't a WebAssembly module"
+    assert reason(b"\0asm\x01\0\0\0") == "it has nothing that JavaScript can call"
+    assert reason(tiny(b"\x7f\0\x41\0\x0b", ["f"]).view_of()) == "its first global isn't the stack pointer"
+    let whole = tiny(b"\x7f\x01\x41\0\x0b", ["f"])
+    for n in 9..whole.len() - 3 { assert reason(whole.view_of()[..n]).len() > 5 }
+}
+
+priv fn reason(d: [u8]) -> str {
+    try {
+        let _ = finish(d)?
+        ""
+    } catch { e => e.reason.clone() }
+}
