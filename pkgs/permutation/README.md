@@ -24,8 +24,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `apply` | Move 5,000 numbers to an order and back | `permutation` 0.4.1 | 1.34 |
-| `sort` | The order that sorts 5,000 numbers | `permutation` 0.4.1 | 1.24 |
+| `apply` | Move 5,000 numbers to an order and back | `permutation` 0.4.1 | 0.98 |
+| `sort` | The order that sorts 5,000 numbers | `permutation` 0.4.1 | 2.07 |
 <!-- /speed -->
 
 ## Differences from the crate

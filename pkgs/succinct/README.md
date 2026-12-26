@@ -27,6 +27,18 @@ w.quantile(2, 5, 1) // => .Some(3)
 w.count_below(0, 5, 4) // => 3
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `elias_fano` | Pack 10,000 rising numbers, read them, find 5,000 others | `sucds` 0.11.0 | 2.25 |
+| `rank_select` | 10,000 ranks and selects in 256 K bits | `sucds` 0.11.0 | 1.21 |
+| `wavelet` | Ranks, selects and medians in 10,000 numbers | `sucds` 0.11.0 | 0.99 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 | Here | In the crate |

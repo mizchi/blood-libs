@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | 200 queries | `serde_qs` 1.1.3 | 1.38 |
+| `parse` | 200 queries | `serde_qs` 1.1.3 | 1.21 |
 <!-- /speed -->
 
 ## Differences from the crate

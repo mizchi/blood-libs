@@ -19,6 +19,16 @@ recent.remove(a) // => .Some("a")
 recent.contains(a) // => false
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `move` | Move each of 5,000 items after another, remove half, walk | `dlv-list` 0.6.0 | 0.91 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 Where an item no longer exists, `insert_after`, `move_after` and the like fail with `Gone`. The crate stops the program there. `move_to_front` and `move_to_back` are new. There is no way to split a list or to move the items of one list into another.

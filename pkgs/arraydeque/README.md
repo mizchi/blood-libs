@@ -24,7 +24,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `queue` | 10,000 pushes and pops at both ends | `arraydeque` 0.5.1 | 0.92 |
+| `queue` | 10,000 pushes and pops at both ends | `arraydeque` 0.5.1 | 0.71 |
 <!-- /speed -->
 
 ## Differences from the crate

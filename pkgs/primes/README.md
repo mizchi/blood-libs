@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `is_prime` | 1,000 odd numbers of 56 bits | `primal-check` 0.3.4 | 3.47 |
+| `is_prime` | 1,000 odd numbers of 56 bits | `primal-check` 0.3.4 | 16.49 |
 <!-- /speed -->
 
 ## Differences from the crate

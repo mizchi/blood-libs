@@ -26,6 +26,18 @@ t.join(0, 10).sum // => 345
 t.join(4, 8).min // => 6
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `fenwick` | Add to 5,000 of 4,096 numbers, sum a prefix each time | `ac-library-rs` 0.2.0 | 0.83 |
+| `join` | Set 5,000 of 4,096 numbers, ask for the least of a range each time | `ac-library-rs` 0.2.0 | 1.11 |
+| `lazy` | 2,000 changes and queries of ranges of 4,096 numbers | `ac-library-rs` 0.2.0 | 0.78 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 From the crate come `SegmentTree`, `LazySegmentTree` and `Fenwick` (`FenwickTree`). The other parts of the library are not here: for graphs there is `pkg/graph`, for connected groups [`union_find`](../union_find), and for text [`suffix_array`](../suffix_array).

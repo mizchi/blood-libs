@@ -29,6 +29,18 @@ let kept = lists.keep([b])
 lists.len(kept[0]) // => 3
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `map` | Insert 5,000 entries keeping every version, read them from the last | `rpds` 1.2.1 | 5.06 |
+| `sorted` | Insert 5,000 entries in order of keys, keeping every version | `rpds` 1.2.1 | 5.38 |
+| `vector` | Push 5,000 items and change each, keeping every version | `rpds` 1.2.1 | 11.08 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 A version is a small value that can be copied. The contents of all versions are in one `Maps`, `SortedMaps` or `Vectors`, which every call gets. Nothing is counted or freed on the way, which makes changes quicker, but memory only comes back through `keep`: it takes the versions that are still needed and drops what the others used.

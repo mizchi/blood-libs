@@ -19,6 +19,16 @@ let back = suffix_array.unwind(wound, row) ?? []
 std.text.from_utf8(back)? // => "banana"
 ```
 
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `sort` | Sort the suffixes of a text of 100 KB | `divsufsort` 2.0.0 | 1.19 |
+<!-- /speed -->
+
 ## Differences from the crate
 
 The order of the endings is the same, but it is found in another way: by SA-IS, whose time grows evenly with the length for any text. The crate translates `libdivsufsort` from C.

@@ -33,7 +33,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `select` | Four selectors on a page of 40 KiB | `scraper` 0.27.0 | 1.02 |
+| `select` | Four selectors on a page of 40 KiB | `scraper` 0.27.0 | 1.11 |
 <!-- /speed -->
 
 ## Differences from the crate

@@ -31,7 +31,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `lookup` | 1,000 addresses, 200 networks | `maxminddb` 0.34.1 | 0.99 |
+| `lookup` | 1,000 addresses, 200 networks | `maxminddb` 0.34.1 | 1.18 |
 <!-- /speed -->
 
 ## Differences from the crate
