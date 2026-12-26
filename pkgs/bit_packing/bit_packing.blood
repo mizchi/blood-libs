@@ -1,0 +1,228 @@
+/// Lists of small numbers in as few bits as the largest one needs, packed and unpacked in blocks with SIMD. Made for the sorted lists of numbers in a search index.
+namespace bit_packing
+
+/// How many streams of bits lie side by side in a block. The same choice is needed to unpack.
+@derive(Copy, Eq, Show)
+pub enum Lanes {
+    /// Blocks of 32 numbers.
+    One
+    /// Blocks of 128 numbers.
+    Four
+    /// Blocks of 256 numbers.
+    Eight
+}
+
+/// How many numbers a block has.
+pub fn Lanes.block_len(l: Lanes) -> u64 { match l { .One => 32, .Four => 128, .Eight => 256 } }
+
+/// How many bytes a block takes.
+pub fn Lanes.packed_len(l: Lanes, bits: u32) -> u64 { l.block_len() * bits.to_u64() / 8 }
+
+/// How many bits the largest of the numbers needs.
+@inline
+pub fn width(xs: [u32]) -> u32 {
+    let all = 0u32
+    for x in xs { all |= x }
+    32 - all.leading_zeros()
+}
+
+/// How many bits the largest step between neighbours needs. `before` is the number before the first one, or 0.
+@overflow(wrap)
+pub fn width_sorted(xs: [u32], before: u32) -> u32 {
+    if xs.is_empty() { return 0 }
+    let all = xs[0] - before
+    for i in 1..xs.len() { all |= xs[i] - xs[i - 1] }
+    32 - all.leading_zeros()
+}
+
+/// Like `width_sorted`, for numbers that all differ, so that a step of 1 is kept as 0. `before` is `.None` at the start of a list.
+@overflow(wrap)
+pub fn width_strictly_sorted(xs: [u32], before: Option<u32>) -> u32 {
+    if xs.is_empty() { return 0 }
+    let all = xs[0] - from_none(before) - 1
+    for i in 1..xs.len() { all |= xs[i] - xs[i - 1] - 1 }
+    32 - all.leading_zeros()
+}
+
+priv fn from_none(before: Option<u32>) -> u32 { before ?? 0xffff_ffff }
+
+/// Adds one block to `out`. Bits above `bits` are dropped.
+pub fn pack(lanes: Lanes, xs: [u32], bits: u32, mut out: Vec<u8>) requires xs.len() == lanes.block_len() requires bits <= 32 {
+    let at = out.len()
+    out.resize_u8(at + lanes.packed_len(bits), 0)
+    let all = out.view_of_mut()
+    pack_block(lanes, xs, bits, mut all[at..])
+}
+
+/// Adds one block of rising numbers as the steps between them.
+pub fn pack_sorted(lanes: Lanes, xs: [u32], before: u32, bits: u32, mut out: Vec<u8>) requires xs.len() == lanes.block_len() requires bits <= 32 {
+    pack_steps(lanes, xs, before, 0, bits, mut out)
+}
+
+/// Like `pack_sorted`, for numbers that all differ.
+pub fn pack_strictly_sorted(lanes: Lanes, xs: [u32], before: Option<u32>, bits: u32, mut out: Vec<u8>) requires xs.len() == lanes.block_len() requires bits <= 32 {
+    pack_steps(lanes, xs, from_none(before), 1, bits, mut out)
+}
+
+/// Fills `out` with one block from the start of `bytes`.
+pub fn unpack(lanes: Lanes, bytes: [u8], bits: u32, mut out: [u32]) requires out.len() == lanes.block_len() requires bits <= 32 requires bytes.len() >= lanes.packed_len(bits) {
+    if bits == 0 { out.fill(0); return }
+    match lanes {
+        .One => unpack_rows<u32>(bytes, bits, mut out)
+        .Four => unpack_rows<Four>(bytes, bits, mut out)
+        .Eight => unpack_rows<Eight>(bytes, bits, mut out)
+    }
+}
+
+/// Undoes `pack_sorted`.
+pub fn unpack_sorted(lanes: Lanes, bytes: [u8], before: u32, bits: u32, mut out: [u32]) requires out.len() == lanes.block_len() requires bits <= 32 requires bytes.len() >= lanes.packed_len(bits) {
+    unpack(lanes, bytes, bits, mut out)
+    add_up(mut out, before, 0)
+}
+
+/// Undoes `pack_strictly_sorted`.
+pub fn unpack_strictly_sorted(lanes: Lanes, bytes: [u8], before: Option<u32>, bits: u32, mut out: [u32]) requires out.len() == lanes.block_len() requires bits <= 32 requires bytes.len() >= lanes.packed_len(bits) {
+    unpack(lanes, bytes, bits, mut out)
+    add_up(mut out, from_none(before), 1)
+}
+
+@overflow(wrap)
+priv fn pack_steps(lanes: Lanes, xs: [u32], before: u32, least: u32, bits: u32, mut out: Vec<u8>) {
+    let steps: [u32; 256] = [0; 256]
+    let last = before
+    for i in 0..xs.len() {
+        steps[i] = xs[i] - last - least
+        last = xs[i]
+    }
+    let at = out.len()
+    out.resize_u8(at + lanes.packed_len(bits), 0)
+    let all = out.view_of_mut()
+    pack_block(lanes, steps[..xs.len()], bits, mut all[at..])
+}
+
+@overflow(wrap)
+priv fn add_up(mut xs: [u32], before: u32, least: u32) {
+    let last = before
+    for x in mut xs {
+        last += x + least
+        x = last
+    }
+}
+
+priv fn pack_block(lanes: Lanes, xs: [u32], bits: u32, mut out: [u8]) {
+    if bits == 0 { return }
+    match lanes {
+        .One => pack_rows<u32>(xs, bits, mut out)
+        .Four => pack_rows<Four>(xs, bits, mut out)
+        .Eight => pack_rows<Eight>(xs, bits, mut out)
+    }
+}
+
+// 横に並ぶ 1、4、8 個の数。
+priv trait Row {
+    fn count() -> u64
+    fn splat(x: u32) -> Self
+    fn load(xs: [u32], at: u64) -> Self
+    fn store(r: Self, mut xs: [u32], at: u64)
+    fn read(b: [u8], at: u64) -> Self
+    fn write(r: Self, mut b: [u8], at: u64)
+    fn and(a: Self, b: Self) -> Self
+    fn or(a: Self, b: Self) -> Self
+    fn up(a: Self, n: u32) -> Self
+    fn down(a: Self, n: u32) -> Self
+}
+impl Row for u32 {
+    fn count() -> u64 { 1 }
+    fn splat(x: u32) -> u32 { x }
+    fn load(xs: [u32], at: u64) -> u32 { xs[at] }
+    fn store(r: u32, mut xs: [u32], at: u64) { xs[at] = r }
+    fn read(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) }
+    fn write(r: u32, mut b: [u8], at: u64) { for k in 0..4 { b[at + k] = (r >> 8 * k.to_u32()).to_u8() } }
+    fn and(a: u32, b: u32) -> u32 { a & b }
+    fn or(a: u32, b: u32) -> u32 { a | b }
+    fn up(a: u32, n: u32) -> u32 { a << (n & 31) }
+    fn down(a: u32, n: u32) -> u32 { a >> (n & 31) }
+}
+// トレイトをベクトルの型に直接は付けられないので包む。
+@derive(Copy)
+priv struct Four { v: simd<u32, 4> }
+impl Row for Four {
+    fn count() -> u64 { 4 }
+    @inline(always)
+    fn splat(x: u32) -> Four { Four { v: std.simd.u32x4.splat(x) } }
+    @inline(always)
+    fn load(xs: [u32], at: u64) -> Four { Four { v: std.simd.u32x4.load_slice(xs, at) } }
+    @inline(always)
+    fn store(r: Four, mut xs: [u32], at: u64) { r.v.store_slice(mut xs, at) }
+    @inline(always)
+    fn read(b: [u8], at: u64) -> Four { Four { v: std.simd.u32x4.load(b, at) } }
+    @inline(always)
+    fn write(r: Four, mut b: [u8], at: u64) { r.v.store(mut b, at) }
+    @inline(always)
+    fn and(a: Four, b: Four) -> Four { Four { v: a.v & b.v } }
+    @inline(always)
+    fn or(a: Four, b: Four) -> Four { Four { v: a.v | b.v } }
+    @inline(always)
+    fn up(a: Four, n: u32) -> Four { Four { v: a.v << (n & 31) } }
+    @inline(always)
+    fn down(a: Four, n: u32) -> Four { Four { v: a.v >> (n & 31) } }
+}
+@derive(Copy)
+priv struct Eight { v: simd<u32, 8> }
+impl Row for Eight {
+    fn count() -> u64 { 8 }
+    @inline(always)
+    fn splat(x: u32) -> Eight { Eight { v: std.simd.u32x8.splat(x) } }
+    @inline(always)
+    fn load(xs: [u32], at: u64) -> Eight { Eight { v: std.simd.u32x8.load_slice(xs, at) } }
+    @inline(always)
+    fn store(r: Eight, mut xs: [u32], at: u64) { r.v.store_slice(mut xs, at) }
+    @inline(always)
+    fn read(b: [u8], at: u64) -> Eight { Eight { v: std.simd.u32x8.load(b, at) } }
+    @inline(always)
+    fn write(r: Eight, mut b: [u8], at: u64) { r.v.store(mut b, at) }
+    @inline(always)
+    fn and(a: Eight, b: Eight) -> Eight { Eight { v: a.v & b.v } }
+    @inline(always)
+    fn or(a: Eight, b: Eight) -> Eight { Eight { v: a.v | b.v } }
+    @inline(always)
+    fn up(a: Eight, n: u32) -> Eight { Eight { v: a.v << (n & 31) } }
+    @inline(always)
+    fn down(a: Eight, n: u32) -> Eight { Eight { v: a.v >> (n & 31) } }
+}
+
+@overflow(wrap)
+priv fn pack_rows<V: Row + Copy>(xs: [u32], bits: u32, mut out: [u8]) {
+    let mask = Row.splat<V>(0xffff_ffff >> 32 - bits)
+    let word = Row.splat<V>(0)
+    let (filled, at) = (0u32, 0u64)
+    for i in 0..32 {
+        let x = Row.and(Row.load<V>(xs, i * Row.count<V>()), mask)
+        word = Row.or(word, Row.up(x, filled))
+        filled += bits
+        if filled >= 32 {
+            Row.write(word, mut out, at)
+            at += 4 * Row.count<V>()
+            filled -= 32
+            word = if filled > 0 { Row.down(x, bits - filled) } else { Row.splat<V>(0) }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn unpack_rows<V: Row + Copy>(bytes: [u8], bits: u32, mut out: [u32]) {
+    let mask = Row.splat<V>(0xffff_ffff >> 32 - bits)
+    let word = Row.read<V>(bytes, 0)
+    let (used, at) = (0u32, 0u64)
+    for i in 0..32 {
+        let x = Row.down(word, used)
+        used += bits
+        if used >= 32 {
+            used -= 32
+            at += 4 * Row.count<V>()
+            if i < 31 { word = Row.read<V>(bytes, at) }
+            if used > 0 { x = Row.or(x, Row.up(word, bits - used)) }
+        }
+        Row.store(Row.and(x, mask), mut out, i * Row.count<V>())
+    }
+}

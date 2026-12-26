@@ -1,0 +1,137 @@
+namespace aho_corasick
+
+// すべての語を、文字の番号で 1 続きに置いたもの。i 番目は text[starts[i]..starts[i + 1]]。
+struct Keys { text: Vec<u32>, starts: Vec<u64>, values: Vec<u32> }
+
+fn Keys.new() -> Keys { Keys { text: [], starts: [0], values: [] } }
+fn Keys.end(mut k: Keys, value: u32) { k.starts.push(k.text.len()); k.values.push(value) }
+@inline
+fn Keys.at(k: Keys, i: u32) -> [u32] from { k } { k.text.view_of()[k.starts[i.to_u64()]..k.starts[i.to_u64() + 1]] }
+
+// 浅いほうから番号を付けた木。同じ親の子は、文字の順に続いた番号を持つ。
+// words は、その節点で終わる語が sorted のどこからどこまでかを表す。
+struct Trie { sorted: Vec<u32>, labels: Vec<u32>, first: Vec<u32>, count: Vec<u32>, from: Vec<u32>, to: Vec<u32> }
+
+fn Trie.new(keys: Keys, kind: Kind) -> Trie {
+    let sorted: Vec<u32> = Vec.from_fn(keys.values.len()) { i => i.to_u32() }
+    sorted.sort_by() { a: u32, b: u32 => keys.at(a).cmp(keys.at(b)) }
+    if kind is .LeftmostFirst { sorted = reachable(keys, sorted) }
+    let t = Trie { sorted, labels: [0], first: [], count: [], from: [0], to: [sorted.len().to_u32()] }
+    let (at, depth, level) = (0u64, 0u64, 1u64)
+    while at < t.labels.len() {
+        // 深さの同じものが終わったら、次の深さに移る。
+        if at == level { depth += 1; level = t.labels.len() }
+        let (i, to) = (t.from[at].to_u64(), t.to[at].to_u64())
+        while i < to && keys.at(t.sorted[i]).len() == depth { i += 1 }
+        t.to[at] = i.to_u32()
+        let first = t.labels.len()
+        while i < to {
+            let label = keys.at(t.sorted[i])[depth]
+            t.labels.push(label)
+            t.from.push(i.to_u32())
+            while i < to && keys.at(t.sorted[i])[depth] == label { i += 1 }
+            t.to.push(i.to_u32())
+        }
+        t.first.push(first.to_u32())
+        t.count.push((t.labels.len() - first).to_u32())
+        at += 1
+    }
+    t
+}
+
+// 先に与えられた語で始まる語は、決して見つからないので除く。
+priv fn reachable(keys: Keys, sorted: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(sorted.len())
+    // 今の語の先頭と同じ語と、そこまでで最も早い番号。
+    let above: Vec<(u32, u32)> = []
+    for i in sorted {
+        let key = keys.at(i)
+        while above.len() > 0 && !begins(key, keys.at(above[above.len() - 1].0)) { above.truncate(above.len() - 1) }
+        let n = above.len()
+        let again = n > 0 && keys.at(above[n - 1].0).len() == key.len()
+        let earliest = if again { if n > 1 { above[n - 2].1 } else { 0xffff_ffff } } else if n > 0 { above[n - 1].1 } else { 0xffff_ffff }
+        if !again { above.push((i, std.num.min(earliest, i))) }
+        if earliest > i { out.push(i) }
+    }
+    out
+}
+
+priv fn begins(key: [u32], with: [u32]) -> bool { key.len() >= with.len() && key[..with.len()] == with }
+
+// 節点の置き場所。子は、親の base と文字の番号の XOR に置く。
+struct Layout { at: Vec<u32>, bases: Vec<u32>, free: Vec<u64>, used: Vec<u64>, len: u64 }
+
+// 新しいほうからこれだけの区画だけで、空きを探す。
+const RECENT: u64 = 16
+
+// block は 2 の累乗。unique なら、同じ base を 2 つの節点に使わない。
+fn Layout.new(t: Trie, block: u64, unique: bool) -> Layout {
+    let n = t.labels.len()
+    let l = Layout { at: Vec.filled(n, DEAD), bases: Vec.filled(n, 0), free: [], used: [], len: 0 }
+    l.grow(block)
+    l.free[0] = l.free[0] & ~3
+    l.at[0] = ROOT
+    let stack: Vec<u32> = [0]
+    // 空きのある最初の語。これより前は見なくてよい。
+    let start = 0u64
+    while stack.len() > 0 {
+        let parent = stack[stack.len() - 1].to_u64()
+        stack.truncate(stack.len() - 1)
+        let (first, count) = (t.first[parent].to_u64(), t.count[parent].to_u64())
+        if count == 0 { continue }
+        let labels = t.labels.view_of()[first..first + count]
+        let base = 0u64
+        loop {
+            let from = std.num.max(l.len / block, RECENT) * block - RECENT * block
+            start = std.num.max(start, from / 64)
+            // 最後の語は、まだ途中までしか使っていないことがある。
+            while start < l.len / 64 && l.free[start] == 0 { start += 1 }
+            base = l.find(labels, start, from, unique)
+            if base != 0 { break }
+            l.grow(block)
+        }
+        l.bases[parent] = base.to_u32()
+        if unique { l.used[base / 64] |= 1 << (base & 63) }
+        for i in 0..count {
+            let at = base ^ labels[i].to_u64()
+            l.free[at / 64] = l.free[at / 64] & ~(1 << (at & 63))
+            l.at[first + i] = at.to_u32()
+            if t.count[first + i] > 0 { stack.push((first + i).to_u32()) }
+        }
+    }
+    l
+}
+
+priv fn Layout.grow(mut l: Layout, block: u64) {
+    let end = l.len + block
+    while l.free.len() * 64 < end { l.free.push(0); l.used.push(0) }
+    if block >= 64 { for w in l.len / 64..end / 64 { l.free[w] = 0xffff_ffff_ffff_ffff } } else { for i in l.len..end { l.free[i / 64] |= 1 << (i & 63) } }
+    l.len = end
+}
+
+// 0 は見つからないこと。
+@inline
+priv fn Layout.find(l: Layout, labels: [u32], start: u64, from: u64, unique: bool) -> u64 {
+    let (free, used, head) = (l.free.view_of(), l.used.view_of(), labels[0].to_u64())
+    let w = start
+    while w < free.len() {
+        let bits = free[w]
+        // 区画が小さいと、語の途中から見始めることがある。
+        if w * 64 < from { bits = bits >> (from & 63) << (from & 63) }
+        while bits != 0 {
+            let base = w * 64 + bits.trailing_zeros() ^ head
+            bits = bits & bits - 1
+            if base == 0 || unique && used[base / 64] >> (base & 63) & 1 != 0 { continue }
+            let fits = true
+            for label in labels {
+                let at = base ^ label.to_u64()
+                if free[at / 64] >> (at & 63) & 1 == 0 { fits = false; break }
+            }
+            if fits { return base }
+        }
+        w += 1
+    }
+    0
+}
+
+fn Layout.is_free(l: Layout, at: u64) -> bool { l.free[at / 64] >> (at & 63) & 1 != 0 }

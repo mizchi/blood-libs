@@ -1,0 +1,218 @@
+/// A set that sometimes says yes to a number that is not in it, and never no to one that is. Smaller and quicker to ask than a Bloom filter, but it cannot be changed once it is built.
+namespace fuse_filter
+
+/// What is kept of each number. More bits mean fewer wrong answers: one in 2^8, 2^16 or 2^32.
+pub trait Print {
+    fn of(hash: u64) -> Self
+    fn mixed(a: Self, b: Self) -> Self
+    fn write(x: Self, mut out: Vec<u8>)
+    fn read(b: [u8], i: u64) -> Self
+    fn size() -> u64
+}
+impl Print for u8 {
+    @inline(always)
+    fn of(hash: u64) -> u8 { hash.to_u8() }
+    @inline(always)
+    fn mixed(a: u8, b: u8) -> u8 { a ^ b }
+    fn write(x: u8, mut out: Vec<u8>) { out.push(x) }
+    fn read(b: [u8], i: u64) -> u8 { b[i] }
+    fn size() -> u64 { 1 }
+}
+impl Print for u16 {
+    @inline(always)
+    fn of(hash: u64) -> u16 { hash.to_u16() }
+    @inline(always)
+    fn mixed(a: u16, b: u16) -> u16 { a ^ b }
+    fn write(x: u16, mut out: Vec<u8>) { out.push_u16_le(x) }
+    fn read(b: [u8], i: u64) -> u16 { std.bytes.load_u16_le(b, 2 * i) }
+    fn size() -> u64 { 2 }
+}
+impl Print for u32 {
+    @inline(always)
+    fn of(hash: u64) -> u32 { hash.to_u32() }
+    @inline(always)
+    fn mixed(a: u32, b: u32) -> u32 { a ^ b }
+    fn write(x: u32, mut out: Vec<u8>) { out.push_u32_le(x) }
+    fn read(b: [u8], i: u64) -> u32 { std.bytes.load_u32_le(b, 4 * i) }
+    fn size() -> u64 { 4 }
+}
+
+/// A binary fuse filter with three places for each number.
+@derive(Eq)
+pub struct FuseFilter<P> { priv prints: Vec<P>, priv seed: u64, priv segment: u64, priv span: u64 }
+
+@derive(Eq, Show)
+pub enum Error {
+    /// No arrangement was found in 1,000 attempts. This happens when many numbers are given more than once.
+    NotBuilt
+    /// The bytes are not a filter with prints of this size.
+    BadBytes
+}
+
+/// Three places for a hash, one in each of three segments in a row.
+@inline(always)
+@overflow(wrap)
+priv fn places(hash: u64, segment: u64, span: u64) -> (u64, u64, u64) {
+    let a = std.u64.mul_hi(hash, span)
+    (a, a + segment ^ (hash >> 18 & segment - 1), a + 2 * segment ^ (hash & segment - 1))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(key: u64, seed: u64) -> u64 {
+    let x = key + seed
+    x = (x ^ x >> 33) * 0xff51_afd7_ed55_8ccd
+    x = (x ^ x >> 33) * 0xc4ce_b9fe_1a85_ec53
+    x ^ x >> 33
+}
+
+@inline(always)
+priv fn print_of<P: Print>(hash: u64) -> P { Print.of<P>(hash ^ hash >> 32) }
+
+@inline
+pub fn FuseFilter.contains<P: Print + Eq + Copy>(f: FuseFilter<P>, key: u64) -> bool {
+    let hash = mix(key, f.seed)
+    let (a, b, c) = places(hash, f.segment, f.span)
+    let prints = f.prints.view_of()
+    if a >= prints.len() || b >= prints.len() || c >= prints.len() { return false }
+    Print.mixed(Print.mixed(prints[a], prints[b]), prints[c]) == print_of<P>(hash)
+}
+
+/// The number of prints that are kept, about 1.13 for each number in the set, or more when there are few.
+pub fn FuseFilter.prints_len<P>(f: FuseFilter<P>) -> u64 { f.prints.len() }
+
+/// The numbers should all be different.
+@overflow(wrap)
+pub fn FuseFilter.build<P: Print + Default + Copy>(keys: [u64]) -> FuseFilter<P> fails { Error } {
+    let n = keys.len()
+    let usual = segment_len(n)
+    let capacity = if n > 1 { std.f64.round(n.to_f64() * factor(n)).to_u64() } else { 0 }
+    let segments = std.num.max((capacity + usual - 1) / usual, 3) - 2
+    let size = (segments + 2) * usual
+    // その場所を使う数。下の 2 ビットは、何番目の場所として使われたかの排他的論理和。
+    let counts: Vec<u8> = Vec.filled(size, 0)
+    let sums: Vec<u64> = Vec.filled(size, 0)
+    let order: Vec<u64> = Vec.filled(n + 1, 0)
+    order[n] = 1
+    let which: Vec<u8> = Vec.filled(n, 0)
+    let alone: Vec<u32> = Vec.filled(size, 0)
+    let state = 1u64
+    for attempt in 0..1000 {
+        let seed = split_mix(mut state)
+        // 数の個数によっては区間が長すぎて組めない。4 回に 1 回は、同じ大きさを半分の長さの区間に分ける。
+        let half = attempt % 4 == 1 && n > 4 && n < 1_000_000
+        let segment = if half { usual / 2 } else { usual }
+        let span = size - 2 * segment
+        let bits = 1u64
+        while segment << bits < span { bits += 1 }
+        // おおよそ場所の順に並べておくと、後の読み書きが近くに集まる。
+        let starts = Vec.from_fn(1 << bits) { i => i * n >> bits }
+        for key in keys {
+            let hash = mix(key, seed)
+            let at = hash >> 64 - bits
+            while order[starts[at]] != 0 { at = at + 1 & (1 << bits) - 1 }
+            order[starts[at]] = hash
+            starts[at] += 1
+        }
+        let (full, twice) = (false, 0u64)
+        for i in 0..n {
+            let hash = order[i]
+            let (a, b, c) = places(hash, segment, span)
+            counts[a] += 4
+            sums[a] ^= hash
+            counts[b] = counts[b] + 4 ^ 1
+            sums[b] ^= hash
+            counts[c] = counts[c] + 4 ^ 2
+            sums[c] ^= hash
+            // 同じ数が 2 度目なら、どこかがちょうど打ち消し合う。
+            if sums[a] & sums[b] & sums[c] == 0 && (sums[a] == 0 && counts[a] == 8 || sums[b] == 0 && counts[b] == 8 || sums[c] == 0 && counts[c] == 8) {
+                twice += 1
+                counts[a] -= 4
+                sums[a] ^= hash
+                counts[b] = counts[b] - 4 ^ 1
+                sums[b] ^= hash
+                counts[c] = counts[c] - 4 ^ 2
+                sums[c] ^= hash
+            }
+            full = full || counts[a] < 4 || counts[b] < 4 || counts[c] < 4
+        }
+        let done = 0u64
+        if !full {
+            // 1 つの数だけが使う場所を取り除くことを繰り返す。取り除いた逆の順に印を決めれば、すべてが合う。
+            let waiting = 0u64
+            for i in 0..size {
+                alone[waiting] = i.to_u32()
+                waiting += if counts[i] >> 2 == 1 { 1 } else { 0 }
+            }
+            while waiting > 0 {
+                waiting -= 1
+                let at = alone[waiting].to_u64()
+                if counts[at] >> 2 != 1 { continue }
+                let hash = sums[at]
+                let found = counts[at] & 3
+                order[done] = hash
+                which[done] = found
+                done += 1
+                let (a, b, c) = places(hash, segment, span)
+                let (x, y, i, j) = if found == 0 { (b, c, 1u8, 2u8) } else if found == 1 { (c, a, 2u8, 0u8) } else { (a, b, 0u8, 1u8) }
+                alone[waiting] = x.to_u32()
+                waiting += if counts[x] >> 2 == 2 { 1 } else { 0 }
+                counts[x] = counts[x] - 4 ^ i
+                sums[x] ^= hash
+                alone[waiting] = y.to_u32()
+                waiting += if counts[y] >> 2 == 2 { 1 } else { 0 }
+                counts[y] = counts[y] - 4 ^ j
+                sums[y] ^= hash
+            }
+        }
+        if !full && done + twice == n {
+            let prints: Vec<P> = Vec.filled(size, Default.default<P>())
+            while done > 0 {
+                done -= 1
+                let hash = order[done]
+                let (a, b, c) = places(hash, segment, span)
+                let (at, x, y) = if which[done] == 0 { (a, b, c) } else if which[done] == 1 { (b, c, a) } else { (c, a, b) }
+                prints[at] = Print.mixed(print_of<P>(hash), Print.mixed(prints[x], prints[y]))
+            }
+            return FuseFilter { prints, seed, segment, span }
+        }
+        for i in 0..n { order[i] = 0 }
+        for i in 0..size { counts[i] = 0; sums[i] = 0 }
+    }
+    fail .NotBuilt
+}
+
+priv fn segment_len(n: u64) -> u64 {
+    if n == 0 { return 4 }
+    std.num.min(1u64 << std.f64.floor(std.f64.ln(n.to_f64()) / std.f64.ln(3.33) + 2.25).to_u64(), 262144)
+}
+priv fn factor(n: u64) -> f64 { let x = 0.875 + 0.25 * std.f64.ln(1000000.0) / std.f64.ln(n.to_f64()); if x < 1.125 { 1.125 } else { x } }
+
+@overflow(wrap)
+priv fn split_mix(mut state: u64) -> u64 {
+    state += 0x9e37_79b9_7f4a_7c15
+    let x = state
+    x = (x ^ x >> 30) * 0xbf58_476d_1ce4_e5b9
+    x = (x ^ x >> 27) * 0x94d0_49bb_1331_11eb
+    x ^ x >> 31
+}
+
+/// 20 bytes that describe the filter, then the prints. The parts are the same as those of `dma_copy_descriptor_to` and `dma_fingerprints` of the crate.
+pub fn FuseFilter.to_bytes<P: Print>(f: FuseFilter<P>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(20 + f.prints.len() * Print.size<P>())
+    out.push_u64_le(f.seed)
+    out.push_u32_le(f.segment.to_u32())
+    out.push_u32_le((f.segment - 1).to_u32())
+    out.push_u32_le(f.span.to_u32())
+    for x in f.prints { Print.write(x, mut out) }
+    out
+}
+
+pub fn FuseFilter.from_bytes<P: Print>(b: [u8]) -> FuseFilter<P> fails { Error } {
+    if b.len() < 20 { fail .BadBytes }
+    let (segment, span) = (std.bytes.load_u32_le(b, 8).to_u64(), std.bytes.load_u32_le(b, 16).to_u64())
+    if segment == 0 || segment & segment - 1 != 0 || std.bytes.load_u32_le(b, 12).to_u64() != segment - 1 || b.len() - 20 != (span + 2 * segment) * Print.size<P>() { fail .BadBytes }
+    let prints: Vec<P> = Vec.with_capacity(span + 2 * segment)
+    for i in 0..span + 2 * segment { prints.push(Print.read<P>(b[20..], i)) }
+    FuseFilter { prints, seed: std.bytes.load_u64_le(b, 0), segment, span }
+}

@@ -18,6 +18,7 @@ The copyright and licence are those of the original crate. Where a crate offers 
 | bincode | 2.0.1 | MIT | Copyright (c) 2014 Ty Overby |
 | bip39 | 3.0.0 | CC0-1.0 | Authors: Steven Roose |
 | bit-vec | 0.8.0 | Apache-2.0 OR MIT | Copyright (c) 2023 The Rust Project Developers |
+| bitpacking | 0.9.3 | MIT | Copyright (c) 2016 Paul Masurel |
 | blowfish | 0.10.0 | MIT OR Apache-2.0 | Copyright (c) 2016-2024 The RustCrypto Project Developers |
 | bm25 | 2.3.2 | MIT | Copyright (c) 2024 Michael Barlow |
 | borsh | 1.9.0 | MIT OR Apache-2.0 | Copyright 2019 Near |
@@ -40,6 +41,7 @@ The copyright and licence are those of the original crate. Where a crate offers 
 | cssparser | 0.37.0 | MPL-2.0 | Authors: Simon Sapin |
 | ctr | 0.10.1 | MIT OR Apache-2.0 | Copyright (c) 2018-2022 RustCrypto Developers<br>Copyright (c) 2018 Artyom Pavlov |
 | cvss | 3.0.0 | Apache-2.0 OR MIT | Copyright (c) 2019-2021 The Rust Project Developers |
+| daachorse | 5.1.0 | MIT OR Apache-2.0 | Authors: Koichi Akabe, Shunsuke Kanda |
 | data-url | 0.3.2 | MIT OR Apache-2.0 | Copyright (c) 2013-2025 The rust-url developers |
 | deltae | 0.3.2 | MIT | Copyright 2019 Ryan O'Beirne |
 | des | 0.9.0 | MIT OR Apache-2.0 | Copyright 2017 Gulshan Singh<br>Copyright (c) 2017-2024 The RustCrypto Project Developers<br>Copyright (c) 2017 Gulshan Singh, Antoni Boucher, Artyom Pavlov |
@@ -53,6 +55,7 @@ The copyright and licence are those of the original crate. Where a crate offers 
 | etagere | 0.3.1 | MIT OR Apache-2.0 | Copyright 2020 Nicolas Silva<br>Copyright (c) 2020 Nicolas Silva |
 | fax | 0.2.7 | MIT | Copyright © 2021 The pdf-rs contributers. |
 | float-cmp | 0.10.0 | MIT | Copyright (c) 2014-2022 Optimal Computing (NZ) Ltd<br>Copyright (c) 2022-2025 Michael Dilger |
+| fst | 0.4.7 | Unlicense/MIT | Copyright (c) 2015 Andrew Gallant |
 | graphql-parser | 0.4.1 | MIT/Apache-2.0 | Copyright (c) 2017 The graphql-parser Developers |
 | grid | 0.18.0 | MIT | Copyright (c) 2020 Armin Becher |
 | half | 2.7.1 | MIT OR Apache-2.0 | Authors: Kathryn Long |
@@ -166,6 +169,9 @@ The copyright and licence are those of the original crate. Where a crate offers 
 | weezl | 0.1.12 | MIT OR Apache-2.0 | Copyright (c) HeroicKatora 2020 |
 | wildmatch | 2.7.0 | MIT | Copyright (c) 2020 Armin Becher |
 | winnow | 1.0.5 | MIT | Authors: the winnow developers |
+| xorf | 0.13.0 | MIT | Copyright (c) 2019 hafiz |
 | y4m | 0.8.0 | MIT | Copyright (c) 2015-2019 PistonDevelopers<br>Copyright (c) 2019 image-rs contributors |
+| yada | 0.7.0 | MIT OR Apache-2.0 | Authors: Takuya Asano |
 | z85 | 3.0.7 | MIT/Apache-2.0 | Copyright (c) 2020 Mehmet Köse |
+| zerotrie | 0.2.5 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
 | zopfli | 0.8.4 | Apache-2.0 | Copyright 2011 Google Inc. |

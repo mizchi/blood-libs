@@ -4,6 +4,7 @@ mod basic;
 mod crypto;
 mod data;
 mod formats;
+mod indexes;
 mod input;
 mod media;
 mod strings;
@@ -106,7 +107,7 @@ fn original(bench: &Bench, passes: u64) -> Outcome {
 
 fn port(name: &str, i: &Input, passes: u64) -> Outcome {
     let ss: String = i.ss.iter().flat_map(|s| [s.as_str(), "\0"]).collect();
-    let (mut out, mut done) = (vec![0u8; 1 << 23], [0u64; 2]);
+    let (mut out, mut done) = (vec![0u8; 1 << 24], [0u64; 2]);
     let ok = unsafe {
         ports_bench(
             name.as_ptr(), name.len(), i.s.as_ptr(), i.s.len(), ss.as_ptr(), ss.len(), i.b.as_ptr(), i.b.len(),
@@ -265,7 +266,7 @@ fn main() {
     let samples = args.next().and_then(|n| n.parse().ok()).expect("samples");
     let only: Vec<String> = args.collect();
     if checking {
-        for one in structs::checks() {
+        for one in structs::checks().into_iter().chain(indexes::checks()) {
             let package = one.name.split('.').next().unwrap();
             if only.is_empty() || only.iter().any(|o| o == package || o == one.name) {
                 println!("{}", verify(&one, samples as usize));
@@ -273,7 +274,7 @@ fn main() {
         }
         return;
     }
-    for bench in [basic::all(), crypto::all(), data::all(), formats::all(), strings::all(), structs::all(), media::all(), web::all()].into_iter().flatten() {
+    for bench in [basic::all(), crypto::all(), data::all(), formats::all(), strings::all(), structs::all(), indexes::all(), media::all(), web::all()].into_iter().flatten() {
         let package = bench.name.split('.').next().unwrap();
         if only.is_empty() || only.iter().any(|o| o == package || o == bench.name) {
             println!("{}", measure(&bench, samples));
