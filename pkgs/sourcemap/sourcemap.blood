@@ -143,10 +143,13 @@ priv fn add(a: u32, b: u32) -> u32 fails { Error } { a.checked_add(b) ?? fail .M
 
 priv const DIGITS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
-priv fn digit(c: u8) -> u64 {
-    if c >= 'a' && c <= 'z' { (c - 'a').to_u64() + 26 }
-    else if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() }
-    else { std.text.find_byte_in(DIGITS, 52, 64, c) }
+// 文字ごとの値。数字でなければ 64。
+priv const VALUES: [u8; 256] = values()
+
+priv fn values() -> [u8; 256] {
+    let out: [u8; 256] = [64; 256]
+    for i in 0u64..64 { out[DIGITS.byte(i).to_u64()] = i.to_u8() }
+    out
 }
 
 // 行は ";"、組は "," で区切る。組の数は前の同じ欄との差で、生成された側の桁だけは行ごとに 0 へ戻る。
@@ -165,7 +168,7 @@ priv fn decode(s: str, sources: u64, names: u64) -> Vec<Mapping> fails { Error }
             // 1 文字に 5 ビットずつ、下から。64 は続きの印で、最初のビットは符号。
             let (value, shift, more) = (0u64, 0u64, true)
             while more {
-                let bits = if at < d.len { digit(d[at]) } else { 64 }
+                let bits = if at < d.len { VALUES[d[at].to_u64()].to_u64() } else { 64 }
                 if bits == 64 || shift > 30 || count == 5 { fail .Mappings { at } }
                 value |= (bits & 31) << shift
                 shift += 5
@@ -198,7 +201,8 @@ pub fn SourceMap.lookup(m: SourceMap, line: u32, column: u32) -> Option<Mapping>
     let (low, count) = (0u64, m.mappings.len())
     while count > 1 {
         let half = count / 2
-        low += if place(m.mappings[low + half]) <= wanted { half } else { 0 }
+        let ahead: u64 = if place(m.mappings[low + half]) <= wanted { ~0 } else { 0 }
+        low += half & ahead.black_box()
         count -= half
     }
     if place(m.mappings[low]) > wanted { return .None }

@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `compatibility` | Compare 8 KiB with its upper case | `caseless` 0.2.2 | 1.25 |
+| `compatibility` | Compare 8 KiB with its upper case | `caseless` 0.2.2 | 1.08 |
 | `fold` | 64 KiB in many scripts | `caseless` 0.2.2 | 1.25 |
 <!-- /speed -->
 

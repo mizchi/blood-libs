@@ -62,3 +62,40 @@ test "CTR and CFB work on many blocks as they do on one after another" {
     }
     assert cfb_decrypt<aes.Aes>(key, iv, sealed)? == data
 }
+
+test "CCM は、CTR と CBC-MAC を別々に回すのと同じ" {
+    let c = aes.Aes.new([(i * 11 + 5).to_u8() for i in 0u64..16])?
+    let extra: Vec<u8> = [1, 2, 3]
+    for size in [0u64, 1, 15, 16, 17, 31, 32, 33, 100] {
+        for width in [7u64, 12, 13] {
+            let nonce: Vec<u8> = [(i * 3 + 1).to_u8() for i in 0..width]
+            let data: Vec<u8> = [(i * i + size & 255).to_u8() for i in 0..size]
+            // 長さを入れたブロック、extra、data を順に足しては暗号にする。
+            let first: Vec<u8> = [(14 - width).to_u8()]
+            first.push_bytes(nonce)
+            while first.len() < 16 { first.push(0) }
+            let blocks = first.clone()
+            blocks[0] |= 0x40 | 7 << 3
+            blocks[15] = size.to_u8()
+            for x in [0u8, 3, 1, 2, 3] { blocks.push(x) }
+            while blocks.len() % 16 != 0 { blocks.push(0) }
+            blocks.push_bytes(data)
+            while blocks.len() % 16 != 0 { blocks.push(0) }
+            let mac: [u8; 16] = [0; 16]
+            for k in 0..blocks.len() / 16 {
+                for i in 0..16 { mac[i] ^= blocks[16 * k + i] }
+                c.encrypt(mut mac)
+            }
+            let padded: Vec<u8> = mac.to_vec()
+            padded.push_bytes(data)
+            let both = ctr<aes.Aes>(c, first, padded)?
+            let expected: Vec<u8> = both[16..].to_vec()
+            expected.push_bytes(both[..16])
+            let sealed = ccm_seal<aes.Aes>(c, nonce, extra, data)?
+            assert sealed == expected
+            assert ccm_open<aes.Aes>(c, nonce, extra, sealed)? == data
+            sealed[size / 2] ^= 1
+            assert (try ccm_open<aes.Aes>(c, nonce, extra, sealed)) is .Err(.Mismatch)
+        }
+    }
+}

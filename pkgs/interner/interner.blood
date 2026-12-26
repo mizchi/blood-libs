@@ -3,8 +3,8 @@ namespace interner
 
 pub struct Interner {
     priv text: str,
-    // 番号ごとの、text の中の終わりの位置。
-    priv ends: Vec<u64>,
+    // 番号ごとの、text の中の始まりの位置。最後に text の長さが 1 つ余分にある。
+    priv starts: Vec<u64>,
     // 番号ごとのハッシュ。広げるときに計算し直さずに済む。
     priv hashes: Vec<u32>,
     // 開番地法の表。16 枠を 1 度に見られるよう、ハッシュの一部だけを別に並べる。0 は空き。
@@ -12,40 +12,47 @@ pub struct Interner {
     priv ids: Vec<u32>,
 }
 
-pub fn Interner.new() -> Interner { Interner { text: "", ends: [], hashes: [], tags: Vec.filled(16, 0u8), ids: Vec.filled(16, 0u32) } }
+pub fn Interner.new() -> Interner { Interner { text: "", starts: [0], hashes: [], tags: Vec.filled(16, 0u8), ids: Vec.filled(16, 0u32) } }
 
-pub fn Interner.len(i: Interner) -> u64 { i.ends.len() }
-pub fn Interner.is_empty(i: Interner) -> bool { i.ends.is_empty() }
+pub fn Interner.len(i: Interner) -> u64 { i.hashes.len() }
+pub fn Interner.is_empty(i: Interner) -> bool { i.hashes.is_empty() }
 
 /// The number of the string: the same as before when it is known, otherwise the next one, counting from zero.
 pub fn Interner.intern(mut i: Interner, s: str) -> u32 {
-    let hash = hashed(s)
-    let slot = i.seek(s, hash)
-    if i.tags[slot] > 0 { return i.ids[slot] }
-    let id = i.ends.len().to_u32()
+    let (hash, slot, known) = i.find(s)
+    if known { return slot.to_u32() }
+    let id = i.hashes.len().to_u32()
     i.text.push(s)
-    i.ends.push(i.text.len())
+    i.starts.push(i.text.len())
     i.hashes.push(hash)
-    if i.ends.len() * 4 > i.tags.len() * 3 { i.grow() } else { i.tags[slot] = tag(hash); i.ids[slot] = id }
+    if i.hashes.len() * 4 > i.tags.len() * 3 { i.grow() } else { i.tags[slot] = tag(hash); i.ids[slot] = id }
     id
 }
 
 /// The number of a string that was interned before.
 pub fn Interner.get(i: Interner, s: str) -> Option<u32> {
-    let slot = i.seek(s, hashed(s))
-    if i.tags[slot] > 0 { .Some(i.ids[slot]) } else { .None }
+    let (_, id, known) = i.find(s)
+    if known { .Some(id.to_u32()) } else { .None }
 }
 
 pub fn Interner.resolve(i: Interner, id: u32) -> Option<view str> from { i } {
     let at = id.to_u64()
-    if at < i.ends.len() { .Some(i.text[if at == 0 { 0 } else { i.ends[at - 1] }..i.ends[at]]) } else { .None }
+    if at < i.hashes.len() { .Some(i.text[i.starts[at]..i.starts[at + 1]]) } else { .None }
 }
 
-@inline
-priv fn hashed(b: [u8]) -> u32 {
-    if b.len() < 8 || b.len() > 32 { return (std.hash.wyhash(b, 0) >> 32).to_u32() }
+// ハッシュと、seek の結果。長さによる分岐はここで済ませ、読んだ 4 語はハッシュにも比べるのにも使う。
+@inline(always)
+priv fn Interner.find(i: Interner, s: str) -> (u32, u64, bool) {
+    let b: [u8] = s
+    if b.len() < 8 || b.len() > 32 {
+        let hash = (std.hash.wyhash(b, 0) >> 32).to_u32()
+        let (at, known) = i.seek(b, .None, hash)
+        return (hash, at, known)
+    }
     let w = words(b)
-    ((mixed(w.0 ^ b.len(), w.1) ^ mixed(w.2, w.3 ^ 0xa0761d6478bd642f)) >> 32).to_u32()
+    let hash = ((mixed(w.0 ^ b.len(), w.1) ^ mixed(w.2, w.3 ^ 0xa0761d6478bd642f)) >> 32).to_u32()
+    let (at, known) = i.seek(b, .Some(w), hash)
+    (hash, at, known)
 }
 
 // 8 から 32 バイトの文字列を、重なりを許して 4 つの 8 バイトで読む。名前の多くはこの長さで、長さごとの分岐は予測が外れる。
@@ -61,34 +68,33 @@ priv fn mixed(a: u64, b: u64) -> u64 { let p = a.mul_wide(b ^ 0xe7037ed1a0b428db
 @inline
 priv fn tag(hash: u32) -> u8 { (hash >> 25 | 0x80).to_u8() }
 
-// s の入っている枠か、入れるべき空きの枠。
-@inline @overflow(wrap)
-priv fn Interner.seek(i: Interner, s: str, hash: u32) -> u64 {
+// すでにある s の番号と true か、入れるべき空きの枠と false。
+@inline(always) @overflow(wrap)
+priv fn Interner.seek(i: Interner, s: [u8], w: Option<(u64, u64, u64, u64)>, hash: u32) -> (u64, bool) {
     let last = i.tags.len() / 16 - 1
     let group = hash.to_u64() & last
     loop {
         let tags = std.simd.u8x16.load_slice(i.tags, group * 16)
         let same = (tags == tag(hash)).bitmask()
         while same != 0 {
-            let at = group * 16 + same.trailing_zeros().to_u64()
-            if i.holds(i.ids[at].to_u64(), s) { return at }
+            let id = i.ids[group * 16 + same.trailing_zeros().to_u64()].to_u64()
+            if i.holds(id, s, w) { return (id, true) }
             same &= same - 1
         }
         let free = (tags == 0).bitmask()
-        if free != 0 { return group * 16 + free.trailing_zeros().to_u64() }
+        if free != 0 { return (group * 16 + free.trailing_zeros().to_u64(), false) }
         group = group + 1 & last
     }
 }
 
-@inline
-priv fn Interner.holds(i: Interner, id: u64, s: str) -> bool {
-    let from = if id == 0 { 0 } else { i.ends[id - 1] }
+@inline(always)
+priv fn Interner.holds(i: Interner, id: u64, s: [u8], w: Option<(u64, u64, u64, u64)>) -> bool {
     let all: [u8] = i.text
-    let held = all[from..i.ends[id]]
+    let held = all[i.starts[id]..i.starts[id + 1]]
     if held.len() != s.len() { return false }
-    if s.len() < 8 || s.len() > 32 { return std.bytes.eq(held, s) }
-    let (x, y) = (words(held), words(s))
-    (x.0 ^ y.0) | (x.1 ^ y.1) | (x.2 ^ y.2) | (x.3 ^ y.3) == 0
+    let .Some(y) = w else { return std.bytes.eq(held, s) }
+    let x = words(held)
+    ((x.0 ^ y.0) | (x.1 ^ y.1) | (x.2 ^ y.2) | (x.3 ^ y.3)).black_box() == 0
 }
 
 priv fn Interner.grow(mut i: Interner) {

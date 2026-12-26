@@ -76,52 +76,75 @@ pub fn osa_distance(a: str, b: str) -> u64 {
 /// the two characters, so the triangle inequality holds.
 pub fn damerau_levenshtein(a: str, b: str) -> u64 { swap_distance(scalars(a), scalars(b)) }
 
-// ys の 1 文字と、Zhao と Sahni の線形領域版がその列に要るもの。
-@derive(Copy)
-priv struct Column {
-    y: u32
-    // 1 つ上と 2 つ上の行の距離。
-    up: u64
-    up2: u64
-    // y と直前に一致した行と、その 1 つ上の行の 2 つ左の距離。
-    row: u64
-    swapped: u64
+// Zhao と Sahni の線形領域版。1 行のうち、斜め上と上から決まる分を 8 列ずつ求め、離れた 2 文字の入れ替えは
+// 文字の一致した列だけで調べ、最後に左から決まる分を順に伝える。
+priv fn swap_distance(xs: [u32], ys: [u32]) -> u64 {
+    let (from, x_end, y_end): (u64, u64, u64) = (0, xs.len(), ys.len())
+    // 両端のそろいは、答えを変えない。
+    while from < x_end && from < y_end && xs[from] == ys[from] { from += 1 }
+    while from < x_end && from < y_end && xs[x_end - 1] == ys[y_end - 1] { x_end -= 1; y_end -= 1 }
+    if x_end - from <= y_end - from { swap_rows(xs[from..x_end], ys[from..y_end]) } else { swap_rows(ys[from..y_end], xs[from..x_end]) }
 }
 
-// どの文字が一致するかは予測できないので、内側のループは分岐を使わずに書く。桁があふれるほどの長さは来ない。
 @overflow(wrap)
-priv fn swap_distance(xs: [u32], ys: [u32]) -> u64 {
-    let far = std.num.max(xs.len(), ys.len()) + 1
-    let columns: Vec<Column> = [Column { y: ys[j], up: j + 1, up2: far, row: 0, swapped: far } for j in 0..ys.len()]
-    let left: u64 = ys.len()
-    // 行を 2 から数え、row の 0 が 1 つ上の行に見えないようにする。
-    for i in 2..xs.len() + 2 {
-        let x = xs[i - 2]
-        // diag は左上、diag2 はその左、above は 2 つ上の行の左。
-        let (diag2, diag, above) = (far, i - 2, if i == 2 { far } else { i - 3 })
-        left = i - 1
-        // この行で最後に一致した列と、その 2 つ上の行の左の距離。
-        let (col, corner): (u64, u64) = (0, far)
-        let j: u64 = 0
-        for c in mut columns {
-            j += 1
-            let same = x == c.y
-            let best = std.num.min(diag, c.up) + 1
-            if col > 0 && col + 1 == j { best = std.num.min(best, c.swapped + i - c.row) }
-            if c.row + 1 == i { best = std.num.min(best, corner + j - col) }
-            left = if same { diag } else { std.num.min(best, left + 1) }
-            corner = if same { above } else { corner }
-            col = if same { j } else { col }
-            above = c.up2
-            c.up2 = c.up
-            c.row = if same { i } else { c.row }
-            c.swapped = if same { diag2 } else { c.swapped }
-            diag2 = diag
-            diag = c.up
-            c.up = left
+priv fn swap_rows(xs: [u32], ys: [u32]) -> u64 {
+    if xs.is_empty() { return ys.len() }
+    let blocks = (ys.len() + 7) / 8
+    let far = ys.len().to_u32() + 1
+    // どの行も、列 0 から始まり、右に 8 の倍数までの余りを持つ。
+    let size = 8 * blocks + 9
+    // 2 つ上、1 つ上、今の行と、列ごとの、その文字と直前に一致した行と、その 1 つ上の行の 2 つ左の距離。
+    let all: Vec<u32> = Vec.filled(6 * size + 2 * blocks, far)
+    let (above2, above, row): (u64, u64, u64) = (0, size, 2 * size)
+    let (last, swapped, letters) = (3 * size, 4 * size, 5 * size)
+    let (old_hits, hits) = (6 * size, 6 * size + blocks)
+    for j in 0..size { all[above + j] = j.to_u32(); all[last + j] = 0 }
+    for j in 0..ys.len() { all[letters + j] = ys[j] }
+    for k in 0..blocks { all[old_hits + k] = 0 }
+    let one = std.simd.u32x8.splat(1)
+    for i in 1..xs.len().to_u32() + 1 {
+        let x = std.simd.u32x8.splat(xs[i.to_u64() - 1])
+        // 余りの列の文字は、本物の文字と取り違えないように外す。
+        let real: u32 = 0xff >> (8 * blocks - ys.len()).to_u32()
+        for k in 0..blocks {
+            let same = std.simd.u32x8.load_slice(all, letters + 8 * k) == x
+            let slant = std.simd.u32x8.load_slice(all, above + 8 * k) + std.simd.u32x8.select(same, std.simd.u32x8.splat(0), one)
+            let down = std.simd.u32x8.load_slice(all, above + 8 * k + 1) + one
+            std.simd.u32x8.select(slant < down, slant, down).store_slice(mut all, row + 8 * k + 1)
+            all[hits + k] = same.bitmask() & (if k + 1 == blocks { real } else { 0xff })
         }
+        // この行で最後に一致した列と、その 2 つ上の行の左の距離。
+        let (col, corner): (u64, u32) = (0, far)
+        for k in 0..blocks {
+            let (old, new) = (all[old_hits + k], all[hits + k])
+            let bits = old | new
+            while bits != 0 {
+                let bit = bits & (0 - bits)
+                let j = 8 * k + 1 + bit.trailing_zeros().to_u64()
+                if old & bit != 0 { all[row + j] = std.num.min(all[row + j], corner + (j - col).to_u32()) }
+                if new & bit != 0 {
+                    all[row + j + 1] = std.num.min(all[row + j + 1], all[swapped + j + 1] + i - all[last + j + 1])
+                    all[last + j] = i
+                    all[swapped + j] = if j > 1 { all[above + j - 2] } else { far }
+                    col = j
+                    corner = all[above2 + j - 1]
+                }
+                bits ^= bit
+            }
+        }
+        let left = i
+        all[row] = i
+        for j in 1..ys.len() + 1 {
+            left = std.num.min(all[row + j], left + 1)
+            all[row + j] = left
+        }
+        let spare = above2
+        above2 = above
+        above = row
+        row = spare
+        std.mem.swap(mut old_hits, mut hits)
     }
-    left
+    all[above + ys.len()].to_u64()
 }
 
 priv fn normalized(d: u64, longest: u64) -> f64 {

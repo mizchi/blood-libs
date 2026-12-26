@@ -282,7 +282,7 @@ About 40,000 of the outputs are not byte-for-byte equal but count as a match. Fl
 
 The data structures are compared in another way. `python3 bench/crates.py --check 1000` makes 1,000 random lists of operations for each of them, gives them to the crate and to the port in one process, and shows the shortest list it can find for which they differ. Where the crate has a format, the bytes must be the same too.
 
-[Speed of the ports against the original crates](bench/CRATES.md) compares the time of 132 of the packages, with the same outputs.
+[Speed of the ports against the original crates](bench/CRATES.md) compares the time of all 148 packages, with the same outputs.
 
 Tables such as character properties and encodings are in the `*_data.blood` files. They are generated from [crates with pinned versions](tests/crates/Cargo.toml) and are not edited by hand.
 

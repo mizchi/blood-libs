@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `near` | Compare 5,000 pairs | `approx` 0.5.1 | 1.20 |
+| `near` | Compare 5,000 pairs | `approx` 0.5.1 | 1.53 |
 <!-- /speed -->
 
 ## Licence

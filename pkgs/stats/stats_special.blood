@@ -25,6 +25,42 @@ priv fn stirling(x: f64) -> f64 {
     (1.0 / 12.0 - s * (1.0 / 360.0 - s * (1.0 / 1260.0 - s * (1.0 / 1680.0 - s / 1188.0)))) / x
 }
 
+// W. J. Cody (1969) の、erfc の有理式による近似の係数。分子と分母を交互に、次数の高い方から並べる。
+// 順に、0.47 まで、4 まで、その先で使う。
+priv const NEAR: [f64; 10] = [
+    0.185777706184603153, 1.0, 3.16112374387056560, 23.6012909523441209, 113.864154151050156, 244.024637934444173,
+    377.485237685302021, 1282.61652607737228, 3209.37758913846947, 2844.23683343917062,
+]
+priv const MIDDLE: [f64; 18] = [
+    0.0000000215311535474403846, 1.0, 0.564188496988670089, 15.7449261107098347, 8.88314979438837594, 117.693950891312499,
+    66.1191906371416295, 537.181101862009858, 298.635138197400131, 1621.38957456669019, 881.952221241769090, 3290.79923573345963,
+    1712.04761263407058, 4362.61909014324716, 2051.07837782607147, 3439.36767414372164, 1230.33935479799725, 1230.33935480374942,
+]
+priv const FAR: [f64; 12] = [
+    0.0163153871373020978, 1.0, 0.305326634961232344, 2.56852019228982242, 0.360344899949804439, 1.87295284992346725,
+    0.125781726111229246, 0.527905102951428412, 0.0160837851487422766, 0.0605183413124413191, 0.000658749161529837803, 0.00233520497626869185,
+]
+
+// 分子と分母を 1 つの f64x2 で同時に求める。
+@inline(always)
+priv fn ratio(table: [f64], x: f64) -> f64 {
+    let (v, at) = (std.simd.f64x2.load_slice(table, 0), std.simd.f64x2.splat(x))
+    for k in 1..table.len() / 2 { v = std.simd.f64x2.fma(v, at, std.simd.f64x2.load_slice(table, 2 * k)) }
+    v.lane(0) / v.lane(1)
+}
+
+// 標準正規分布の z より上の割合。
+priv fn normal_above(z: f64) -> f64 {
+    let y = z.abs() * 0.7071067811865476
+    if !(y < 27.5) { return if z.is_nan() { z } else if z > 0.0 { 0.0 } else { 1.0 } }
+    if y < 0.47 { return 0.5 - 0.5 * (z * 0.7071067811865476) * ratio(NEAR, y * y) }
+    let tail = if y < 4.0 { ratio(MIDDLE, y) } else { let s = 1.0 / (y * y); (0.5641895835477563 - s * ratio(FAR, s)) / y }
+    // z^2 を丸めた分を、後から掛けて戻す。
+    let h = z * z
+    let half = 0.5 * tail * (-0.5 * h).exp() * (1.0 - 0.5 * std.simd.f64x2.fma(std.simd.f64x2.splat(z), std.simd.f64x2.splat(z), std.simd.f64x2.splat(-h)).lane(0))
+    if z > 0.0 { half } else { 1.0 - half }
+}
+
 // πx の x が大きいと周期を失うので、先に 2 で割った余りを取る。
 priv fn sin_pi(x: f64) -> f64 { (PI * (x - 2.0 * (x / 2.0).floor())).sin() }
 
@@ -84,6 +120,8 @@ priv fn deviance(x: f64, m: f64) -> f64 {
 // ln(m^x e^-m / Γ(x + 1))
 priv fn ln_poisson(x: f64, m: f64) -> f64 {
     if x == 0.0 { return -m }
+    // 小さい x では、stirling の中と外で打ち消し合う対数を、初めから求めない。
+    if x < 15.0 { return (if (x - m).abs() < 0.1 * (x + m) { x * x.ln() - x - deviance(x, m) } else { x * m.ln() - m }) - ln_gamma(x + 1.0) }
     -stirling(x) - deviance(x, m) - HALF_LN_TAU - 0.5 * x.ln()
 }
 
@@ -120,10 +158,13 @@ priv fn gamma_tails(a: f64, x: f64) -> (f64, f64) {
     if x == std.f64.INFINITY { return (1.0, 0.0) }
     let front = ln_poisson(a, x).exp()
     if x < a + 1.0 {
-        let (sum, term) = (1.0f64, 1.0f64)
-        for k in 1..TERMS {
-            term *= x / (a + k.to_f64())
-            sum += term
+        let (sum, term, at) = (1.0f64, 1.0f64, a + 1.0)
+        // 2 項ずつ、割り算 1 回で進める。割り算は遅いので、前の項を待たせない。
+        for _ in 0..TERMS / 2 {
+            let share = x / (at * (at + 1.0))
+            sum += term * (share * (at + 1.0 + x))
+            term *= share * x
+            at += 2.0
             if term < sum * 0.00000000000000001 { break }
         }
         let p = (front * sum).min(1.0)

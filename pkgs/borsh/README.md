@@ -25,13 +25,13 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `read` | 1,000 records | `borsh` 1.9.0 | 2.41 |
-| `write` | 1,000 records | `borsh` 1.9.0 | 0.60 |
+| `read` | 1,000 records | `borsh` 1.9.0 | 2.10 |
+| `write` | 1,000 records | `borsh` 1.9.0 | 0.84 |
 <!-- /speed -->
 
 ## Differences from the crate
 
-Instead of deriving, values are written and read one at a time. To append single values to a `Vec<u8>` you already have, there are `push_str`, `push_bool` and the like. `Writer` is about twice as fast.
+Instead of deriving, values are written and read one at a time. To append single values to a `Vec<u8>` you already have, there are `push_str`, `push_bool` and the like. `Writer` is about twice as fast, and `u16s`, `u32s` and `u64s` write a whole list of numbers faster than one at a time.
 
 ## Licence
 

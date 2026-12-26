@@ -22,7 +22,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | 64 KiB in base64 | `data-url` 0.3.2 | 7.36 |
+| `parse` | 64 KiB in base64 | `data-url` 0.3.2 | 13.51 |
 <!-- /speed -->
 
 ## Differences from the crate

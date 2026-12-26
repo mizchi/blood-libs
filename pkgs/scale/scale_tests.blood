@@ -21,3 +21,29 @@ test "scale refuses longer forms and lengths past the end" {
     let odd = Reader.new([2])
     assert (try odd.bool()).err() == .Some(.Bool { at: 0 })
 }
+
+test "Writer は、1 つずつ足すのと同じバイト列を作る" (seed: u64, mut t: std.Tape) {
+    let w = Writer.new()
+    let out: Vec<u8> = []
+    for _ in 0..t.pick(60) {
+        let x = t.pick(1 << 62) * 3
+        match t.pick(8) {
+            0 => { w.u8((x & 255).to_u8()); out.push((x & 255).to_u8()) }
+            1 => { w.u16((x & 65535).to_u16()); out.push_u16_le((x & 65535).to_u16()) }
+            2 => { w.u32((x >> 32).to_u32()); out.push_u32_le((x >> 32).to_u32()) }
+            3 => { w.u64(x); out.push_u64_le(x) }
+            4 => { w.bool(x & 1 == 1); push_bool(mut out, x & 1 == 1) }
+            // 大きさごとに書き方が違うので、桁数から選ぶ。境目の前後も作る。
+            5 => { let n = (1 << t.pick(64)) - t.pick(2); w.compact(n); push_compact(mut out, n) }
+            6 => { let s = "x7é".repeat(t.pick(8)); w.str(s); push_str(mut out, s) }
+            _ => { let s = "0123456789"[..t.pick(11)].repeat(if t.pick(5) == 0 { 700 } else { 1 }); w.bytes(s); push_str(mut out, s) }
+        }
+    }
+    assert w.finish() == out
+    for n in [0u64, 63, 64, 16383, 16384, 1073741823, 1073741824, 4294967295, 4294967296, 72057594037927935, 72057594037927936, std.u64.MAX] {
+        let (w, out): (Writer, Vec<u8>) = (Writer.new(), [])
+        w.compact(n)
+        push_compact(mut out, n)
+        assert w.finish() == out
+    }
+}

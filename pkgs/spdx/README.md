@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `allows` | Parse and decide 500 expressions | `spdx` 0.13.8 | 1.43 |
+| `allows` | Parse and decide 500 expressions | `spdx` 0.13.8 | 1.11 |
 <!-- /speed -->
 
 ## Differences from the crate

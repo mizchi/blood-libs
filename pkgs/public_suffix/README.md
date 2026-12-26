@@ -23,12 +23,12 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
 | `domain` | 1,000 names | `publicsuffix` 2.3.0 | 1.02 |
-| `parse` | 1,700 rules | `publicsuffix` 2.3.0 | 3.11 |
+| `parse` | 1,700 rules | `publicsuffix` 2.3.0 | 1.89 |
 <!-- /speed -->
 
 ## Differences from the crate
 
-The list of rules is not included: pass in the text of [publicsuffix.org](https://publicsuffix.org/list/). Upper and lower case are the same.
+The list of rules is not included: pass in the text of [publicsuffix.org](https://publicsuffix.org/list/). Upper and lower case are the same. `domain_view` and `suffix_view` return a part of the name itself instead of a copy.
 
 ## Licence
 

@@ -173,18 +173,23 @@ priv fn tables_for(coded: [u16], symbols: u64) -> (Vec<Vec<u8>>, Vec<u8>) {
     for _ in 0..4 {
         chosen.clear()
         let seen: Vec<Vec<u64>> = [[0 for _ in 0..symbols] for _ in 0..count]
+        // 表ごとの長さを 10 ビットずつ並べて、一度に足す。50 * 17 < 1024 なので、隣へはあふれない。
+        let costs: Vec<u64> = [0 for _ in 0..symbols]
+        for t in 0..count { for s in 0..symbols { costs[s] |= tables[t][s].to_u64() << (10 * t) } }
         let at: u64 = 0
         while at < n {
             let group = coded[at..std.num.min(at + GROUP, n)]
+            let sums: u64 = 0
+            for s in group { sums += costs[s.to_u64()] }
             let best: u64 = 0
             let least: u64 = std.u64.MAX
             for t in 0..count {
-                let cost: u64 = 0
-                for s in group { cost += tables[t][s.to_u64()].to_u64() }
+                let cost = sums >> (10 * t) & 1023
                 if cost < least { best = t; least = cost }
             }
             chosen.push(best.to_u8())
-            for s in group { seen[best][s.to_u64()] += 1 }
+            let counts = seen[best].view_of_mut()
+            for s in group { counts[s.to_u64()] += 1 }
             at += GROUP
         }
         for t in 0..count { tables[t] = code_lengths(seen[t]) }
@@ -280,39 +285,55 @@ priv fn Reader.take(mut r: Reader, data: [u8], bits: u64) -> u64 fails { Error }
     (r.held >> r.count) & ((1 << bits) - 1)
 }
 
-// 先に読んでおいたバイトを返し、次のバイトの頭にそろえる。
-priv fn Reader.align(mut r: Reader) {
+// 残りがある限り、57 ビット以上を手元に置く。先に読んだ分は unread で返す。
+@inline(always)
+priv fn Reader.fill(mut r: Reader, data: [u8]) requires r.count < 56 {
+    if r.at + 8 <= data.len() {
+        let bytes = (63 - r.count) / 8
+        r.held = r.held << (8 * bytes) | std.bytes.load_u64_be(data, r.at) >> (64 - 8 * bytes)
+        r.at += bytes
+        r.count += 8 * bytes
+        return
+    }
+    while r.count <= 48 && r.at < data.len() {
+        r.held = (r.held << 8) | data[r.at].to_u64()
+        r.at += 1
+        r.count += 8
+    }
+}
+
+// 次のバイトの境目へ進む。
+priv fn Reader.unread(mut r: Reader) {
     r.at -= r.count / 8
     r.count = 0
 }
 
 priv fn Reader.bit(mut r: Reader, data: [u8]) -> bool fails { Error } { r.take(data, 1)? == 1 }
 
-priv const QUICK: u64 = 10
-
 // 長さ n の符号は first[n] から始まり、その記号は symbols の start[n] から並ぶ。
-// quick は次の QUICK ビットで引く表で、記号の下に 5 ビットで符号の長さを持つ。それより長い符号は 0。
-priv struct Decoder { first: [u64; 21], start: [u64; 22], symbols: Vec<u16>, quick: Vec<u16> }
+// quick は、次の QUICK_BITS ビットから引く (記号 << 5 | 長さ)。それより長い符号と、符号でない並びは 0。
+priv struct Decoder { first: [u64; 21], start: [u64; 22], symbols: Vec<u16>, quick: [u16; 1024] }
+
+priv const QUICK_BITS: u64 = 10
 
 priv fn Decoder.new(lengths: [u8]) -> Decoder {
-    let d = Decoder { first: [0; 21], start: [0; 22], symbols: [], quick: Vec.filled(1 << QUICK, 0u16) }
+    let d = Decoder { first: [0; 21], start: [0; 22], symbols: [], quick: [0; 1024] }
     let next: u64 = 0
-    let sound = true
     for n in 1..READ_BITS + 1 {
         d.first[n] = next
         d.start[n] = d.symbols.len()
         for s in 0..lengths.len() { if lengths[s].to_u64() == n { d.symbols.push(s.to_u16()) } }
-        next += d.symbols.len() - d.start[n]
-        sound = sound && next <= 1 << n
-        next = next << 1
+        next = (next + d.symbols.len() - d.start[n]) << 1
     }
     d.start[21] = d.symbols.len()
-    // 過剰な表では、どこで誤りになるかを 1 ビットずつ確かめる。
-    if !sound { return d }
-    for n in 1..QUICK + 1 {
+    // 長さの表が符号として過剰なら、表は使わずに、長さごとに調べて誤りを見つける。
+    for n in 1..READ_BITS + 1 { if d.first[n] + d.start[n + 1] - d.start[n] > 1 << n { return d } }
+    for n in 1..QUICK_BITS + 1 {
+        let size: u64 = 1 << (QUICK_BITS - n)
         for k in d.start[n]..d.start[n + 1] {
-            let from = d.first[n] + k - d.start[n] << QUICK - n
-            for at in from..from + (1 << QUICK - n) { d.quick[at] = d.symbols[k] << 5 | n.to_u16() }
+            let from = (d.first[n] + k - d.start[n]) * size
+            let entry = d.symbols[k] << 5 | n.to_u16()
+            for i in from..from + size { d.quick[i] = entry }
         }
     }
     d
@@ -320,32 +341,21 @@ priv fn Decoder.new(lengths: [u8]) -> Decoder {
 
 @inline(always)
 priv fn Decoder.read(d: Decoder, mut r: Reader, data: [u8]) -> u64 fails { Error } {
-    if r.count < QUICK && r.at + 4 <= data.len() {
-        r.held = r.held << 32 | std.bytes.load_u32_be(data, r.at).to_u64()
-        r.at += 4
-        r.count += 32
+    if r.count < READ_BITS { r.fill(data) }
+    if r.count >= QUICK_BITS {
+        let entry = d.quick[r.held >> (r.count - QUICK_BITS) & 1023].to_u64()
+        if entry != 0 { r.count -= entry & 31; return entry >> 5 }
     }
-    if r.count >= QUICK {
-        let found = d.quick[r.held >> r.count - QUICK & (1 << QUICK) - 1].to_u64()
-        if found != 0 {
-            r.count -= found & 31
-            return found >> 5
-        }
-    }
-    let (s, after) = d.read_bits(r, data)?
-    r = after
-    s
+    d.read_long(mut r, data)?
 }
 
-@inline(never)
-priv fn Decoder.read_bits(d: Decoder, from: Reader, data: [u8]) -> (u64, Reader) fails { Error } {
-    let r = from
+priv fn Decoder.read_long(d: Decoder, mut r: Reader, data: [u8]) -> u64 fails { Error } {
     let code: u64 = 0
     for n in 1..READ_BITS + 1 {
         code = (code << 1) | r.take(data, 1)?
         // 長さの表が符号として過剰なときは first を下回る。
         if code < d.first[n] { fail Error.Corrupt }
-        if code - d.first[n] < d.start[n + 1] - d.start[n] { return (d.symbols[d.start[n] + code - d.first[n]].to_u64(), r) }
+        if code - d.first[n] < d.start[n + 1] - d.start[n] { return d.symbols[d.start[n] + code - d.first[n]].to_u64() }
     }
     fail Error.Corrupt
 }
@@ -356,7 +366,7 @@ pub fn decompress(data: [u8], max_out: u64) -> Vec<u8> fails { Error } {
     let r = Reader { at: 0, held: 0, count: 0 }
     loop {
         read_stream(mut r, data, max_out, mut out)?
-        r.align()
+        r.unread()
         if r.at == data.len() { return out }
     }
 }
@@ -423,19 +433,13 @@ priv fn read_block(mut r: Reader, data: [u8], limit: u64, max_out: u64, mut out:
     // 下位 8 ビットに整列後の最後の列のバイト、上位に次の行の番号を持つ。
     let rows_of: Vec<u32> = []
     let totals: [u64; 256] = [0; 256]
-    let (group, left): (u64, u64) = (0, 0)
-    let table: u64 = 0
+    let read: u64 = 0
     let run: u64 = 0
     let digit: u64 = 1
     loop {
-        if left == 0 {
-            if group == groups { fail Error.Corrupt }
-            table = chosen[group].to_u64()
-            group += 1
-            left = GROUP
-        }
-        left -= 1
-        let s = decoders[table].read(mut r, data)?
+        if read / GROUP >= groups { fail Error.Corrupt }
+        let s = decoders[chosen[read / GROUP].to_u64()].read(mut r, data)?
+        read += 1
         if s <= 1 {
             run += digit << s
             digit = digit << 1
@@ -492,4 +496,26 @@ priv fn expand(rows: [u32], origin: u64, max_out: u64, mut out: Vec<u8>) fails {
     }
     // 4 個並んだ後には、必ず残りの個数が来る。
     if same == 4 { fail Error.Corrupt }
+}
+
+test "表で読んでも、1 ビットずつ読んでも、同じ記号と同じ誤りになる" (seed: u64, mut t: std.Tape) {
+    // 符号として過剰な長さの組も、足りない組も作る。
+    let shortest = t.pick(4) + 1
+    let lengths: Vec<u8> = [(shortest + t.pick(20 - shortest + 1)).to_u8() for _ in 0..t.pick(30) + 2]
+    let data: Vec<u8> = [t.pick(256).to_u8() for _ in 0..t.pick(40)]
+    let quick = Decoder.new(lengths)
+    let plain = quick.clone()
+    plain.quick = [0; 1024]
+    let a = Reader { at: 0, held: 0, count: 0 }
+    let b = a
+    loop {
+        let x = try { quick.read(mut a, data)? }
+        let y = try { plain.read(mut b, data)? }
+        match (x, y) {
+            (.Ok(m), .Ok(n)) => assert m == n
+            (.Err(.Truncated), .Err(.Truncated)) | (.Err(.Corrupt), .Err(.Corrupt)) => break
+            _ => assert false
+        }
+        assert 8 * a.at - a.count == 8 * b.at - b.count
+    }
 }

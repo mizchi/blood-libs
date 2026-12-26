@@ -224,6 +224,16 @@ priv fn fill(mut v: Vec<u64>, n: u64) {
 | A width or a mode as a variable of the inner loop | One `match` outside, with an arm for each value that calls an `@inline(always)` function with a constant | Unpacking bits, `bit_packing` | 6.3 → 3.8 µs |
 | A sum in which every vector waits for the one before | Add up inside each vector first, then add the sum so far. `from_array` with `lane` calls becomes a shuffle | `bit_packing` | 3.8 → 2.1 µs |
 | Return a pair of `u32` from a function in a hot loop | Return one and give the other through a `mut` parameter. The pair is packed into one register, so the next load waits for both | `aho_corasick` | 553 → 455 µs |
+| `if c >= 'a' && c <= 'z' { … } else if …` to get the value of a digit | A `const` table with 256 entries, and one value in it that means "not a digit" | `sourcemap` | 238 → 119 µs |
+| An enum that can own a `Vec`, cloned onto a stack | A `Copy` enum that holds the index of the parameter | `terminfo` | 223 → 80 µs |
+| One pass over all the results for each level | Four levels in one pass, so that each result is loaded and stored a quarter as often | `ndarray` | 12.3 → 8.3 µs |
+| `let work: [T; 64] = […]` in a function called for every step | An array the caller makes once and passes as `mut` | `smawk` | 154 → 137 µs |
+| `map.remove(key)` and then `map.insert(key, …)` | Only the `insert`, which overwrites | `rangemap` | 975 → 866 µs |
+| `if lo < a.lo { 1 } else { 0 }` to carry into the upper half | `a.lo.carrying_add(b.lo, false)` | `rng` | 21.4 → 19.4 µs |
+| A sum for each of several tables | All sums in one `u64`, 10 bits each, when they are known to fit | `bzip2` | 11.0 → 10.0 ms |
+| `for part in s.split(".")` and a check of each character of each part | One pass with a table of the kinds of characters and a bit for each pair that may not stand together. The slow way only decides which error it is | `email` | 547 → 151 µs |
+| Asking for the length of a key once for the hash and again for the comparison | One branch at the start, and the words read there used for both | `interner` | 256 → 196 µs |
+| `for n in numbers { w.u16(n) }` into a growing buffer | Four numbers in one `push_u64_le`, as each push checks for room | `borsh` | 29 → 23 µs |
 
 **A closure is only free when it is inlined.** Passed to a generic function that is used in two places of the program, it becomes a call through a pointer: 1.5–2 ns per element, against less than 0.5 ns. The same happens when a closure is called from inside another closure.
 

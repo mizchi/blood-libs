@@ -22,7 +22,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `insert` | Insert 5,000 pairs, look each up both ways | `bimap` 0.6.3 | 7.94 |
+| `insert` | Insert 5,000 pairs, look each up both ways | `bimap` 0.6.3 | 7.93 |
 <!-- /speed -->
 
 ## Differences from the crate

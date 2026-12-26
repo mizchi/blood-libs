@@ -40,12 +40,43 @@ priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= '
 
 pub fn parse(s: str) -> Address fails { Error } {
     // 引用符の中の @ は区切りではない。ドメインには現れないので、最後の @ で分ける。
-    let at = last_at(s) ?? fail Error.NoAt
-    check_local(s[..at])?
-    check_domain(s[at + 1..])?
-    let host = s[at + 1..].clone()
-    let domain = std.text.ascii_lower_str(host)
-    Address { local: s[..at].clone(), domain }
+    let at = std.bytes.rfind_byte(s, '@') ?? fail Error.NoAt
+    let (local, domain): (view str, view str) = (s[..at], s[at + 1..])
+    // 1 つの部分の長さは、全体が短ければ調べるまでもない。
+    if !(local.len() <= 64 && is_plain(local, LOCAL)) { check_local(local)? }
+    if !(domain.len() <= 63 && is_plain(domain, DOMAIN)) { check_domain(domain)? }
+    let host = domain.to_owned()
+    Address { local: local.to_owned(), domain: std.text.ascii_lower_str(host) }
+}
+
+// ASCII だけの、よくある形かどうか。外れたものは、1 つずつ調べて何が悪いかを決める。
+// 文字の種類は 4 つで、bad の 4 * 前の種類 + 次の種類 ビット目が、並んではいけない組。両端の外は . とみなす。
+priv const OTHER: u8 = 0
+priv const LETTER: u8 = 1
+priv const MARK: u8 = 2
+priv const DOT: u8 = 3
+priv const KINDS: [u8; 256] = make_kinds()
+priv fn make_kinds() -> [u8; 256] {
+    let out: [u8; 256] = [OTHER; 256]
+    for b in 0u8..128 { if is_letter(b) { out[b.to_u64()] = LETTER } }
+    for b in MARKS { out[b.to_u64()] = MARK }
+    out['.'] = DOT
+    out
+}
+// . が続くか、OTHER があるもの。
+priv const LOCAL: u32 = 0b1001_0001_0001_1111
+// さらに、. の隣が記号のもの。
+priv const DOMAIN: u32 = 0b1101_1001_0001_1111
+
+@overflow(wrap)
+priv fn is_plain(s: [u8], bad: u32) -> bool {
+    let (before, wrong) = (DOT.to_u32(), 0u32)
+    for b in s {
+        let kind = KINDS[b.to_u64()].to_u32()
+        wrong |= bad >> (4 * before + kind)
+        before = kind
+    }
+    (wrong | bad >> (4 * before + DOT.to_u32())) & 1 == 0
 }
 
 /// Reads `Name <address>` as in a `From:` header. The name is empty for a bare address and keeps its quotes.
@@ -65,13 +96,6 @@ pub fn parse_mailbox(s: str) -> (str, Address) fails { Error } {
     if !rest.ends_with(">") { fail Error.NoBrackets }
     let a = parse(std.text.trim_start(s[i + 2..rest.len() - 1]))?
     (std.text.trim(s[..i]).clone(), a)
-}
-
-priv fn last_at(s: str) -> Option<u64> {
-    let bytes: [u8] = s
-    let found: Option<u64> = .None
-    for i in 0..bytes.len() { if bytes[i] == '@' { found = .Some(i) } }
-    found
 }
 
 priv fn check_local(s: str) fails { Error } {

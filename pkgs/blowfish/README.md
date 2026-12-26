@@ -36,7 +36,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
 | `bcrypt` | bcrypt with cost 5 | `bcrypt` 0.19.3 | 0.97 |
-| `cbc` | Blowfish-CBC of 64 KiB | `blowfish` 0.10.0 | 0.99 |
+| `cbc` | Blowfish-CBC of 64 KiB | `blowfish` 0.10.0 | 1.02 |
 <!-- /speed -->
 
 ## Licence

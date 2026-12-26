@@ -46,9 +46,18 @@ pub fn Options.new(width: u64) -> Options { Options { width } }
 
 /// Terminal cells, not counting ANSI escape sequences. A flag or an emoji sequence counts as one.
 pub fn display_width(s: str) -> u64 {
+    if printable(s) { return s.len() }
     let width: u64 = 0
     each_visible(s) { _from, _to, cells => width += cells }
     width
+}
+
+// どのバイトも、1 文字で幅 1 の ASCII の字か。
+@inline @overflow(wrap)
+priv fn printable(b: [u8]) -> bool {
+    let odd = 0u8
+    for c in b { odd |= if c - 0x20 > 0x5e { 1 } else { 0 } }
+    odd == 0
 }
 
 // エスケープ列(CSI と OSC)を除き、書記素ごとの範囲と幅を渡す。
@@ -118,8 +127,9 @@ priv fn wrap_line(line: str, options: Options, mut out: Vec<str>) {
     // 先頭の空の語は、長い最初の語を字下げの次の行へ送れるようにする。
     if options.break_words && !options.initial_indent.is_empty() { words.push(Word { start: 0, bytes: 0, spaces: 0, width: 0 }) }
     let from: u64 = 0
+    let hyphenated = options.split_hyphens && std.bytes.find_byte(line, 0, line.len(), '-') < line.len()
     for end in word_ends(line, options.separator) {
-        if options.split_hyphens {
+        if hyphenated {
             let base = from
             for stop in hyphens(line[from..end]) {
                 push_word(line, Word.new(line, from, base + stop), options.break_words, rest, mut words)
@@ -164,7 +174,21 @@ priv fn word_ends(line: str, separator: Separator) -> Vec<u64> {
     let out: Vec<u64> = []
     if separator == .AsciiSpace {
         let bytes: [u8] = line
-        for i in 1..line.len() { if bytes[i-1] == ' ' && bytes[i] != ' ' { out.push(i) } }
+        // 64 バイトずつ、前が空白で自分は空白でない所の印を作る。
+        let (at, before) = (0u64, 0u64)
+        while at < bytes.len() {
+            let size = std.num.min(bytes.len() - at, 64)
+            let (low, high) = (std.simd.u8x32.load_tail(bytes, at, 'x'), std.simd.u8x32.load_tail(bytes, std.num.min(at + 32, bytes.len()), 'x'))
+            let spaces = (low == ' ').bitmask().to_u64() | (high == ' ').bitmask().to_u64() << 32
+            let starts = (spaces << 1 | before) & ~spaces
+            if size < 64 { starts &= (1u64 << size) - 1 }
+            while starts != 0 {
+                out.push(at + starts.trailing_zeros())
+                starts &= starts - 1
+            }
+            before = spaces >> 63
+            at += 64
+        }
         if line.len() > 0 { out.push(line.len()) }
         return out
     }

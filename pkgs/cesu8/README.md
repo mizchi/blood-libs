@@ -5,7 +5,7 @@ CESU-8, and the modified UTF-8 that Java class files and JNI use.
 A port of the Rust crate [`cesu8`](https://crates.io/crates/cesu8) 1.1.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@cesu8-v0.1.0 --path pkgs/cesu8
+blood pkg add github:mizchi/blood_libs@cesu8-v0.1.1 --path pkgs/cesu8
 ```
 
 ```blood
@@ -20,8 +20,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `decode` | 64 KiB in many scripts | `cesu8` 1.1.0 | 1.23 |
-| `encode` | 64 KiB in many scripts | `cesu8` 1.1.0 | 1.74 |
+| `decode` | 64 KiB in many scripts | `cesu8` 1.1.0 | 4.92 |
+| `encode` | 64 KiB in many scripts | `cesu8` 1.1.0 | 1.25 |
 <!-- /speed -->
 
 ## Licence
