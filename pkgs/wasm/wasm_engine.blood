@@ -111,13 +111,13 @@ pub struct Work {
     runtime: str
     // 行ごとの実行回数のファイル。なければ空。
     profile: str
-    // libc の代わりに LIBC とリンクするか。
-    bare: bool
+    // 一緒にリンクする、libc の代わりのもの（wasm_libc.blood）。空なら libc を使う。
+    libc: str
 }
 
 /// C の翻訳単位を実行ファイルにする。分割した翻訳単位は、コアの数だけ同時にコンパイルする。
 pub fn native(w: Work, o: Options) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero } {
-    let Work { source, output, parts, full, simd, mixed, runtime, profile, bare } = w
+    let Work { source, output, parts, full, simd, mixed, runtime, profile, libc } = w
     // 固定番地と静的リンクで、番地の計算と起動時の再配置をなくす。
     let linux = std.os.target() is .Linux
     let arm = std.os.host_arch() == .Some(std.os.CpuArch.Aarch64)
@@ -137,6 +137,7 @@ pub fn native(w: Work, o: Options) needs { std.sys.Process, std.sys.Fs, std.sys.
     if o.quick { compile.push("-DQUICK") }
     if o.strict { compile.push("-DSTRICT") }
     if linux { compile.push("-fno-pie") }
+    let bare = libc != ""
     if bare { for f in BARE { compile.push(f.clone()) } }
     // しっかり最適化する分割にだけ渡す引数。
     let tuned: Vec<str> = []
@@ -149,7 +150,9 @@ pub fn native(w: Work, o: Options) needs { std.sys.Process, std.sys.Fs, std.sys.
         for f in ["-fprofile-sample-use=$profile", "-mllvm", "-flat-loop-tripcount-threshold=20", "-mllvm", "-unroll-peel-max-count=2"] { tuned.push(f.clone()) }
     }
     let light = LIGHT.to_vec()
-    let link: Vec<str> = if runtime != "" { ["-x", "none", runtime.clone()] } else { [] }
+    let link: Vec<str> = if runtime != "" || bare { ["-x", "none"] } else { [] }
+    if runtime != "" { link.push(runtime.clone()) }
+    if bare { link.push(libc.clone()) }
     let last: Vec<str> = if bare { BARE_LINK.to_vec() } else if linux { ["-no-pie", "-static", "-lm"] } else { ["-lm"] }
     for f in last { link.push(f.clone()) }
     if mixed { link.push(SECTIONS.clone()) }

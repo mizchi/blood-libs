@@ -53,8 +53,11 @@ priv fn build(path: str, output: str, o: wasm.Options, counts: str, input: u64) 
     let lines = if profile.len() > 0 { "$temp.prof" } else { "" }
     if lines != "" { std.sys.Fs.write(lines, profile.into_vec())? }
     defer { if lines != "" { let _ = try std.sys.Fs.remove(lines) } }
-    let runtime = if detached { ready_runtime(o)? } else { "" }
-    wasm.native(wasm.Work { source: source.clone(), output: temp.clone(), parts, full, simd, mixed, runtime, profile: lines.clone(), bare: wasm.is_bare(o) }, o)?
+    // 置き場所に書けないときは、普通の libc を使う。
+    let own: Option<str> = if wasm.is_bare(o) { try ready_libc(o) } else { .None }
+    let libc = own ?? ""
+    let runtime = if detached { ready_runtime(o, libc != "")? } else { "" }
+    wasm.native(wasm.Work { source: source.clone(), output: temp.clone(), parts, full, simd, mixed, runtime, profile: lines.clone(), libc }, o)?
     std.sys.Fs.rename(temp, output)?
 }
 
@@ -223,15 +226,16 @@ priv fn base_path(name: str, o: wasm.Options) -> str needs { std.sys.Fs, std.sys
 }
 
 /// 台を Clang で作る。CPU が対象外なら、空のファイルを置いて次から試さない。
-priv fn build_base(path: str, d: wasm.Draft, o: wasm.Options) needs { std.sys.Fs, std.sys.Process }
+priv fn build_base(path: str, d: wasm.Draft, o: wasm.Options) needs { std.sys.Fs, std.sys.Process, std.sys.Env }
     fails { std.sys.IoError, std.sys.Nonzero } {
     let temp = "$path.${std.sys.Process.pid()}"
     std.sys.Fs.write("$temp.c", wasm.base_source(d).into_vec())?
     defer { let _ = try std.sys.Fs.remove("$temp.c") }
+    let libc = if d.blob.target.arm { "" } else { ready_libc(o)? }
     let c = std.sys.command(o.clang)
-    for a in wasm.base_flags(d.blob.target, o.cpu, !d.blob.target.arm) { std.sys.arg(mut c, a) }
+    for a in wasm.base_flags(d.blob.target, o.cpu, libc != "") { std.sys.arg(mut c, a) }
     for a in ["$temp.c", "-o", temp.clone()] { std.sys.arg(mut c, a) }
-    for a in wasm.base_link(d.blob.target) { std.sys.arg(mut c, a) }
+    for a in wasm.base_link(d.blob.target, libc) { std.sys.arg(mut c, a) }
     try { let _ = std.sys.Process.run(c)? } catch {
         std.sys.Nonzero { output } if std.text.contains(output.stderr, wasm.NO_BASE) => {
             std.sys.Fs.write(path, [])?
@@ -242,18 +246,29 @@ priv fn build_base(path: str, d: wasm.Draft, o: wasm.Options) needs { std.sys.Fs
     std.sys.Fs.rename(temp, path)?
 }
 
-/// 最適化した版にリンクする、コンパイル済みの実行環境。なければ作り、台と同じように使い回す。
-priv fn ready_runtime(o: wasm.Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
-    let bare = wasm.is_bare(o)
-    let path = "${base_path(if bare { "runtime" } else { "runtime-libc" }, o)?}.o"
+/// 最適化した版にリンクする、コンパイル済みの実行環境。
+priv fn ready_runtime(o: wasm.Options, bare: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    ready_object(if bare { "runtime" } else { "runtime-libc" }, wasm.runtime_source, ["-O3", "-fomit-frame-pointer", "-c"], o, bare)?
+}
+
+/// 台と最適化した版にリンクする、libc の代わり。
+priv fn ready_libc(o: wasm.Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    ready_object("libc", wasm.libc_source, wasm.LIBC_FLAGS, o, true)?
+}
+
+/// 入力によらない C をコンパイルしたもの。なければ作り、台と同じように使い回す。
+priv fn ready_object(name: str, source: fn() -> std.bytes.Bytes, flags: [str], o: wasm.Options, bare: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let path = "${base_path(name, o)?}.o"
     if std.sys.Fs.exists(path)? { return path }
     std.sys.Fs.make_dir_all(cache_dir())?
     let temp = "$path.${std.sys.Process.pid()}"
-    std.sys.Fs.write("$temp.c", wasm.runtime_source().into_vec())?
+    std.sys.Fs.write("$temp.c", source().into_vec())?
     defer { let _ = try std.sys.Fs.remove("$temp.c") }
     let c = std.sys.command(o.clang)
     for a in wasm.base_flags(wasm.x64_target(), o.cpu, bare) { std.sys.arg(mut c, a) }
-    for a in ["-O3", "-fomit-frame-pointer", "-c", "$temp.c", "-o", temp.clone()] { std.sys.arg(mut c, a) }
+    for a in flags { std.sys.arg(mut c, a) }
+    for a in ["$temp.c", "-o", temp.clone()] { std.sys.arg(mut c, a) }
     let _ = std.sys.Process.run(c)?
     std.sys.Fs.rename(temp, path)?
     path

@@ -79,7 +79,7 @@ A branch right after a comparison, and adding a constant to an address, are merg
 
 **The base.** The environment a program runs in, such as WASI, does not depend on the input, so it is built with Clang only once, as [an executable with empty sections at fixed addresses](wasm_first.blood). From the second program on, neither Clang nor a linker runs. `run` writes the machine code to a file of its own, and the base maps that file to the fixed addresses when it starts, so the base itself is never copied. `compile` has to make a single executable, so with `BLOOD_WASM_TIER=quick` or `count` it adds the machine code to a copy of the base and rewrites the ELF header. The base for components holds, besides WASI, the functions that deal with tables of handles and with waiting.
 
-On x86-64 Linux neither the base nor the optimised executable contains glibc. When a statically linked glibc starts, it executes `cpuid` about 90 times to learn the sizes of the caches. In a virtual machine each of these leaves for the hypervisor, which added up to 0.5 ms here, more than a third of the time a short program took to start. The runtime needs only system calls, a clock, memory allocation and a few functions on bytes and strings, so [it brings its own](wasm_libc.blood). The optimised executable still uses glibc when `BLOOD_WASM_CPU` is not `native`, as an older CPU also needs the mathematical functions, and when `BLOOD_WASM_CFLAGS` is set.
+On x86-64 Linux neither the base nor the optimised executable contains glibc. When a statically linked glibc starts, it executes `cpuid` about 90 times to learn the sizes of the caches. In a virtual machine each of these leaves for the hypervisor, which added up to 0.5 ms here, more than a third of the time a short program took to start. The runtime needs only system calls, a clock, memory allocation and a few functions on bytes and strings, so [it brings its own](wasm_libc.blood). This is compiled once, kept in the cache and linked into every executable. The optimised executable still uses glibc when `BLOOD_WASM_CPU` is not `native`, as an older CPU also needs the mathematical functions, when `BLOOD_WASM_CFLAGS` is set, and when the cache cannot be written.
 
 On AArch64 the base also takes the machine code from a separate file, but reads it into memory. `compile` leaves the base as it is and puts that file after it, because on macOS a signed executable no longer starts once its contents have been changed. Low addresses cannot be used there either. The address of the code is not known until it runs, so inside the code only relative branches are used, and the start address is added to values that point to functions when they are loaded.
 
@@ -159,15 +159,15 @@ Besides these, random modules made with `wasm-tools smith` were run with both tr
 
 ## Speed
 
-With the other runtime as 1, by the geometric mean of the run time of 95 programs. Above 1, this package is faster.
+With the other runtime as 1, by the geometric mean of the run time of 97 programs. Above 1, this package is faster.
 
 | Compared with | Speed |
 | --- | ---: |
-| Wasmtime (Rust) | 1.81 |
-| Wasmer (Rust) | 1.86 |
+| Wasmtime (Rust) | 1.80 |
+| Wasmer (Rust) | 1.79 |
 | WasmEdge (C++) | 1.57 |
-| WAMR (C) | 1.39 |
-| WAVM (C++) | 1.40 |
+| WAMR (C) | 1.37 |
+| WAVM (C++) | 1.35 |
 
 [How it was measured](../../bench/WASM.md).
 

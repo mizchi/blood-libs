@@ -161,6 +161,12 @@ text = f"""(module
 
 want = b"".join(expected)
 failed = 0
+# 自前の libc を使うはずの環境か。最適化した版では、CPU に初回用の機械語の命令がどれも要る（wasm_mix.blood の FEATURES）。
+own = {}
+if sys.platform == "linux" and platform.machine() == "x86_64":
+    flags = pathlib.Path("/proc/cpuinfo").read_text().split("flags", 1)[1].split("\n", 1)[0].split()
+    modern = {"avx2", "bmi2", "abm", "popcnt", "fma"} <= set(flags)
+    own = {"最適化した版": modern, "初回用の版": modern, "数える版": modern, "ファイルを開けないとき": modern}
 with tempfile.TemporaryDirectory() as where:
     work = pathlib.Path(where)
     (work / "bulk.wat").write_text(text)
@@ -170,7 +176,7 @@ with tempfile.TemporaryDirectory() as where:
         # 引数を足すと、libc の関数を使う版になる。ファイルを開けないときは、触ったかどうかを調べられない。
         versions += [("libc を使う版", {"BLOOD_WASM_CFLAGS": "-DOTHER"}, None), ("ファイルを開けないとき", {}, 3)]
         if platform.machine() == "x86_64":
-            versions.append(("数える版", {"BLOOD_WASM_TIER": "count"}, None))
+            versions += [("数える版", {"BLOOD_WASM_TIER": "count"}, None), ("置き場所に書けないとき", {"BLOOD_WASM_CACHE": "/proc/none"}, None)]
     for name, env, files in versions:
         binary = work / "bulk"
         subprocess.run([tool, "compile", work / "bulk.wasm", binary], env={**os.environ, **env}, check=True)
@@ -187,6 +193,8 @@ with tempfile.TemporaryDirectory() as where:
                 at -= len(part)
             index = [i for i, op in enumerate(ops) if op[0] == DUMP][k]
             problem = f"{k} 回目の書き出し（命令 {index}）の {ops[index][1] + at} 番地が違う"
+        elif own and own.get(name, False) == (b"GLIBC_TUNABLES" in binary.read_bytes()):
+            problem = "使う libc が違う"
         failed += bool(problem)
         print(f"{name}: {problem or 'passed'}")
 print(f"{len(ops)} 回の操作、{len(expected)} 回の比較")
