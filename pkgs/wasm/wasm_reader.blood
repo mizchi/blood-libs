@@ -48,6 +48,22 @@ priv fn take(mut r: Reader, n: u64) -> u64 fails { Error } {
     at
 }
 
+/// 1〜2 バイトで済む LEB を読む。ほとんどの値がこれに当たる。もっと長ければ、読まずに ~0 を返す。
+@inline(always)
+priv fn leb_short(mut r: Reader) -> u64 {
+    let at = r.pos
+    if r.end - at < 2 { return ~0 }
+    let a = r.data[at].to_u64()
+    if a < 128 {
+        r.pos = at + 1
+        return a
+    }
+    let b = r.data[at + 1].to_u64()
+    if b >= 128 { return ~0 }
+    r.pos = at + 2
+    a & 127 | b << 7
+}
+
 priv fn leb_u(mut r: Reader, bits: u64) -> u64 fails { Error } {
     let value: u64 = 0
     let shift: u64 = 0
@@ -61,7 +77,17 @@ priv fn leb_u(mut r: Reader, bits: u64) -> u64 fails { Error } {
     }
 }
 
+/// bits は 14 以上。
+@inline(always)
 priv fn leb_s(mut r: Reader, bits: u64) -> i64 fails { Error } {
+    let from = r.pos
+    let short = leb_short(mut r)
+    if short == ~0 { return leb_s_long(mut r, bits)? }
+    let sign: u64 = if r.pos - from == 1 { 64 } else { 8192 }
+    (short ^ sign).to_i64() - sign.to_i64()
+}
+
+priv fn leb_s_long(mut r: Reader, bits: u64) -> i64 fails { Error } {
     let value: u64 = 0
     let shift: u64 = 0
     loop {
@@ -84,9 +110,8 @@ priv fn leb_s(mut r: Reader, bits: u64) -> i64 fails { Error } {
 
 @inline(always)
 priv fn leb32(mut r: Reader) -> u32 fails { Error } {
-    let b = u8_of(mut r)?
-    if b < 128 { return b.to_u32() }
-    r.pos -= 1
+    let short = leb_short(mut r)
+    if short != ~0 { return short.to_u32() }
     leb_u(mut r, 32)?.to_u32()
 }
 

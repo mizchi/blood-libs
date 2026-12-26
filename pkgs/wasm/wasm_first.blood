@@ -5,9 +5,11 @@ namespace wasm
 // WASI などの実行環境は入力によらない。空の区画を固定番地に置いた実行ファイル（台）として一度だけ
 // コンパイルしておき、入力ごとには、台の写しに機械語を足してヘッダを書き換えるだけにする。
 //
-// AArch64 では台を写さない。macOS は、低い番地に区画を置くことも、署名した実行ファイルを書き換えることも
-// 許さず、新しい実行ファイルを最初に起動するときの検査にも時間がかかる。そこで、機械語は別のファイル（塊）に置き、
-// 台が起動時に読み込む。Linux でも同じ形にそろえる。
+// すぐに動かすだけなら、台も写さない。機械語は別のファイル（塊）に置き、台が起動時に固定番地へ写像する。
+//
+// AArch64 では、番地を固定できない。macOS は、低い番地に区画を置くことも、署名した実行ファイルを書き換えることも
+// 許さず、新しい実行ファイルを最初に起動するときの検査にも時間がかかる。そこで、いつも塊に分け、
+// 台が起動時に空いた番地へ読み込む。Linux でも同じ形にそろえる。
 
 // x86-64 で、固定番地に置く区画。番地は x64_target と同じ。
 priv const SECTIONS: str = "-Wl,--section-start=.wasm_state=0x10000000,--section-start=.wasm_pool=0x18000000,--section-start=.wasm_code=0x20000000,--section-start=.wasm_high=0x100000000000"
@@ -29,9 +31,10 @@ priv const NEEDS: str = r#"
 pub const NO_BASE: str = "this CPU is too old for the first tier"
 
 // 静的にリンクした実行ファイルの中に、機械語を載せる場所を空けておく。
+// 載せたあとの状態の領域は 0 で始まるので、先頭が 1 なら何も載っていない。
 priv const EMPTY_SECTIONS: str = r#"
 #if defined(__x86_64__)
-__asm__(".section .wasm_state,\"aw\"\n.fill 16\n.section .wasm_pool,\"a\"\n.fill 16\n.section .wasm_code,\"ax\"\n.fill 16\n"
+__asm__(".section .wasm_state,\"aw\"\n.quad 1,0\n.section .wasm_pool,\"a\"\n.fill 16\n.section .wasm_code,\"ax\"\n.fill 16\n"
         ".text\n");
 #endif
 "#
@@ -39,9 +42,10 @@ __asm__(".section .wasm_state,\"aw\"\n.fill 16\n.section .wasm_pool,\"a\"\n.fill
 // START は、台の種類ごとの準備。
 priv const BASE_MAIN: str = r#"
 int main(int argc, char **argv) {
-#if defined(__aarch64__)
-  fast_open();
+#if defined(__x86_64__)
+  if (*(volatile u64 *)FAST_STATE)
 #endif
+    fast_open();
   runtime_start();
   wasi_start(argc, argv);
   START();
@@ -72,6 +76,9 @@ pub fn first_target() -> Option<Target> needs { std.sys.Env } {
     }
 }
 
+/// いま動いている CPU にだけある命令も使う。
+pub fn use_native(mut t: Target) { t.evex = !t.arm && std.cpu.has_avx512_v4() }
+
 /// できたコードが、実行回数を環境変数 WASM_COUNTS のファイルに残すようにする。x86-64 だけ。
 /// input は入力の目印。記録を使うときに Split.input と比べる。
 pub fn count_runs(mut t: Target, input: u64) {
@@ -98,19 +105,29 @@ pub fn base_link(at: Target) -> Vec<str> {
 }
 
 /// preview1 の全関数。並び順の番号で呼び分ける。
-priv fn core_hosts() -> (Layout, Vec<str>) {
+priv fn core_hosts() -> Layout {
     let l = Layout {}
-    let names: Vec<str> = []
-    for i in 0..P1.len() {
-        let _ = preview1(mut l, P1[i].0, .Some(0))
-        names.push("p1_${P1[i].0}")
-    }
+    for i in 0..P1.len() { let _ = preview1(mut l, P1[i].0, .Some(0)) }
     let _ = host_import(mut l, "wasi_snapshot_preview1", "proc_exit", .None)
     let _ = host_import(mut l, "bench", "start", .None)
     let _ = host_import(mut l, "bench", "end", .None)
-    for name in ["p1_proc_exit", "bench_start", "bench_end"] { names.push(name.clone()) }
-    (l, names)
+    l
 }
+
+/// core_hosts の中での番号。body は、その関数の本体。
+priv fn core_host(body: str) -> Option<u64> {
+    let end = std.text.find(body, "(") ?? return .None
+    let from: u64 = if std.text.starts_with(body, "return ") { 7 } else { 0 }
+    for i in 0..CORE_EXTRAS.len() { if body[from..end] == CORE_EXTRAS[i] { return .Some(P1.len() + i) } }
+    if !std.text.starts_with(body[from..end], "p1_") { return .None }
+    for i in 0..P1.len() { if body[from + 3..end] == P1[i].0 { return .Some(i) } }
+    .None
+}
+// core_hosts で、preview1 の後に続くもの。
+priv const CORE_EXTRAS: [str; 3] = ["p1_proc_exit", "bench_start", "bench_end"]
+
+// preview1 の関数が読み書きするメモリ。どれなのかは、状態の領域から知る。
+priv const CORE_MEMORY: str = "#define M0 HEAD[9]\n#define N0 (*(u64*)HEAD[10])\n"
 
 /// 台の種類の名前。同じ名前なら同じ台を使い回せる。
 pub fn base_name(d: Draft) -> str {
@@ -138,15 +155,15 @@ priv fn component_hosts(which: Parts) -> Layout {
 
 /// 台の C。host 関数が読み書きするメモリは、状態の領域から知る。
 pub fn base_source(d: Draft) -> std.bytes.Bytes {
-    let l = if d.parts is .Some(p) { component_hosts(p) } else { core_hosts().0 }
+    let l = if d.parts is .Some(p) { component_hosts(p) } else { core_hosts() }
     let out = std.bytes.Bytes.new()
     for text in [NEEDS, RUNTIME, "#define PUBLIC static\n", SIMD, FAST] { out.push_str(text) }
     let u = Uses {}
-    emit_types(mut out, l, mut u)
+    emit_types(mut out, l, mut u, false)
     if d.parts is .Some(p) {
         for text in component_library(p, "#define HM HEAD[9]\n#define HN (*(u64*)HEAD[10])\n#define HOST_GROW(n) (u32)fast_grow(HEAD[11],n)\n") { out.push_str(text) }
         out.push_str(if p.concurrent { "#define START() (component_start(), async_start())\n" } else { "#define START() component_start()\n" })
-    } else { for text in [WASI, WASI_P1, "#define M0 HEAD[9]\n#define N0 (*(u64*)HEAD[10])\n#define START() p1_start()\n"] { out.push_str(text) } }
+    } else { for text in [WASI, WASI_P1, CORE_MEMORY, "#define START() p1_start()\n"] { out.push_str(text) } }
     let table = "static const void*const hosts[]={"
     for i in 0..l.funcs.len() {
         if l.funcs[i].origin is .Host { body } {
@@ -174,13 +191,10 @@ pub fn draft(move data: Vec<u8>, move at: Target) -> Draft needs { std.tasks.Tas
     if data.len() >= 8 && data[4] == 0x0d && data[6] == 1 { return draft_component(move data, move at)? }
     let linked = link_core(move data, "")?
     let p = linked.program
-    let b = machine(p, linked.entry, move at)?
-    let (_, names) = core_hosts()
+    let b = machine(p, linked.entry, move at, Outer {})?
     for id in 0..p.layout.funcs.len() {
         if p.layout.funcs[id].origin is .Host { body } {
-            let number = names.len()
-            for i in 0..names.len() { if std.text.contains(body, "${names[i]}(") { number = i } }
-            if number == names.len() { fail .Unsupported("host function") }
+            let number = core_host(body) ?? fail .Unsupported("host function")
             b.state.put_u64_le(b.plan.hosts[id] - b.target.state, number)
         }
     }
@@ -190,7 +204,7 @@ pub fn draft(move data: Vec<u8>, move at: Target) -> Draft needs { std.tasks.Tas
 
 priv fn draft_component(move data: Vec<u8>, move at: Target) -> Draft needs { std.tasks.Tasks } fails { Error } {
     let (k, main) = link_component(move data, "")?
-    let b = machine(k.p, .Some(main), move at)?
+    let b = machine(k.p, .Some(main), move at, Outer {})?
     let side: Option<u64> = if k.host.side is .Some(s) { s.memory } else { .None }
     point_hosts(mut b, side)
     // 本体の C が同じなら、同じ関数。
@@ -207,6 +221,18 @@ priv fn draft_component(move data: Vec<u8>, move at: Target) -> Draft needs { st
 
 /// 台が起動時に読み込む塊のファイル。
 pub fn finish_blob(d: Draft) -> Vec<u8> { blob_bytes(d.blob, base_name(d)) }
+
+/// 台が起動時に写像する塊のファイルの先頭と、続きの state、pool、code を置くファイルの中の位置。x86-64 だけ。
+pub fn map_blob(d: Draft) -> (std.bytes.Bytes, Vec<u64>) {
+    let places: Vec<u64> = []
+    let end: u64 = 64
+    for len in [d.blob.state.len(), d.blob.pool.len(), d.blob.size] {
+        let at = (end + 4095) & ~4095u64
+        places.push(at)
+        end = at + len
+    }
+    (blob_head(d.blob, base_name(d)), places)
+}
 
 /// 塊のファイルの先頭 64 バイトから、使う台の名前を読む。塊でなければ None。
 pub fn blob_base(head: [u8]) -> Option<str> {
@@ -228,5 +254,5 @@ pub fn append_blob(move base: Vec<u8>, d: Draft) -> Vec<u8> {
 /// 台を、機械語を載せた実行ファイルの前半に書き換える。続きの state、pool、code を置くファイルの中の位置を返す。
 pub fn finish_program(mut base: std.bytes.Bytes, d: Draft) -> Vec<u64> fails { Error } {
     let b = d.blob
-    attach(mut base, [(b.target.state, b.state.len()), (b.target.pool, b.pool.len()), (b.target.code, b.code.len())])?
+    attach(mut base, [(b.target.state, b.state.len()), (b.target.pool, b.pool.len()), (b.target.code, b.size)])?
 }

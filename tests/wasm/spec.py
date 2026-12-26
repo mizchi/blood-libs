@@ -17,6 +17,7 @@ parser.add_argument("--opt", default="1")
 parser.add_argument("--ordered", action="store_true", help="定数の表を使う経路を試す")
 parser.add_argument("--fast", action="store_true", help="C を経ずに機械語を作る経路を試す")
 parser.add_argument("--count", action="store_true", help="--fast で実行回数も数え、数えるのを頻繁に止めたり再開したりする")
+parser.add_argument("--mixed", choices=["odd", "even"], help="関数を 1 つおきに、C を経ない機械語にして混ぜる")
 parser.add_argument("--arm", action="store_true", help="AArch64 の Linux 向けに作り、qemu-aarch64-static で動かす")
 parser.add_argument("--strict", action="store_true", help="結果を使わない読み込みも必ず停止させる")
 parser.add_argument("--jobs", type=int, default=os.cpu_count())
@@ -26,12 +27,12 @@ args = parser.parse_args()
 files = args.files or [f for pattern in DEFAULT for f in SUITES.glob(pattern)]
 if not files:
     sys.exit(f"{SUITES} に WebAssembly/testsuite と WebAssembly/component-model を clone してください")
-if args.ordered:
+if args.ordered or args.mixed:
     # 定数の表は、全モジュールの初期化が済むまで関数を呼ばないことが前提。
     # この 2 つは初期化の合間に呼んで表の変化を見るので、前提に合わない。
     skipped = [f for f in files if f.stem in ("elem", "linking0")]
     files = [f for f in files if f not in skipped]
-    print("--ordered の対象外:", ", ".join(f.stem for f in skipped))
+    print("定数の表の対象外:", ", ".join(f.stem for f in skipped))
 scratch = tempfile.TemporaryDirectory()
 args.out = args.out or pathlib.Path(scratch.name)
 if not args.tool:
@@ -39,9 +40,10 @@ if not args.tool:
     subprocess.run(["blood", "build", "blood_libs.wasm.wast.main", "--release", "-o", args.tool], check=True,
                    cwd=pathlib.Path(__file__).resolve().parents[2], stdout=sys.stderr)
 
-FLAGS = ["-x", "c", "-std=gnu11", "-w", "-ffp-contract=off", "-fwrapv", "-fno-math-errno",
-         "-mllvm", "-slp-max-reg-size=128", "-DHARNESS", "-fno-optimize-sibling-calls"]
+FLAGS = ["-x", "c", "-std=gnu11", "-w", "-ffp-contract=off", "-fwrapv", "-fno-math-errno", "-DHARNESS", "-fno-optimize-sibling-calls"]
 ARM = args.arm or platform.machine() in ("aarch64", "arm64")
+# SIMD への詰め込み方は、wasm_engine.blood の native と同じ。
+FLAGS += ["-mllvm", "-slp-max-reg-size=128"] if ARM else ["-mllvm", "-slp-max-reg-size=512", "-mllvm", "-slp-threshold=4"]
 if args.arm:
     FLAGS += ["--target=aarch64-linux-gnu", "-mcpu=apple-m1", "-static"]
 elif ARM:
@@ -54,12 +56,16 @@ if args.count and (ARM or args.ordered):
 if args.count:
     args.fast = True
     FLAGS += ["-DCOUNT_US=20", "-DCOUNT_GROWTH=1", "-DCOUNT_OFTEN=1"]
-if args.fast:
+if args.mixed and (ARM or args.ordered or args.fast):
+    parser.error("--mixed は x86-64 だけで使え、ほかの経路とは組み合わせられない")
+if args.mixed:
+    FLAGS += ["-DPART=0"]
+if args.fast or args.mixed:
     # 機械語が前提にするレジスタを空けるか、固定番地に塊を置く。どちらも wasm_first.blood の台と同じ。
     FLAGS += ["-DNULL_ENTRY"] + (["-ffixed-x27", "-ffixed-x28"] if ARM else [
         "-Wl,--section-start=.wasm_state=0x10000000,--section-start=.wasm_pool=0x18000000,"
         "--section-start=.wasm_code=0x20000000,--section-start=.wasm_high=0x100000000000"])
-MODE = ["ordered"] if args.ordered else ["arm" if ARM else "count" if args.count else "fast"] if args.fast else []
+MODE = ["ordered"] if args.ordered else [args.mixed] if args.mixed else ["arm" if ARM else "count" if args.count else "fast"] if args.fast else []
 
 
 def run(command, **options):

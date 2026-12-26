@@ -131,6 +131,21 @@ priv fn fast_arithmetic(mut f: Fast, w: u64, op: u64, digit: u64, commutes: bool
         return
     }
     let d = target(mut f, false, a, b)
+    if op == 0x23 && immediate && (v == 0xff || v == 0xffff) {
+        // 下の 1 バイトか 2 バイトを取り出す。写す命令が要らない。
+        let rm = rm_of(mut f, a)
+        rrm(mut f.code, 0, if v == 0xff { 0x1b6 | BYTE } else { 0x1b7 }, d, rm)
+        result(mut f, t, d, a, NONE)
+        return
+    }
+    if op == 0x1af && immediate {
+        // 定数との積は、元の値を写さずに求められる。
+        let rm = rm_of(mut f, a)
+        rrm(mut f.code, w, if v < 128 { 0x6b } else { 0x69 }, d, rm)
+        if v < 128 { imm8(mut f.code, v) } else { imm32(mut f.code, v) }
+        result(mut f, t, d, a, NONE)
+        return
+    }
     let ra = reg_of(f, a)
     if op == 0x03 && ra != NOREG && (ra != d || b.shift != 0) {
         // 3 つのレジスタを使う加算は lea で書く。
@@ -150,25 +165,24 @@ priv fn fast_arithmetic(mut f: Fast, w: u64, op: u64, digit: u64, commutes: bool
     if b.shift != 0 {
         let rb = reg_of(f, b)
         rmem(mut f.code, w, 0x8d, d, Mem { base: d, index: rb, scale: b.shift })
-    } else if immediate {
-        if op == 0x1af {
-            if v < 128 {
-                rr(mut f.code, w, 0x6b, d, d)
-                imm8(mut f.code, v)
-            } else {
-                rr(mut f.code, w, 0x69, d, d)
-                imm32(mut f.code, v)
-            }
-        } else { alu_imm(mut f.code, w, digit, Rm { reg: d }, v) }
-    } else if b.kind == K_CONST {
+    } else if immediate { alu_imm(mut f.code, w, digit, Rm { reg: d }, v) } else if b.kind == K_CONST {
         mov_imm(mut f.code, R11, v)
         rr(mut f.code, w, op, d, R11)
     } else {
         let rm = rm_of(mut f, b)
         rrm(mut f.code, w, op, d, rm)
     }
+    if op != 0x1af && b.shift == 0 {
+        f.tested = d
+        f.tested_at = f.code.len()
+        f.tested_wide = w
+    }
     result(mut f, t, d, a, b)
 }
+
+/// 直前の計算が、r の値が 0 かどうかをフラグに残しているか。
+@inline(always)
+priv fn is_tested(f: Fast, r: u64, w: u64) -> bool { f.tested == r && f.tested_at == f.code.len() && f.tested_wide == w }
 
 /// 被演算子を入れ替えたときの条件。
 priv fn swapped(cc: u64) -> u64 {
@@ -198,7 +212,7 @@ priv fn compare_int(mut f: Fast, w: u64, asked: u64) {
     let immediate = b.kind == K_CONST && fits32(w, b.bits)
     if immediate && b.bits == 0 && reg_of(f, a) != NOREG {
         let r = reg_of(f, a)
-        rr(mut f.code, w, 0x85, r, r)
+        if !(is_tested(f, r, w) && cc >> 1 == CC_E >> 1) { rr(mut f.code, w, 0x85, r, r) }
     } else if immediate {
         if a.kind == K_CONST { a = loaded(mut f, a) }
         let rm = rm_of(mut f, a)
@@ -279,6 +293,11 @@ priv fn shift(mut f: Fast, w: u64, digit: u64, op: u64) {
         let ra = reg_of(f, a)
         if digit == 1 && ra != NOREG && ra != d {
             vrr(mut f.code, 0xf203f0 | if w == 1 { WIDE } else { 0 }, d, 0, ra)
+        } else if digit == 4 && n <= 3 && ra != NOREG && ra != d {
+            // 小さい左シフトは、番地の計算の形で書くと写さずに済む。
+            rmem(mut f.code, w, 0x8d, d, if n == 1 { Mem { base: ra, index: ra } } else { Mem { index: ra, scale: n } })
+            result(mut f, t, d, a, NONE)
+            return
         } else {
             put_in(mut f, d, a)
             rr(mut f.code, w, 0xc1, digit, d)

@@ -414,7 +414,7 @@ static void record(int line, int good, const char *what) {
 /// JSON を処理し、(集計, 実行する C プログラム) を返す。
 pub fn script(json: str, dir: str, mode: str, blob: str) -> (str, std.bytes.Bytes) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, std.sys.IoError, std.json.Bad } {
     let s = Script {}
-    s.k.p.ordered = mode == "ordered"
+    s.k.p.ordered = mode == "ordered" || mode == "odd" || mode == "even"
     spectest(mut s)
     let doc = std.json.Value.parse(json)?
     if doc.get_view("commands") is .Some(commands) {
@@ -431,10 +431,23 @@ pub fn script(json: str, dir: str, mode: str, blob: str) -> (str, std.bytes.Byte
     seal(mut s.k)?
     let c = if mode == "fast" || mode == "count" || mode == "arm" {
         let target = if mode == "arm" { a64_target() } else { x64_target() }
+        // count では使わないので、AVX-512 のある CPU なら、ある場合とない場合の両方を試せる。
+        if mode == "fast" { use_native(mut target) }
         if mode == "count" { count_runs(mut target, 1) }
-        let b = machine(s.k.p, .None, target)?
+        let b = machine(s.k.p, .None, target, Outer {})?
         std.sys.Fs.write(blob, blob_bytes(b, ""))?
         generate_around(s.k.p, b, blob, component_runtime(s.k), main.to_str() ?? "")
-    } else { generate(s.k.p, component_runtime(s.k), main.to_str() ?? "", Split {})?.text }
+    } else {
+        let how = Split {}
+        if mode == "odd" || mode == "even" {
+            // 関数を 1 つおきに機械語にして、C と互いに呼び合わせる。
+            let target = x64_target()
+            use_native(mut target)
+            how.mixing = .Some(Mixing { path: blob.clone(), target, alternate: if mode == "odd" { 1 } else { 2 } })
+        }
+        let t = generate(s.k.p, component_runtime(s.k), main.to_str() ?? "", how, .None)?
+        if t.code.len() > 0 { std.sys.Fs.write(blob, t.code)? }
+        t.text
+    }
     ("${s.report}static: ${s.passed} passed, ${s.failed} failed, ${s.skipped} skipped\n", c)
 }

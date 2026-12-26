@@ -222,6 +222,9 @@ wasm-rt-test:
     [ "$first" = --quick ] || exit 0
     python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --count --opt 0
     python3 tests/wasm/wasi.py --wasm "$tools/wasm" --count
+    python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --mixed odd
+    python3 tests/wasm/spec.py --quiet --tool "$tools/wast" --mixed even
+    python3 tests/wasm/wasi.py --wasm "$tools/wasm" --mixed
 
 # x86-64 の Linux で、AArch64 の機械語をエミュレーターで試す
 wasm-rt-test-arm:

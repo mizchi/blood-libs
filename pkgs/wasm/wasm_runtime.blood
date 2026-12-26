@@ -7,7 +7,8 @@ namespace wasm
 // メモリの先頭を保持するレジスタも要らない。
 priv const RUNTIME: str = r#"
 // 大きなプログラムは PART ごとに分けて並列にコンパイルする。変数と、めったに通らない関数の実体は PART 0 だけが持つ。
-#if !defined(PART) || PART == 0
+// DETACHED なら、それも別にコンパイルしてある（runtime_source）。
+#if (!defined(PART) || PART == 0) && !defined(DETACHED)
 #define FIRST 1
 #define _GNU_SOURCE 1
 #define _DARWIN_C_SOURCE 1
@@ -63,12 +64,18 @@ typedef f32 f32a ALIASED; typedef f64 f64a ALIASED; typedef v128 v128a ALIASED;
 #ifndef PART
 #define SHARED(T, name, ...) static T name __VA_ARGS__;
 #define GLOBAL static
-#elif PART == 0
+#elif defined(FIRST)
 #define SHARED(T, name, ...) HIDDEN T name __VA_ARGS__;
 #define GLOBAL HIDDEN
 #else
 #define SHARED(T, name, ...) extern HIDDEN T name;
 #define GLOBAL HIDDEN
+#endif
+// 初回用の機械語と一緒に使う変数。混ぜるときの実体は、機械語の側の番地にある。
+#ifdef MIXED
+#define CELL(T, name, ...) extern HIDDEN T name;
+#else
+#define CELL SHARED
 #endif
 #ifdef FIRST
 #define BODY(...) __VA_ARGS__
@@ -240,7 +247,7 @@ __asm__(".globl wasm_memory\n.hidden wasm_memory\n.set wasm_memory,0x50000000\n"
 
 #define MEMORY(k, base, min, max) \
   enum { MAX##k = max }; \
-  SHARED(u64, N##k, = (min) * 65536ull) \
+  CELL(u64, N##k, = (min) * 65536ull) \
   COLD GLOBAL u32 grow##k(u32 n); \
   BODY(u32 grow##k(u32 n) { \
     u32 old = (u32)(N##k >> 16); \

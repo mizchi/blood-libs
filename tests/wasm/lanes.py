@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""小数の演算の結果を、幅の違う整数のレーンとして読んだ値を確かめる。引数はそのまま spec.py に渡す。
+"""小数の演算の結果を幅の違う整数のレーンとして読んだ値と、レーンごとの回転を確かめる。引数はそのまま spec.py に渡す。
 
 Clang 18 は、小数として負にならない値の符号の知識を、幅の違うレーンにも当てはめてしまうことがある。
+回転は、シフト 2 つを合わせる並びを 1 命令にまとめるところを確かめる。まとめてはいけない、似た並びも混ぜる。
 正しい答えは Python で求める。
 """
 import math, pathlib, random, struct, subprocess, sys, tempfile
@@ -97,6 +98,33 @@ for i, (maker, (make, kind)) in enumerate(MAKERS.items()):
             lo, hi = lanes(read(make(x)) & MASK, 64)
             a, b = lanes(x, 64)
             checks.append(f'(assert_return (invoke "f{i}_{j}" (v128.const i64x2 {a} {b})) (v128.const i64x2 {lo} {hi})) ;; {maker} | {reader}')
+
+
+def shifts(x, y, bits, left, right):
+    """x を左へ、y を右へずらして合わせる。"""
+    return join([(a << left % bits | b >> right % bits) for a, b in zip(lanes(x, bits), lanes(y, bits))], bits)
+
+
+for name, bits in (("i32x4", 32), ("i64x2", 64)):
+    for k in range(bits + 1):
+        for miss in (0, 1) if k in (0, 7, 8, bits - 1) else (0,):
+            shl, shr = f"i32.const {k} {name}.shl", f"i32.const {bits - k + miss} {name}.shr_u"
+            turn = lambda x, k=k, m=bits - k + miss, b=bits: shifts(x, x, b, k, m)
+            for j, (code, f) in enumerate({
+                f"local.get 0 {shl} local.get 0 {shr} v128.or": lambda x, y: turn(x),
+                f"local.get 0 {shr} local.get 0 {shl} v128.xor": lambda x, y: turn(x) if (k % bits and not miss) else join([a >> (bits - k + miss) % bits ^ a << k % bits for a in lanes(x, bits)], bits),
+                # 回した後でも、元の値がそのまま読めるか。
+                f"local.get 0 local.get 1 v128.xor local.tee 2 {shl} local.get 2 {shr} v128.or local.get 2 i32x4.add": lambda x, y: join([a + b for a, b in zip(lanes(turn(x ^ y), 32), lanes(x ^ y, 32))], 32),
+                f"local.get 1 local.get 0 {shl} local.get 0 {shr} v128.or local.set 0 local.get 0 i32x4.sub": lambda x, y: join([a - b for a, b in zip(lanes(y, 32), lanes(turn(x), 32))], 32),
+                # 別の値を合わせるので、回転ではない。
+                f"local.get 0 {shl} local.get 1 {shr} v128.or": lambda x, y: shifts(x, y, bits, k, bits - k + miss),
+            }.items()):
+                export = f"r{bits}_{k}_{miss}_{j}"
+                body.append(f'(func (export "{export}") (param v128 v128) (result v128) (local v128) {code})')
+                for _ in range(2):
+                    x, y = random.getrandbits(128), random.getrandbits(128)
+                    args = " ".join("(v128.const i64x2 {} {})".format(*lanes(v, 64)) for v in (x, y))
+                    checks.append(f'(assert_return (invoke "{export}" {args}) (v128.const i64x2 {" ".join(map(str, lanes(f(x, y), 64)))})) ;; {code}')
 with tempfile.TemporaryDirectory() as d:
     path = pathlib.Path(d) / "lanes.wast"
     path.write_text("\n".join(["(module", *body, ")", *checks]))

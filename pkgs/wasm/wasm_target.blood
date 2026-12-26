@@ -19,6 +19,8 @@ priv struct Mem { base: u64 = 255, index: u64 = 255, scale: u64 = 0, disp: u64 =
 /// 置き場所とレジスタの決まり。
 pub struct Target {
     arm: bool
+    // AVX-512 の命令を 128 ビットの幅で使えるか。
+    evex: bool = false
     // 状態、定数、最初の表、2 番目以降の表、最初のメモリの番地。
     state: u64
     pool: u64
@@ -48,6 +50,9 @@ pub struct Target {
     // 作業用に必ず残すものと、作業用になりうるもの全体。
     always: u64
     temps: u64
+    // 命令 1 つが同時に取る作業用のレジスタの、最大の数。
+    spare: u64
+    spare_fp: u64
 }
 
 @inline(always)
@@ -72,14 +77,24 @@ priv fn trap_if(mut f: Fast, cc: u64, kind: u64) { if f.target.arm { a64_trap_if
 priv fn trap_now(mut f: Fast, kind: u64) { if f.target.arm { a64_trap(mut f, kind) } else { x64_trap(mut f, kind) } }
 
 /// targets の n 番目へ飛ぶ。scratch にある番号が最後の番号以上なら、最後へ飛ぶ。
-priv fn jump_table(mut f: Fast, targets: Vec<u64>) { if f.target.arm { a64_jump_table(mut f, targets) } else { x64_jump_table(mut f, targets) } }
+priv fn jump_table(mut f: Fast, i: u64, targets: Vec<u64>) { if f.target.arm { a64_jump_table(mut f, i, targets) } else { x64_jump_table(mut f, i, targets) } }
 
 /// 番地 at にある 64 ビットの数を 1 増やす。いまは x86-64 だけ。
 priv fn count_up(mut f: Fast, at: u64) { rmem(mut f.code, 1, 0xff, 0, absolute(at)) }
 
+/// v128 の各レーンを左へ n ビット回すのを、シフト 2 つより短く書けるか。
+priv fn can_rotate(t: Target, n: u64) -> bool { t.arm || t.evex || n & 7 == 0 }
+
+/// 積まれた v128 の各レーンを、左へ n ビット回す。
+priv fn rotate_lanes(mut f: Fast, bits: u64, n: u64) { if f.target.arm { a64_rotate_lanes(mut f, bits, n) } else { x64_rotate_lanes(mut f, bits, n) } }
+
 /// 仮に書いておいた飛び先を埋める。
 priv fn patch(mut f: Fast, at: u64, to: u64) {
-    if f.target.arm { a64_patch(mut f, at, to) } else { f.code.put_u32_le(at, relative(at, to)) }
+    patch_code(mut f.code, f.target.arm, at, to)
+}
+
+priv fn patch_code(mut code: std.bytes.Bytes, arm: bool, at: u64, to: u64) {
+    if arm { a64_patch(mut code, at, to) } else { code.put_u32_le(at, relative(at, to)) }
 }
 
 /// 関数の終わりに、まとめて置くものを書く。
@@ -93,8 +108,8 @@ priv fn finish_code(mut f: Fast) {
     }
 }
 
-priv fn align_code(mut f: Fast) {
-    while f.code.len() & 15 != 0 { if f.target.arm { f.code.push_u32_le(0) } else { f.code.push_byte(0xcc) } }
+priv fn align_code(mut f: Fast, size: u64) {
+    while f.code.len() & (size - 1) != 0 { if f.target.arm { f.code.push_u32_le(0) } else { f.code.push_byte(0xcc) } }
 }
 
 // ---- 値の移動 ----
@@ -145,7 +160,7 @@ priv fn clear_cell(mut f: Fast, at: u64) { let _ = write_const(mut f, absolute(a
 /// r が 0 でないときに成り立つ条件。
 priv fn test_reg(mut f: Fast, r: u64) -> u64 {
     if f.target.arm { return a64_test(mut f, r) }
-    rr(mut f.code, 0, 0x85, r, r)
+    if !is_tested(f, r, 0) { rr(mut f.code, 0, 0x85, r, r) }
     CC_NE
 }
 
@@ -219,12 +234,12 @@ priv fn epilogue(mut f: Fast) {
     if f.target.arm { a64_return(mut f) } else { f.code.push_byte(0xc3) }
 }
 
-/// 引数でないローカルを 0 にする。最初に必ず書かれるものは省く。
+/// 引数でないローカルを 0 にする。読まれる前に必ず書かれるものは省く。
 priv fn clear_locals(mut f: Fast, facts: Facts, params: u64) {
     let cleared = false
     for i in params..f.homes.len() {
         let h = f.homes[i]
-        if h.t == 0 || facts.defined[i] { continue }
+        if h.t == 0 || !in_life(f.life.entry, facts.life.entry, facts.life.words, i) { continue }
         if h.reg != NOREG {
             if h.reg < FP && !f.target.arm { rr(mut f.code, 0, 0x33, h.reg, h.reg) } else { put_const(mut f, h.reg, if h.reg >= FP { F64 } else { I64 }, 0) }
             continue
@@ -258,3 +273,27 @@ priv fn bytes_to_pages(mut f: Fast, r: u64) {
 
 /// i32 を状態の領域から読む。上位 32 ビットは 0 になる。
 priv fn read_narrow(mut f: Fast, r: u64, m: Mem) { if f.target.arm { a64_read_narrow(mut f, r, m) } else { rmem(mut f.code, 0, 0x8b, r, m) } }
+
+// 何もしない命令を、長さ 1 から 8 バイトまで並べたもの。
+priv const PADS: [u64; 8] = [0x90, 0x9066, 0x001f0f, 0x00401f0f, 0x0000441f0f, 0x0000441f0f66, 0x00000000801f0f, 0x0000000000841f0f]
+
+// コードの位置をそろえる単位。まとまりは、中のどれよりも大きくそろえる。
+priv const BATCH_ALIGN: u64 = 64
+priv const FUNCTION_ALIGN: u64 = 16
+priv const LOOP_ALIGN: u64 = 32
+
+/// ループの先頭をそろえる。命令を取り込む単位をまたぐ回数が減る。
+priv fn align_loop(mut f: Fast) {
+    if f.target.arm { return }
+    let n = (LOOP_ALIGN - (f.code.len() & (LOOP_ALIGN - 1))) & (LOOP_ALIGN - 1)
+    while n > 0 {
+        // 前置バイトを足すと、1 命令で 15 バイトまで埋められる。
+        let k = std.num.min(n, 15)
+        n -= k
+        while k > 8 {
+            f.code.push_byte(0x66)
+            k -= 1
+        }
+        put_bytes(mut f.code, PADS[k - 1], k)
+    }
+}

@@ -36,7 +36,7 @@ priv fn a64_target() -> Target {
         lost: [8, 13, 14, 15, 7, 6, 5, 4, 3, 2, 1],
         lost_fp: [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 39, 38, 37, 36, 35, 34, 33],
         // x0、x9 から x12 と、v0、v26 から v29。
-        always: 0x3c00000100001e01, temps: 0x3fff00ff0000ffff,
+        always: 0x3c00000100001e01, temps: 0x3fff00ff0000ffff, spare: 4, spare_fp: 3,
     }
 }
 
@@ -379,16 +379,16 @@ priv fn a64_trap(mut f: Fast, kind: u64) {
     word(mut f, 0x14000000)
     let to = f.traps[kind]
     f.outs.push(Fix { at, to })
-    a64_patch(mut f, at, to)
+    patch(mut f, at, to)
 }
 
 /// 分岐と、相対の番地から読む命令の飛び先を書き換える。
 @overflow(wrap)
-priv fn a64_patch(mut f: Fast, at: u64, to: u64) {
-    let w = std.bytes.load_u32_le(f.code.view_of(), at).to_u64()
+priv fn a64_patch(mut code: std.bytes.Bytes, at: u64, to: u64) {
+    let w = std.bytes.load_u32_le(code.view_of(), at).to_u64()
     let far = (to - at) >> 2
-    if w & 0x7c000000 == 0x14000000 { f.code.put_u32_le(at, (w & 0xfc000000 | far & 0x3ffffff).to_u32()) }
-    else { f.code.put_u32_le(at, (w & 0xff00001f | (far & 0x7ffff) << 5).to_u32()) }
+    if w & 0x7c000000 == 0x14000000 { code.put_u32_le(at, (w & 0xfc000000 | far & 0x3ffffff).to_u32()) }
+    else { code.put_u32_le(at, (w & 0xff00001f | (far & 0x7ffff) << 5).to_u32()) }
 }
 
 /// 関数の後ろに、停止への中継と定数を置く。
@@ -411,24 +411,27 @@ priv fn a64_tail(mut f: Fast) {
     }
 }
 
-priv fn a64_jump_table(mut f: Fast, targets: Vec<u64>) {
+/// 番号は r にある。
+priv fn a64_jump_table(mut f: Fast, r: u64, targets: Vec<u64>) {
     let n = targets.len() - 1
     if n <= 4 {
         for i in 0..n {
-            word(mut f, 0x7100001f | i << 10 | X17 << 5)
+            // 表の外の番号と同じ行き先なら、調べなくてよい。
+            if targets[i] == targets[n] { continue }
+            word(mut f, 0x7100001f | i << 10 | r << 5)
             a64_branch(mut f, A_EQ, targets[i])
         }
         a64_jump(mut f, targets[n])
         return
     }
-    if n < 4096 { word(mut f, 0x7100001f | n << 10 | X17 << 5) } else {
+    if n < 4096 { word(mut f, 0x7100001f | n << 10 | r << 5) } else {
         a64_imm(mut f, X16, n)
-        op3(mut f, 0x6b000000, XZR, X17, X16)
+        op3(mut f, 0x6b000000, XZR, r, X16)
     }
     a64_branch(mut f, A_HS, targets[n])
     // 表は、飛ぶ命令のすぐ後ろにある。中身は表の先頭からの距離。
     word(mut f, 0x10000000 | 4 << 5 | X16)
-    word(mut f, 0xb8a07800 | X17 << 16 | X16 << 5 | X17)
+    word(mut f, 0xb8a07800 | r << 16 | X16 << 5 | X17)
     op3(mut f, 0x8b000000, X16, X16, X17)
     word(mut f, 0xd61f0000 | X16 << 5)
     let base = f.code.len()

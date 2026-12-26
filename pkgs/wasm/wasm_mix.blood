@@ -1,0 +1,233 @@
+namespace wasm
+
+// 前に動かした記録があるときに、よく動く関数だけを Clang に最適化させ、残りは初回用の変換器の機械語で済ませる。
+//
+// 大きなプログラムでは、ほとんど動かない関数の C を軽く最適化するだけで、作る時間の 8 割を占めていた。
+// 初回用の変換器なら 100 倍以上速く作れる。別の入力でよく動くようになっても、遅れは軽く最適化したものとあまり変わらない。
+// 41 本のプログラムの全体をこれで作ると、しっかり最適化したものの平均 1.26 倍、最悪 2.5 倍の時間がかかった。
+// 軽く最適化すると、平均 1.19 倍、最悪 2.1 倍。
+//
+// 機械語は、台に載せるとき（wasm_first.blood）と同じ固定番地に置く。メモリの大きさ、グローバル、表は
+// 機械語の側の状態の領域にあり、C からは番地を決めた外部の変数として読み書きする。関数の間の約束事は
+// ほとんど C の ABI と同じなので、互いを包みなしに直接呼べる。違うのは次の 2 つ。
+// - 機械語は i32 の上位 32 ビットを 0 と仮定する。C からは u64 の引数として渡し、C が返した i32 は呼んだ側で広げる。
+// - レジスタに載らない引数と、2 つ以上の結果は固定の領域で渡す。この形の関数にだけ、C の包みを挟む。
+//
+// 参照型の値は、C と機械語で指す先の形が違う。互いに受け渡しうるプログラムは対象にしない。
+
+// 機械語が使う命令。wasm_first.blood の NEEDS と同じもの。
+priv const FEATURES: [str; 5] = ["avx2", "bmi2", "abm", "popcnt", "fma"]
+
+/// 機械語を混ぜるための指定。
+pub struct Mixing {
+    // 機械語を書き出すファイル。C のアセンブラに読ませる。
+    path: str
+    target: Target
+    // 0 でなければ、記録によらず、番号を 2 で割った余りだけで C にする関数を選ぶ。テスト用。
+    alternate: u64 = 0
+}
+
+/// いまの CPU と設定で混ぜられるなら、その指定。
+pub fn mixing(o: Options, path: str) -> Option<Mixing> needs { std.sys.Env, std.sys.Fs } {
+    let target = first_target() ?? return .None
+    // ほかの CPU 向けに作るときは、その CPU が機械語の命令を持つか分からない。
+    if target.arm || o.quick || o.cpu != "native" { return .None }
+    let flags = cpu_flags()
+    for name in FEATURES { if !std.text.contains(flags, " $name ") { return .None } }
+    use_native(mut target)
+    .Some(Mixing { path: path.clone(), target })
+}
+
+/// Linux が見つけた CPU の機能。前後を空白で挟んで並べる。
+priv fn cpu_flags() -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.read("/proc/cpuinfo")) is .Ok(data) {
+        for line in std.text.split(data.to_str() ?? "", "\n") { if line.starts_with("flags") { return "$line " } }
+    }
+    ""
+}
+
+/// 実行環境を、入力ごとにコンパイルせず、作り置きのものとリンクするための情報。
+priv struct Detached {
+    // 関数番号ごとの、作り置きの中での番号。C で書いた関数にだけある。
+    hosts: Vec<Option<u64>>
+    // WASI の関数が読み書きするメモリ。
+    memory: Option<u64>
+    // 作り置きの main が呼ぶ関数。
+    start: str
+}
+
+/// core module 用の作り置きの C。どの入力でも同じになる。
+pub fn runtime_source() -> std.bytes.Bytes {
+    let l = core_hosts()
+    let out = std.bytes.Bytes.new()
+    for text in ["#define PART 0\n#define MIXED 1\n#define NULL_ENTRY 1\n", RUNTIME, "#define PUBLIC HIDDEN\n", SIMD, FAST] { out.push_str(text) }
+    let u = Uses {}
+    emit_types(mut out, l, mut u, false)
+    for text in [WASI, WASI_P1, CORE_MEMORY] { out.push_str(text) }
+    let target = x64_target()
+    for i in 0..l.funcs.len() {
+        if l.funcs[i].origin is .Host { body } {
+            // 入力ごとの関数の名前とぶつからないようにする。
+            out.push_str("#define w$i host_$i\n#define h$i exit_$i\nPUBLIC ${prototype(l, i)}{$body}\nPUBLIC ")
+            emit_wrapper(mut out, target, l.sigs[l.funcs[i].sig], i, "w$i")
+        }
+    }
+    out.push_str(RUNTIME_MAIN)
+    out
+}
+
+priv const RUNTIME_MAIN: str = r#"
+PUBLIC u32 mixed_grow(u32 k, u32 n) { return (u32)fast_grow(k, n); }
+PUBLIC void program_main(void);
+int main(int argc, char **argv) {
+  runtime_start();
+  wasi_start(argc, argv);
+  p1_start();
+  fast_start();
+  program_main();
+  return 0;
+}
+"#
+
+/// 混ぜた結果。
+priv struct Mix {
+    blob: Blob
+    // 機械語で済ませる関数。
+    rare: Vec<bool>
+    // 機械語から呼ばれる、C の関数。
+    exits: Vec<bool>
+}
+
+priv fn is_reference(t: u8) -> bool { t == FUNCREF || t == EXTERNREF }
+
+/// 表は変わらず、参照型のグローバルも末尾呼び出しもないか。u は全関数を変換したときのもの。
+priv fn is_settled(p: Program, u: Uses) -> bool {
+    let l = p.layout
+    if !u.tail_bodies.is_empty() || !u.tail_targets.is_empty() || !u.indirect_tail.is_empty() { return false }
+    for table in 0..l.tables.len() { if constant_table(p, u, table) is .None { return false } }
+    for g in l.globals { if is_reference(g.type_of.value) { return false } }
+    true
+}
+
+/// rare の関数を機械語にする。混ぜられないなら None。chunks は全関数のもの。
+priv fn mix(p: Program, u: Uses, chunks: Vec<Chunk>, move rare: Vec<bool>, how: Mixing) -> Option<Mix> needs { std.tasks.Tasks } fails { Error } {
+    if !rare.contains(true) || !is_settled(p, u) { return .None }
+    let l = p.layout
+    let exits = Vec.filled<bool>(l.funcs.len(), false)
+    for c in chunks { if rare[c.id] { for f in c.calls { exits[f] = !rare[f] } } }
+    for e in l.elems { for v in e.items { if v is .Func(f) { exits[f] = !rare[f] } } }
+    for t in l.tables { if t.init is .Func(f) { exits[f] = !rare[f] } }
+    // 起動関数は、機械語の側の初期化が呼ぶ。
+    for inst in l.instances {
+        if p.modules[inst.module].start is .Some(k) {
+            let f = inst.funcs[k.to_u64()]
+            exits[f] = !rare[f]
+        }
+    }
+    // 参照を受け渡すのは、C の関数どうしだけならよい。コンポーネントの境界の関数がそうする。
+    for i in 0..l.funcs.len() {
+        if !rare[i] && !exits[i] { continue }
+        let t = l.sigs[l.funcs[i].sig]
+        for v in t.params { if is_reference(v) { return .None } }
+        for v in t.results { if is_reference(v) { return .None } }
+    }
+    // C の側でもよく使うメモリを、番地が命令に収まる場所に置く。
+    let outer = Outer {}
+    for i in 0..l.memories.len() { outer.accesses.push(u.accesses.lookup(i) ?? 0) }
+    for r in rare { outer.funcs.push(!r) }
+    try {
+        let blob = machine(p, .None, how.target.clone(), outer)?
+        .Some(Mix { blob, rare, exits })
+    } catch {
+        // 大きすぎるときなど。C だけで作れる。
+        Error.Unsupported(_) => .None
+        _ => ?
+    }
+}
+
+/// 引数も結果も C の ABI のままで渡せるか。
+priv fn is_plain(target: Target, t: FuncType) -> bool {
+    if t.results.len() > 1 { return false }
+    for at in passed_at(target, t.params) { if at != 0 { return false } }
+    true
+}
+
+/// C から機械語を直接呼ぶときの宣言。i32 の引数は、上位を 0 にして渡すように u64 とする。
+priv fn wide_prototype(l: Layout, id: u64) -> str {
+    let t = l.sigs[l.funcs[id].sig]
+    "${result_type(t.results)} w$id(${wide_params(t.params)})"
+}
+
+priv fn wide_params(params: Vec<u8>) -> str {
+    if params.is_empty() { return "void" }
+    let list: Vec<str> = []
+    for i in 0..params.len() { list.push("${wide_type(params[i])} a$i") }
+    join(list)
+}
+
+/// C のコードが名前で触れる、機械語の側の関数。
+priv fn named_functions(p: Program, u: Uses, chunks: Vec<Chunk>, rare: Vec<bool>) -> Vec<bool> {
+    let l = p.layout
+    let out = Vec.filled<bool>(l.funcs.len(), false)
+    for c in chunks { for f in c.calls { out[f] = true } }
+    for f in u.refs.keys_view() { out[f] = true }
+    for inst in l.instances {
+        let m = p.modules[inst.module]
+        for e in m.exports { if e.kind == 0 { out[inst.funcs[e.index.to_u64()]] = true } }
+    }
+    for key in u.indirect.keys_view() {
+        for v in constant_table(p, u, key >> 32) ?? [] {
+            if v is .Func(f) && l.funcs[f].sig == key & 0xffffffff { out[f] = true }
+        }
+    }
+    for i in 0..out.len() { out[i] = out[i] && rare[i] }
+    out
+}
+
+/// 名前を番地に結び付ける。
+priv fn place(mut out: std.bytes.Bytes, name: str, at: u64) {
+    out.push_str("\".globl $name\\n.hidden $name\\n.set $name,$at\\n\"\n")
+}
+
+/// 番地を決めた変数の宣言。実体は emit_places で決める。
+priv fn emit_cells(mut out: std.bytes.Bytes, l: Layout) {
+    for i in 0..l.datas.len() { out.push_str("extern HIDDEN const u8 D$i[];CELL(u32,DN$i,)\n") }
+    for i in 0..l.elems.len() { out.push_str("CELL(u32,EN$i,)\n") }
+}
+
+/// 機械語と、C から触れる番地。最初の分割だけに置く。
+priv fn emit_places(mut out: std.bytes.Bytes, p: Program, x: Mix, d: Option<Detached>, named: Vec<bool>, path: str) {
+    let l = p.layout
+    let b = x.blob
+    let target = b.target
+    out.push_str("__asm__(\n")
+    for i in 0..l.memories.len() { place(mut out, "N$i", b.plan.memory_sizes[i]) }
+    for i in 0..l.globals.len() { place(mut out, "G$i", b.plan.globals[i]) }
+    for i in 0..l.datas.len() {
+        let cell = b.plan.datas[i]
+        place(mut out, "D$i", std.bytes.load_u64_le(b.state.view_of(), cell - target.state))
+        place(mut out, "DN$i", cell + 8)
+    }
+    for i in 0..l.elems.len() { place(mut out, "EN$i", b.plan.elems[i] + 8) }
+    for i in 0..l.funcs.len() { if named[i] && is_plain(target, l.sigs[l.funcs[i].sig]) { place(mut out, "w$i", b.entries[i]) } }
+    // C の関数へのポインタは、関数の番号の順に 1 か所に並んでいる。
+    let (cells, first) = (std.bytes.Bytes.new(), 0u64)
+    for i in 0..l.funcs.len() {
+        if b.plan.hosts[i] == 0 { continue }
+        if first == 0 { first = b.plan.hosts[i] - target.state }
+        let t = l.sigs[l.funcs[i].sig]
+        let narrow = t.results.len() == 1 && t.results[0] == I32
+        let ready: Option<u64> = if d is .Some(e) { e.hosts[i] } else { .None }
+        if !x.exits[i] { cells.push_str("\".quad 0\\n\"\n") } else if ready is .Some(n) { cells.push_str("\".quad exit_$n\\n\"\n") } else if !is_plain(target, t) { cells.push_str("\".quad h$i\\n\"\n") } else if !narrow { cells.push_str("\".quad w$i\\n\"\n") } else {
+            cells.push_str("\".quad .Lh$i\\n\"\n")
+            out.push_str("\".Lh$i: pushq %rax\\ncallq w$i\\npopq %rcx\\nmovl %eax,%eax\\nretq\\n\"\n")
+        }
+    }
+    let file = escape_c(escape_c(path))
+    let (state, pool) = (b.state.len(), b.pool.len())
+    out.push_str("\".section .wasm_state,\\\"aw\\\"\\n.incbin \\\"$file\\\",0,$first\\n\"\n")
+    out.push_bytes(cells.view_of())
+    let rest = first + b.plan.host_count * 8
+    out.push_str("\".incbin \\\"$file\\\",$rest,${state - rest}\\n.section .wasm_pool,\\\"a\\\"\\n.incbin \\\"$file\\\",$state,$pool\\n\"\n")
+    out.push_str("\".section .wasm_code,\\\"ax\\\"\\n.incbin \\\"$file\\\",${state + pool},${b.size}\\n.text\\n\");\n")
+}
