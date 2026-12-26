@@ -100,7 +100,7 @@ pub fn spaced_part(t: str) -> str {
 
 **The build store grows.** Since 0.0.23 it is in `~/.cache/blood`, not in the `.blood` directory of the repository. The old directory is ignored and can be deleted. The cache was 148 MB after the first check of a fresh clone and 649 MB after the first tests. After an afternoon of builds it had reached 4.2 GB. `blood cache prune --max-gb N` limits it.
 
-**A new version can refuse code that used to compile.** Moving from 0.0.22 to 0.0.23 took changes to 3 functions here. One of them is in `ndarray`, which was already released, so `ndarray-v0.1.0` does not compile on 0.0.23 and needs a new version. New official packages can also take a name that you use: [`html`](../pkgs/html/README.md#clash-with-an-official-package) can no longer be added next to `http`.
+**A new version can refuse code that used to compile.** Moving from 0.0.22 to 0.0.23 took changes to 3 functions here. One of them is in `ndarray`, which was already released, so `ndarray-v0.1.0` does not compile on 0.0.23 and needs a new version. New official packages can also take a name that you use. The HTML parser here was released as `html`, could no longer be added next to the official `http`, and is now called [`html_parser`](../pkgs/html_parser).
 
 **It is easy to believe something wrong.** The notes kept while porting said that conversions trap, that a closure cannot pass on a failure, and that there is no `let … else`. All three were wrong. A test of five lines settles such a question faster than reading.
 
@@ -108,7 +108,7 @@ pub fn spaced_part(t: str) -> str {
 
 **Keep effects at the edge.** Of about 108,000 lines, only 164 mention `needs`. Parsing, planning and computing are plain functions from input to output. A thin layer reads files and starts threads.
 
-**Return owned data or positions, not views.** A view is right for looking something up and using it at once. As soon as a result is stored, or lives next to something that changes, borrowing gets hard. [The HTML tree](../pkgs/html/html.blood) is a `Vec` of nodes that refer to each other by index, and functions return indexes. This also avoids an allocation per node.
+**Return owned data or positions, not views.** A view is right for looking something up and using it at once. As soon as a result is stored, or lives next to something that changes, borrowing gets hard. [The HTML tree](../pkgs/html_parser/html_parser.blood) is a `Vec` of nodes that refer to each other by index, and functions return indexes. This also avoids an allocation per node.
 
 **Put a limit in every parser.** Count the depth and fail before the stack runs out. Limit the output of decompressors, and the number of steps where the input can ask for a lot of work.
 
