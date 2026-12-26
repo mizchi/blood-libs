@@ -154,7 +154,7 @@ pub fn all() -> Vec<Bench> {
             let d = graphql_parser::parse_query::<String>(&i.s).unwrap();
             out.text(&t.time(&d, |d| d.to_string()))
         }),
-        bench("html.parse", "html5ever", "A page of 40 KiB", Input::text(page()), |i, t, out| {
+        bench("html_parser.parse", "html5ever", "A page of 40 KiB", Input::text(page()), |i, t, out| {
             use html5ever::tendril::TendrilSink;
             out.bytes(&html(t.time(i, |i| html5ever::parse_document(markup5ever_rcdom::RcDom::default(), Default::default()).one(i.s.as_str()))))
         }),

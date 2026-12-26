@@ -4,11 +4,11 @@ import { deepStrictEqual as same, strictEqual as is, throws } from 'node:assert'
 import crc, { Crc, catalogue } from './glue/crc/crc.js'
 import handlebars, { Handlebars } from './glue/handlebars/handlebars.js'
 import heck, { snakeCase, words } from './glue/heck/heck.js'
-import html, { parse } from './glue/html/html.js'
+import htmlParser, { parse } from './glue/html_parser/html_parser.js'
 import interner, { Interner } from './glue/interner/interner.js'
 import rope, { Rope } from './glue/rope/rope.js'
 
-await Promise.all([crc(), handlebars(), heck(), html(), interner(), rope()])
+await Promise.all([crc(), handlebars(), heck(), htmlParser(), interner(), rope()])
 
 test('rope: 長い文章を編集する', () => {
   const r = new Rope('いろは\n'.repeat(10000))
@@ -31,7 +31,7 @@ test('interner: 文字列に番号を付ける', () => {
   is(names.resolve(1), 'b'); is(names.resolve(2), undefined); is(names.get('c'), undefined); is(names.len(), 2)
 })
 
-test('html: 木をたどって書き換える', () => {
+test('html_parser: 木をたどって書き換える', () => {
   const page = parse('<!doctype html><title>t</title><p class=a>1<b>2</b>')
   const [, body] = page.children(page.root())
   const [p] = page.children(body)
