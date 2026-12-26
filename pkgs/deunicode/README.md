@@ -20,7 +20,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `ascii` | 64 KiB in many scripts | `deunicode` 1.6.2 | 1.35 |
+| `ascii` | 64 KiB in many scripts | `deunicode` 1.6.2 | 1.33 |
 <!-- /speed -->
 
 ## Licence

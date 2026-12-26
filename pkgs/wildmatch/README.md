@@ -20,7 +20,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `matches` | Two patterns against 1,000 names | `wildmatch` 2.7.0 | 1.12 |
+| `matches` | Two patterns against 1,000 names | `wildmatch` 2.7.0 | 1.05 |
 <!-- /speed -->
 
 ## Licence

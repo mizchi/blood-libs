@@ -25,7 +25,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `union` | 10,000 unions of 10,000 keys, then find each | `ena` 0.14.4 | 1.10 |
+| `union` | 10,000 unions of 10,000 keys, then find each | `ena` 0.14.4 | 1.13 |
 <!-- /speed -->
 
 ## Differences from the crate

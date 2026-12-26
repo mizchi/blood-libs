@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `intern` | 10,000 words, 1,000 of them different | `string-interner` 0.20.0 | 0.82 |
+| `intern` | 10,000 words, 1,000 of them different | `string-interner` 0.20.0 | 0.78 |
 <!-- /speed -->
 
 ## Licence

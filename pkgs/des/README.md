@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `triple_cbc` | 3DES-CBC of 16 KiB | `des` 0.9.0 | 1.32 |
+| `triple_cbc` | 3DES-CBC of 16 KiB | `des` 0.9.0 | 1.58 |
 <!-- /speed -->
 
 ## Licence

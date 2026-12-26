@@ -22,7 +22,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
 | `identifiers` | Which characters of 64 KiB can start or continue a name | `unicode-ident` 1.0.27 | 0.72 |
-| `script` | The script of each character in 64 KiB | `unicode-script` 0.5.9 | 4.50 |
+| `script` | The script of each character in 64 KiB | `unicode-script` 0.5.9 | 4.82 |
 <!-- /speed -->
 
 ## Licence

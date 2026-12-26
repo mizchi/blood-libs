@@ -22,7 +22,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `render` | 2,000 pieces of text | `roff` 1.1.1 | 5.03 |
+| `render` | 2,000 pieces of text | `roff` 1.1.1 | 5.19 |
 <!-- /speed -->
 
 ## Differences from the crate

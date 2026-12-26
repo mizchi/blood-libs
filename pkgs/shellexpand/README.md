@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `expand` | 500 paths | `shellexpand` 3.1.2 | 1.23 |
+| `expand` | 500 paths | `shellexpand` 3.1.2 | 1.08 |
 <!-- /speed -->
 
 ## Differences from the crate
