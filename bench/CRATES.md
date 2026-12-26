@@ -6,7 +6,8 @@
 just crates-bench              # everything; the first run compiles for several minutes
 just crates-bench css bzip2    # only these packages
 just crates-bench css.parse    # only this scene
-just crates-bench --write      # measure everything and rewrite the table below
+just crates-bench --write      # measure everything and rewrite the table below, and those in the READMEs
+just crates-bench --index      # do not measure: make the list in pkgs/README.md again from the table below
 just crates-bench --check 1000 # do not measure: compare the data structures on 1,000 random inputs each
 ```
 
@@ -17,7 +18,7 @@ just crates-bench --check 1000 # do not measure: compare the data structures on 
 Intel Xeon 2.80 GHz (a virtual machine with 4 cores), Ubuntu 24.04, Blood 0.0.23, Rust 1.97.0. Times are for one pass over the input. "Ratio" is the time of the original divided by the time of the port: **above 1 the port is faster, below 1 it is slower**.
 
 <!-- results -->
-242 scenes from 148 packages. The port is more than 1.1 times as fast in 158, about the same in 55, and slower in 29, of which 5 are more than 5 times slower. The median ratio is 1.31.
+242 scenes from 148 packages. The port is more than 1.1 times as fast in 156, about the same in 57, and slower in 29, of which 5 are more than 5 times slower. The median ratio is 1.31.
 
 | Package and scene | What is measured | Original | Its time | Port | Ratio |
 | --- | --- | --- | ---: | ---: | ---: |
@@ -267,7 +268,7 @@ Intel Xeon 2.80 GHz (a virtual machine with 4 cores), Ubuntu 24.04, Blood 0.0.23
 
 ## What made ports slow, and what fixed them
 
-In the first measurement, 68 scenes took more than twice as long as the crate, and the median ratio was 0.78. Now it is 7 scenes, all of them AES, and the median is 1.29. The instructions each function executes were counted with Valgrind, and the code was read. Most of the slow ones had one of these causes. The numbers are the ratios before and after the change, so they can differ a little from the table above, which was measured later.
+In the first measurement, 68 scenes took more than twice as long as the crate, and the median ratio was 0.78. Now it is 8 scenes, 7 of them AES, and the median is 1.31. The instructions each function executes were counted with Valgrind, and the code was read. Most of the slow ones had one of these causes. The numbers are the ratios before and after the change, so they can differ a little from the table above, which was measured later.
 
 | Cause | Scenes | Change |
 | --- | --- | --- |
@@ -297,6 +298,7 @@ Three more use a function that was added to the port for this. `maxminddb.lookup
 - **`borsh.write`, `bincode.write`.** Every value checks whether there is room, and the lengths of the texts are random, so the processor often guesses the next branch wrong.
 - **`json_schema`.** The port counts its steps so that a schema can't run for ever, and `std.json` keeps numbers as text until they are compared.
 - **`ucd.identifiers`, `complex.exp`.** Most of the time is in `str.chars`, `exp` and `sin_cos` of the standard library.
+- **`litemap.insert`.** Everything behind the new pair has to move. The standard library moves many elements at once only for types that are `Copy`, so the port moves them one by one.
 - **`smallvec`, `langid`.** No single place stands out. These are short operations, where a check of the bounds or a value read back from memory already shows.
 
 ## Why some are faster
