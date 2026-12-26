@@ -132,15 +132,19 @@ priv fn nth(names: [str], i: u64) -> Option<str> { if i < names.len { .Some(name
 @derive(Eq)
 pub enum Param { Number(i32), Text(Vec<u8>) }
 
+// 計算の途中の値。文字列は引数にしか無いので、その番号で持つ。
+@derive(Copy)
+priv enum Item { Number(i32), Text(u64) }
+
 /// Fills in a control string: `cup` with a row and a column gives the bytes that move the cursor there.
 pub fn expand(template: [u8], params: [Param]) -> Vec<u8> fails { Error } {
     let t = template
-    let given: Vec<Param> = []
-    for i in 0..9 { given.push(if i < params.len { params[i].clone() } else { .Number(0) }) }
-    // 小文字の変数が 26 個、続いて大文字の変数が 26 個。
-    let vars: Vec<Param> = Vec.filled(52, .Number(0))
-    let stack: Vec<Param> = []
-    let out: Vec<u8> = []
+    // `%i` で 1 ずつ増えた、はじめの 2 つの引数の増え分。
+    let raised: i32 = 0
+    // 小文字の変数が 26 個、続いて大文字の変数が 26 個。使うまで作らない。
+    let vars: Vec<Item> = []
+    let stack: Vec<Item> = Vec.with_capacity(8)
+    let out: Vec<u8> = Vec.with_capacity(t.len + 16)
     let depth: u64 = 0
     let at: u64 = 0
     while at < t.len {
@@ -155,13 +159,22 @@ pub fn expand(template: [u8], params: [Param]) -> Vec<u8> fails { Error } {
             '{' => stack.push(.Number(digits(t, start + 2, next - 1)))
             'p' => {
                 if t[start + 2] < '1' || t[start + 2] > '9' { fail .Malformed { at: start } }
-                stack.push(given[(t[start + 2] - '1').to_u64()].clone())
+                let i = (t[start + 2] - '1').to_u64()
+                stack.push(if i >= params.len { .Number(if i < 2 { raised } else { 0 }) } else {
+                    match params[i] { .Number(n) => .Number(if i < 2 { n.wrapping_add(raised) } else { n }), .Text(_) => .Text(i) }
+                })
             }
-            'P' => { let v = stack.try_pop() ?? fail .Stack { at: start }; vars[variable(t, start)?] = v }
-            'g' => stack.push(vars[variable(t, start)?].clone())
-            'l' => match stack.try_pop() { .Some(.Text(s)) => stack.push(.Number(s.len().to_i32())), _ => fail .Stack { at: start } }
-            'i' => for i in 0..2 {
-                match given[i].clone() { .Number(n) => { given[i] = .Number(n.wrapping_add(1)) }, .Text(_) => fail .Stack { at: start } }
+            'P' => {
+                let v = stack.try_pop() ?? fail .Stack { at: start }
+                let i = variable(t, start)?
+                if vars.is_empty() { vars = Vec.filled(52, .Number(0)) }
+                vars[i] = v
+            }
+            'g' => { let i = variable(t, start)?; stack.push(if vars.is_empty() { .Number(0) } else { vars[i] }) }
+            'l' => match stack.try_pop() { .Some(.Text(i)) => stack.push(.Number(text_of(params, i).len.to_i32())), _ => fail .Stack { at: start } }
+            'i' => {
+                for i in 0..std.num.min(params.len, 2) { if params[i] is .Text(_) { fail .Stack { at: start } } }
+                raised = raised.wrapping_add(1)
             }
             '?' => { depth += 1 }
             't' | 'e' | ';' => {
@@ -177,11 +190,13 @@ pub fn expand(template: [u8], params: [Param]) -> Vec<u8> fails { Error } {
                 let x = number(mut stack, start)?
                 stack.push(.Number(combine(c, x, y)))
             }
-            _ => { let v = stack.try_pop() ?? fail .Stack { at: start }; print(mut out, t, start, next, v)? }
+            _ => { let v = stack.try_pop() ?? fail .Stack { at: start }; print(mut out, t, start, next, v, params)? }
         }
     }
     out
 }
+
+priv fn text_of(params: [Param], i: u64) -> [u8] from { params } { match params[i] { .Text(s) => s, .Number(_) => b"" } }
 
 // at の `%` から始まる命令の、次の位置。
 priv fn step(t: [u8], at: u64) -> u64 fails { Error } {
@@ -230,7 +245,7 @@ priv fn variable(t: [u8], at: u64) -> u64 fails { Error } {
     if c >= 'a' && c <= 'z' { (c - 'a').to_u64() } else if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() + 26 } else { fail .Malformed { at } }
 }
 
-priv fn number(mut stack: Vec<Param>, at: u64) -> i32 fails { Error } {
+priv fn number(mut stack: Vec<Item>, at: u64) -> i32 fails { Error } {
     match stack.try_pop() { .Some(.Number(n)) => n, _ => fail .Stack { at } }
 }
 
@@ -254,9 +269,25 @@ priv fn combine(c: u8, x: i32, y: i32) -> i32 {
     }
 }
 
+priv fn decimal(mut out: Vec<u8>, n: i32) {
+    let left: u32 = if n < 0 { (-n.to_i64()).to_u32() } else { n.to_u32() }
+    if n < 0 { out.push('-') }
+    let digits = [0u8; 10]
+    let at: u64 = 10
+    while true {
+        at -= 1
+        digits[at] = '0' + (left % 10).to_u8()
+        left /= 10
+        if left == 0 { break }
+    }
+    while at < 10 { out.push(digits[at]); at += 1 }
+}
+
 // C の printf と同じ書式: `[:]flags[width][.precision]` と、d o x X s c のどれか。
-priv fn print(mut out: Vec<u8>, t: [u8], start: u64, next: u64, v: Param) fails { Error } {
+priv fn print(mut out: Vec<u8>, t: [u8], start: u64, next: u64, v: Item, params: [Param]) fails { Error } {
     let kind = t[next - 1]
+    // 書式の指定が無い `%d` がいちばん多い。
+    if next == start + 2 && kind == 'd' { if v is .Number(n) { decimal(mut out, n); return } }
     let flags = if t[start + 1] == ':' { start + 2 } else { start + 1 }
     let at = flags
     while std.bytes.find_byte(b"-+# 0", 0, 5, t[at]) < 5 { at += 1 }
@@ -272,9 +303,10 @@ priv fn print(mut out: Vec<u8>, t: [u8], start: u64, next: u64, v: Param) fails 
     let sign = ""
     let body: Vec<u8> = []
     match v {
-        .Text(s) => {
+        .Text(i) => {
             if kind != 's' { fail .Stack { at: start } }
-            body.push_bytes(s[0..if exact { std.num.min(precision, s.len()) } else { s.len() }])
+            let s = text_of(params, i)
+            body.push_bytes(s[0..if exact { std.num.min(precision, s.len) } else { s.len }])
         }
         .Number(n) => {
             if kind == 'c' { out.push((n & 255).to_u8()); return }
