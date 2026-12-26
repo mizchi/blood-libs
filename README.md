@@ -8,7 +8,7 @@ My personal collection of libraries for [Blood](https://blood-lang.org/) 0.0.23.
 | How they were chosen | By hand: libraries I keep reaching for, and that seemed to suit Blood | By rank: from the most downloaded crates, those that Blood does not already cover |
 | How they were made | Ported from my MoonBit libraries, or written here | Ported mechanically, going down the ranking |
 
-[What it is like to use Blood](docs/using-blood.md) sums up what helped, what got in the way, how to design for the language and what makes it fast. [How to make Blood code fast](PERFORMANCE.md) covers what to measure, which work to move out of loops, and when to try `@inline(always)`.
+[What it is like to use Blood](docs/using-blood.md) sums up what helped, what got in the way, how to design for the language and what makes it fast. [How to make Blood code fast](PERFORMANCE.md) covers what to measure, which work to move out of loops, and when to try `@inline(always)`. [Proposals for Blood itself](docs/upstream/README.md) holds the texts that are to be posted upstream.
 
 - [Adding a package to your project](#adding-a-package-to-your-project)
 - [My picks](#my-picks)
