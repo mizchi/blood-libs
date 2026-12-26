@@ -224,7 +224,7 @@ The component is 15,677 bytes with `--opt z`.
 | Streams of the component's own resources | No | Yes |
 | Handling a call that's cancelled | It runs to its end | It stops at the next `await` |
 
-The WIT is read as `wasm-tools` 1.264 reads it. All 76 good examples of its tests give the same result, and all 190 wrong ones are refused. `wit-bindgen` has 65 tests that run components on every language. Five are about the async runtime of Rust, and one needs a stream of the component's own resources. The other 59 are written in Blood here, and each side of them runs with Blood and with Rust on the other side.
+The WIT is read as `wasm-tools` 1.264 reads it. All 76 good examples of its tests give the same result, and all 190 wrong ones are refused. `wit-bindgen` has 65 tests that run components. Five are about the async runtime of Rust, and one needs a stream of the component's own resources. The other 59 are written in Blood here, and each side of them runs with Blood and with Rust on the other side.
 
 ### Speed
 
