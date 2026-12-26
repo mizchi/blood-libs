@@ -224,6 +224,9 @@ priv fn fill(mut v: Vec<u64>, n: u64) {
 | `map.remove(key)` and then `map.insert(key, …)` | Only the `insert`, which overwrites | `rangemap` | 975 → 866 µs |
 | `if lo < a.lo { 1 } else { 0 }` to carry into the upper half | `a.lo.carrying_add(b.lo, false)` | `rng` | 21.4 → 19.4 µs |
 | A sum for each of several tables | All sums in one `u64`, 10 bits each, when they are known to fit | `bzip2` | 11.0 → 10.0 ms |
+| `for part in s.split(".")` and a check of each character of each part | One pass with a table of the kinds of characters and a bit for each pair that may not stand together. The slow way only decides which error it is | `email` | 547 → 151 µs |
+| Asking for the length of a key once for the hash and again for the comparison | One branch at the start, and the words read there used for both | `interner` | 256 → 196 µs |
+| `for n in numbers { w.u16(n) }` into a growing buffer | Four numbers in one `push_u64_le`, as each push checks for room | `borsh` | 29 → 23 µs |
 
 **A closure is only free when it is inlined.** Passed to a generic function that is used in two places of the program, it becomes a call through a pointer: 1.5–2 ns per element, against less than 0.5 ns. The same happens when a closure is called from inside another closure.
 

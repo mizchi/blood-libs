@@ -24,7 +24,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | One file of 12 lines | `resolv-conf` 0.7.6 | 1.18 |
+| `parse` | One file of 12 lines | `resolv-conf` 0.7.6 | 1.19 |
 <!-- /speed -->
 
 ## Differences from the crate

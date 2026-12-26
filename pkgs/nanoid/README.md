@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `generate` | 1,000 identifiers of 21 letters | `nanoid` 0.5.0 | 1.96 |
+| `generate` | 1,000 identifiers of 21 letters | `nanoid` 0.5.0 | 2.00 |
 <!-- /speed -->
 
 ## Licence

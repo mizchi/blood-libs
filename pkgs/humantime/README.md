@@ -20,7 +20,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `format` | 1,000 durations | `humantime` 2.4.0 | 1.16 |
+| `format` | 1,000 durations | `humantime` 2.4.0 | 1.17 |
 | `parse` | 1,000 durations | `humantime` 2.4.0 | 1.03 |
 <!-- /speed -->
 

@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `deflate` | 8 KiB of text, 5 iterations | `zopfli` 0.8.4 | 0.96 |
+| `deflate` | 8 KiB of text, 5 iterations | `zopfli` 0.8.4 | 0.97 |
 <!-- /speed -->
 
 ## Differences from the crate

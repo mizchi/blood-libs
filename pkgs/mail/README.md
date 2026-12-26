@@ -27,7 +27,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | Text and an attachment, 100 KiB | `mailparse` 0.19.0 | 1.32 |
+| `parse` | Text and an attachment, 100 KiB | `mailparse` 0.19.0 | 1.34 |
 <!-- /speed -->
 
 ## Differences from the crate

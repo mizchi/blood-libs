@@ -22,7 +22,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `add` | Add 10,000 numbers, read 4 quantiles | `sketches-ddsketch` 0.4.2 | 1.10 |
+| `add` | Add 10,000 numbers, read 4 quantiles | `sketches-ddsketch` 0.4.2 | 1.03 |
 <!-- /speed -->
 
 ## Differences from the crate

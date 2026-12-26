@@ -20,7 +20,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `format` | 10,000 numbers | `ryu-js` 1.0.4 | 1.49 |
+| `format` | 10,000 numbers | `ryu-js` 1.0.4 | 1.55 |
 <!-- /speed -->
 
 ## Licence

@@ -21,8 +21,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | 90 KiB with comments | `json5` 1.3.8 | 1.26 |
-| `print` | 300 records | `json5` 1.3.8 | 2.60 |
+| `parse` | 90 KiB with comments | `json5` 1.3.8 | 1.25 |
+| `print` | 300 records | `json5` 1.3.8 | 2.57 |
 <!-- /speed -->
 
 ## Differences from the crate
