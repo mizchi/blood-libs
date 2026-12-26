@@ -2,9 +2,6 @@ namespace oracle.bench
 
 // src/bin/bench/structures.rs と対になる。
 
-priv fn numbered(ss: [str]) -> Vec<(str, u32)> { [(ss[k].clone(), k.to_u32()) for k in 0..ss.len()] }
-priv fn placed(ss: [str]) -> Vec<(str, u64)> { [(ss[k].clone(), k) for k in 0..ss.len()] }
-
 priv fn packed(xs: [u64]) -> u64 fails { succinct.NotSorted } {
     let e = succinct.EliasFano.new(xs)?
     let s = 0u64
@@ -23,86 +20,9 @@ priv fn listed(xs: [u64]) -> u64 fails { linked_list.Gone } {
     s
 }
 
-priv fn planted_tree(xs: [u64]) -> u64 fails { arena_tree.NoPlace } {
-    let tree = arena_tree.Tree.new(0u64)
-    let all: Vec<arena_tree.Id> = [tree.root()]
-    for x in xs[..5000] { all.push(tree.append(all[x % all.len()], x)) }
-    for k in 0..1000 { tree.move_to_end(all[4000 + k], all[xs[5000 + k] % (4000 + k)])? }
-    let s = 0u64
-    tree.walk(tree.root()) { n, opens => if opens { s = mix(s, tree.value(n)) } }
-    s
-}
-
 fn structures(op: str, i: [Input], mut c: Clock, mut o: Out) -> bool {
     match op {
-        "litemap.insert" => o.num(time(mut c, i) { i =>
-            let m: litemap.LiteMap<u64, u64> = litemap.LiteMap.new()
-            for k in 0..i.xs.len() { let _ = m.insert(i.xs[k], k) }
-            let s = 0u64
-            for x in i.xs { if m.get(x) is .Some(v) { s = mix(s, v) } }
-            s
-        })
-        "litemap.get" => o.num(time(mut c, i) { i =>
-            let m = litemap.LiteMap.from_vec([(i.xs[6 * k], i.xs[6 * k] / 3) for k in 0..1000])
-            let s = 0u64
-            for k in 0..5000 { s = mix(s, if m.get(i.xs[k * 4099 % 6000]) is .Some(v) { v + 0 } else { 1 }) }
-            s
-        })
-        "ring_buffer.push_pop" => o.num(time(mut c, i) { i =>
-            let r: ring_buffer.RingBuffer<u64> = ring_buffer.RingBuffer.new(1024)
-            let s = 0u64
-            for x in i.xs { s = mix(s, r.force_back(x) ?? 1) }
-            while r.pop_front() is .Some(x) { s = mix(mix(s, x), r.pop_back() ?? 1) }
-            s
-        })
         "linked_list.move" => o.num(time(mut c, i) { i => listed(i.xs.view_of())? } catch { _ => return false })
-        "ordered_multimap.append" => o.num(time(mut c, i) { i =>
-            let m: ordered_multimap.OrderedMultimap<u64, u64> = ordered_multimap.OrderedMultimap.new()
-            for k in 0..i.xs.len() { let _ = m.append(i.xs[k], k) }
-            let s = 0u64
-            for k in 0..1000 { m.for_each_of(k) { x => s = mix(s, x) } }
-            for k in 0..500 { let _ = m.remove_all(k) }
-            m.for_each { k, x => s = mix(mix(s, k), x) }
-            s
-        })
-        "hashbag.count" => {
-            let all = words(i[0].s)
-            o.num(time(mut c, [move all]) { all =>
-                let bag = hashbag.HashBag.from_slice(all.view_of())
-                let s = 0u64
-                for w in all { s = mix(s, bag.count(w)) }
-                s
-            })
-        }
-        "grid.turn" => o.num(time(mut c, i) { i =>
-            let g = grid.Grid.from_vec(i.xs.clone(), 200)
-            g.rotate_left()
-            g.flip_rows()
-            g.push_row(i.xs[..200].to_vec())
-            g.insert_col(100, i.xs[..201].to_vec())
-            let s = 0u64
-            for x in g.view_of() { s = mix(s, x) }
-            s
-        })
-        "arena_tree.build" => o.num(time(mut c, i) { i => planted_tree(i.xs.view_of())? } catch { _ => return false })
-        "min_max_heap.push_pop" => o.num(time(mut c, i) { i =>
-            let h: min_max_heap.MinMaxHeap<u64> = min_max_heap.MinMaxHeap.new()
-            for x in i.xs { h.push(x) }
-            let s = 0u64
-            while h.pop_min() is .Some(x) { s = mix(mix(s, x), h.pop_max() ?? 1) }
-            s
-        })
-        "interval_tree.query" => o.num(time(mut c, i) { i =>
-            let entries = [interval_tree.Entry { start: i.xs[2 * k], end: i.xs[2 * k] + 1 + i.xs[2 * k + 1] % 2000, value: k } for k in 0..i.xs.len() / 2]
-            let tree = interval_tree.IntervalTree.from_vec(move entries)
-            let s = 0u64
-            for x in i.xs[..2000] {
-                let sum = 0u64
-                tree.for_overlapping(x, x + 500) { _from, _to, v => sum += v }
-                s = mix(s, sum)
-            }
-            s
-        })
         "segment_tree.lazy" => o.num(time(mut c, i) { i =>
             let start = [segment_tree.Stats.of(x.to_i64()) for x in i.xs[..4096]]
             let tree: segment_tree.LazySegmentTree<segment_tree.Stats, segment_tree.Assign> = segment_tree.LazySegmentTree.from_vec(move start)
@@ -170,33 +90,6 @@ fn structures(op: str, i: [Input], mut c: Clock, mut o: Out) -> bool {
             let order = time(mut c, i) { i => suffix_array.sort(i.s) }
             for k in 0..(order.len() + 99) / 100 { o.num(order[100 * k].to_u64()) }
         }
-        "double_array.build" => {
-            let all = numbered(i[0].ss.view_of())
-            o.num(time(mut c, [move all]) { all => double_array.DoubleArray.build(all.view_of())?.to_bytes().len() } catch { _ => return false })
-        }
-        "double_array.get" => {
-            let d = double_array.DoubleArray.build(numbered(i[0].ss.view_of())) catch { _ => return false }
-            o.num(time(mut c, i) { i =>
-                let s = 0u64
-                for w in i.ss {
-                    s = mix(s, (d.get(w) ?? 0).to_u64())
-                    d.for_prefixes(w) { n, x => s = mix(s, x.to_u64() + n) }
-                }
-                s
-            })
-        }
-        "xor_filter.xor" => o.num(time(mut c, i) { i =>
-            let f: xor_filter.XorFilter<u8> = xor_filter.XorFilter.new(i.xs.view_of())
-            let n = 0u64
-            for x in i.xs { if f.contains(x ^ 1) { n += 1 } }
-            n
-        })
-        "xor_filter.fuse" => o.num(time(mut c, i) { i =>
-            let f: xor_filter.FuseFilter<u8> = xor_filter.FuseFilter.new(i.xs.view_of())
-            let n = 0u64
-            for x in i.xs { if f.contains(x ^ 1) { n += 1 } }
-            n
-        })
         "succinct.rank_select" => {
             let b = succinct.RankBits.from_fn(1 << 18) { k => k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 62 != 0 }
             o.num(time(mut c, i) { i =>
@@ -213,47 +106,6 @@ fn structures(op: str, i: [Input], mut c: Clock, mut o: Out) -> bool {
                 for k in 0..2000 {
                     let x = i.xs[k]
                     s = mix(mix(mix(s, w.rank(5 * k, x)), w.select(0, x) ?? 0), w.quantile(k, k + 101, 50) ?? 0)
-                }
-                s
-            })
-        }
-        "fst.build" => {
-            let all = placed(i[0].ss.view_of())
-            let made = time(mut c, [move all]) { all => fst.Fst.build(all.view_of())? } catch { _ => return false }
-            o.bytes(made.view_of())
-        }
-        "fst.get" => {
-            let m = fst.Fst.build(placed(i[0].ss.view_of())) catch { _ => return false }
-            o.num(time(mut c, i) { i =>
-                let s = 0u64
-                for w in i.ss { s = mix(s, m.get(w) ?? 0) }
-                m.for_each { w, x => s = mix(s, x + w.len()) }
-                s
-            })
-        }
-        "fst.near" => {
-            let maps: Vec<fst.Fst> = [fst.Fst.build(placed(i[0].ss.view_of())) catch { _ => return false }]
-            let near = fst.Dfa.near("parser-stream", 2) catch { _ => return false }
-            o.num(time(mut c, maps.view_of()) { m =>
-                let s = 0u64
-                m.search(near) { _w, x => s = mix(s, x) }
-                s
-            })
-        }
-        "fst.union" => {
-            let maps: Vec<fst.Fst> = []
-            for k in 0..3 {
-                let all = placed(i[0].ss.view_of())
-                all.retain { w => (w.1 + k) % 4 < 2 }
-                maps.push(fst.Fst.build(all.view_of()) catch { _ => return false })
-            }
-            let held: Vec<Vec<fst.Fst>> = [move maps]
-            o.num(time(mut c, held.view_of()) { maps =>
-                let s = 0u64
-                fst.for_union(maps.view_of()) { w, found =>
-                    let sum = w.len()
-                    for f in found { sum += f.1 }
-                    s = mix(s, sum)
                 }
                 s
             })
