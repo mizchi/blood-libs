@@ -7,7 +7,7 @@ wasip2.rs を wasm32-wasip2 とネイティブの両方でビルドし、出力�
 0.3 はさらに、wasip3/ のプログラムで量の多い読み書きと同時実行を調べる。
 ../webassembly/wasi-testsuite（prod/testsuite-base ブランチ）、clang、rustc、cargo を使う。
 """
-import argparse, concurrent.futures, json, os, pathlib, select, shlex, shutil, subprocess, sys, tempfile
+import argparse, concurrent.futures, json, os, pathlib, random, select, shlex, shutil, struct, subprocess, sys, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SUITE = ROOT.parent / "webassembly" / "wasi-testsuite" / "tests"
@@ -18,10 +18,13 @@ parser.add_argument("--only", default="", help="名前にこの文字列を含�
 parser.add_argument("--quick", action="store_true", help="C を経ずに機械語を作る段だけを試す")
 parser.add_argument("--count", action="store_true", help="--quick で実行回数も数える。計時のシグナルが待ち時間を乱さないかも試す")
 parser.add_argument("--run", action="store_true", help="compile の代わりに run を使う。初回用の段だけを試す")
+parser.add_argument("--mixed", action="store_true", help="でたらめな記録を渡し、一部の関数だけを C にして、残りの機械語と混ぜる。x86-64 Linux だけ")
 parser.add_argument("--jobs", type=int, default=os.cpu_count())
 args = parser.parse_args()
-if args.count and args.run:
-    parser.error("--count と --run は組み合わせられない")
+if args.count + args.run + args.mixed > 1:
+    parser.error("--count と --run と --mixed は組み合わせられない")
+if args.mixed and args.quick:
+    parser.error("--mixed は --quick と組み合わせられない")
 args.quick |= args.count
 tool = args.wasm.resolve()
 scratch = tempfile.TemporaryDirectory()
@@ -45,11 +48,48 @@ def compile(source, binary, **env):
             f'exec {shlex.quote(str(tool))} run "$@"', ""]))
         binary.chmod(0o755)
         return None
+    if args.mixed:
+        return mix(source, binary, env)
     built = run([tool, "compile", source, binary], env={**os.environ, **env, "BLOOD_WASM_TIER": "count" if args.count else "quick" if args.quick else ""})
     # 速い段が対象外と判断すると Clang だけで作り直すので、試したことにならない。
     if built.returncode or args.quick and built.stderr:
         return "compile: " + built.stderr.decode(errors="replace")[-300:]
     return None
+
+
+def mix(source, binary, env):
+    """記録の回数をでたらめに書き換えて作る。連続する何関数かずつが、よく動いたことになったり、動かなかったことになったりする。"""
+    counts = binary.with_name(binary.name + ".counts")
+    counting = run([tool, "compile", source, binary], env={**os.environ, "BLOOD_WASM_TIER": "count"})
+    if counting.returncode or counting.stderr:
+        return "compile: " + counting.stderr.decode(errors="replace")[-300:]
+    # 記録の長さと目印だけが要る。どう終わってもよいが、テストの外のファイルには触らせない。
+    try:
+        subprocess.run([binary], env={"WASM_COUNTS": str(counts)}, stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    true = struct.unpack(f"<{counts.stat().st_size // 8}Q", counts.read_bytes())
+    dice, fake = random.Random(binary.name), list(true[:1])
+    while len(fake) < len(true):
+        fake += [dice.choice((0, 0, 1000))] * min(dice.randrange(1, 40), len(true) - len(fake))
+    counts.write_bytes(struct.pack(f"<{len(fake)}Q", *fake))
+    # Clang への引数を見れば、機械語を混ぜたかどうかが分かる。
+    trace = binary.with_name(binary.name + ".cc")
+    clang = shlex.quote(os.environ.get("BLOOD_CC", "clang"))
+    trace.write_text(f"""#!/bin/sh
+case "$*" in *--section-start=.wasm_code*) : > {shlex.quote(str(trace))}.mixed;; esac
+exec {clang} "$@"
+""")
+    trace.chmod(0o755)
+    built = run([tool, "compile", source, binary, counts], env={**os.environ, **env, "BLOOD_CC": str(trace)})
+    if built.returncode:
+        return "compile: " + built.stderr.decode(errors="replace")[-300:]
+    if not pathlib.Path(f"{trace}.mixed").exists():
+        unmixed.append(binary.name)
+    return None
+
+
+unmixed = []
 
 
 def suite(path):
@@ -197,4 +237,6 @@ if not args.only:
     problem = preview3()
     failed += bool(problem)
     print("WASI 0.3 の量と同時実行: " + (problem or "passed"))
+if args.mixed:
+    print(f"機械語を混ぜる関数がなかったもの: {len(unmixed)}")
 sys.exit(bool(failed))

@@ -26,7 +26,7 @@ priv fn refuse_special(output: str) needs { std.sys.Fs } fails { std.sys.IoError
 
 /// 入力を実行ファイルにする。途中のファイルは同じ場所に作り、最後に名前を付け替える。
 /// counts は、前に動かしたときの実行回数の記録。空なら使わない。input は、その記録にあるはずの目印。0 なら、中身から求める。
-priv fn build(path: str, output: str, o: wasm.Options, counts: str, input: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc }
+priv fn build(path: str, output: str, o: wasm.Options, counts: str, input: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks }
     fails { wasm.Error, std.sys.IoError, std.sys.Nonzero } {
     refuse_special(output)?
     let data = std.sys.Fs.read(path)?
@@ -37,18 +37,24 @@ priv fn build(path: str, output: str, o: wasm.Options, counts: str, input: u64) 
     defer { let _ = try std.sys.Fs.remove(copy) }
     let source = "$temp.c"
     let how = wasm.split(o, std.os.cpu_count())
+    let machine = "$temp.blob"
     if counts != "" {
+        how.mixing = wasm.mixing(o, machine)
         how.counts = read_counts(counts)
         how.input = if input != 0 { input } else { mark(hex(std.crypto.sha256(data))) }
     }
-    let wasm.Translation { text, parts, full, simd, profile } = wasm.translate(move data, copy, how)?
+    let wasm.Translation { text, parts, full, simd, profile, code, detached } = wasm.translate(move data, copy, how)?
     std.sys.Fs.write(source, text.into_vec())?
     defer { let _ = try std.sys.Fs.remove(source) }
+    let mixed = code.len() > 0
+    if mixed { std.sys.Fs.write(machine, code)? }
+    defer { if mixed { let _ = try std.sys.Fs.remove(machine) } }
     // 前に動かしたときの記録があれば、よく通る場所に合わせて最適化させる。
     let lines = if profile.len() > 0 { "$temp.prof" } else { "" }
     if lines != "" { std.sys.Fs.write(lines, profile.into_vec())? }
     defer { if lines != "" { let _ = try std.sys.Fs.remove(lines) } }
-    wasm.native(source, parts, full, simd, lines, temp, o)?
+    let runtime = if detached { ready_runtime(o)? } else { "" }
+    wasm.native(wasm.Work { source: source.clone(), output: temp.clone(), parts, full, simd, mixed, runtime, profile: lines.clone() }, o)?
     std.sys.Fs.rename(temp, output)?
 }
 
@@ -234,6 +240,22 @@ priv fn build_base(path: str, d: wasm.Draft, o: wasm.Options) needs { std.sys.Fs
         _ => ?
     }
     std.sys.Fs.rename(temp, path)?
+}
+
+/// 最適化した版にリンクする、コンパイル済みの実行環境。なければ作り、台と同じように使い回す。
+priv fn ready_runtime(o: wasm.Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let path = "${base_path("runtime", o)?}.o"
+    if std.sys.Fs.exists(path)? { return path }
+    std.sys.Fs.make_dir_all(cache_dir())?
+    let temp = "$path.${std.sys.Process.pid()}"
+    std.sys.Fs.write("$temp.c", wasm.runtime_source().into_vec())?
+    defer { let _ = try std.sys.Fs.remove("$temp.c") }
+    let c = std.sys.command(o.clang)
+    for a in wasm.base_flags(wasm.x64_target(), o.cpu) { std.sys.arg(mut c, a) }
+    for a in ["-O3", "-fomit-frame-pointer", "-c", "$temp.c", "-o", temp.clone()] { std.sys.arg(mut c, a) }
+    let _ = std.sys.Process.run(c)?
+    std.sys.Fs.rename(temp, path)?
+    path
 }
 
 /// 塊のファイルなら、それを読み込む台の置き場所。

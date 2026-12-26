@@ -45,8 +45,8 @@ priv fn emit_joints(mut out: std.bytes.Bytes, p: Program) {
     }
 }
 
-/// 変換した関数 1 つ。code の from から end までが本体。
-priv struct Chunk { id: u64, from: u64, end: u64, part: u64, calls: Vec<u64>, vectors: bool = false, joint: bool = false, weight: u64 = 0, lines: std.bytes.Bytes = std.bytes.Bytes.new() }
+/// 変換した関数 1 つ。code の from から end までが本体。sites は、回数を数える場所の数。
+priv struct Chunk { id: u64, from: u64, end: u64, part: u64, calls: Vec<u64>, vectors: bool = false, joint: bool = false, weight: u64 = 0, sites: u64 = 0, lines: std.bytes.Bytes = std.bytes.Bytes.new() }
 
 /// 翻訳単位の分け方。分けると並列にコンパイルでき、分けないと全体をまたいで最適化できる。
 pub struct Split {
@@ -60,12 +60,16 @@ pub struct Split {
     counts: Vec<u64> = []
     // この入力の目印。counts の 0 番と違えば、記録を使わない。
     input: u64 = 0
+    // ほとんど動かなかった関数を、初回用の変換器の機械語で済ませるための指定。
+    mixing: Option<Mixing> = .None
 }
 
-priv fn collect_refs(p: Program, mut u: Uses) {
+/// tables でなければ、表とグローバルの中身は除く。
+priv fn collect_refs(p: Program, mut u: Uses, tables: bool) {
     let l = p.layout
     for t in p.tasks { for f in [Option.Some(t.start), t.resolve, t.callback] { if f is .Some(id) { u.refs.insert(id, true) } } }
     for t in p.payloads { if t.move_to is .Some(id) { u.refs.insert(id, true) } }
+    if !tables { return }
     for g in l.globals { if g.init is .Func(f) { u.refs.insert(f, true) } }
     for t in l.tables { if t.init is .Func(f) { u.refs.insert(f, true) } }
     for e in l.elems {
@@ -178,8 +182,8 @@ priv fn emit_indirect_table(mut out: std.bytes.Bytes, l: Layout, values: Vec<Val
     out.push_str("static S$sig*const T${table}_$sig[${values.len()}]={")
     for v in values {
         match v {
-            .Func(f) => out.push_str(if l.funcs[f].sig == sig { "w$f," } else { "XS$sig," })
-            _ => out.push_str("XN$sig,")
+            .Func(f) => out.push_str(if l.funcs[f].sig == sig { "(S$sig*)w$f," } else { "(S$sig*)XS$sig," })
+            _ => out.push_str("(S$sig*)XN$sig,")
         }
     }
     out.push_str("};\n")
@@ -284,7 +288,8 @@ priv fn emit_segments(mut out: std.bytes.Bytes, p: Program) {
     }
 }
 
-priv fn emit_types(mut out: std.bytes.Bytes, l: Layout, mut u: Uses) {
+/// wide なら、関数へのポインタの型で i32 の引数を u64 にする。上位を 0 にして渡すことになり、機械語も C の関数も呼べる。
+priv fn emit_types(mut out: std.bytes.Bytes, l: Layout, mut u: Uses, wide: bool) {
     for f in l.funcs { note_struct(mut u, l.sigs[f.sig].results) }
     for t in u.structs.values_view() {
         out.push_str("typedef struct{")
@@ -294,7 +299,7 @@ priv fn emit_types(mut out: std.bytes.Bytes, l: Layout, mut u: Uses) {
     for i in 0..l.sigs.len() {
         let t = l.sigs[i]
         if t.results.len() > 1 && !u.structs.contains(letters(t.results)) { continue }
-        out.push_str("typedef ${result_type(t.results)} S$i(${params_text(t.params)});\n")
+        out.push_str("typedef ${result_type(t.results)} S$i(${if wide { wide_params(t.params) } else { params_text(t.params) }});\n")
     }
     let n = u.tail_width
     out.push_str("#define TP ")
@@ -330,8 +335,9 @@ priv const BLOB: str = r#"
 /// 0 は特によく動くもので、1 つの分割に集めて互いに展開できるようにする。大きなプログラムでは全体の 16 分の 1 まで。1 か所に集めすぎると、それを待つ時間が延びる。
 /// 1 はよく動くもののうち、とても大きいもの。1 つだけで何秒もかかり、展開し合うとさらに延びるので、1 つずつ別の分割にする。
 /// 2 はそのほかの、よく動くもの。3 は、ほとんど、または全く動かなかったもの。
-priv fn rank_chunks(chunks: Vec<Chunk>, split: Split) -> Vec<u64> {
-    let out = Vec.filled<u64>(chunks.len(), RARE)
+/// picked なら、chunks はすでにこの基準で選んだもので、3 にはしない。
+priv fn rank_chunks(chunks: Vec<Chunk>, split: Split, picked: bool) -> Vec<u64> {
+    let out = Vec.filled<u64>(chunks.len(), if picked { 2 } else { RARE })
     let order: Vec<(u64, u64)> = []
     let (total, sum) = (0u64, 0u64)
     for i in 0..chunks.len() {
@@ -343,7 +349,7 @@ priv fn rank_chunks(chunks: Vec<Chunk>, split: Split) -> Vec<u64> {
     let large = std.num.max(split.size / 2, total / (split.parts * 3))
     let (seen, gathered) = (0u64, 0u64)
     for (rest, i) in order {
-        if seen > sum - sum / 200 { break }
+        if !picked && seen > sum - sum / 200 { break }
         seen += ~rest
         let size = chunks[i].end - chunks[i].from
         if size > large && !chunks[i].joint { out[i] = 1 } else {
@@ -430,6 +436,10 @@ pub struct Translation {
     simd: bool
     // 行ごとの実行回数。Clang の -fprofile-sample-use に渡す形。前に動かした記録がなければ空。
     profile: std.bytes.Bytes
+    // 混ぜる機械語。Mixing.path に書き出してから、Clang に渡す。混ぜないなら空。
+    code: Vec<u8>
+    // runtime_source をコンパイルしたものとリンクするか。
+    detached: bool
 }
 
 /// 最もよく使うメモリを先頭の区画に置く。先頭だけは、番地が命令の中に収まる。
@@ -443,37 +453,82 @@ priv fn memory_slots(l: Layout, u: Uses) -> Vec<u64> {
     slots
 }
 
-/// 全関数を検証・変換し、C の翻訳単位を返す。runtime には WASI など追加の実行環境を続けて渡す。
-priv fn generate(p: Program, runtime: Vec<str>, tail: str, how: Split) -> Translation fails { Error } {
+/// 関数を検証・変換する。code は、続けて並べた本体。
+/// skip は前に全関数を変換した結果で、rare の関数は飛ばす。空なら全関数を変換する。
+priv fn translate_chunks(mut g: Gen, mut code: std.bytes.Bytes, p: Program, rare: Vec<bool>, skip: Vec<Chunk>) -> Vec<Chunk> fails { Error } {
     let l = p.layout
-    let g = Gen { counts: how.counts.clone() }
-    let code = std.bytes.Bytes.new()
     let chunks: Vec<Chunk> = []
+    let at: u64 = 0
     for n in 0..l.instances.len() {
         let inst = l.instances[n]
         let m = p.modules[inst.module]
         for i in m.imported_funcs..m.funcs.len() {
+            if !skip.is_empty() {
+                at += 1
+                if rare[inst.funcs[i]] {
+                    g.first_site += skip[at - 1].sites
+                    continue
+                }
+            }
             let from = code.len()
+            let site = g.first_site
             function(mut g, mut code, l, m, inst, p.files[m.file].view_of(), i)?
             let calls: Vec<u64> = []
             for f in g.calls.keys_view() { calls.push(f) }
-            chunks.push(Chunk { id: inst.funcs[i], from, end: code.len(), part: 0, calls, vectors: g.vectors, joint: p.joints == .Some(n), weight: g.weight })
+            chunks.push(Chunk { id: inst.funcs[i], from, end: code.len(), part: 0, calls, vectors: g.vectors, joint: p.joints == .Some(n), weight: g.weight, sites: g.first_site - site })
             if g.weight > 0 { std.mem.swap(mut chunks[chunks.len() - 1].lines, mut g.profile) }
         }
     }
+    chunks
+}
+
+/// 全関数を検証・変換し、C の翻訳単位を返す。runtime には WASI など追加の実行環境を続けて渡す。
+/// away があれば、機械語を混ぜるときに、実行環境を作り置きのものにする。
+priv fn generate(p: Program, runtime: Vec<str>, tail: str, how: Split, move away: Option<Detached>) -> Translation needs { std.tasks.Tasks } fails { Error } {
+    let l = p.layout
+    let g = Gen { counts: how.counts.clone() }
+    let code = std.bytes.Bytes.new()
+    let chunks = translate_chunks(mut g, mut code, p, [], [])?
     // 記録がこの入力のものでなければ使わない。
     let known = g.first_site == how.counts.len() && how.input == how.counts[0]
-    let ranks = if known { rank_chunks(chunks, how) } else { Vec.filled<u64>(chunks.len(), 2) }
-    let (parts, full) = assign_parts(mut chunks, how, ranks)
+    let ranks = if known { rank_chunks(chunks, how, false) } else { Vec.filled<u64>(chunks.len(), 2) }
+    let mixed: Option<Mix> = .None
+    if how.mixing is .Some(m) {
+        let rare = Vec.filled<bool>(l.funcs.len(), false)
+        for i in 0..chunks.len() {
+            let c = chunks[i]
+            // 境界の関数は、C の実行環境に展開してこそ速い。
+            rare[c.id] = !c.joint && (if m.alternate != 0 { (c.id + m.alternate) % 2 == 0 } else { ranks[i] == RARE })
+        }
+        mixed = mix(p, g.uses, chunks, move rare, m)?
+        if mixed is .Some(x) {
+            // C にする関数だけを変換し直す。使う型や表も、その分だけになる。
+            g = Gen { counts: how.counts.clone() }
+            code = std.bytes.Bytes.new()
+            chunks = translate_chunks(mut g, mut code, p, x.rare, chunks)?
+            ranks = rank_chunks(chunks, how, true)
+        }
+    }
+    // 境界の関数は、展開したい C の関数と同じ、最初の分割に置く。あまり動かなくても、そのための分割は作らない。
+    let places = ranks.clone()
+    for i in 0..chunks.len() { if chunks[i].joint { places[i] = 0 } }
+    let (parts, full) = assign_parts(mut chunks, how, places)
     let profile = std.bytes.Bytes.new()
     for i in 0..chunks.len() { if ranks[i] < RARE && known { profile.push_bytes(chunks[i].lines.view_of()) } }
-    // 境界の関数は、展開したい C の関数と同じところに置く。
     for c in mut chunks { if c.joint { c.part = 0 } }
     let out = std.bytes.Bytes.new()
     let init = std.bytes.Bytes.new()
-    collect_refs(p, mut g.uses)
-    let split = parts > 1
+    collect_refs(p, mut g.uses, mixed is .None)
+    if mixed is .None { away = .None }
+    let apart = away is .Some(_)
+    // 混ぜるときは、機械語からも見えるように、1 つでも分割と同じ形にする。
+    let split = parts > 1 || mixed is .Some(_)
     let public = public_functions(p, g.uses, chunks)
+    let named: Vec<bool> = []
+    if mixed is .Some(x) {
+        for i in 0..x.exits.len() { if x.exits[i] { public.insert(i, true) } }
+        named = named_functions(p, g.uses, chunks, x.rare)
+    }
     // 末尾呼び出しの入口が必要な関数。間接の場合は、参照される関数すべてが候補になる。
     let entries: Map<u64, bool> = Map.new()
     for f in g.uses.tail_bodies.keys_view() { entries.insert(f, true) }
@@ -481,24 +536,45 @@ priv fn generate(p: Program, runtime: Vec<str>, tail: str, how: Split) -> Transl
     if !g.uses.indirect_tail.is_empty() { for f in g.uses.refs.keys_view() { entries.insert(f, true) } }
     // 共通シグネチャは、入口を作るどの関数の引数も受け取れる幅にする。
     for f in entries.keys_view() { g.uses.tail_width = std.num.max(g.uses.tail_width, width(l.sigs[l.funcs[f].sig].params)) }
+    // 機械語は、表の空の要素を調べずに読み、保護違反で気づく。
+    if mixed is .Some(_) { out.push_str("#define MIXED 1\n#define NULL_ENTRY 1\n") }
+    if apart { out.push_str("#define DETACHED 1\n") }
     out.push_str(RUNTIME)
+    if apart { out.push_str("COLD HIDDEN u32 mixed_grow(u32 k,u32 n);\n") }
     out.push_str(if split { "#define PUBLIC HIDDEN\n" } else { "#define PUBLIC static\n" })
     if g.promotes { out.push_str("#define QUIET_DEMOTE 1\n") }
     if g.simd { out.push_str(SIMD) }
-    emit_types(mut out, l, mut g.uses)
-    let slots = memory_slots(l, g.uses)
+    emit_types(mut out, l, mut g.uses, mixed is .Some(_))
+    // 混ぜるときの置き場所は、機械語の側で決まっている。
+    let slots: Vec<u64> = []
+    if mixed is .Some(x) { for at in x.blob.plan.memories { slots.push((at - x.blob.target.memory) / MEMORY_SPAN) } } else { slots = memory_slots(l, g.uses) }
     for i in 0..l.memories.len() {
         let limits = l.memories[i].limits
         out.push_str("#define M$i (MEMORY_BASE+${slots[i]}ull*MEMORY_SPAN)\n")
         out.push_str(if slots[i] == 0 { "FIRST_MEMORY($i)\n" } else { "#define P$i ((u8*)M$i)\n" })
         out.push_str("MEMORY($i,M$i,${limits.min},${limits.max ?? 65536})\n")
+        if apart { out.push_str("#define grow$i(n) mixed_grow($i,n)\n") }
     }
     for i in 0..l.funcs.len() {
+        if mixed is .Some(x) && x.rare[i] {
+            let target = x.blob.target
+            if !named[i] { continue }
+            if is_plain(target, l.sigs[l.funcs[i].sig]) { out.push_str("PUBLIC ${wide_prototype(l, i)};\n") } else { emit_entry(mut out, l, i, target, x.blob.entries[i]) }
+            continue
+        }
+        if away is .Some(d) {
+            if d.hosts[i] is .Some(n) {
+                out.push_str("PUBLIC ${prototype(l, i)} __asm__(\"host_$n\");\n")
+                continue
+            }
+        }
         if !split || l.funcs[i].origin is .Host { .. } || public.contains(i) { out.push_str("PUBLIC ${prototype(l, i)};\n") }
     }
-    if split { out.push_str("#if PART==0\n") }
-    for text in runtime { out.push_str(text) }
-    if split { out.push_str("#endif\n") }
+    if !apart {
+        if split { out.push_str("#if PART==0\n") }
+        for text in runtime { out.push_str(text) }
+        if split { out.push_str("#endif\n") }
+    }
     for f in entries.keys_view() { out.push_str("PUBLIC u64 t$f(TP);\n") }
     for f in g.uses.refs.keys_view() {
         out.push_str("static const Fn F$f={w$f,${l.funcs[f].sig},${if entries.contains(f) { "t$f" } else { "0" }}};\n")
@@ -508,16 +584,16 @@ priv fn generate(p: Program, runtime: Vec<str>, tail: str, how: Split) -> Transl
         let v = literal(l.globals[i].init)
         // 浮動小数点のビット列は C の定数式に書けないので、起動時に代入する。
         if t == F32 || t == F64 {
-            out.push_str("SHARED(${c_type(t)},G$i,=0)\n")
+            out.push_str("CELL(${c_type(t)},G$i,=0)\n")
             init.push_str("G$i=$v;\n")
-        } else { out.push_str("SHARED(${c_type(t)},G$i,=$v)\n") }
+        } else { out.push_str("CELL(${c_type(t)},G$i,=$v)\n") }
     }
-    emit_segments(mut out, p)
+    if mixed is .Some(_) { emit_cells(mut out, l) } else { emit_segments(mut out, p) }
     emit_tables(mut out, mut init, p, g.uses)
     if split { out.push_str("#if PART==0\n") }
     emit_joints(mut out, p)
     for i in 0..l.funcs.len() {
-        if l.funcs[i].origin is .Host { body } { out.push_str("PUBLIC ${prototype(l, i)}{$body}\n") }
+        if l.funcs[i].origin is .Host { body } && !apart { out.push_str("PUBLIC ${prototype(l, i)}{$body}\n") }
     }
     for f in entries.keys_view() { emit_tail_entry(mut out, l, g.uses, f) }
     if split { out.push_str("#endif\n") }
@@ -529,14 +605,33 @@ priv fn generate(p: Program, runtime: Vec<str>, tail: str, how: Split) -> Transl
         }
     }
     if split { out.push_str("#if PART==0\n") }
-    for i in 0..l.instances.len() { emit_init(mut out, p, g.uses, i) }
-    out.push_str("COLD static void program_start(void){\n")
-    for i in 0..l.memories.len() { out.push_str("memory_new(M$i,N$i);\n") }
-    out.push_bytes(init.view_range(0, init.len()))
-    out.push_str("}\n")
-    out.push_str(tail)
+    let bytes: Vec<u8> = []
+    if mixed is .Some(x) {
+        // メモリや表の用意も初期化も、機械語の側のものを使う。
+        if !apart {
+            if !g.simd { out.push_str(SIMD) }
+            out.push_str(FAST)
+        }
+        for i in 0..l.funcs.len() {
+            let t = l.sigs[l.funcs[i].sig]
+            let ready = apart && l.funcs[i].origin is .Host { .. }
+            if x.exits[i] && !ready && !is_plain(x.blob.target, t) { emit_wrapper(mut out, x.blob.target, t, i, "w$i") }
+        }
+        if how.mixing is .Some(m) { emit_places(mut out, p, x, away, named, m.path) }
+        for i in 0..x.blob.inits.len() { out.push_str("#define init$i ((void(*)(void))${x.blob.inits[i]}ull)\n") }
+        out.push_str("#define program_start fast_start\n")
+        if away is .Some(d) { point_hosts(mut x.blob, d.memory) }
+        bytes = blob_bytes(x.blob, "")
+    } else {
+        for i in 0..l.instances.len() { emit_init(mut out, p, g.uses, i) }
+        out.push_str("COLD static void program_start(void){\n")
+        for i in 0..l.memories.len() { out.push_str("memory_new(M$i,N$i);\n") }
+        out.push_bytes(init.view_range(0, init.len()))
+        out.push_str("}\n")
+    }
+    out.push_str(if away is .Some(d) { d.start } else { tail })
     if split { out.push_str("#endif\n") }
-    Translation { text: out, parts, full, simd: g.simd, profile }
+    Translation { text: out, parts, full, simd: g.simd, profile, code: bytes, detached: apart }
 }
 
 /// 分割ごとの関数本体。短い関数は、持ち主以外の分割ではインライン展開専用の定義になる。

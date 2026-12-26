@@ -51,21 +51,25 @@ priv const ASYNC_ABI_FOR_SYNC: [str; 2] = [
 ]
 
 test "Wasm translates a module and refuses incomplete prefixes" {
-    let data = module("200020016a")
-    assert translate(data.clone(), "a.wasm", Split {})?.parts == 1
-    for n in 0..data.len() {
-        let result = try translate(data[0..n].to_vec(), "a.wasm", Split {})
-        // 空のモジュールと、型の定義だけのモジュールは正しい。
-        if n == 8 || n == 17 { assert result is .Ok(_) } else { assert result is .Err(_) }
+    provide { std.tasks.PoolTasks } {
+        let data = module("200020016a")
+        assert translate(data.clone(), "a.wasm", Split {})?.parts == 1
+        for n in 0..data.len() {
+            let result = try translate(data[0..n].to_vec(), "a.wasm", Split {})
+            // 空のモジュールと、型の定義だけのモジュールは正しい。
+            if n == 8 || n == 17 { assert result is .Ok(_) } else { assert result is .Err(_) }
+        }
     }
 }
 
 test "Wasm validation rejects missing operands, wrong types and unknown locals" {
-    for code in ["20006a", "20004200a7", "200020026a", "20002000", "2000450b"] {
-        assert (try translate(module(code), "a.wasm", Split {})) is .Err(_)
+    provide { std.tasks.PoolTasks } {
+        for code in ["20006a", "20004200a7", "200020026a", "20002000", "2000450b"] {
+            assert (try translate(module(code), "a.wasm", Split {})) is .Err(_)
+        }
+        // unreachable の後は、足りないオペランドを任意の型とみなす。
+        assert (try translate(module("006a"), "a.wasm", Split {})) is .Ok(_)
     }
-    // unreachable の後は、足りないオペランドを任意の型とみなす。
-    assert (try translate(module("006a"), "a.wasm", Split {})) is .Ok(_)
 }
 
 test "Wasm component types use canonical ABI alignment and joined registers" {
@@ -94,25 +98,29 @@ test "Wasm component types use canonical ABI alignment and joined registers" {
 }
 
 test "Wasm links two components and finds wasi:cli/run" {
-    let data = bytes(TWO_COMPONENTS)
-    let (k, _) = link_component(data.clone(), "a.wasm")?
-    // 境界の関数をまとめたインスタンスが、最後に 1 つ加わる。
-    assert k.p.layout.instances.len() == 3
-    assert k.functions.len() == 2
-    assert k.functions[0].side.owner != k.functions[1].side.owner
-    assert translate(data.clone(), "a.wasm", Split {})?.parts == 1
-    for n in 0..data.len() { assert (try translate(data[0..n].to_vec(), "a.wasm", Split {})) is .Err(_) }
+    provide { std.tasks.PoolTasks } {
+        let data = bytes(TWO_COMPONENTS)
+        let (k, _) = link_component(data.clone(), "a.wasm")?
+        // 境界の関数をまとめたインスタンスが、最後に 1 つ加わる。
+        assert k.p.layout.instances.len() == 3
+        assert k.functions.len() == 2
+        assert k.functions[0].side.owner != k.functions[1].side.owner
+        assert translate(data.clone(), "a.wasm", Split {})?.parts == 1
+        for n in 0..data.len() { assert (try translate(data[0..n].to_vec(), "a.wasm", Split {})) is .Err(_) }
+    }
 }
 
 test "Wasm links an async wasi:cli/run and checks async types" {
-    let data = bytes(ASYNC_RUN)
-    let (k, _) = link_component(data.clone(), "a.wasm")?
-    assert k.concurrent
-    assert k.functions[0].abi is .Callback(_)
-    for n in 0..data.len() { assert (try translate(data[0..n].to_vec(), "a.wasm", Split {})) is .Err(_) }
-    assert (try translate(bytes(ASYNC_ABI_FOR_SYNC), "a.wasm", Split {})) is .Err(.Invalid(_))
-    // stream<char> は使えない。
-    assert (try translate(bytes(["0061736d0d000100070401660174"]), "a.wasm", Split {})) is .Err(.Invalid(_))
+    provide { std.tasks.PoolTasks } {
+        let data = bytes(ASYNC_RUN)
+        let (k, _) = link_component(data.clone(), "a.wasm")?
+        assert k.concurrent
+        assert k.functions[0].abi is .Callback(_)
+        for n in 0..data.len() { assert (try translate(data[0..n].to_vec(), "a.wasm", Split {})) is .Err(_) }
+        assert (try translate(bytes(ASYNC_ABI_FOR_SYNC), "a.wasm", Split {})) is .Err(.Invalid(_))
+        // stream<char> は使えない。
+        assert (try translate(bytes(["0061736d0d000100070401660174"]), "a.wasm", Split {})) is .Err(.Invalid(_))
+    }
 }
 
 test "Wasm host names drop the package version but not the minor series" {
@@ -141,7 +149,7 @@ test "Wasm optimizes the functions that a recorded run used and gathers the hott
     let weights: [u64; 10] = [0, 0, 5000, 0, 0, 1, 2000, 100000, 0, 0]
     let chunks: Vec<Chunk> = []
     for i in 0..10 { chunks.push(Chunk { id: i, from: i * 100, end: i * 100 + 100, part: 0, calls: [], weight: weights[i] }) }
-    let ranks = rank_chunks(chunks, Split { size: 100 })
+    let ranks = rank_chunks(chunks, Split { size: 100 }, false)
     assert ranks == [3, 3, 0, 3, 3, 3, 2, 0, 3, 3]
     assert assign_parts(mut chunks, Split { size: 200, parts: 4 }, ranks) == (4, 2)
     let parts: Vec<u64> = []
@@ -163,7 +171,7 @@ test "Wasm compiles very large hot functions in parts of their own" {
         from += sizes[i]
     }
     let split = Split { size: 600, parts: 4 }
-    let ranks = rank_chunks(chunks, split)
+    let ranks = rank_chunks(chunks, split, false)
     assert ranks == [0, 1, 0, 1, 3, 3, 3, 3, 3, 3]
     // 大きいものから並び、その分だけ分割の数が増える。
     assert assign_parts(mut chunks, split, ranks) == (6, 3)
@@ -176,16 +184,16 @@ test "Wasm compiles very large hot functions in parts of their own" {
 priv const BRANCHY: str = "0061736d0100000001060160017f017f030201000503010001070501016600000a49014701017f024003402000450d0120004101710440200141036a210105200141057321010b0240024020004103710e0100010b410020013602000b200041016b21000c000b0b20010b"
 
 test "Wasm derives block counts from the recorded branches" {
-    // 10 を渡して動かした回数。0 番は入力の目印で、入口、外の block、loop、br_if、if が 2 つ、内側の block が 2 つと続く。
-    let counts: Vec<u64> = [77, 1, 0, 10, 1, 5, 0, 10, 2]
-    let profile = translate(bytes([BRANCHY]), "a.wasm", Split { counts: counts.clone(), input: 77 })?.profile.to_str() ?? ""
-    // 0 行目が関数の宣言。順に、loop の中、if の条件が成り立つ側、成り立たない側、br_table、その行き先 2 つ、loop の後。
-    for line in ["w0:", ":1\n", " 3: 11\n", " 5: 5\n", " 8: 5\n", " 10: 10\n", " 14: 2\n", " 16: 10\n", " 19: 1\n"] { assert std.text.contains(profile, line) }
-    // 別の入力の記録は、場所の数の合計が同じでも使わない。
-    assert translate(bytes([BRANCHY]), "a.wasm", Split { counts: counts.clone(), input: 78 })?.profile.len() == 0
-    counts.push(0)
-    assert translate(bytes([BRANCHY]), "a.wasm", Split { counts, input: 77 })?.profile.len() == 0
     provide { std.tasks.PoolTasks } {
+        // 10 を渡して動かした回数。0 番は入力の目印で、入口、外の block、loop、br_if、if が 2 つ、内側の block が 2 つと続く。
+        let counts: Vec<u64> = [77, 1, 0, 10, 1, 5, 0, 10, 2]
+        let profile = translate(bytes([BRANCHY]), "a.wasm", Split { counts: counts.clone(), input: 77 })?.profile.to_str() ?? ""
+        // 0 行目が関数の宣言。順に、loop の中、if の条件が成り立つ側、成り立たない側、br_table、その行き先 2 つ、loop の後。
+        for line in ["w0:", ":1\n", " 3: 11\n", " 5: 5\n", " 8: 5\n", " 10: 10\n", " 14: 2\n", " 16: 10\n", " 19: 1\n"] { assert std.text.contains(profile, line) }
+        // 別の入力の記録は、場所の数の合計が同じでも使わない。
+        assert translate(bytes([BRANCHY]), "a.wasm", Split { counts: counts.clone(), input: 78 })?.profile.len() == 0
+        counts.push(0)
+        assert translate(bytes([BRANCHY]), "a.wasm", Split { counts, input: 77 })?.profile.len() == 0
         let target = x64_target()
         count_runs(mut target, 77)
         let d = draft(bytes([BRANCHY]), move target)?
@@ -200,25 +208,77 @@ test "Wasm derives block counts from the recorded branches" {
 priv const STRIDES: str = "0061736d0100000001050160017f00030302000005030100010a3f021e01017f0340200141003a0000200120006a210120014180c000490d000b0b1e01017f0340200120003a0000200141036a210120014180c000490d000b0b"
 
 test "Wasm shows Clang a short trip count only for short loops with a variable stride" {
-    // 関数ごとに、入口、loop、br_if と並ぶ。loop に入る 2 回に対し、本体を通る回数を変える。
-    for (turns, shown) in [(80u64, 36u64), (30, 30), (254, 36), (256, 256)] {
-        let counts: Vec<u64> = [77, 2, turns - 2, turns - 2, 2, turns - 2, turns - 2]
-        let profile = translate(bytes([STRIDES]), "a.wasm", Split { counts, input: 77 })?.profile.to_str() ?? ""
-        let i = std.text.find(profile, "w1:") ?? 0
-        assert i > 0
-        assert std.text.contains(profile[..i], " 4: $shown\n")
-        assert std.text.contains(profile[i..], " 4: $turns\n")
-        // 抜けた後の回数は変えない。2 行目も同じ 2 回なので、行の番号まで見る。
-        assert std.text.contains(profile[..i], " 6: 2\n")
+    provide { std.tasks.PoolTasks } {
+        // 関数ごとに、入口、loop、br_if と並ぶ。loop に入る 2 回に対し、本体を通る回数を変える。
+        for (turns, shown) in [(80u64, 36u64), (30, 30), (254, 36), (256, 256)] {
+            let counts: Vec<u64> = [77, 2, turns - 2, turns - 2, 2, turns - 2, turns - 2]
+            let profile = translate(bytes([STRIDES]), "a.wasm", Split { counts, input: 77 })?.profile.to_str() ?? ""
+            let i = std.text.find(profile, "w1:") ?? 0
+            assert i > 0
+            assert std.text.contains(profile[..i], " 4: $shown\n")
+            assert std.text.contains(profile[i..], " 4: $turns\n")
+            // 抜けた後の回数は変えない。2 行目も同じ 2 回なので、行の番号まで見る。
+            assert std.text.contains(profile[..i], " 6: 2\n")
+        }
     }
 }
 
 test "Wasm splits a program with a record even into parts of 1 byte" {
-    // 0 番の関数は一度も動いていない。軽く最適化する分割の大きさは 3 分の 1 にするが、0 にはしない。
-    for size in 1u64..4 {
-        let counts: Vec<u64> = [77, 0, 0, 0, 2, 78, 78]
-        assert translate(bytes([STRIDES]), "a.wasm", Split { size, parts: 4, counts, input: 77 })?.parts > 1
+    provide { std.tasks.PoolTasks } {
+        // 0 番の関数は一度も動いていない。軽く最適化する分割の大きさは 3 分の 1 にするが、0 にはしない。
+        for size in 1u64..4 {
+            let counts: Vec<u64> = [77, 0, 0, 0, 2, 78, 78]
+            assert translate(bytes([STRIDES]), "a.wasm", Split { size, parts: 4, counts, input: 77 })?.parts > 1
+        }
     }
+}
+
+test "Wasm hands only the functions that a recorded run used to Clang" {
+    provide { std.tasks.PoolTasks } {
+        // 0 番の関数は一度も動いていない。
+        let counts: Vec<u64> = [77, 0, 0, 0, 2, 78, 78]
+        let mixing = Mixing { path: "a.blob", target: x64_target() }
+        let t = translate(bytes([STRIDES]), "a.wasm", Split { counts: counts.clone(), input: 77, mixing: .Some(mixing.clone()) })?
+        let text = t.text.to_str() ?? ""
+        assert t.code.len() > 0 && t.detached
+        assert std.text.contains(text, " w1(u32 ") && std.text.contains(text, "a.blob")
+        assert !std.text.contains(text, " w0(u32 ")
+        // どちらの関数も C にする。
+        counts[1] = 2
+        counts[2] = 78
+        counts[3] = 78
+        assert translate(bytes([STRIDES]), "a.wasm", Split { counts, input: 77, mixing: .Some(mixing) })?.code.len() == 0
+    }
+}
+
+// _start と、呼ばれない関数の両方が、WASI の proc_exit を呼ぶ。
+priv const EXITS: str = "0061736d0100000001080260000060017f0002240116776173695f736e617073686f745f70726576696577310970726f635f6578697400010303020000070a01065f737461727400010a0f020600410010000b0600410010000b"
+
+test "Wasm mixed programs name the host functions of the prepared runtime" {
+    provide { std.tasks.PoolTasks } {
+        let mixing = Mixing { path: "a.blob", target: x64_target() }
+        let t = translate(bytes([EXITS]), "a.wasm", Split { counts: [77, 1, 0], input: 77, mixing: .Some(mixing) })?
+        let text = t.text.to_str() ?? ""
+        assert t.detached
+        let at = std.text.find(text, "__asm__(\"host_") ?? 0
+        assert at > 0
+        let from = at + "__asm__(\"host_".len
+        let end = from + (std.text.find(text[from..], "\"") ?? 0)
+        let number = text[from..end]
+        let runtime = runtime_source()
+        let ready = runtime.to_str() ?? ""
+        for want in ["#define w$number host_$number\n", "#define h$number exit_$number\n", "void w$number(u32 a0)"] { assert std.text.contains(ready, want) }
+        assert std.text.contains(text, ".quad exit_$number")
+        assert std.text.contains(ready, "program_main();") && std.text.contains(text, "void program_main(void)")
+    }
+}
+
+test "Wasm ranks only the picked functions among themselves" {
+    // よく動く関数だけが残ったあとは、その合計を基準にする。元のプログラムの大きさは関係ない。
+    let weights: [u64; 6] = [0, 9, 0, 5, 7, 1]
+    let chunks: Vec<Chunk> = []
+    for i in 0..6 { chunks.push(Chunk { id: i, from: i * 100, end: i * 100 + 100, part: 0, calls: [], weight: weights[i] }) }
+    assert rank_chunks(chunks, Split { size: 100 }, true) == [2, 0, 2, 2, 0, 2]
 }
 
 // compiler-rt（C）と compiler-builtins（Rust）の __multi3。
@@ -248,39 +308,43 @@ test "Wasm passes the reads of a deep loop nest outwards only a bounded number o
 }
 
 test "Wasm stack slots never take the name of a C type" {
-    // f32 の値を 40 個積んでから畳む。33 個目が型名の f32 と同じ名前になってはいけない。
-    let body = ""
-    for _ in 0..40 { body.push("4300000000") }
-    for _ in 0..39 { body.push("92") }
-    let n = body.len / 2 + 3
-    let code = "${hex_byte(n & 127 | 128)}${hex_byte(n >> 7)}00${body}1a0b"
-    let size = code.len / 2 + 1
-    let data = bytes(["0061736d01000000", "0104", "01600000", "0302", "0100", "070a", "01065f73746172740000",
-        "0a", hex_byte(size & 127 | 128), hex_byte(size >> 7), "01", code])
-    let text = translate(data, "a.wasm", Split {})?.text.to_str() ?? ""
-    assert !std.text.contains(text, "f32 f32;")
+    provide { std.tasks.PoolTasks } {
+        // f32 の値を 40 個積んでから畳む。33 個目が型名の f32 と同じ名前になってはいけない。
+        let body = ""
+        for _ in 0..40 { body.push("4300000000") }
+        for _ in 0..39 { body.push("92") }
+        let n = body.len / 2 + 3
+        let code = "${hex_byte(n & 127 | 128)}${hex_byte(n >> 7)}00${body}1a0b"
+        let size = code.len / 2 + 1
+        let data = bytes(["0061736d01000000", "0104", "01600000", "0302", "0100", "070a", "01065f73746172740000",
+            "0a", hex_byte(size & 127 | 128), hex_byte(size >> 7), "01", code])
+        let text = translate(data, "a.wasm", Split {})?.text.to_str() ?? ""
+        assert !std.text.contains(text, "f32 f32;")
+    }
 }
 
 test "Wasm recognizes only a proven 128-bit product" {
-    assert product_of(bytes([PRODUCT_C]))? == .Some([(8, true), (0, false)])
-    assert product_of(bytes([PRODUCT_RUST]))? == .Some([(0, false), (8, true)])
-    // 本体を 1 バイト変えて同じ計算のままなのは、配置の指定（3 → 0, 1, 2）を 2 か所と、
-    // 重ならないビットどうしの OR を加算に変える 1 か所だけ。
-    let tries: Vec<u8> = [0, 1, 2, 0x7c, 0x7e, 0x83, 0x84, 0x86, 0x88]
-    let bodies: Vec<str> = [PRODUCT_C.clone(), PRODUCT_RUST.clone()]
-    for hex in bodies {
-        let data = bytes([hex.clone()])
-        let same: u64 = 0
-        for i in 45..data.len() - 1 {
-            let old = data[i]
-            for new in tries {
-                if new == old { continue }
-                data[i] = new
-                if (try translate(data.clone(), "a.wasm", Split {})) is .Ok(_) && product_of(data)? is .Some(_) { same += 1 }
+    provide { std.tasks.PoolTasks } {
+        assert product_of(bytes([PRODUCT_C]))? == .Some([(8, true), (0, false)])
+        assert product_of(bytes([PRODUCT_RUST]))? == .Some([(0, false), (8, true)])
+        // 本体を 1 バイト変えて同じ計算のままなのは、配置の指定（3 → 0, 1, 2）を 2 か所と、
+        // 重ならないビットどうしの OR を加算に変える 1 か所だけ。
+        let tries: Vec<u8> = [0, 1, 2, 0x7c, 0x7e, 0x83, 0x84, 0x86, 0x88]
+        let bodies: Vec<str> = [PRODUCT_C.clone(), PRODUCT_RUST.clone()]
+        for hex in bodies {
+            let data = bytes([hex.clone()])
+            let same: u64 = 0
+            for i in 45..data.len() - 1 {
+                let old = data[i]
+                for new in tries {
+                    if new == old { continue }
+                    data[i] = new
+                    if (try translate(data.clone(), "a.wasm", Split {})) is .Ok(_) && product_of(data)? is .Some(_) { same += 1 }
+                }
+                data[i] = old
             }
-            data[i] = old
+            assert same == 7
         }
-        assert same == 7
     }
 }
 

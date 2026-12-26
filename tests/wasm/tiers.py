@@ -11,7 +11,7 @@ x86-64 では、初回の実行回数の記録が、最適化した版を作る�
 裏の作業が途中で止まっても、次の回に、記録に合わせた版ができることも確かめる。
 clang と wasm-tools を PATH に入れておく。
 """
-import argparse, os, pathlib, platform, random, resource, shlex, shutil, signal, struct, subprocess, sys, tempfile, time
+import argparse, itertools, os, pathlib, platform, random, re, resource, shlex, shutil, signal, struct, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CORE = """(module
@@ -195,7 +195,8 @@ exec clang "$@"
             check(f"{name} 別の入力の記録を渡す", [tool, "compile", other, out, counts], "")
             expect(f"{name} 別の入力の記録は使わない", not mark.exists())
 
-    # 記録は分け方と最適化の強さを変えるだけで、結果は変えない。回数をでたらめに書き換えて、いろいろな分け方をさせる。
+    # 記録は分け方と作り方を変えるだけで、結果は変えない。回数をでたらめに書き換えて、いろいろな分け方をさせる。
+    # あまり動かない関数は、この CPU に合わせて作るなら初回用の機械語のまま混ぜ、そうでなければ軽く最適化する。
     if platform.system() == "Linux" and not arm:
         source, want = many_functions(40, (3, 20))
         (work / "many.wat").write_text(source)
@@ -206,23 +207,29 @@ exec clang "$@"
         check("関数の多い入力の記録を取る", [out], want, WASM_COUNTS=str(counts))
         parts = work / "parts-cc"
         parts.write_text(f"""#!/bin/sh
-case "$*" in *-fprofile-sample-use=*) echo full;; *-DLIGHT*) echo light;; esac >> {shlex.quote(str(log))}
+case "$*" in *-fprofile-sample-use=*) echo full;; *-DLIGHT*) echo light;; *) echo other;; esac >> {shlex.quote(str(log))}
+case "$*" in *--section-start=.wasm_code*) echo mixed;; esac >> {shlex.quote(str(log))}
 exec clang "$@"
 """)
         parts.chmod(0o755)
         true = struct.unpack(f"<{counts.stat().st_size // 8}Q", counts.read_bytes())
-        for seed, share in enumerate((1, 0.1, 0.3, 0.7)):
+        flags = set(re.search(r"^flags\s*:(.*)", pathlib.Path("/proc/cpuinfo").read_text(), re.M)[1].split())
+        ways = [("軽い最適化", "x86-64-v2", "light")]
+        if {"avx2", "bmi2", "abm", "popcnt", "fma"} <= flags:
+            ways.append(("機械語", "native", "mixed"))
+        for (way, cpu, kind), (seed, share) in itertools.product(ways, enumerate((1, 0, 0.1, 0.3, 0.7))):
             dice, fake = random.Random(seed), list(true[:1])
             while len(fake) < len(true):
                 length, scale = dice.randrange(1, 60), dice.choice((1, 50, 10**6)) if dice.random() < share else 0
                 fake += [n * scale for n in true[len(fake):len(fake) + length]]
             counts.write_bytes(struct.pack(f"<{len(true)}Q", *(true if share == 1 else fake)))
             log.unlink(missing_ok=True)
-            label = "本当の記録" if share == 1 else f"食い違う記録 {seed}"
-            check(f"{label}で作る", [tool, "compile", wasm, out, counts], "", BLOOD_CC=str(parts))
+            label = f"{way}と、" + ("本当の記録" if share == 1 else f"食い違う記録 {seed}")
+            check(f"{label}で作る", [tool, "compile", wasm, out, counts], "", BLOOD_CC=str(parts), BLOOD_WASM_CPU=cpu)
             check(label, [out], want)
-            kinds = log.read_text().split()
-            expect(f"{label}で、しっかり最適化する分割と軽く最適化する分割ができる", {"full", "light"} <= set(kinds))
+            kinds = set(log.read_text().split())
+            expect(f"{label}で、しっかり最適化する分割とそうでない関数ができる", kind in kinds and (share == 0 or "full" in kinds))
+            expect(f"{label}で、もう一方の作り方を使わない", not {"light", "mixed"} - {kind} & kinds)
 
     # 動いている間にも、記録は時計の合図で保存される。その後の書き直しが途中で失敗したら、前の記録と混ざらないように空にする。
     if platform.system() == "Linux" and not arm:

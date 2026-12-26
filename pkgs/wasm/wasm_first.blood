@@ -126,6 +126,9 @@ priv fn core_host(body: str) -> Option<u64> {
 // core_hosts で、preview1 の後に続くもの。
 priv const CORE_EXTRAS: [str; 3] = ["p1_proc_exit", "bench_start", "bench_end"]
 
+// preview1 の関数が読み書きするメモリ。どれなのかは、状態の領域から知る。
+priv const CORE_MEMORY: str = "#define M0 HEAD[9]\n#define N0 (*(u64*)HEAD[10])\n"
+
 /// 台の種類の名前。同じ名前なら同じ台を使い回せる。
 pub fn base_name(d: Draft) -> str {
     let .Some(p) = d.parts else { return "core" }
@@ -156,11 +159,11 @@ pub fn base_source(d: Draft) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     for text in [NEEDS, RUNTIME, "#define PUBLIC static\n", SIMD, FAST] { out.push_str(text) }
     let u = Uses {}
-    emit_types(mut out, l, mut u)
+    emit_types(mut out, l, mut u, false)
     if d.parts is .Some(p) {
         for text in component_library(p, "#define HM HEAD[9]\n#define HN (*(u64*)HEAD[10])\n#define HOST_GROW(n) (u32)fast_grow(HEAD[11],n)\n") { out.push_str(text) }
         out.push_str(if p.concurrent { "#define START() (component_start(), async_start())\n" } else { "#define START() component_start()\n" })
-    } else { for text in [WASI, WASI_P1, "#define M0 HEAD[9]\n#define N0 (*(u64*)HEAD[10])\n#define START() p1_start()\n"] { out.push_str(text) } }
+    } else { for text in [WASI, WASI_P1, CORE_MEMORY, "#define START() p1_start()\n"] { out.push_str(text) } }
     let table = "static const void*const hosts[]={"
     for i in 0..l.funcs.len() {
         if l.funcs[i].origin is .Host { body } {
@@ -188,7 +191,7 @@ pub fn draft(move data: Vec<u8>, move at: Target) -> Draft needs { std.tasks.Tas
     if data.len() >= 8 && data[4] == 0x0d && data[6] == 1 { return draft_component(move data, move at)? }
     let linked = link_core(move data, "")?
     let p = linked.program
-    let b = machine(p, linked.entry, move at)?
+    let b = machine(p, linked.entry, move at, Outer {})?
     for id in 0..p.layout.funcs.len() {
         if p.layout.funcs[id].origin is .Host { body } {
             let number = core_host(body) ?? fail .Unsupported("host function")
@@ -201,7 +204,7 @@ pub fn draft(move data: Vec<u8>, move at: Target) -> Draft needs { std.tasks.Tas
 
 priv fn draft_component(move data: Vec<u8>, move at: Target) -> Draft needs { std.tasks.Tasks } fails { Error } {
     let (k, main) = link_component(move data, "")?
-    let b = machine(k.p, .Some(main), move at)?
+    let b = machine(k.p, .Some(main), move at, Outer {})?
     let side: Option<u64> = if k.host.side is .Some(s) { s.memory } else { .None }
     point_hosts(mut b, side)
     // 本体の C が同じなら、同じ関数。
