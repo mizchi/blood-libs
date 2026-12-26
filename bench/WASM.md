@@ -109,18 +109,18 @@ Some of libsodium.
 
 ### After a first run
 
-On x86-64, `run` records which way the branches went in the first run and tunes the optimised version to it. Ratio of the time taken to the same version without a record (geometric mean), from the same measurement as above.
+On x86-64, `run` records which way the branches went in the first run and tunes the optimised version to it. Ratio of the time taken to the same version without a record (geometric mean), in clock cycles, measured apart from the tables above.
 
 | Group | Programs | Ratio | Best | Worst |
 | --- | ---: | ---: | ---: | ---: |
-| Components | 5 | 0.91 | 0.84 | 1.00 |
-| shootout | 17 | 1.00 | 0.93 | 1.08 |
-| Applications | 14 | 0.94 | 0.80 | 1.03 |
-| SIMD | 6 | 0.99 | 0.96 | 1.04 |
+| Components | 5 | 0.91 | 0.82 | 1.00 |
+| shootout | 17 | 1.00 | 0.91 | 1.10 |
+| Applications | 14 | 0.95 | 0.82 | 1.02 |
+| SIMD | 6 | 1.00 | 0.97 | 1.01 |
 
-It helps programs with many branches: `tinygo-json` takes 0.80 times as long, `rust-wasmprinter` 0.84, `tinygo-regex` 0.85 and `rust-protobuf` 0.87. Most small loops do not change. `shootout-fib2` is 8% slower, `hex-simd` 4%, and `shootout-minicsv` and `bz2` 3%. For 15 programs of libsodium the ratio was 0.99 with an earlier version.
+It helps programs with many branches: `tinygo-json` and `rust-wasmprinter` take 0.82 times as long, `tinygo-regex` 0.86, `rust-wat`, `rust-html-rewriter` and `wat-bytecode-interp` 0.90. Most small loops do not change. `shootout-fib2` is 10% slower and `shootout-ed25519` 4%. For 15 programs of libsodium the ratio was 0.99 with an earlier version.
 
-The last change to the optimised version was to how it packs code into SIMD registers and which loops it unrolls with a record ([described here](../pkgs/wasm/README.md#how-it-works)). Over 41 programs it takes 0.976 times as long with a record and 0.983 without. `shootout-xchacha20` takes 0.80 times as long, `shootout-ctype` 0.82, `blind-sig` 0.83, `rust-template` 0.90 and `shootout-minicsv` 0.91. The worst program takes 1.02 times as long.
+The last change to the versions with a record was to give Clang only the functions that were busy in the first run and to keep the [first-run machine code](../pkgs/wasm/README.md#how-it-works) for the others. Over 41 programs they take 1.005 times as long as before, which is within what repeated measurements differ by.
 
 Each program was recorded and measured with the same input, so this is the best case. With another input, the record fits less well.
 
@@ -189,19 +189,27 @@ Total seconds to build the optimised versions. The programs were compiled one at
 | SIMD | 8.7 | 0.4 | 0.4 | 19.5 | 24.1 | 20.7 |
 | libsodium | 58.4 | 2.4 | 2.7 | 99.8 | 117.2 | 101.1 |
 
-`run` builds the optimised version in the background with the record of the first run. That takes less time, because functions that hardly ran are compiled lightly. Total seconds, the shorter of two builds, in turns with the version before it.
+`run` builds the optimised version in the background with the record of the first run. That takes less time, because only the busy functions go to Clang. Total seconds, the shorter of two builds with a record, in turns with the version before it, and one build without.
 
 | Group | Programs | Without a record | With a record | With a record, before |
 | --- | ---: | ---: | ---: | ---: |
-| Components | 5 | 18.6 | 11.8 | 49.6 |
-| shootout | 17 | 15.7 | 12.0 | 20.0 |
-| Applications | 14 | 48.9 | 35.4 | 46.6 |
-| SIMD | 6 | 8.5 | 6.4 | 8.1 |
-| **Total** | 42 | 91.8 | 65.6 | 124.3 |
+| Components | 5 | 18.6 | 10.2 | 10.5 |
+| shootout | 17 | 14.8 | 7.3 | 10.9 |
+| Applications | 14 | 49.5 | 19.5 | 31.2 |
+| SIMD | 6 | 8.6 | 3.5 | 5.5 |
+| **Total** | 42 | 91.5 | 40.6 | 58.0 |
 
-The CPU time with a record went from 271 to 186 seconds. Most of the gain comes from compiling very large functions apart from the others, compiling the functions that make up the last 0.5% of the run lightly, where before only functions that never ran were, and splitting small programs too. A single program accounts for 33 of the 59 seconds saved: `rust-wat`, where loops were unrolled again and again inside one function. Without it, the total went from 88 to 62 seconds. The later change to SIMD packing and unrolling left the build with a record as it was (195 seconds of CPU time before and after, measured together) and made the one without a record 5% longer (261 to 273 seconds), most of it in `tinygo-json`. `rust-wat` also got faster to build without a record, which took the Components from 25.8 to 18.6 seconds; the first table was measured before that.
+The CPU time with a record went from 165 to 87 seconds. A small core module now takes 0.1 seconds, where it took 0.3, because the C of the WASI host is compiled once and kept. That first compilation takes another 0.5 seconds and is not included. Components still compile their host every time. What remains is mostly spent waiting for the largest function of a program, which cannot be split.
 
-The versions built this way run as fast as before: the geometric mean of the 42 programs is 0.99 times that of the version before, both with and without a record. Aligning the heads of loops to 64 bytes made `shootout-fib2`, `shootout-minicsv` and `shootout-sieve` about 10% faster without a record. Without the alignment, `rust-json` would have become about 10% slower with a record, only because its code landed at other addresses. With a record, `rust-html-rewriter` and `shootout-heapsort` got 4% slower.
+The gain is largest in large programs, where a run uses few of the functions. Time of the first run (ms, minimum of 7, in turns, measured like [the first runs above](#the-first-run)) and of building the optimised version with its record (seconds, one build each):
+
+| Program | `.wasm` | First run: blood | Wasmtime | Wasmtime (Winch) | Build with a record | Before |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| spidermonkey-json | 6.9 MB | 114 | 2,107 | 608 | 5.9 | 32.6 |
+| starlingmonkey-json | 11.4 MB | 116 | 2,726 | 776 | 4.3 | 48.2 |
+| tract-onnx-image-classification | 25.8 MB | 501 | 3,793 | 1,638 | 11.1 | 53.6 |
+
+In clock cycles the two versions differ by 2% in `spidermonkey-json`, where the new one is slower, and by less than 1% in the others.
 
 Splitting the work and running it in parallel brought the Blood version down to about half. There is less optimisation across the split, which made `tinygo-json` 7% slower. The others are within 3%.
 
@@ -223,6 +231,6 @@ A callee that cannot wait on the way runs directly on the stack of the caller, a
 - 11 programs of libsodium choose lengths and numbers of repetitions at random, so the amount of work changes every time.
 - In `libsodium-box8`, the test itself fails once in several hundred runs. When it corrupts 1 byte of the ciphertext at random, the byte can come out the same as before. With the random numbers fixed, Wasmtime failed with the same seed too.
 - Programs that use GC or exceptions (such as `hoot`, `splay` and `dart-deltablue`), and `image-classification`, which uses `wasi-nn`, cannot be translated.
-- `spidermonkey` other than `json`, StarlingMonkey and Tract were not measured. The optimising compilation is heavy: for StarlingMonkey, one program took about 4 minutes.
+- `spidermonkey` other than `json`, StarlingMonkey and Tract are not in the comparison of run times. The optimising compilation without a record is heavy: for StarlingMonkey, one program took about 4 minutes.
 
 [A comparison article from 2026](https://00f.net/2026/06/23/webassembly-runtimes-2026/) compares the runtimes with libsodium. The machine and the versions are different, so its numbers cannot be compared directly with the tables above.
