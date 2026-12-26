@@ -2,7 +2,7 @@
 
 Handlebars templates. Supports partials, inline partials, `else if`, `as |x i|`, `~` and helpers of your own.
 
-A port of the Rust crate [`handlebars`](https://crates.io/crates/handlebars) 6.4.4. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`handlebars`](https://crates.io/crates/handlebars) 6.4.4. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@handlebars-v0.1.0 --path pkgs/handlebars
@@ -15,6 +15,16 @@ h.add("list", "<ul>\n{{#each users}}\n  {{> row}}\n{{else}}\n  none\n{{/each}}\n
 let data = std.json.decode<std.json.Value>("{\"users\":[{\"name\":\"Mio\"},{\"name\":\"A&B\"}]}")?
 h.render("list", data)? // => "<ul>\n  <li>Mio;</li>\n  <li>A&amp;B</li>\n</ul>"
 ```
+
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `render` | A table of 200 rows | `handlebars` 6.4.4 | 2.58 |
+<!-- /speed -->
 
 ## Differences from the crate
 

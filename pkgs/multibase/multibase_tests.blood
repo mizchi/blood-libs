@@ -10,6 +10,41 @@ test "the first character tells the base" {
     assert (try decode("MeWVzIG1hbmkgIQ=")) is .Err(.Invalid)
 }
 
+test "32 文字ずつの変換は、1 ビットずつ数えた結果と同じ" {
+    let r = std.rand.seeded(1)
+    for base in ALL {
+        let shape = shape_of(base)
+        if shape.bits == 0 { continue }
+        for size: u64 in 0..70 {
+            let data: Vec<u8> = [r.below(256).to_u8() for _ in 0..size]
+            let text: str = shape.mark.clone()
+            for from in 0..(8 * size + shape.bits - 1) / shape.bits {
+                let v: u64 = 0
+                for i in from * shape.bits..(from + 1) * shape.bits { v = v << 1 | (if i < 8 * size { data[i / 8].to_u64() >> 7 - i % 8 & 1 } else { 0 }) }
+                text.push(shape.digits[v..v + 1])
+            }
+            let written = encode(data, base)
+            assert written.trim_bytes({ b => b == '=' }) == text
+            assert decode(written)?.data == data
+        }
+    }
+}
+
+test "表にない文字はどの場所でも断る" {
+    assert decode("bMFRGG")?.data == b"abc"
+    let text: [u8] = encode([7u8; 45], .Base32)
+    for at in 1..text.len {
+        for c in b"1=\x11" {
+            let bad = text.to_vec()
+            bad[at] = c
+            assert (try decode(bad.into_str()?)) is .Err(.Invalid)
+        }
+    }
+    assert (try decode("bmfrggmfrggé")) is .Err(.Invalid)
+    // 使わないビットは 0 でなければならない。
+    assert (try decode("bmfrgh")) is .Err(.Invalid)
+}
+
 test "varints, multihashes and base 62 numbers" {
     let out: Vec<u8> = []
     push_varint(mut out, 300)
@@ -19,5 +54,6 @@ test "varints, multihashes and base 62 numbers" {
     let m = Multihash { code: 0x12, digest: b"abcd".to_vec() }
     assert Multihash.from_bytes(m.to_bytes())?.digest == b"abcd"
     assert base62(1000) == "G8"
+    assert base62(0) == "0" && base62(std.u64.MAX) == "LygHa16AHYF"
     assert from_base62("G8")? == 1000
 }

@@ -5,10 +5,10 @@
 - `cmac`: Authentication codes made with a block cipher.
 - `aes-kw`: Wraps one key with another (RFC 3394 and 5649).
 
-Ports of the Rust crates [`ctr`](https://crates.io/crates/ctr) 0.10.1, [`cbc`](https://crates.io/crates/cbc) 0.2.1, [`ecb`](https://crates.io/crates/ecb) 0.2.1, [`ccm`](https://crates.io/crates/ccm) 0.6.1, [`cmac`](https://crates.io/crates/cmac) 0.8.0, [`aes-kw`](https://crates.io/crates/aes-kw) 0.3.1 and [`cfb-mode`](https://crates.io/crates/cfb-mode) 0.9.1. Written for [Blood](https://blood-lang.org/) 0.0.22.
+Ports of the Rust crates [`ctr`](https://crates.io/crates/ctr) 0.10.1, [`cbc`](https://crates.io/crates/cbc) 0.2.1, [`ecb`](https://crates.io/crates/ecb) 0.2.1, [`ccm`](https://crates.io/crates/ccm) 0.6.1, [`cmac`](https://crates.io/crates/cmac) 0.8.0, [`aes-kw`](https://crates.io/crates/aes-kw) 0.3.1 and [`cfb-mode`](https://crates.io/crates/cfb-mode) 0.9.1. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@cipher-v0.1.0 --path pkgs/cipher
+blood pkg add github:mizchi/blood_libs@cipher-v0.1.1 --path pkgs/cipher
 ```
 
 ## ctr, cbc, ecb, cfb-mode
@@ -48,6 +48,20 @@ let wrapped = cipher.wrap<aes.Aes>(outer, b"fedcba9876543210")?
 wrapped.len() // => 24
 cipher.unwrap<aes.Aes>(outer, wrapped)? // => b"fedcba9876543210"
 ```
+
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `cbc_decrypt` | AES-256-CBC of 64 KiB | `cbc` 0.2.1 | 0.24 |
+| `cbc_encrypt` | AES-256-CBC of 64 KiB | `cbc` 0.2.1 | 0.17 |
+| `ccm` | AES-128-CCM of 64 KiB | `ccm` 0.6.1 | 0.17 |
+| `cmac` | AES-128-CMAC of 64 KiB | `cmac` 0.8.0 | 0.16 |
+| `key_wrap` | Wrap 200 keys of 32 bytes | `aes-kw` 0.3.1 | 0.22 |
+<!-- /speed -->
 
 ## Licence
 

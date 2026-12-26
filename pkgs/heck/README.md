@@ -1,9 +1,9 @@
 # heck
 
-Changes the case style of names: `snake_case`, `UpperCamelCase`, `kebab-case` and five more. A port of the Rust crate [`heck`](https://crates.io/crates/heck) 0.5.0 to [Blood](https://blood-lang.org/), written for Blood 0.0.22. It has no dependencies and asks for no capabilities.
+Changes the case style of names: `snake_case`, `UpperCamelCase`, `kebab-case` and five more. A port of the Rust crate [`heck`](https://crates.io/crates/heck) 0.5.0 to [Blood](https://blood-lang.org/), written for Blood 0.0.23. It has no dependencies and asks for no capabilities.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@heck-v0.1.0 --path pkgs/heck
+blood pkg add github:mizchi/blood_libs@heck-v0.1.1 --path pkgs/heck
 ```
 
 ```blood
@@ -24,6 +24,17 @@ heck.words("XMLHttpRequest2").len() // => 3
 ```
 
 Words end at anything that is not a letter or a digit, between a lower-case and an upper-case letter (`camel|Case`), and before the last capital of a run (`XML|Http`). Digits stay with the letters before them.
+
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `camel` | 1,000 names to UpperCamelCase | `heck` 0.5.0 | 0.93 |
+| `snake` | 1,000 names to snake_case | `heck` 0.5.0 | 0.89 |
+<!-- /speed -->
 
 ## Differences from the crate
 

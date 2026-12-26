@@ -1,8 +1,8 @@
 # kv_store
 
-A key-value store with a write-ahead log (WAL), for a single process. It is not called `kv` because Blood has an official package of that name, and a project cannot have both.
+A key-value store with a write-ahead log (WAL), for a single process. It is not called `kv` because Blood has an official package of that name, and a project cannot have both. It is not a port of a crate.
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
+Written for [Blood](https://blood-lang.org/) 0.0.23. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
 ```sh
 blood pkg add github:mizchi/blood_libs@kv_store-v0.1.0 --path pkgs/kv_store --caps Fs
@@ -47,7 +47,7 @@ just wasm         # only build
 
 The target is `wasm32-wasip1` (WASI Preview 1). Building needs Clang with WebAssembly support and `wasm-ld`, running needs Wasmtime, and validating needs `wasm-tools`. On macOS, LLVM and LLD from Homebrew are looked for, and if there is no `wasm-ld`, the one that comes with stable in rustup is tried too. You can also set them with `BLOOD_CC` and `BLOOD_WASM_LD`.
 
-[WASI support in Blood 0.0.22](https://github.com/anomalyco/blood/blob/v0.0.22/docs/guide/ffi.md#webassembly) is limited to standard input and output. [The entry point of the Wasm version](../../cli/kv_wasm.blood) uses `MemFs` to run the same KV store as the native version. Input is read from standard input all at once, up to EOF.
+[WASI support in Blood 0.0.23](https://github.com/anomalyco/blood/blob/v0.0.23/docs/guide/ffi.md#webassembly) is limited to standard input and output. [The entry point of the Wasm version](../../cli/kv_wasm.blood) uses `MemFs` to run the same KV store as the native version. Input is read from standard input all at once, up to EOF.
 
 - Given [an array of commands in JSON](../../examples/kv.json), it runs them in order on the same WAL in memory. Each command is an array of strings, the arguments of the CLI. It stops at the first error. Paths given to `--db` are in memory too and disappear at the end.
 - Given a WAL made by the native version, it restores a copy and prints the latest keys and values as JSON. The original file is not changed.
@@ -148,6 +148,10 @@ compare(left, right)
 ```
 
 [diff_wals](../../cli/kv_diff.blood) reads and recovers both files concurrently on `PoolTasks`. The results come back in the order written. If one fails, the other is asked to cancel, and the error is passed on after it has finished. No child task is left once `all` has been left.
+
+## Speed
+
+Not measured.
 
 ## Licence
 

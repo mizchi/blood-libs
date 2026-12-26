@@ -34,3 +34,31 @@ test "older ciphers round trip under CBC and reject bad input" {
     assert (try ecb_decrypt<des.TripleDes>(des, b"not a real block")) is .Err(.Mismatch)
     assert (try aes.Aes.new(b"short")) is .Err(.Length)
 }
+
+test "CTR and CFB work on many blocks as they do on one after another" {
+    let key = aes.Aes.new(b"0123456789abcdef")?
+    let data: Vec<u8> = [(i * 7 & 255).to_u8() for i in 0..611]
+    // 下の 8 バイトが、途中であふれて上へ繰り上がる。
+    let iv: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 255, 255, 255, 255, 255, 255, 255, 255, 250]
+    let expected: Vec<u8> = []
+    let counter = iv
+    for i in 0..611 {
+        let block = counter
+        if i % 16 == 15 {
+            let k: u64 = 15
+            while counter[k] == 255 { counter[k] = 0; k -= 1 }
+            counter[k] += 1
+        }
+        key.encrypt(mut block)
+        expected.push(data[i] ^ block[i % 16])
+    }
+    assert ctr<aes.Aes>(key, iv, data)? == expected
+    let sealed = cfb_encrypt<aes.Aes>(key, iv, data)?
+    let last = iv
+    for i in 0..611 {
+        if i % 16 == 0 { key.encrypt(mut last) }
+        last[i % 16] ^= data[i]
+        assert sealed[i] == last[i % 16]
+    }
+    assert cfb_decrypt<aes.Aes>(key, iv, sealed)? == data
+}

@@ -1,10 +1,9 @@
-/// AES, one block at a time, for the modes in [[cipher]]. It reads no table by secret index,
-/// so its time does not depend on key or data; the price is speed, a few megabytes a second.
+/// AES for the modes in [[cipher]]. No memory is read at a place that depends on the key or the data,
+/// so the time it takes says nothing about them.
 namespace aes
 
-pub struct Aes { priv keys: [u64; 30], priv rounds: u64 }
-
-priv const LOW: u64 = 0x0101010101010101
+/// The keys of the rounds: as they are, and as they are added in either direction, each twice in a row.
+pub struct Aes { priv keys: [u32; 60], priv forth: [u8; 480], priv back: [u8; 480], priv rounds: u64 }
 
 /// The key has 16, 24 or 32 bytes.
 pub fn Aes.new(key: [u8]) -> Aes fails { cipher.Error } {
@@ -13,114 +12,209 @@ pub fn Aes.new(key: [u8]) -> Aes fails { cipher.Error } {
     let rounds = n + 6
     let words: [u32; 60] = [0; 60]
     for i in 0..n { words[i] = std.bytes.load_u32_le(key, 4 * i) }
-    let round: u64 = 1
+    let round: u32 = 1
     for i in n..4 * (rounds + 1) {
         let w = words[i - 1]
         if i % n == 0 {
-            w = inner(w.rotate_right(8)) ^ round.to_u32()
-            round = twice(round)
+            w = substituted(w.rotate_right(8)) ^ round
+            round = round << 1 ^ (round >> 7) * 0x11b
         } else if n == 8 && i % n == 4 {
-            w = inner(w)
+            w = substituted(w)
         }
         words[i] = words[i - n] ^ w
     }
-    let keys: [u64; 30] = [0; 30]
-    for i in 0..2 * (rounds + 1) { keys[i] = words[2 * i].to_u64() | words[2 * i + 1].to_u64() << 32 }
-    Aes { keys, rounds }
+    // 置き換えの最後に足す 0x63 は、列を混ぜても変わらないので、鍵の側に足しておく。
+    let fixed = One { v: std.simd.u8x16.splat(0x63) }
+    let c = Aes { keys: words, forth: [0; 480], back: [0; 480], rounds }
+    for r in 0..rounds + 1 {
+        let k = One.load(round_key(c, r), 0)
+        let forth = if r == 0 { entered(k, IN_LOW, IN_HIGH) } else if r == rounds { k.plus(fixed) } else { entered(k.plus(fixed), IN_LOW, IN_HIGH) }
+        let back = if r == 0 { k } else if r == rounds { entered(k.plus(fixed), BACK_LOW, BACK_HIGH) } else {
+            // unmixed は置き換えを戻しながら混ぜるので、先に置き換えておく。
+            let (p, q) = parted(entered(k, IN_LOW, IN_HIGH))
+            let (s, t) = parted(entered(joined(p, q, LAST_U, LAST_T), BACK_LOW, BACK_HIGH))
+            unmixed(s, t).plus(entered(fixed, BACK_LOW, BACK_HIGH))
+        }
+        for half in 0..2 {
+            forth.store(mut c.forth, 32 * r + 16 * half)
+            back.store(mut c.back, 32 * r + 16 * half)
+        }
+    }
+    c
 }
 
-priv fn inner(w: u32) -> u32 { (substituted(w.to_u64()) & 0xffffffff).to_u32() }
+priv fn round_key(c: Aes, r: u64) -> [u8; 16] {
+    let bytes: [u8; 16] = [0; 16]
+    for i in 0..4 { std.bytes.store_u32_le_slice(mut bytes, 4 * i, c.keys[4 * r + i]) }
+    bytes
+}
+
+priv fn substituted(w: u32) -> u32 {
+    let bytes: [u8; 16] = [0; 16]
+    std.bytes.store_u32_le_slice(mut bytes, 0, w)
+    let (p, q) = parted(entered(One.load(bytes, 0), IN_LOW, IN_HIGH))
+    joined(p, q, LAST_U, LAST_T).store(mut bytes, 0)
+    std.bytes.load_u32_le(bytes, 0) ^ 0x63636363
+}
+
+/// One block, or two side by side.
+priv trait Lanes {
+    fn both(t: [u8; 16]) -> Self
+    fn pick(t: Self, at: Self) -> Self
+    fn plus(a: Self, b: Self) -> Self
+    fn low(a: Self) -> Self
+    fn high(a: Self) -> Self
+    fn load(d: [u8], at: u64) -> Self
+    fn store(a: Self, mut d: [u8], at: u64)
+}
+
+@derive(Copy)
+priv struct One { v: simd<u8, 16> }
+@derive(Copy)
+priv struct Two { v: simd<u8, 32> }
+
+impl Lanes for One {
+    @inline(always) fn both(t: [u8; 16]) -> One { One { v: std.simd.u8x16.from_array(t) } }
+    @inline(always) fn pick(t: One, at: One) -> One { One { v: std.simd.u8x16.swizzle(t.v, at.v) } }
+    @inline(always) fn plus(a: One, b: One) -> One { One { v: a.v ^ b.v } }
+    @inline(always) fn low(a: One) -> One { One { v: a.v & std.simd.u8x16.splat(15) } }
+    @inline(always) fn high(a: One) -> One { One { v: a.v >> std.simd.u8x16.splat(4) } }
+    @inline(always) fn load(d: [u8], at: u64) -> One { One { v: std.simd.u8x16.load(d, at) } }
+    @inline(always) fn store(a: One, mut d: [u8], at: u64) { std.simd.u8x16.store(a.v, mut d, at) }
+}
+
+impl Lanes for Two {
+    @inline(always) fn both(t: [u8; 16]) -> Two { 
+        Two { v: std.simd.u8x32.from_array([
+            t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15],
+            t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15],
+        ]) }
+    }
+    @inline(always) fn pick(t: Two, at: Two) -> Two { Two { v: std.simd.u8x32.swizzle(t.v, at.v) } }
+    @inline(always) fn plus(a: Two, b: Two) -> Two { Two { v: a.v ^ b.v } }
+    @inline(always) fn low(a: Two) -> Two { Two { v: a.v & std.simd.u8x32.splat(15) } }
+    @inline(always) fn high(a: Two) -> Two { Two { v: a.v >> std.simd.u8x32.splat(4) } }
+    @inline(always) fn load(d: [u8], at: u64) -> Two { Two { v: std.simd.u8x32.load(d, at) } }
+    @inline(always) fn store(a: Two, mut d: [u8], at: u64) { std.simd.u8x32.store(a.v, mut d, at) }
+}
+
+@inline(always)
+priv fn entered<L: Lanes>(x: L, low: [u8; 16], high: [u8; 16]) -> L { L.both(low).pick(x.low()).plus(L.both(high).pick(x.high())) }
+
+// 逆元を、2 つの表の和として読むための番号 2 つに分ける。
+@inline(always)
+priv fn parted<L: Lanes>(x: L) -> (L, L) {
+    let inverse = L.both(INVERSE)
+    let k = x.low()
+    let i = x.high()
+    let j = i.plus(k)
+    let scaled = L.both(SCALED).pick(k)
+    (inverse.pick(inverse.pick(i).plus(scaled)).plus(j), inverse.pick(inverse.pick(j).plus(scaled)).plus(i))
+}
+
+@inline(always)
+priv fn joined<L: Lanes>(p: L, q: L, u: [u8; 16], t: [u8; 16]) -> L { L.both(u).pick(p).plus(L.both(t).pick(q)) }
+
+priv const NEXT: [u8; 16] = [1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12]
+priv const LAST: [u8; 16] = [3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14]
+priv const ROWS: [u8; 16] = [0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11]
+priv const ROWS_BACK: [u8; 16] = [0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3]
+
+// 列の k 番目は、2 倍した k 番目、3 倍した k + 1 番目、k + 2 番目、k + 3 番目の和になる。
+@inline(always)
+priv fn mixed<L: Lanes>(p: L, q: L) -> L {
+    let next = L.both(NEXT)
+    let once = joined(p, q, ONCE_U, ONCE_T)
+    let pair = joined(p, q, TWICE_U, TWICE_T).plus(once.pick(next))
+    pair.plus(pair.pick(next)).plus(once.pick(L.both(LAST)))
+}
+
+@inline(always)
+priv fn unmixed<L: Lanes>(p: L, q: L) -> L {
+    let next = L.both(NEXT)
+    let sum = joined(p, q, BY_9_U, BY_9_T).pick(next).plus(joined(p, q, BY_13_U, BY_13_T))
+    sum = sum.pick(next).plus(joined(p, q, BY_11_U, BY_11_T))
+    sum.pick(next).plus(joined(p, q, BY_14_U, BY_14_T))
+}
+
+@inline(always)
+priv fn encrypted<L: Lanes>(c: Aes, block: L) -> L {
+    let rows = L.both(ROWS)
+    let x = entered(block, IN_LOW, IN_HIGH).plus(L.load(c.forth, 0))
+    for r in 1..c.rounds {
+        let (p, q) = parted(x.pick(rows))
+        x = mixed(p, q).plus(L.load(c.forth, 32 * r))
+    }
+    let (p, q) = parted(x.pick(rows))
+    joined(p, q, LAST_U, LAST_T).plus(L.load(c.forth, 32 * c.rounds))
+}
+
+@inline(always)
+priv fn decrypted<L: Lanes>(c: Aes, block: L) -> L {
+    let rows = L.both(ROWS_BACK)
+    let x = entered(block, BACK_LOW, BACK_HIGH).plus(L.load(c.back, 32 * c.rounds))
+    for k in 1..c.rounds {
+        let (p, q) = parted(x.pick(rows))
+        x = unmixed(p, q).plus(L.load(c.back, 32 * (c.rounds - k)))
+    }
+    let (p, q) = parted(x.pick(rows))
+    joined(p, q, PLAIN_U, PLAIN_T).plus(L.load(c.back, 0))
+}
 
 impl cipher.Block for Aes {
     fn size() -> u64 { 16 }
 
-    fn encrypt(c: Aes, mut block: [u8]) {
-        let a = std.bytes.load_u64_le(block, 0) ^ c.keys[0]
-        let b = std.bytes.load_u64_le(block, 8) ^ c.keys[1]
-        for r in 1..c.rounds + 1 {
-            let x = substituted(a)
-            let y = substituted(b)
-            a = shifted(x, y, 5)
-            b = shifted(y, x, 5)
-            if r < c.rounds { a = mixed(a); b = mixed(b) }
-            a ^= c.keys[2 * r]
-            b ^= c.keys[2 * r + 1]
+    fn encrypt(c: Aes, mut block: [u8]) { encrypted(c, One.load(block, 0)).store(mut block, 0) }
+
+    fn decrypt(c: Aes, mut block: [u8]) { decrypted(c, One.load(block, 0)).store(mut block, 0) }
+
+    fn encrypt_all(c: Aes, mut blocks: [u8]) {
+        let at = blocks.len() / BATCH * BATCH
+        if at > 0 { encrypt_batches(c, mut blocks[..at]) }
+        while at + 32 <= blocks.len() { encrypted(c, Two.load(blocks, at)).store(mut blocks, at); at += 32 }
+        if at + 16 <= blocks.len() { encrypted(c, One.load(blocks, at)).store(mut blocks, at) }
+    }
+
+    fn decrypt_all(c: Aes, mut blocks: [u8]) {
+        let at = blocks.len() / BATCH * BATCH
+        if at > 0 { decrypt_batches(c, mut blocks[..at]) }
+        while at + 32 <= blocks.len() { decrypted(c, Two.load(blocks, at)).store(mut blocks, at); at += 32 }
+        if at + 16 <= blocks.len() { decrypted(c, One.load(blocks, at)).store(mut blocks, at) }
+    }
+}
+
+test "FIPS 197 の例" {
+    let key: [u8; 32] = [0; 32]
+    let block: [u8; 16] = [0; 16]
+    for i in 0..32 { key[i] = i.to_u8() }
+    for i in 0..16 { block[i] = (i * 17).to_u8() }
+    let before = block
+    for (n, expected) in [(16u64, "69c4e0d86a7b0430d8cdb78070b4c55a"), (24, "dda97ca4864cdfe06eaf70a0ec0d7191"), (32, "8ea2b7ca516745bfeafc49904b496089")] {
+        let c = Aes.new(key[..n])?
+        c.encrypt(mut block)
+        let bytes = std.bytes.Bytes.new()
+        let _ = bytes.push_hex_decoded(expected)?
+        assert block[..] == bytes.view_of()
+        c.decrypt(mut block)
+        assert block == before
+    }
+}
+
+test "まとめて計算しても、1 つずつと同じ" {
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = (i * 7 + 3).to_u8() }
+    for n in [16u64, 24, 32] {
+        let c = Aes.new(key[..n])?
+        for blocks in [0u64, 1, 2, 3, 15, 16, 17, 35, 64] {
+            let data: Vec<u8> = [(i * i * 31 + i >> 3 & 255).to_u8() for i in 0..16 * blocks]
+            let one = data.clone()
+            for k in 0..blocks { c.encrypt(mut one[16 * k..16 * k + 16]) }
+            let all = data.clone()
+            c.encrypt_all(mut all[..])
+            assert all == one
+            for k in 0..blocks { c.decrypt(mut one[16 * k..16 * k + 16]) }
+            c.decrypt_all(mut all[..])
+            assert one == data && all == data
         }
-        std.bytes.store_u64_le_slice(mut block, 0, a)
-        std.bytes.store_u64_le_slice(mut block, 8, b)
     }
-
-    fn decrypt(c: Aes, mut block: [u8]) {
-        let a = std.bytes.load_u64_le(block, 0)
-        let b = std.bytes.load_u64_le(block, 8)
-        for k in 0..c.rounds {
-            let r = c.rounds - k
-            a ^= c.keys[2 * r]
-            b ^= c.keys[2 * r + 1]
-            // mixed を 4 回かけると元に戻るので、3 回で逆になる。
-            if k > 0 { a = mixed(mixed(mixed(a))); b = mixed(mixed(mixed(b))) }
-            let x = shifted(a, b, 13)
-            let y = shifted(b, a, 13)
-            a = restored(x)
-            b = restored(y)
-        }
-        std.bytes.store_u64_le_slice(mut block, 0, a ^ c.keys[0])
-        std.bytes.store_u64_le_slice(mut block, 8, b ^ c.keys[1])
-    }
-}
-
-// 行 k を k 列ずらした 16 バイトの、半分を返す。i 番目のバイトは step * i 番目から来る(逆向きは 13)。
-priv fn shifted(near: u64, far: u64, step: u64) -> u64 {
-    let out: u64 = 0
-    for i: u64 in 0..8 {
-        let from = i * step & 15
-        out |= ((if from < 8 { near } else { far }) >> (from & 7) * 8 & 255) << 8 * i
-    }
-    out
-}
-
-// 8 バイトをまとめて、有限体で 2 倍する。
-@overflow(wrap)
-priv fn twice(x: u64) -> u64 { (x & 0x7f7f7f7f7f7f7f7f) << 1 ^ (x >> 7 & LOW) * 0x1b }
-
-@overflow(wrap)
-priv fn times(a: u64, b: u64) -> u64 {
-    let out: u64 = 0
-    let x = a
-    for i: u64 in 0..8 {
-        out ^= x & (b >> i & LOW) * 0xff
-        x = twice(x)
-    }
-    out
-}
-
-// 254 乗。0 以外では逆元になる。
-priv fn inverted(x: u64) -> u64 {
-    let x2 = times(x, x)
-    let x3 = times(x2, x)
-    let x6 = times(x3, x3)
-    let x12 = times(x6, x6)
-    let y = times(x12, x3)
-    for _ in 0..4 { y = times(y, y) }
-    times(times(y, x12), x2)
-}
-
-@overflow(wrap)
-priv fn rotated(x: u64, k: u64) -> u64 {
-    let high = LOW * ((1 << k) - 1)
-    (x & ~(high << 8 - k)) << k | x >> 8 - k & high
-}
-
-priv fn substituted(x: u64) -> u64 {
-    let y = inverted(x)
-    y ^ rotated(y, 1) ^ rotated(y, 2) ^ rotated(y, 3) ^ rotated(y, 4) ^ 0x6363636363636363
-}
-
-priv fn restored(x: u64) -> u64 { inverted(rotated(x, 1) ^ rotated(x, 3) ^ rotated(x, 6) ^ 0x0505050505050505) }
-
-// 2 列ぶんの列混ぜ。
-priv fn mixed(x: u64) -> u64 {
-    let next = x >> 8 & 0x00ffffff00ffffff | (x & 0x000000ff000000ff) << 24
-    let far = x >> 16 & 0x0000ffff0000ffff | (x & 0x0000ffff0000ffff) << 16
-    twice(x ^ next) ^ next ^ far ^ (far >> 8 & 0x00ffffff00ffffff | (far & 0x000000ff000000ff) << 24)
 }

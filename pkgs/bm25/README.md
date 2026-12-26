@@ -2,7 +2,7 @@
 
 Ranks documents by how well they match the words of a query (Okapi BM25).
 
-A port of the Rust crate [`bm25`](https://crates.io/crates/bm25) 2.3.2. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`bm25`](https://crates.io/crates/bm25) 2.3.2. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
 blood pkg add github:mizchi/blood_libs@bm25-v0.1.0 --path pkgs/bm25
@@ -15,6 +15,16 @@ let short = index.add("the cat slept".split(" "))
 let best = index.search(["cat", "slept"])[0]
 best.0 // => short
 ```
+
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `search` | 20 searches among 300 documents | `bm25` 2.3.2 | 2.94 |
+<!-- /speed -->
 
 ## Differences from the crate
 

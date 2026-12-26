@@ -5,7 +5,7 @@ namespace gcm_siv
 pub fn seal(key: [u8], nonce: [u8], extra: [u8], data: [u8]) -> Vec<u8> fails { cipher.Error } {
     let keys = derived(key, nonce)?
     let tag = tagged(keys, nonce, extra, data)
-    let out = stream(keys.cipher, tag, data)
+    let out = stream(keys.block, tag, data)
     for x in tag { out.push(x) }
     out
 }
@@ -16,12 +16,12 @@ pub fn open(key: [u8], nonce: [u8], extra: [u8], sealed: [u8]) -> Vec<u8> fails 
     let n = sealed.len() - 16
     let tag: [u8; 16] = [0; 16]
     for i in 0..16 { tag[i] = sealed[n + i] }
-    let out = stream(keys.cipher, tag, sealed[0..n])
+    let out = stream(keys.block, tag, sealed[0..n])
     if !std.crypto.ct_eq(tagged(keys, nonce, extra, out), tag) { fail .Mismatch }
     out
 }
 
-priv struct Keys { cipher: aes.Aes, low: u64, high: u64 }
+priv struct Keys { block: aes.Aes, powers: Powers }
 
 priv fn derived(key: [u8], nonce: [u8]) -> Keys fails { cipher.Error } {
     if key.len() != 16 && key.len() != 32 || nonce.len() != 12 { fail .Length }
@@ -34,63 +34,116 @@ priv fn derived(key: [u8], nonce: [u8]) -> Keys fails { cipher.Error } {
         cipher.encrypt(mut block)
         for k in 0..8 { bytes.push(block[k]) }
     }
-    Keys { cipher: aes.Aes.new(bytes[16..bytes.len()])?, low: std.bytes.load_u64_le(bytes, 0), high: std.bytes.load_u64_le(bytes, 8) }
+    Keys { block: aes.Aes.new(bytes[16..bytes.len()])?, powers: powers(std.bytes.load_u64_le(bytes, 0), std.bytes.load_u64_le(bytes, 8)) }
 }
 
 priv fn tagged(keys: Keys, nonce: [u8], extra: [u8], data: [u8]) -> [u8; 16] {
     let low: u64 = 0
     let high: u64 = 0
-    absorb(keys, mut low, mut high, extra)
-    absorb(keys, mut low, mut high, data)
-    let (a, b) = times(low ^ extra.len() * 8, high ^ data.len() * 8, keys.low, keys.high)
+    absorb(keys.powers, mut low, mut high, extra)
+    absorb(keys.powers, mut low, mut high, data)
+    let (a, b) = sum(keys.powers, [low ^ extra.len() * 8, high ^ data.len() * 8], 1)
     let out: [u8; 16] = [0; 16]
     std.bytes.store_u64_le_slice(mut out, 0, a)
     std.bytes.store_u64_le_slice(mut out, 8, b)
     for i in 0..12 { out[i] ^= nonce[i] }
     out[15] &= 0x7f
-    keys.cipher.encrypt(mut out)
+    keys.block.encrypt(mut out)
     out
 }
 
-priv fn absorb(keys: Keys, mut low: u64, mut high: u64, data: [u8]) {
-    for at in 0..(data.len() + 15) / 16 {
-        let block: [u8; 16] = [0; 16]
-        for i in 16 * at..std.num.min(16 * at + 16, data.len()) { block[i % 16] = data[i] }
-        let (a, b) = times(low ^ std.bytes.load_u64_le(block, 0), high ^ std.bytes.load_u64_le(block, 8), keys.low, keys.high)
+// POLYVAL の積をまとめて足すための、H の 1 乗から 8 乗。ビットを逆に並べたものも持つ。
+priv struct Powers { low: [u64; 8], high: [u64; 8], low_back: [u64; 8], high_back: [u64; 8] }
+
+priv fn powers(low: u64, high: u64) -> Powers {
+    let p = Powers { low: [0; 8], high: [0; 8], low_back: [0; 8], high_back: [0; 8] }
+    let (a, b) = (low, high)
+    for i in 0..8 {
+        p.low[i] = a
+        p.high[i] = b
+        p.low_back[i] = a.reverse_bits()
+        p.high_back[i] = b.reverse_bits()
+        let (c, d) = sum(p, [a, b], 1)
+        a = c
+        b = d
+    }
+    p
+}
+
+priv fn absorb(p: Powers, mut low: u64, mut high: u64, data: [u8]) {
+    let words: [u64; 16] = [0; 16]
+    let at: u64 = 0
+    while at < data.len() {
+        let n = std.num.min((data.len() - at + 15) / 16, 8)
+        if data.len() - at >= 16 * n {
+            for i in 0..2 * n { words[i] = std.bytes.load_u64_le(data, at + 8 * i) }
+        } else {
+            let block: [u8; 128] = [0; 128]
+            for i in at..data.len() { block[i - at] = data[i] }
+            for i in 0..2 * n { words[i] = std.bytes.load_u64_le(block, 8 * i) }
+        }
+        words[0] ^= low
+        words[1] ^= high
+        let (a, b) = sum(p, words, n)
         low = a
         high = b
+        at += 16 * n
     }
 }
 
-// POLYVAL の積。1 ビットずつ足しては x で割るので、時間は値によらない。
-@overflow(wrap)
-priv fn times(a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
-    let low: u64 = 0
-    let high: u64 = 0
-    for i in 0..128 {
-        let take = 0 - ((if i < 64 { c } else { d }) >> (i & 63) & 1)
-        low ^= a & take
-        high ^= b & take
-        let odd = 0 - (low & 1)
-        low = low >> 1 | high << 63
-        high = high >> 1 ^ odd & 0xe100000000000000
+// n 個のブロックに、先頭から H の n 乗、n - 1 乗、…、1 乗を掛けた和。
+@inline(always)
+priv fn sum(p: Powers, words: [u64], n: u64) -> (u64, u64) {
+    // 繰り上がりのない積は下の 64 ビットしか得られないので、上の半分は、逆に並べた積の下の半分から作る。
+    let (l, m, h) = (0u64, 0u64, 0u64)
+    let (l_back, m_back, h_back) = (0u64, 0u64, 0u64)
+    for i in 0..n {
+        let (a, b) = (words[2 * i], words[2 * i + 1])
+        let (c, d) = (p.low[n - 1 - i], p.high[n - 1 - i])
+        l ^= a.clmul(c)
+        h ^= b.clmul(d)
+        m ^= (a ^ b).clmul(c ^ d)
+        let (a_back, b_back) = (a.reverse_bits(), b.reverse_bits())
+        let (c_back, d_back) = (p.low_back[n - 1 - i], p.high_back[n - 1 - i])
+        l_back ^= a_back.clmul(c_back)
+        h_back ^= b_back.clmul(d_back)
+        m_back ^= (a_back ^ b_back).clmul(c_back ^ d_back)
     }
-    (low, high)
+    let l_high = l_back.reverse_bits() >> 1
+    let h_high = h_back.reverse_bits() >> 1
+    let m_high = m_back.reverse_bits() >> 1
+    let x0 = l
+    let x1 = l_high ^ m ^ l ^ h
+    let x2 = h ^ m_high ^ l_high ^ h_high
+    let x3 = h_high
+    x2 ^= x0 ^ x0 >> 1 ^ x0 >> 2 ^ x0 >> 7
+    x1 ^= x0 << 63 ^ x0 << 62 ^ x0 << 57
+    x3 ^= x1 ^ x1 >> 1 ^ x1 >> 2 ^ x1 >> 7
+    x2 ^= x1 << 63 ^ x1 << 62 ^ x1 << 57
+    (x2, x3)
 }
 
-priv fn stream(cipher: aes.Aes, tag: [u8; 16], data: [u8]) -> Vec<u8> {
-    let counter = tag
-    counter[15] |= 0x80
-    let key: [u8; 16] = [0; 16]
+priv fn stream(block: aes.Aes, tag: [u8; 16], data: [u8]) -> Vec<u8> {
+    let count = std.bytes.load_u32_le(tag, 0)
+    let middle = std.bytes.load_u32_le(tag, 4)
+    let high = std.bytes.load_u64_le(tag, 8) | 1 << 63
+    let blocks = (data.len() + 15) / 16
     let out: Vec<u8> = []
-    for i in 0..data.len() {
-        if i % 16 == 0 {
-            key = counter
-            cipher.encrypt(mut key)
-            let next = std.bytes.load_u32_le(counter, 0).wrapping_add(1)
-            std.bytes.store_u32_le_slice(mut counter, 0, next)
-        }
-        out.push(data[i] ^ key[i % 16])
+    out.reserve(16 * blocks)
+    for _ in 0..blocks {
+        out.push_u32_le(count)
+        out.push_u32_le(middle)
+        out.push_u64_le(high)
+        count = count.wrapping_add(1)
     }
+    block.encrypt_all(mut out[..])
+    out.truncate(data.len())
+    mix(mut out[..], data)
     out
+}
+
+priv fn mix(mut a: [u8], b: [u8]) {
+    let n = a.len()
+    for k in 0..n / 8 { std.bytes.store_u64_le_slice(mut a, 8 * k, std.bytes.load_u64_le(a, 8 * k) ^ std.bytes.load_u64_le(b, 8 * k)) }
+    for i in n / 8 * 8..n { a[i] = a[i] ^ b[i] }
 }

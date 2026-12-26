@@ -1,8 +1,8 @@
 # flatbuffers
 
-Reads and writes [FlatBuffers](https://flatbuffers.dev/). The code and the `.fbs` schema are generated from Blood structs with `@derive`.
+Reads and writes [FlatBuffers](https://flatbuffers.dev/). The code and the `.fbs` schema are generated from Blood structs with `@derive`. It is written from the format, and is not a port of a crate.
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
+Written for [Blood](https://blood-lang.org/) 0.0.23. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
 ```sh
 blood pkg add github:mizchi/blood_libs@flatbuffers-v0.1.0 --path pkgs/flatbuffers
@@ -61,6 +61,17 @@ Fields are numbered from 0 in the order they are declared. Following [the rules 
 [`emit_header`](flat_derive.blood) computes the length of the vtable, the length of the fixed part of the body and the position of each reference from the field types, and packs them into little-endian 64-bit constants and a final 32-bit constant. For `Entry`, the 16-bit values `[8, 12, 4, 8]` become one constant, which is written only for the first element of the vector. `just flat-derive` shows the expanded code.
 
 When [writing `Snapshot`](flat_writer.blood), the position of `revision`, which can be left out when it has its default value, starts as 0. The body size and the field position are filled in only when there is a value. Relative offsets, such as those of strings, are filled in once the positions of the children are known. [Reading](flatbuffers.blood) follows [the binary format of FlatBuffers](https://flatbuffers.dev/internals/) and finds positions from the vtable of the input.
+
+## Speed
+
+With the official C++ version as 1, on snapshots of 1,000 to 10,000 entries of 64 bytes (Apple M5). Above 1, this package is faster.
+
+| What is measured | Speed |
+| --- | ---: |
+| Write | 2.3–2.6 |
+| Check, and restore everything | 1.1–1.2 |
+
+[How it was measured](../../bench/README.md).
 
 ## Licence
 

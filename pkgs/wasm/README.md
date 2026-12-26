@@ -1,8 +1,8 @@
 # Wasm runtime
 
-An ahead-of-time (AOT) runtime that runs WebAssembly modules and components. The translator is written in Blood. The first run goes straight to machine code without going through C, so the program starts at once. Later runs use an executable that was turned into C and optimised by Clang. For WASI, it supports preview1, 0.3, and the part of 0.2 that 0.3 components actually use.
+An ahead-of-time (AOT) runtime that runs WebAssembly modules and components. The translator is written in Blood. The first run goes straight to machine code without going through C, so the program starts at once. Later runs use an executable that was turned into C and optimised by Clang. For WASI, it supports preview1, 0.3, and the part of 0.2 that 0.3 components actually use. It is not a port of another runtime.
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
+Written for [Blood](https://blood-lang.org/) 0.0.23. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
 ```sh
 blood pkg add github:mizchi/blood_libs@wasm-v0.1.0 --path pkgs/wasm --caps Env,Fs,Process,Scheduler,Stdio --allow-ffi
@@ -139,6 +139,20 @@ For macOS, every PR that changes files of the Wasm runtime runs the same things 
 Of the specification tests for core and components, 59,070 pass and 0 fail in all 4 combinations: x86-64 and AArch64, the first translation and the one through C. The remaining 5,905 are not run, because they use features that are not supported or for similar reasons.
 
 Besides these, random modules made with `wasm-tools smith` were run with both translations, and the return values and the reasons for traps were compared. There were about 270,000 calls on x86-64 and about 60,000 on AArch64. This comparison found 2 bugs in which the translation through C produced invalid C, and both were fixed. It also found that Clang 18 gives a wrong answer when a float converted from an unsigned integer is read as narrower integer lanes, for example `i8x16.bitmask` of `f32x4.convert_i32x4_u`. The generated C now hides where such a value came from, which adds no instruction. In 2 other modules, calling a function again after a trap gave a different result: Clang had moved a write to a global variable past the store that trapped. The commands here end at a trap, so a program cannot notice this. Without the optimisation of Clang, the results were the same.
+
+## Speed
+
+With the other runtime as 1, by the geometric mean of the run time of 97 programs. Above 1, this package is faster.
+
+| Compared with | Speed |
+| --- | ---: |
+| Wasmtime (Rust) | 1.77 |
+| Wasmer (Rust) | 1.77 |
+| WasmEdge (C++) | 1.56 |
+| WAMR (C) | 1.35 |
+| WAVM (C++) | 1.33 |
+
+[How it was measured](../../bench/WASM.md).
 
 ## Licence
 

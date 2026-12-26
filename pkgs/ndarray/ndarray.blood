@@ -187,28 +187,36 @@ pub fn View.each<T>(v: View<T>, f: T -> ()) { v.places { i => f(v.data[i]) } }
 
 priv fn View.places<T>(v: View<T>, f: u64 -> ()) {
     if v.len() == 0 { return }
-    if v.axes == 0 { f(v.start.to_u64()); return }
-    let at: [u64; 6] = [0; 6]
-    let row = v.start
-    let last = v.axes - 1
+    let row = Row { start: v.start }
+    let inner = v.inner()
     loop {
         // いちばん内側の軸は、添字の繰り上がりを見ずに回す。
-        let i = row
-        for _ in 0..v.sizes[last] {
+        let i = row.start
+        for _ in 0..v.sizes[inner] {
             f(i.to_u64())
-            i += v.steps[last]
+            i += v.steps[inner]
         }
-        let k = last
-        loop {
-            if k == 0 { return }
-            k -= 1
-            at[k] += 1
-            row += v.steps[k]
-            if at[k] < v.sizes[k] { break }
-            row -= v.steps[k] * v.sizes[k].to_i64()
-            at[k] = 0
-        }
+        if !v.next_row(mut row) { return }
     }
+}
+
+// いちばん内側の軸。軸がなくても、大きさ 1 の軸があるのと同じに扱える。
+priv fn View.inner<T>(v: View<T>) -> u64 { std.num.max(v.axes, 1) - 1 }
+
+// いちばん内側の軸の並びの 1 つ。始まりの位置と、それより外の軸の添字。
+priv struct Row { start: i64, at: [u64; 6] = [0; 6] }
+
+priv fn View.next_row<T>(v: View<T>, mut row: Row) -> bool {
+    let k = v.inner()
+    while k > 0 {
+        k -= 1
+        row.at[k] += 1
+        row.start += v.steps[k]
+        if row.at[k] < v.sizes[k] { return true }
+        row.start -= v.steps[k] * v.sizes[k].to_i64()
+        row.at[k] = 0
+    }
+    false
 }
 
 // クロージャの中では要素を複製できないので、位置を先に並べる。
@@ -255,15 +263,35 @@ pub fn common(a: [u64], b: [u64]) -> Vec<u64> fails { Mismatch } {
 /// Folds one axis away, as in a sum over rows.
 pub fn View.fold_axis<T, U: std.Clone>(v: View<T>, axis: u64, start: U, f: (U, T) -> U from {}) -> Array<U> requires axis < v.axes {
     let rest = v.without(axis)
-    Array.from_fn(rest.shape()) { at =>
-        let acc = start.clone()
-        let i = rest.offset(at)
-        for _ in 0..v.sizes[axis] {
-            acc = f(acc, v.data[i.to_u64()])
-            i += v.steps[axis]
+    let (n, step) = (rest.sizes[rest.inner()], rest.steps[rest.inner()])
+    if step != 1 || n < 8 {
+        let data: Vec<U> = []
+        for first in rest.order() {
+            let acc = start.clone()
+            let i = first.to_i64()
+            for _ in 0..v.sizes[axis] {
+                acc = f(acc, v.data[i.to_u64()])
+                i += v.steps[axis]
+            }
+            data.push(acc)
         }
-        acc
+        return Array { data: move data, sizes: rest.sizes, axes: rest.axes }
     }
+    // 内側の軸に要素が隣り合って並んでいるなら、それを続けて読む向きに、結果の全体を 1 段ずつ進める。
+    let data: Vec<U> = [start.clone() for _ in 0..rest.len()]
+    for i in 0..if data.len() > 0 { v.sizes[axis] } else { 0 } {
+        let row = Row { start: v.start + i.to_i64() * v.steps[axis] }
+        for to in 0..data.len() / n {
+            advance(mut data, to * n, v.data[row.start.to_u64()..row.start.to_u64() + n], f)
+            let _ = rest.next_row(mut row)
+        }
+    }
+    Array { data: move data, sizes: rest.sizes, axes: rest.axes }
+}
+
+priv fn advance<T, U>(mut data: Vec<U>, to: u64, row: [T], f: (U, T) -> U from {}) {
+    let out = data.slice_mut(to, to + row.len())
+    for k in 0..row.len() { out[k] = f(out[k], row[k]) }
 }
 
 /// Puts `b` after `a` along an axis; the other axes must agree.
@@ -300,22 +328,80 @@ pub fn dot(a: View<f64>, b: View<f64>) -> Array<f64> fails { Mismatch } requires
     let right = if b.axes == 1 { b.insert_axis(1) } else { b }
     let n = left.sizes[1]
     if n != right.sizes[0] { fail Mismatch { left: a.shape().to_vec(), right: b.shape().to_vec() } }
-    let data: Vec<f64> = []
-    for i in 0..left.sizes[0] {
-        for j in 0..right.sizes[1] {
-            let x = left.start + i.to_i64() * left.steps[0]
-            let y = right.start + j.to_i64() * right.steps[1]
-            let sum: f64 = 0.0
-            for _ in 0..n {
-                sum += left.data[x.to_u64()] * right.data[y.to_u64()]
-                x += left.steps[1]
-                y += right.steps[0]
-            }
-            data.push(sum)
-        }
-    }
+    let data = product(left, right)
     let shape: Vec<u64> = []
     if a.axes == 2 { shape.push(left.sizes[0]) }
     if b.axes == 2 { shape.push(right.sizes[1]) }
     Array.new(shape, move data)?
+}
+
+// 行の中の要素が隣り合っていれば、そのまま読める。
+@overflow(wrap)
+priv fn product(a: View<f64>, b: View<f64>) -> Vec<f64> {
+    if a.steps[1] != 1 { return product(a.to_array().view(), b) }
+    if b.steps[1] != 1 { return product(a, b.to_array().view()) }
+    let (rows, n, columns) = (a.sizes[0], a.sizes[1], b.sizes[1])
+    let out: Vec<f64> = Vec.filled(rows * columns, 0.0)
+    let to = out.view_of_mut()
+    // 4 行 8 列ずつ計算する。途中の和と右の行と左の要素が、16 本のレジスタに収まる。
+    let strip: Vec<[simd<f64, 4>; 2]> = Vec.with_capacity(n)
+    for j in 0..(columns + 7) / 8 {
+        strip.clear()
+        for k in 0..n { strip.push(b.eight(k, 8 * j)) }
+        for i in 0..(rows + 3) / 4 {
+            let last = rows - 1
+            // 足りない行の代わりに最後の行を何度か計算し、同じ所に書く。
+            let r = [4 * i, std.num.min(4 * i + 1, last), std.num.min(4 * i + 2, last), std.num.min(4 * i + 3, last)]
+            let t = tile(a.row(r[0]), a.row(r[1]), a.row(r[2]), a.row(r[3]), strip)
+            for k in 0..4 {
+                let (low, high) = (t[2 * k], t[2 * k + 1])
+                let at = r[k] * columns + 8 * j
+                if 8 * j + 8 <= columns {
+                    low.store_slice(mut to, at)
+                    high.store_slice(mut to, at + 4)
+                } else {
+                    for c in 0..columns - 8 * j { to[at + c] = if c < 4 { low.lane(c) } else { high.lane(c - 4) } }
+                }
+            }
+        }
+    }
+    out
+}
+
+@inline @overflow(wrap)
+priv fn View.row<T>(v: View<T>, i: u64) -> [T] from { v } {
+    let from = (v.start + i.to_i64() * v.steps[0]).to_u64()
+    v.data[from..from + v.sizes[1]]
+}
+
+// 行の column 番目から 8 つ。行の外は 0。
+@inline(always) @overflow(wrap)
+priv fn View.eight(v: View<f64>, i: u64, column: u64) -> [simd<f64, 4>; 2] {
+    let x = v.row(i)
+    if column + 8 <= x.len() { return [std.simd.f64x4.load_slice(x, column), std.simd.f64x4.load_slice(x, column + 4)] }
+    let out: [f64; 8] = [0.0; 8]
+    for k in column..x.len() { out[k - column] = x[k] }
+    [std.simd.f64x4.load_slice(out, 0), std.simd.f64x4.load_slice(out, 4)]
+}
+
+@inline
+priv fn tile(a: [f64], b: [f64], c: [f64], d: [f64], y: [[simd<f64, 4>; 2]]) -> [simd<f64, 4>; 8] {
+    let s: [simd<f64, 4>; 8] = [std.simd.f64x4.splat(0.0); 8]
+    // どれも同じ長さ。短い方までと書くと、添字の確認がループから消える。
+    let n = std.num.min(y.len(), std.num.min(std.num.min(a.len(), b.len()), std.num.min(c.len(), d.len())))
+    for k in 0..n {
+        let x = [a[k], b[k], c[k], d[k]]
+        for r in 0..4 {
+            let v = std.simd.f64x4.splat(x[r])
+            s[2 * r] = plus_product(s[2 * r], v, y[k][0])
+            s[2 * r + 1] = plus_product(s[2 * r + 1], v, y[k][1])
+        }
+    }
+    s
+}
+
+// Wasm には 1 度に丸める積和の命令がなく、ソフトウェアで計算すると 5 倍ほど遅くなる。
+@inline(always)
+priv fn plus_product(sum: simd<f64, 4>, a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> {
+    if std.os.target() is .Wasm { sum + a * b } else { std.simd.f64x4.fma(a, b, sum) }
 }

@@ -105,7 +105,7 @@ priv fn Reader.str(mut r: Reader) -> str fails { Error } {
 }
 
 priv fn utf8(data: [u8], from: u64, end: u64) -> str fails { Error } {
-    std.text.from_utf8(data[from..end].to_vec()) catch { std.Malformed { .. } => fail Error.Text { at: from } }
+    std.bytes.to_str(data[from..end]) catch { std.Malformed { .. } => fail Error.Text { at: from } }
 }
 
 priv fn Reader.document(mut r: Reader, depth: u64) -> Document fails { Error } {
@@ -213,26 +213,29 @@ priv fn write_size(mut out: Vec<u8>, at: u64) fails { Error } {
 priv fn write_str(mut out: Vec<u8>, s: str) fails { Error } {
     if s.len() >= 0x7fffffff { fail .TooBig }
     out.push_u32_le(s.len().to_u32() + 1)
-    for b in std.bytes.of_str(s) { out.push(b) }
+    out.push_bytes(s)
     out.push(0)
 }
 
-priv fn write_name(mut out: Vec<u8>, s: str) fails { Error } {
-    for b in std.bytes.of_str(s) { if b == 0 { fail .Zero }; out.push(b) }
+priv fn write_name(mut out: Vec<u8>, s: [u8]) fails { Error } {
+    for b in s { if b == 0 { fail .Zero } }
+    out.push_bytes(s)
     out.push(0)
 }
 
 priv fn write_document(mut out: Vec<u8>, doc: Document) fails { Error } {
     let from = out.len()
     out.push_u32_le(0)
-    for e in doc.entries { write_entry(mut out, e.0, e.1)? }
+    for e in doc.entries {
+        out.push(kind_of(e.1))
+        write_name(mut out, e.0)?
+        write_value(mut out, e.1)?
+    }
     out.push(0)
     write_size(mut out, from)?
 }
 
-priv fn write_entry(mut out: Vec<u8>, key: str, v: Value) fails { Error } {
-    out.push(kind_of(v))
-    write_name(mut out, key)?
+priv fn write_value(mut out: Vec<u8>, v: Value) fails { Error } {
     match v {
         .Double { value } => out.push_u64_le(value.to_bits())
         .Str { value } | .Code { code: value } | .Symbol { value } => write_str(mut out, value)?
@@ -240,7 +243,12 @@ priv fn write_entry(mut out: Vec<u8>, key: str, v: Value) fails { Error } {
         .List { items } => {
             let from = out.len()
             out.push_u32_le(0)
-            for i in 0..items.len() { write_entry(mut out, "$i", items[i])? }
+            for i in 0..items.len() {
+                out.push(kind_of(items[i]))
+                if i < 10 { out.push('0' + i.to_u8()) } else { out.push_bytes("$i") }
+                out.push(0)
+                write_value(mut out, items[i])?
+            }
             out.push(0)
             write_size(mut out, from)?
         }

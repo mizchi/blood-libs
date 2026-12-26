@@ -2,10 +2,10 @@
 
 How different two colours look (CIEDE2000, CIE94, CMC and CIE76), and conversion between L\*a\*b\*, LCh and XYZ.
 
-A port of the Rust crate [`deltae`](https://crates.io/crates/deltae) 0.3.2. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`deltae`](https://crates.io/crates/deltae) 0.3.2. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@lab-v0.1.0 --path pkgs/lab
+blood pkg add github:mizchi/blood_libs@lab-v0.1.1 --path pkgs/lab
 ```
 
 ```blood
@@ -14,6 +14,16 @@ assert (pink.difference(blue) - 4.3065).abs() < 0.0001
 pink.difference(pink, .Cie76) // => 0.0
 lab.Lab.of_xyz([0.9642, 1.0, 0.8251]).l // => 100.0
 ```
+
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `ciede2000` | 1,000 pairs of colours | `deltae` 0.3.2 | 0.98 |
+<!-- /speed -->
 
 ## Differences from the crate
 

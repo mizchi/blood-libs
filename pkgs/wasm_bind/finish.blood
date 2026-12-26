@@ -1,0 +1,85 @@
+namespace wasm_bind
+
+/// The file isn't a module that `finish` can complete.
+@derive(Eq, Show)
+pub struct BadModule { reason: str }
+
+priv const STACK: str = "__stack_pointer"
+
+/// A number of up to 32 bits in LEB128 at `at`, which moves past it.
+priv fn read_number(d: [u8], mut at: u64) -> u64 fails { BadModule } {
+    let out: u64 = 0
+    for i in 0..5 {
+        if at >= d.len() { break }
+        let b = d[at].to_u64()
+        at += 1
+        out = out | ((b & 127) << (7 * i))
+        if b < 128 { return out }
+    }
+    fail BadModule { reason: "it ends in the middle of a number" }
+}
+
+priv fn push_number(mut w: std.bytes.Bytes, n: u64) {
+    let rest = n
+    while rest >= 128 {
+        w.push_byte((rest & 127 | 128).to_u8())
+        rest = rest >> 7
+    }
+    w.push_byte(rest.to_u8())
+}
+
+/// Lets JavaScript set the stack pointer of a module that `blood build` made.
+///
+/// An exception that JavaScript throws leaves the calls of Blood that it passes without their last steps, and so the
+/// stack as deep as it was. The script that `bind` writes puts the pointer back, when the module has gone through this.
+/// A module that already lets JavaScript set it comes back as it was.
+pub fn finish(wasm: [u8]) -> std.bytes.Bytes fails { BadModule } {
+    if !wasm.starts_with(b"\0asm\x01\0\0\0") { fail BadModule { reason: "it isn't a WebAssembly module" } }
+    let out = std.bytes.Bytes.with_capacity(wasm.len() + 32)
+    out.push_bytes(wasm[..8])
+    let at: u64 = 8
+    let stack = false
+    let done = false
+    while at < wasm.len() {
+        let start = at
+        let id = wasm[at]
+        at += 1
+        let size = read_number(wasm, mut at)?
+        let body = at
+        if size > wasm.len() - at { fail BadModule { reason: "a section is longer than the file" } }
+        at += size
+        // 大域変数の 0 番は、可変の i32 (7F 01) で i32.const (41) から始まるものがスタックの位置。
+        if id == 6 {
+            let first = body
+            stack = read_number(wasm, mut first)? > 0 && first + 3 <= at && wasm[first] == 0x7f && wasm[first + 1] == 1 && wasm[first + 2] == 0x41
+        }
+        if id != 7 {
+            out.push_bytes(wasm[start..at])
+            continue
+        }
+        if !stack { fail BadModule { reason: "its first global isn't the stack pointer" } }
+        let first = body
+        let count = read_number(wasm, mut first)?
+        let i = first
+        for _ in 0..count {
+            let len = read_number(wasm, mut i)?
+            if i + len + 1 > at { fail BadModule { reason: "a name is longer than its section" } }
+            if wasm[i..i + len] == std.bytes.of_str(STACK) { return std.bytes.Bytes.from_vec(wasm.to_vec()) }
+            i += len + 1
+            let _ = read_number(wasm, mut i)?
+        }
+        let entries = std.bytes.Bytes.new()
+        push_number(mut entries, count + 1)
+        entries.push_bytes(wasm[first..at])
+        push_number(mut entries, STACK.len())
+        entries.push_str(STACK)
+        entries.push_byte(3)
+        entries.push_byte(0)
+        out.push_byte(7)
+        push_number(mut out, entries.len())
+        out.push_bytes(entries.view_of())
+        done = true
+    }
+    if !done { fail BadModule { reason: "it has nothing that JavaScript can call" } }
+    out
+}

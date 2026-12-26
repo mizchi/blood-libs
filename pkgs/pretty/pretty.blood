@@ -35,11 +35,11 @@ pub fn render(doc: Doc, width: u64 = 80) -> str { render_marked(doc, width).0 }
 
 /// The marked parts come in the order they end.
 pub fn render_marked(doc: Doc, width: u64 = 80) -> (str, Vec<Span>) {
-    let plan = Plan { steps: [], texts: [] }
-    let whole: Vec<Step> = []
-    lower(doc, mut plan, mut whole)
+    let plan = Plan { steps: [], texts: [], open: [] }
+    let flat = lower(doc, mut plan)
+    let whole = closed(mut plan, 0, flat)
     let s = State { width, stack: [], pos: 0, indent: 0, text: "", before: 0, spans: [], open: [] }
-    push(mut s, 0, false, whole)
+    push(mut s, 0, false, plan, whole)
     lay(plan, mut s, 0)
     (s.text, s.spans)
 }
@@ -55,8 +55,13 @@ pub fn join(docs: Vec<Doc>, between: Doc) -> Vec<Doc> {
 }
 
 // 描く間は木をたどらず、番号の範囲で子を指す平らな並びをたどる。
+// width は 1 行に書いたときの幅で、必ず行が分かれるなら HARD。
 @derive(Copy)
-priv struct Range { from: u64, to: u64 }
+priv struct Range { from: u32, to: u32, width: u64 }
+
+priv const HARD: u64 = 1 << 62
+
+priv fn beside(a: u64, b: u64) -> u64 { std.num.min(a + b, HARD) }
 
 @derive(Copy)
 priv enum Step {
@@ -72,41 +77,64 @@ priv enum Step {
     End
 }
 
-priv struct Plan { steps: Vec<Step>, texts: Vec<str> }
+/// The steps of a node are gathered at the end of `open`, and move to `steps` once all of them are there.
+priv struct Plan { steps: Vec<Step>, texts: Vec<str>, open: Vec<Step> }
 
 priv fn lower_all(docs: Vec<Doc>, mut p: Plan) -> Range {
-    let own: Vec<Step> = []
-    for doc in docs { lower(doc, mut p, mut own) }
-    let from = p.steps.len()
-    for step in own { p.steps.push(step) }
-    Range { from, to: p.steps.len() }
+    let start = p.open.len()
+    let width: u64 = 0
+    for i in 0..docs.len() { width = beside(width, lower(docs[i], mut p)) }
+    closed(mut p, start, width)
 }
 
-priv fn lower(doc: Doc, mut p: Plan, mut out: Vec<Step>) {
+priv fn closed(mut p: Plan, start: u64, width: u64) -> Range {
+    let from = p.steps.len().to_u32()
+    for i in start..p.open.len() { p.steps.push(p.open[i]) }
+    p.open.truncate(start)
+    Range { from, to: p.steps.len().to_u32(), width }
+}
+
+// 1 行に書いたときの幅を返す。
+// 空のまとまりを残すと、その直前の改行の字下げが変わってしまうので、捨てる。
+priv fn lower(doc: Doc, mut p: Plan) -> u64 {
     match doc {
-        .Text(s) => if !s.is_empty() {
+        .Text(s) => {
+            if s.is_empty() { return 0 }
+            let width = std.text.str_width(s)
+            p.open.push(.Text { index: p.texts.len(), width })
             p.texts.push(s.clone())
-            out.push(.Text { index: p.texts.len() - 1, width: std.text.str_width(s) })
+            width
         }
-        .Line => out.push(.Line { flat: 1 })
-        .Break => out.push(.Line { flat: 0 })
-        .HardLine => out.push(.HardLine)
-        .Concat(docs) => for doc in docs { lower(doc, mut p, mut out) }
-        .Group(docs) => push_filled(mut out, lower_all(docs, mut p)) { r => .Group(r) }
-        .Nest(by, docs) => push_filled(mut out, lower_all(docs, mut p)) { r => .Nest(by, r) }
-        .Align(docs) => push_filled(mut out, lower_all(docs, mut p)) { r => .Align(r) }
-        .Either(broken, flat) => out.push(.Either(lower_all(broken, mut p), lower_all(flat, mut p)))
-        .Try(first, second) => out.push(.Try(lower_all(first, mut p), lower_all(second, mut p)))
+        .Line => { p.open.push(.Line { flat: 1 }); 1 }
+        .Break => { p.open.push(.Line { flat: 0 }); 0 }
+        .HardLine => { p.open.push(.HardLine); HARD }
+        .Concat(docs) => {
+            let width: u64 = 0
+            for i in 0..docs.len() { width = beside(width, lower(docs[i], mut p)) }
+            width
+        }
+        .Group(docs) => { let r = lower_all(docs, mut p); if r.from < r.to { p.open.push(.Group(r)) }; r.width }
+        .Nest(by, docs) => { let r = lower_all(docs, mut p); if r.from < r.to { p.open.push(.Nest(by, r)) }; r.width }
+        .Align(docs) => { let r = lower_all(docs, mut p); if r.from < r.to { p.open.push(.Align(r)) }; r.width }
+        .Either(broken, flat) => {
+            let (b, f) = (lower_all(broken, mut p), lower_all(flat, mut p))
+            p.open.push(.Either(b, f))
+            f.width
+        }
+        .Try(first, second) => {
+            let (a, b) = (lower_all(first, mut p), lower_all(second, mut p))
+            p.open.push(.Try(a, b))
+            b.width
+        }
         .Mark(mark, docs) => {
+            let index = p.texts.len()
             p.texts.push(mark.clone())
-            let index = p.texts.len() - 1
-            push_filled(mut out, lower_all(docs, mut p)) { r => .Mark(index, r) }
+            let r = lower_all(docs, mut p)
+            if r.from < r.to { p.open.push(.Mark(index, r)) }
+            r.width
         }
     }
 }
-
-// 空のものを残すと、その直前の改行の字下げが変わってしまう。
-priv fn push_filled(mut out: Vec<Step>, range: Range, make: |Range| -> Step) { if range.from < range.to { out.push(make(range)) } }
 
 @derive(Copy)
 priv struct Task { indent: u64, flat: bool, step: Step }
@@ -123,8 +151,9 @@ priv struct State {
     open: Vec<(u64, u64)>
 }
 
-priv fn push(mut s: State, indent: u64, flat: bool, steps: [Step]) {
-    for i in 0..steps.len() { s.stack.push(Task { indent, flat, step: steps[steps.len() - 1 - i] }) }
+priv fn push(mut s: State, indent: u64, flat: bool, p: Plan, r: Range) {
+    let (from, to) = (r.from.to_u64(), r.to.to_u64())
+    for i in from..to { s.stack.push(Task { indent, flat, step: p.steps[to - 1 - (i - from)] }) }
 }
 
 /// Draws until only `floor` tasks are left, and says whether all lines were narrow enough.
@@ -154,15 +183,15 @@ priv fn lay(p: Plan, mut s: State, floor: u64) -> bool {
                 s.indent = if next > 0 { s.stack[next - 1].indent } else { indent }
                 s.pos = s.indent
             }
-            .Group(r) => push(mut s, indent, flat || fits_flat(p, s, r), p.steps[r.from..r.to])
-            .Nest(by, r) => push(mut s, if by < 0 { indent.saturating_sub((-by).to_u64()) } else { indent + by.to_u64() }, flat, p.steps[r.from..r.to])
-            .Align(r) => push(mut s, s.pos, flat, p.steps[r.from..r.to])
-            .Either(broken, whole) => { let r = if flat { whole } else { broken }; push(mut s, indent, flat, p.steps[r.from..r.to]) }
+            .Group(r) => push(mut s, indent, flat || fits_flat(p, s, r), p, r)
+            .Nest(by, r) => push(mut s, if by < 0 { indent.saturating_sub((-by).to_u64()) } else { indent + by.to_u64() }, flat, p, r)
+            .Align(r) => push(mut s, s.pos, flat, p, r)
+            .Either(broken, whole) => { let r = if flat { whole } else { broken }; push(mut s, indent, flat, p, r) }
             .Try(first, second) => {
                 let (pos, waiting, spans, open, floor) = (s.pos, s.indent, s.spans.len(), s.open.clone(), s.stack.len())
                 let text = std.mem.replace(mut s.text, "")
                 s.before += text.len()
-                push(mut s, indent, flat, p.steps[first.from..first.to])
+                push(mut s, indent, flat, p, first)
                 let good = lay(p, mut s, floor)
                 let tried = std.mem.replace(mut s.text, text)
                 s.before -= s.text.len()
@@ -173,13 +202,13 @@ priv fn lay(p: Plan, mut s: State, floor: u64) -> bool {
                     s.indent = waiting
                     s.spans.truncate(spans)
                     s.open = open
-                    push(mut s, indent, flat, p.steps[second.from..second.to])
+                    push(mut s, indent, flat, p, second)
                 }
             }
             .Mark(index, r) => {
                 s.open.push((s.before + s.text.len() + s.indent, index))
                 s.stack.push(Task { indent, flat, step: .End })
-                push(mut s, indent, flat, p.steps[r.from..r.to])
+                push(mut s, indent, flat, p, r)
             }
             .End => {
                 let (start, index) = s.open[s.open.len() - 1]
@@ -197,38 +226,35 @@ priv fn write(mut s: State, text: str) {
     s.text.push(text)
 }
 
-/// Whether `r` on one line fits, with what follows it up to a line break.
-priv fn fits_flat(p: Plan, s: State, r: Range) -> bool {
-    let left: Vec<Range> = [r]
+/// Whether `group` on one line fits, with what follows it up to a line break.
+priv fn fits_flat(p: Plan, s: State, group: Range) -> bool {
+    let pos = s.pos + group.width
+    if group.width > 0 && pos > s.width { return false }
+    // まとまりの外では、行を分けられるところまで届けばよい。
+    let left: Vec<Range> = []
     let rest = s.stack.len()
-    let pos = s.pos
-    let flat = true
     loop {
         let step: Step = .End
         if left.len() > 0 {
             let last = left.len() - 1
             let r = left[last]
             if r.from == r.to { left.truncate(last); continue }
-            step = p.steps[r.from]
-            left[last] = Range { from: r.from + 1, to: r.to }
+            step = p.steps[r.from.to_u64()]
+            left[last].from = r.from + 1
         } else if rest > 0 {
-            // まとまりの外では、行を分けられるところまで届けばよい。
             rest -= 1
-            flat = false
             step = s.stack[rest].step
         } else {
             return true
         }
-        let width: u64 = 0
         match step {
-            .Text { width: text, .. } => width = text
-            .Line { flat: spaces } => if flat { width = spaces } else { return true }
-            .HardLine => return !flat
-            .Group(r) | .Nest(_, r) | .Align(r) | .Mark(_, r) | .Try(_, r) => left.push(r)
-            .Either(broken, whole) => left.push(if flat { whole } else { broken })
+            .Text { width, .. } => {
+                pos += width
+                if pos > s.width { return false }
+            }
+            .Line { .. } | .HardLine => return true
+            .Group(r) | .Nest(_, r) | .Align(r) | .Mark(_, r) | .Try(_, r) | .Either(r, _) => left.push(r)
             .End => {}
         }
-        pos += width
-        if width > 0 && pos > s.width { return false }
     }
 }

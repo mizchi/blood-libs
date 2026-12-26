@@ -2,7 +2,7 @@
 
 Keeps derived values up to date, and recomputes only what a change can affect. A port of the MoonBit library [mizchi/ripple](https://github.com/mizchi/ripple) 0.1.4.
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
+Written for [Blood](https://blood-lang.org/) 0.0.23. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
 ```sh
 blood pkg add github:mizchi/blood_libs@ripple-v0.1.0 --path pkgs/ripple
@@ -50,6 +50,10 @@ The third update changes the left input from 10 to 11. Decade is recomputed but 
 For the `Database<K, V>` of [`ripple`](ripple.blood), the key type implements `Query<V>`. `set` updates an input and `fetch` gets a result. Each `get` and `fetch` called inside `compute` is checked the next time. The value of a query must depend only on the inputs and child queries it reads. Writing during a computation returns `WriteDuringQuery`, and a circular reference returns `Cycle`.
 
 One database has a single key type and a single value type. Of the original, these are not ported: fallback values for cycles, interning of values, gathering diagnostics, and skipping checks by durability.
+
+## Speed
+
+With the original in MoonBit as 1, updating one input and getting a query two levels deep is 6.26 (Apple M5): above 1, the port is faster. [How it was measured](../../bench/PORTS.md#ripple-and-parquet).
 
 ## Licence
 

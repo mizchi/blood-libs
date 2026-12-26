@@ -13,54 +13,96 @@ pub struct Options {
     ignore_text: bool = false
 }
 
-@derive(Copy)
-priv struct Part { number: bool, start: u64, end: u64 }
+@derive(Copy, Eq)
+priv enum Kind { Number, Text, End }
 
-priv fn parts(s: str, options: Options) -> Vec<Part> fails { Error } {
-    let out: Vec<Part> = []
-    let most = options.max_depth ?? s.len()
-    let start: u64 = 0
-    let numbers: u64 = 0
-    while start < s.len() && out.len() < most {
-        let end = start
+@derive(Copy)
+priv struct Part { kind: Kind, start: u64, end: u64 }
+
+// 読みかけの版。left は、まだ数えてよい部分の数。
+priv struct Reader {
+    at: u64 = 0
+    left: u64
+    // at が、数に続く文字の始まりであること。`3a` は数 3 と文字 a に分ける。
+    inside: bool = false
+    any: bool = false
+    number: bool = false
+}
+
+@inline(always)
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+// at の文字の長さ。文字でも数字でもなければ 0。
+@inline(always)
+priv fn letter(s: str, at: u64) -> u64 {
+    let b = s.byte(at)
+    if b < 128 { return if is_digit(b) || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' { 1 } else { 0 } }
+    let c = std.text.decode_char(s, at)
+    if std.text.is_alphanumeric(c.c) { c.len } else { 0 }
+}
+
+priv fn next(s: str, mut r: Reader, ignore_text: bool) -> Part {
+    while r.at < s.len() && r.left > 0 {
+        let start = r.at
+        let digits = start
+        if !r.inside { while digits < s.len() && is_digit(s.byte(digits)) { digits += 1 } }
+        let end = digits
         while end < s.len() {
-            let c = std.text.decode_char(s, end)
-            if !std.text.is_alphanumeric(c.c) { break }
-            end += c.len
+            let n = letter(s, end)
+            if n == 0 { break }
+            end += n
         }
-        // `3a` は数 3 と文字 a に分ける。
-        let digits = std.num.min(std.text.skip_bytes(s, start) { b => std.text.is_ascii_digit(b) }, end)
-        if digits > start && (digits == end || !options.ignore_text) {
-            numbers += 1
-            let zeros = std.text.skip_bytes(s, start) { b => b == '0' }
-            out.push(Part { number: true, start: std.num.min(zeros, digits), end: digits })
-        }
-        if digits < end && !options.ignore_text && out.len() < most { out.push(Part { number: false, start: digits, end }) }
-        start = if end < s.len() { end + std.text.decode_char(s, end).len } else { end }
+        let number = digits > start && (digits == end || !ignore_text)
+        let text = !number && end > start && !ignore_text
+        // 数の後の文字は次に読む。
+        r.inside = number && digits < end
+        r.at = if r.inside { digits } else if end < s.len() { end + if s.byte(end) < 128 { 1 } else { std.text.decode_char(s, end).len } } else { end }
+        if !number && !text { continue }
+        r.left -= 1
+        r.any = true
+        if text { return Part { kind: .Text, start, end } }
+        r.number = true
+        while start < digits && s.byte(start) == '0' { start += 1 }
+        return Part { kind: .Number, start, end: digits }
     }
-    if numbers == 0 && out.len() > 0 { fail .NotVersion }
-    out
+    Part { kind: .End, start: 0, end: 0 }
 }
 
 // 欠けた部分は 0 と同じ。文字の部分はどんな数よりも前に来る(1.2-rc < 1.2)。
-priv fn compared(a: str, x: Option<Part>, b: str, y: Option<Part>) -> Ordering {
-    let none = Part { number: true, start: 0, end: 0 }
-    let (p, q) = (x ?? none, y ?? none)
-    let s: view str = a[p.start..p.end]
-    let t: view str = b[q.start..q.end]
-    if p.number && q.number { return s.len().cmp(t.len()).then(std.text.cmp(s, t)) }
-    if p.number { return .Greater }
-    if q.number { return .Less }
-    std.text.cmp(std.text.lower(s), std.text.lower(t))
+priv fn compared(a: str, p: Part, b: str, q: Part) -> Ordering {
+    let (x, y) = (p.end - p.start, q.end - q.start)
+    if p.kind is .Text && q.kind is .Text { return compare_text(a[p.start..p.end], b[q.start..q.end]) }
+    if p.kind is .Text { return .Less }
+    if q.kind is .Text { return .Greater }
+    if x != y { return x.cmp(y) }
+    for k in 0..x {
+        let (c, d) = (a.byte(p.start + k), b.byte(q.start + k))
+        if c != d { return c.cmp(d) }
+    }
+    .Equal
+}
+
+priv fn compare_text(s: str, t: str) -> Ordering {
+    for k in 0..std.num.min(s.len(), t.len()) {
+        let (c, d) = (s.byte(k), t.byte(k))
+        if c >= 128 || d >= 128 { return std.text.cmp(std.text.lower(s), std.text.lower(t)) }
+        let (c, d) = (std.text.ascii_lower(c), std.text.ascii_lower(d))
+        if c != d { return c.cmp(d) }
+    }
+    s.len().cmp(t.len())
 }
 
 /// Missing parts count as zero, so `1` equals `1.0.0`; words make a version earlier, so `1.2-rc1` is before `1.2`. Case does not count.
 pub fn compare(a: str, b: str, options: Options = Options {}) -> Ordering fails { Error } {
-    let x = parts(a, options)?
-    let y = parts(b, options)?
-    for i in 0..std.num.max(x.len(), y.len()) {
-        let order = compared(a, x.get_cloned(i), b, y.get_cloned(i))
-        if order != .Equal { return order }
+    let x = Reader { left: options.max_depth ?? a.len() }
+    let y = Reader { left: options.max_depth ?? b.len() }
+    let order: Ordering = .Equal
+    // 違いが見つかっても、数があるとわかるまでは読む。
+    while order == .Equal || !x.number || !y.number {
+        let (p, q) = (next(a, mut x, options.ignore_text), next(b, mut y, options.ignore_text))
+        if p.kind is .End && q.kind is .End { break }
+        if order == .Equal { order = compared(a, p, b, q) }
     }
-    .Equal
+    if x.any && !x.number || y.any && !y.number { fail .NotVersion }
+    order
 }

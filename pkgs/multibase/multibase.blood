@@ -26,16 +26,22 @@ priv const FEW_UPPER: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 priv const MANY: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 priv const MANY_URL: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
+priv const DIGITS62: [u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
 priv const ALL: [Base; 22] = [
     .Base2, .Base8, .Base10, .Base16, .Base16Upper, .Base32, .Base32Upper, .Base32Pad, .Base32PadUpper,
     .Base32Hex, .Base32HexUpper, .Base32HexPad, .Base32HexPadUpper, .Base32Z, .Base36, .Base36Upper,
     .Base58Btc, .Base58Flickr, .Base64, .Base64Pad, .Base64Url, .Base64UrlPad,
 ]
 
+// ALL と同じ順。
+priv const MARKS: [u8; 22] = b"079fFbBcCvVtThkKzZmMuU"
+priv const KNOWN: u8 = 128
+
 // 印の文字、文字の表、1 文字のビット数(0 は全体を 1 つの数とみなす)、= で埋めるか、大文字小文字を区別しないか。
 priv struct Shape { mark: str, digits: str, bits: u64, pad: bool, folds: bool }
 
-priv fn Base.shape(b: Base) -> Shape {
+priv fn shape_of(b: Base) -> Shape {
     match b {
         .Base2 => .{ mark: "0", digits: "01", bits: 1, pad: false, folds: false }
         .Base8 => .{ mark: "7", digits: "01234567", bits: 3, pad: false, folds: false }
@@ -64,32 +70,95 @@ priv fn Base.shape(b: Base) -> Shape {
 
 /// The text starts with the character that names the base.
 pub fn encode(data: [u8], base: Base) -> str {
-    let shape = base.shape()
+    let shape = shape_of(base)
+    if shape.bits != 0 { return ascii(encode_bits(data, shape)) }
     let out: str = shape.mark.clone()
-    if shape.bits == 0 { push_number(mut out, data, shape.digits) } else { push_bits(mut out, data, shape) }
+    push_number(mut out, data, shape.digits)
     out
 }
 
-priv fn push_bits(mut out: str, data: [u8], shape: Shape) {
-    let held: u64 = 0
-    let bits: u64 = 0
-    for b in data {
-        held = (held << 8 | b.to_u64()) & 0xffff
-        bits += 8
-        while bits >= shape.bits {
-            bits -= shape.bits
-            let v = held >> bits & (1 << shape.bits) - 1
-            out.push(shape.digits[v..v + 1])
-        }
+priv fn ascii(move text: Vec<u8>) -> str { text.into_str() ?? "" }
+
+// 1 文字 size ビットの並びは、4 文字ずつ u32 に分けると、どの大きさでも同じ手順で 32 文字をまとめて扱える。
+// 4 文字は size / 2 バイトなので、size が奇数なら 1 つおきに半バイト遅れて始まる。
+priv struct Lanes { size: u32, late: simd<u32, 8>, low2: simd<u32, 8>, low1: simd<u32, 8> }
+
+priv fn Lanes.new(size: u32) -> Lanes {
+    let late = 4 * (size % 2)
+    Lanes {
+        size, late: std.simd.u32x8.from_array([0, late, 0, late, 0, late, 0, late])
+        low2: std.simd.u32x8.splat((1 << 2 * size) - 1), low1: std.simd.u32x8.splat(((1 << size) - 1) * 0x10001)
     }
-    if bits > 0 {
-        let v = held << shape.bits - bits & (1 << shape.bits) - 1
-        out.push(shape.digits[v..v + 1])
+}
+
+// u32 の上の 4 * size ビットを、1 バイトに 1 文字ずつ下から並べる。
+@inline(always)
+@overflow(wrap)
+priv fn Lanes.spread(l: Lanes, bits: simd<u8, 32>) -> simd<u8, 32> {
+    let n = l.size
+    let x = std.simd.u32x8.load(bits.to_array(), 0) << l.late >> std.simd.u32x8.splat(32 - 4 * n)
+    x = (x & l.low2) << std.simd.u32x8.splat(16) | x >> std.simd.u32x8.splat(2 * n)
+    x = (x & l.low1) << std.simd.u32x8.splat(8) | x >> std.simd.u32x8.splat(n) & l.low1
+    bytes(x)
+}
+
+// spread の逆。
+@inline(always)
+@overflow(wrap)
+priv fn Lanes.gather(l: Lanes, values: simd<u8, 32>) -> simd<u8, 32> {
+    let n = l.size
+    let x = std.simd.u32x8.load(values.to_array(), 0)
+    x = (x & l.low1) << std.simd.u32x8.splat(n) | x >> std.simd.u32x8.splat(8) & l.low1
+    x = (x & l.low2) << std.simd.u32x8.splat(2 * n) | x >> std.simd.u32x8.splat(16)
+    bytes(x << std.simd.u32x8.splat(32 - 4 * n) >> l.late)
+}
+
+@inline(always)
+priv fn bytes(x: simd<u32, 8>) -> simd<u8, 32> {
+    let b: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(x, mut b, 0)
+    std.simd.u8x32.from_array(b)
+}
+
+// 128 未満のバイトを表で置き換える。ほかは 0。
+@inline(always)
+priv fn look_up(table: [u8; 128], x: simd<u8, 32>) -> simd<u8, 32> {
+    let found = std.simd.u8x32.splat(0)
+    for i: u64 in 0..8 {
+        let part = std.bytes.repeat_lut16_to_32(std.simd.u8x16.load(table, 16 * i).to_array())
+        found = found | std.simd.u8x32.from_array(part).swizzle(x ^ std.simd.u8x32.splat(16 * i.to_u8()))
     }
+    found
+}
+
+priv fn encode_bits(data: [u8], shape: Shape) -> Vec<u8> {
+    let size = shape.bits
+    let table: [u8; 128] = [0; 128]
+    for i in 0..shape.digits.len() { table[i] = shape.digits.byte(i) }
+    let lanes = Lanes.new(size.to_u32())
+    // 前半の 16 文字の 2 * size バイトを下の 16 バイトの終わりに、後半を上の 16 バイトの始めに読む。
+    let padded = Vec.zeroed_u8(data.len + 48)
+    padded.copy_from_slice(16, data, 0, data.len)
+    let order: [u8; 32] = [0; 32]
+    for i: u64 in 0..32 { order[i] = ((if i < 16 { 16 - 2 * size } else { 0 }) + size * (i % 16 / 4) / 2 + 3 - i % 4).to_u8() }
+    let order = std.simd.u8x32.from_array(order)
+    let end = 1 + (8 * data.len + size - 1) / size
+    let out = Vec.zeroed_u8(end + 31)
+    let from = 2 * size
+    let at: u64 = 1
+    while at < end {
+        let values = lanes.spread(std.simd.u8x32.load_slice(padded, from).swizzle(order))
+        std.simd.u8x32.store_slice(look_up(table, values), mut out, at)
+        from += 4 * size
+        at += 32
+    }
+    out[0] = shape.mark.byte(0)
+    out.truncate(end)
     if shape.pad {
-        let group: u64 = if shape.bits == 6 { 4 } else { 8 }
-        while (out.len() - 1) % group != 0 { out.push("=") }
+        let group: u64 = if size == 6 { 4 } else { 8 }
+        while (out.len() - 1) % group != 0 { out.push('=') }
     }
+    out
 }
 
 priv fn push_number(mut out: str, data: [u8], digits: str) {
@@ -116,43 +185,63 @@ priv fn push_number(mut out: str, data: [u8], digits: str) {
 pub struct Decoded { base: Base, data: Vec<u8> }
 
 pub fn decode(s: str) -> Decoded fails { Error } {
-    if s.is_empty() { fail .Unknown }
-    for base in ALL {
-        let shape = base.shape()
-        if !s.starts_with(shape.mark) { continue }
-        let b: [u8] = s
-        let digits: [u8] = shape.digits
-        let end = s.len()
-        if shape.pad {
-            let group: u64 = if shape.bits == 6 { 4 } else { 8 }
-            if (s.len() - 1) % group != 0 { fail .Invalid }
-            while end > 1 && b[end - 1] == '=' { end -= 1 }
-            // = の数は、残った文字が要る数ちょうどでなければならない。
-            if s.len() - end >= group { fail .Invalid }
-        }
-        let values: Vec<u64> = []
-        for c in b[1..end] {
-            let v = std.bytes.find_byte(digits, 0, digits.len(), c)
-            if v == digits.len() && shape.folds { v = std.bytes.find_byte(digits, 0, digits.len(), c ^ 32) }
-            if v == digits.len() || c >= '0' && c <= '9' && digits[v] != c { fail .Invalid }
-            values.push(v)
-        }
-        return Decoded { base, data: if shape.bits == 0 { from_number(values, digits.len()) } else { from_bits(values, shape.bits)? } }
+    let b: [u8] = s
+    if b.is_empty() { fail .Unknown }
+    let k = std.bytes.find_byte(MARKS, 0, 22, b[0])
+    if k == 22 { fail .Unknown }
+    let base = ALL[k]
+    let shape = shape_of(base)
+    let end = s.len()
+    if shape.pad {
+        let group: u64 = if shape.bits == 6 { 4 } else { 8 }
+        if (s.len() - 1) % group != 0 { fail .Invalid }
+        while end > 1 && b[end - 1] == '=' { end -= 1 }
+        // = の数は、残った文字が要る数ちょうどでなければならない。
+        if s.len() - end >= group { fail .Invalid }
     }
-    fail .Unknown
+    // 各文字の値に、表にある印の KNOWN を足したもの。
+    let table: [u8; 128] = [0; 128]
+    for i in 0..shape.digits.len() {
+        let c = shape.digits.byte(i)
+        table[c.to_u64()] = KNOWN | i.to_u8()
+        if shape.folds && c > '9' { table[(c ^ 32).to_u64()] = KNOWN | i.to_u8() }
+    }
+    if shape.bits != 0 { return Decoded { base, data: decode_bits(b[1..end], shape.bits, table, shape.digits.byte(0))? } }
+    let digits: Vec<u64> = []
+    for c in b[1..end] {
+        let v = if c < 128 { table[c.to_u64()] } else { 0 }
+        if v == 0 { fail .Invalid }
+        digits.push((v ^ KNOWN).to_u64())
+    }
+    Decoded { base, data: from_number(digits, shape.digits.len()) }
 }
 
-priv fn from_bits(values: [u64], size: u64) -> Vec<u8> fails { Error } {
-    let out: Vec<u8> = []
-    let held: u64 = 0
-    let bits: u64 = 0
-    for v in values {
-        held = (held << size | v) & 0xffff
-        bits += size
-        if bits >= 8 { bits -= 8; out.push((held >> bits & 255).to_u8()) }
+priv fn decode_bits(text: [u8], size: u64, table: [u8; 128], zero: u8) -> Vec<u8> fails { Error } {
+    let lanes = Lanes.new(size.to_u32())
+    // 隣り合う u32 は半バイトを分け合うことがあるので、偶数番目と奇数番目を別に並べて重ねる。
+    let orders: [[u8; 32]; 2] = [[255; 32]; 2]
+    for i: u64 in 0..8 {
+        for k in 0..size / 2 + 1 { orders[i % 2][i / 4 * 16 + size * (i % 4) / 2 + k] = (4 * (i % 4) + 3 - k).to_u8() }
+    }
+    let (even, odd) = (std.simd.u8x32.from_array(orders[0]), std.simd.u8x32.from_array(orders[1]))
+    let end = text.len * size / 8
+    let out = Vec.zeroed_u8(end + 48)
+    let known = std.simd.u8x32.splat(KNOWN)
+    let from: u64 = 0
+    let at: u64 = 0
+    while from < text.len {
+        let values = look_up(table, std.simd.u8x32.load_tail(text, from, zero))
+        known = known & values
+        let x = lanes.gather(values)
+        let both = (x.swizzle(even) | x.swizzle(odd)).to_array()
+        std.simd.u8x16.store(std.simd.u8x16.load(both, 0), mut out, at)
+        std.simd.u8x16.store(std.simd.u8x16.load(both, 16), mut out, at + 2 * size)
+        from += 32
+        at += 4 * size
     }
     // 余ったビットは 0 で、1 文字分より少ないはず。
-    if bits >= size || held & (1 << bits) - 1 != 0 { fail .Invalid }
+    if !(known == std.simd.u8x32.splat(KNOWN)).all() || text.len * size % 8 >= size || out[end] != 0 { fail .Invalid }
+    out.truncate(end)
     out
 }
 
@@ -218,9 +307,15 @@ pub fn Multihash.from_bytes(data: [u8]) -> Multihash fails { Error } {
 
 /// A number with digits, then upper case and lower case letters.
 pub fn base62(n: u64) -> str {
-    let digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-    if n < 62 { return digits[n..n + 1].clone() }
-    "${base62(n / 62)}${digits[n % 62..n % 62 + 1]}"
+    let out: [u8; 11] = [0; 11]
+    let at: u64 = 11
+    let rest = n
+    loop {
+        at -= 1
+        out[at] = DIGITS62[rest % 62]
+        rest /= 62
+        if rest == 0 { return std.bytes.to_str_ascii(out[at..11]) ?? "" }
+    }
 }
 
 pub fn from_base62(s: str) -> u64 fails { Error } {

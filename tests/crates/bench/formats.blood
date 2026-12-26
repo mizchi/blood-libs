@@ -1,0 +1,144 @@
+namespace oracle.bench
+
+// src/bin/bench/formats.rs と対になる。
+
+priv struct Record { id: u32, name: str, ratio: f64, parts: Vec<u16>, size: Option<u64> }
+priv struct Compact { id: u32, name: str, size: u64, parts: Vec<u64>, last: Option<bool> }
+
+priv fn records(data: [u8]) -> Vec<Record> fails { borsh.Error } {
+    let r = borsh.Reader.new(data)
+    let all: Vec<Record> = []
+    for _ in 0..r.len()? {
+        let (id, name, ratio) = (r.u32()?, r.str()?, r.f64()?)
+        let parts: Vec<u16> = []
+        for _ in 0..r.len()? { parts.push(r.u16()?) }
+        let size: Option<u64> = if r.bool()? { .Some(r.u64()?) } else { .None }
+        all.push(Record { id, name, ratio, parts, size })
+    }
+    r.finish()?
+    all
+}
+priv fn record_bytes(all: [Record]) -> Vec<u8> fails { borsh.Error } {
+    let out: Vec<u8> = []
+    borsh.push_len(mut out, all.len())
+    for x in all {
+        out.push_u32_le(x.id)
+        borsh.push_str(mut out, x.name)
+        borsh.push_f64(mut out, x.ratio)?
+        borsh.push_len(mut out, x.parts.len())
+        for n in x.parts { out.push_u16_le(n) }
+        borsh.push_bool(mut out, x.size is .Some(_))
+        if x.size is .Some(n) { out.push_u64_le(n) }
+    }
+    out
+}
+
+priv fn compacts(data: [u8]) -> Vec<Compact> fails { scale.Error } {
+    let r = scale.Reader.new(data)
+    let all: Vec<Compact> = []
+    for _ in 0..r.len()? {
+        let (id, name, size) = (r.u32()?, r.str()?, r.compact()?)
+        let parts: Vec<u64> = []
+        for _ in 0..r.len()? { parts.push(r.compact()?) }
+        let last: Option<bool> = if r.bool()? { .Some(r.bool()?) } else { .None }
+        all.push(Compact { id, name, size, parts, last })
+    }
+    r.finish()?
+    all
+}
+priv fn compact_bytes(all: [Compact]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    scale.push_len(mut out, all.len())
+    for x in all {
+        out.push_u32_le(x.id)
+        scale.push_str(mut out, x.name)
+        scale.push_compact(mut out, x.size)
+        scale.push_len(mut out, x.parts.len())
+        for n in x.parts { scale.push_compact(mut out, n) }
+        scale.push_bool(mut out, x.last is .Some(_))
+        if x.last is .Some(b) { scale.push_bool(mut out, b) }
+    }
+    out
+}
+
+priv fn bodies(p: mail.Part, mut out: Vec<u8>) fails { mail.Error } {
+    if p.parts.is_empty() { out.push_bytes(p.bytes()?) }
+    for x in p.parts { bodies(x, mut out)? }
+}
+
+priv const SCHEMA: str = """
+    {"type": "array", "items": {"type": "object", "required": ["id", "name"], "additionalProperties": false, "properties": {
+        "active": {"type": "boolean"}, "id": {"type": "integer", "minimum": 0}, "name": {"type": "string", "minLength": 1, "pattern": "^[^0-9]+"},
+        "note": {"anyOf": [{"type": "null"}, {"type": "string", "maxLength": 400}]}, "price": {"$$ref": "#/$$defs/price"},
+        "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 5}, "to": {"type": "object", "required": ["city"], "properties": {"city": {"enum": ["東京", "Paris", "Oslo", "New York"]}}}}},
+        "$$defs": {"price": {"type": "number", "exclusiveMaximum": 100000}}}
+    """
+
+priv fn json(i: [Input]) -> std.json.Value { std.json.Value.parse(i[0].s) ?? .Null }
+
+fn formats(op: str, i: [Input], mut c: Clock, mut o: Out) -> bool {
+    match op {
+        "json5.parse" => { let r = time(mut c, i) { i => json5.parse(i.s)? } ?? return false; o.text(r.encode()) }
+        "json5.print" => { let r = time(mut c, [json(i)]) { v => json5.to_str(v) }; o.text(r) }
+        "json_comments.strip" => { let r = time(mut c, i) { i => json_comments.strip(i.s)? } ?? return false; o.bytes(r) }
+        "json_canonical.print" => { let r = time(mut c, [json(i)]) { v => json_canonical.to_str(v)? } ?? return false; o.text(r) }
+        "jsonpath.query" => {
+            let r = time(mut c, [json(i)]) { v =>
+                let all: Vec<std.json.Value> = []
+                for p in ["$$[?@.price < 3000].name", "$$..city", "$$[10:90:3].tags[0]"] { for x in jsonpath.parse(p)?.query(v)? { all.push(x.to_owned()) } }
+                all
+            } ?? return false
+            for x in r { o.text(x.encode()) }
+        }
+        "json_schema.accepts" => {
+            let s = json_schema.compile(std.json.Value.parse(SCHEMA) ?? .Null) ?? return false
+            let r = time(mut c, [(move s, json(i))]) { p => p.0.accepts(p.1)? } ?? return false
+            o.num(if r { 1 } else { 0 })
+        }
+        "data_url.parse" => { let r = time(mut c, i) { i => data_url.parse(i.s)?.data } ?? return false; o.bytes(r) }
+        "http_range.parse" => {
+            let r = time(mut c, i) { i => [http_range.resolve(http_range.parse(s)?, 10000)? for s in i.ss] } ?? return false
+            for parts in r { for p in parts { o.num(p.start); o.num(p.end) } }
+        }
+        "http_auth.parse" => {
+            let r = time(mut c, i) { i => [http_auth.parse(s)? for s in i.ss] } ?? return false
+            for all in r { for x in all { for (k, v) in x.params { o.text("$k=$v") } } }
+        }
+        "ini.parse" => { let r = time(mut c, i) { i => ini.parse(i.s)? } ?? return false; o.bytes(ini.to_str(r)) }
+        "nested_query.parse" => {
+            let r = time(mut c, i) { i => [nested_query.parse(s)? for s in i.ss] } ?? return false
+            for x in r { o.text(x.encode()) }
+        }
+        "structured_fields.dictionary" => {
+            let r = time(mut c, i) { i => [structured_fields.parse_dictionary(s)? for s in i.ss] } ?? return false
+            for x in r { o.text(structured_fields.dictionary_to_str(x) ?? return false) }
+        }
+        "rlp.decode" => { let r = time(mut c, i) { i => rlp.decode(i.b)? } ?? return false; o.bytes(rlp.encode(r)) }
+        "rlp.encode" => { let v = rlp.decode(i[0].b) ?? return false; let r = time(mut c, [move v]) { v => rlp.encode(v) }; o.bytes(r) }
+        "borsh.read" => { let r = time(mut c, i) { i => records(i.b)? } ?? return false; o.bytes(record_bytes(r) ?? return false) }
+        "borsh.write" => {
+            let all = records(i[0].b) ?? return false
+            let r = time(mut c, [move all]) { all => record_bytes(all)? } ?? return false
+            o.bytes(r)
+        }
+        "scale.read" => { let r = time(mut c, i) { i => compacts(i.b)? } ?? return false; o.bytes(compact_bytes(r)) }
+        "scale.write" => { let all = compacts(i[0].b) ?? return false; let r = time(mut c, [move all]) { all => compact_bytes(all) }; o.bytes(r) }
+        "bson.decode" => { let r = time(mut c, i) { i => bson.decode(i.b)? } ?? return false; o.bytes(bson.encode(r) ?? return false) }
+        "bson.encode" => { let d = bson.decode(i[0].b) ?? return false; let r = time(mut c, [move d]) { d => bson.encode(d)? } ?? return false; o.bytes(r) }
+        "multipart.parse" => {
+            let r = time(mut c, i) { i => multipart.parse(i.b, "edge")? } ?? return false
+            for f in r { o.text(f.name ?? ""); o.bytes(f.data) }
+        }
+        "mail.parse" => {
+            let r = time(mut c, i) { i => let all: Vec<u8> = []; bodies(mail.parse(i.b)?, mut all)?; all } ?? return false
+            o.bytes(r)
+        }
+        "iri.parse" => { let r = time(mut c, i) { i => ["${iri.normalize(iri.parse(s)?, true)}" for s in i.ss] } ?? return false; o.texts(r) }
+        "plist.parse_xml" | "plist.parse_binary" => { let r = time(mut c, i) { i => plist.parse(i.b)? } ?? return false; o.bytes(plist.to_binary(r)) }
+        "plist.write_binary" => { let v = plist.parse(i[0].b) ?? return false; let r = time(mut c, [move v]) { v => plist.to_binary(v) }; o.bytes(r) }
+        "ron.parse" => { let r = time(mut c, i) { i => ron.parse(i.s)? } ?? return false; o.text(ron.to_str(r)) }
+        "ron.print" => { let v = ron.parse(i[0].s) ?? return false; let r = time(mut c, [move v]) { v => ron.to_str(v) }; o.text(r) }
+        _ => return false
+    }
+    true
+}

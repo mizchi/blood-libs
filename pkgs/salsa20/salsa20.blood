@@ -61,20 +61,59 @@ priv fn subkey(key: [u8], nonce: [u8]) -> Vec<u8> {
     out
 }
 
+// 8 ブロックをまとめて進める。ベクトルの 1 本が 1 語で、並びの k 番目が k 番目のブロックになる。
+priv const WIDE: u64 = 512
+
+@inline(always)
+priv fn turn_wide(mut x: [simd<u32, 8>; 16], a: u64, b: u64, c: u64, d: u64) {
+    x[b] = x[b] ^ std.simd.u32x8.rotate_left(std.simd.u32x8.wrapping_add(x[a], x[d]), 7)
+    x[c] = x[c] ^ std.simd.u32x8.rotate_left(std.simd.u32x8.wrapping_add(x[b], x[a]), 9)
+    x[d] = x[d] ^ std.simd.u32x8.rotate_left(std.simd.u32x8.wrapping_add(x[c], x[b]), 13)
+    x[a] = x[a] ^ std.simd.u32x8.rotate_left(std.simd.u32x8.wrapping_add(x[d], x[c]), 18)
+}
+
+@overflow(wrap)
+priv fn mix_wide(first: [u32; 16], block: u64, mut data: [u8]) {
+    let start: [simd<u32, 8>; 16] = [std.simd.u32x8.splat(0); 16]
+    for i in 0..16 { start[i] = std.simd.u32x8.splat(first[i]) }
+    let low: [u32; 8] = [0; 8]
+    let high: [u32; 8] = [0; 8]
+    for k in 0..8 {
+        low[k] = (block + k & 0xffffffff).to_u32()
+        high[k] = (block + k >> 32).to_u32()
+    }
+    start[8] = std.simd.u32x8.from_array(low)
+    start[9] = std.simd.u32x8.from_array(high)
+    let x = start
+    for _ in 0..10 {
+        for i in 0..4 { turn_wide(mut x, 5 * i, (5 * i + 4) % 16, (5 * i + 8) % 16, (5 * i + 12) % 16) }
+        for i in 0..4 { let row = 4 * i; turn_wide(mut x, 5 * i, row + (i + 1) % 4, row + (i + 2) % 4, row + (i + 3) % 4) }
+    }
+    for i in 0..16 {
+        let words = std.simd.u32x8.to_array(std.simd.u32x8.wrapping_add(x[i], start[i]))
+        for k in 0..8 {
+            let at = 64 * k + 4 * i
+            std.bytes.store_u32_le_slice(mut data, at, std.bytes.load_u32_le(data, at) ^ words[k])
+        }
+    }
+}
+
 @overflow(wrap)
 priv fn mixed(key: [u8], nonce: [u8], data: [u8]) -> Vec<u8> {
     let input: [u8; 16] = [0; 16]
     for i in 0..8 { input[i] = nonce[i] }
-    let out: Vec<u8> = []
-    for at in 0..(data.len() + 63) / 64 {
-        std.bytes.store_u64_le_slice(mut input, 8, at)
-        let first = start(key, input)
+    let first = start(key, input)
+    let out: Vec<u8> = data.to_vec()
+    let wide = data.len() / WIDE
+    for k in 0..wide { mix_wide(first, 8 * k, mut out[WIDE * k..WIDE * k + WIDE]) }
+    for at in 8 * wide..(data.len() + 63) / 64 {
+        first[8] = (at & 0xffffffff).to_u32()
+        first[9] = (at >> 32).to_u32()
         let x = first
         rounds(mut x)
-        for i in 64 * at..std.num.min(64 * at + 64, data.len()) {
-            let word = x[i % 64 / 4] + first[i % 64 / 4]
-            out.push(data[i] ^ (word >> (8 * (i % 4)).to_u32() & 255).to_u8())
-        }
+        let stream: [u8; 64] = [0; 64]
+        for i in 0..16 { std.bytes.store_u32_le_slice(mut stream, 4 * i, x[i] + first[i]) }
+        for i in 64 * at..std.num.min(64 * at + 64, data.len()) { out[i] ^= stream[i % 64] }
     }
     out
 }
@@ -82,7 +121,7 @@ priv fn mixed(key: [u8], nonce: [u8], data: [u8]) -> Vec<u8> {
 /// Encrypts and signs under a 32-byte key and a 24-byte nonce that must never repeat. The 16-byte tag comes first.
 pub fn seal(key: [u8], nonce: [u8], data: [u8]) -> Vec<u8> fails { Error } {
     let padded: Vec<u8> = [0 for _ in 0..32]
-    for b in data { padded.push(b) }
+    padded.push_bytes(data)
     let out = xsalsa20(key, nonce, padded)?
     let tag = signed(out)
     for i in 0..16 { out[16 + i] = tag[i] }
@@ -93,7 +132,7 @@ pub fn open(key: [u8], nonce: [u8], sealed: [u8]) -> Vec<u8> fails { Error } {
     if sealed.len() < 16 { fail .Mismatch }
     let padded: Vec<u8> = [0 for _ in 0..32]
     let block = xsalsa20(key, nonce, padded)?
-    for b in sealed[16..sealed.len()] { block.push(b) }
+    block.push_bytes(sealed[16..])
     if !std.crypto.ct_eq(signed(block), sealed[0..16]) { fail .Mismatch }
     for i in 0..32 { block[i] = 0 }
     let out = xsalsa20(key, nonce, block)?

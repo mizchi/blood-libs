@@ -1,0 +1,211 @@
+namespace wasm_bind
+
+/// The name of a type of JavaScript itself, which a declared type may hide.
+priv fn global(m: Module, name: str) -> str {
+    if m.types.any({ d => d.name == name }) || m.services.any({ s => s.name == name }) { "globalThis.$name" } else { name.clone() }
+}
+
+/// Whether what JavaScript gives for `t` may leave something out that it always gets.
+priv fn has_defaults(m: Module, t: Type, mut seen: Set<u64>) -> bool {
+    if t.shape != .Named { return for a in t.args { if has_defaults(m, a, mut seen) { break true } } else { false } }
+    if !seen.insert(t.def) { return false }
+    let d = m.types[t.def]
+    for f in d.fields { if f.default is .Some(_) || has_defaults(m, f.type, mut seen) { return true } }
+    for v in d.variants { for f in v.fields { if f.default is .Some(_) || has_defaults(m, f.type, mut seen) { return true } } }
+    false
+}
+
+/// `t` in TypeScript; `given` for what JavaScript gives, not gets.
+priv fn typed(m: Module, t: Type, given: bool) -> str {
+    match t.shape {
+        .Unit => "void",
+        .Bool => "boolean",
+        .Text | .Char => "string",
+        .Json => "JsonValue",
+        .Number => if t.big { "bigint" } else { "number" },
+        .Bytes | .List | .Array if is_numbers(t) => {
+            let whole = is_wide(item_number(t)) && !t.args[0].big
+            let array = global(m, if whole { "Float64Array" } else { array_name(item_number(t)) })
+            if given { "$array | readonly ${if is_wide(item_number(t)) && !whole { "bigint" } else { "number" }}[]" } else { array }
+        },
+        .Bytes | .List | .Array => {
+            let item = typed(m, t.args[0], given)
+            "${if given { "readonly " } else { "" }}${if item.contains(" ") { "($item)" } else { item }}[]"
+        },
+        .Maybe => "${typed(m, t.args[0], given)} | undefined",
+        .Tuple => "${if given { "readonly " } else { "" }}[${commas([typed(m, a, given) for a in t.args])}]",
+        .Map => "${global(m, if given { "ReadonlyMap" } else { "Map" })}<${typed(m, t.args[0], given)}, ${typed(m, t.args[1], given)}>",
+        .Set => "${global(m, if given { "ReadonlySet" } else { "Set" })}<${typed(m, t.args[0], given)}>",
+        .Named => {
+            let seen: Set<u64> = []
+            "${m.types[t.def].name}${if given && has_defaults(m, t, mut seen) { "Init" } else { "" }}"
+        },
+        .Call => {
+            let n = t.args.len() - 1
+            let params: Vec<str> = []
+            for i in 0..n { params.push("a$i: ${typed(m, t.args[i], false)}") }
+            "(${commas(params)}) => ${typed(m, t.args[n], true)}"
+        },
+        .Name => "",
+    }
+}
+
+/// Documentation as a comment, with `more` lines after it.
+priv fn comment(doc: str, by: str, more: Vec<str> = []) -> str {
+    let lines: Vec<str> = []
+    if !doc.is_empty() { for line in std.text.lines(doc) { lines.push(std.text.replace(line, "*/", "* /")) } }
+    for line in more { lines.push(line.clone()) }
+    if lines.is_empty() { return "" }
+    if lines.len() == 1 { return "$by/** ${lines[0]} */\n" }
+    "$by/**\n${std.text.join([std.text.trim_end("$by * $line") for line in lines], "\n")}\n$by */\n"
+}
+
+priv fn described(m: Module, f: Function, by: str) -> str {
+    let more: Vec<str> = []
+    if !f.fails.is_empty() { more.push("@throws {BloodError} of type ${std.text.join([quoted(m.types[t.def].name) for t in f.fails], " or ")}") }
+    comment(f.doc, by, more)
+}
+
+priv fn typed_parameters(m: Module, f: Function, names: Vec<str>, given: bool) -> str {
+    let out: Vec<str> = []
+    for i in 0..names.len() {
+        if names[i] == "this" { continue }
+        let p = f.params[i]
+        let left_out = p.default is .Some(_) || (given && p.type.shape == .Maybe)
+        // 後ろがすべて省けるときだけ `?` を付けられる。
+        let last = true
+        for j in i + 1..names.len() { if f.params[j].default is .None && f.params[j].type.shape != .Maybe { last = false } }
+        let type = typed(m, p.type, given)
+        if p.mode == .Change && is_numbers(p.type) {
+            type = "${typed(m, p.type, false)} | ${if is_wide(item_number(p.type)) && p.type.args[0].big { "bigint" } else { "number" }}[]"
+        }
+        out.push("${names[i]}${if left_out && last && given { "?" } else { "" }}: $type${if p.default is .Some(_) && !last { " | undefined" } else { "" }}")
+    }
+    commas(out)
+}
+
+priv fn write_def(m: Module, d: Def, given: bool) -> str {
+    let name = "${d.name}${if given { "Init" } else { "" }}"
+    let doc = if given { comment("What to give for a `${d.name}`: fields with a default may be left out.", "") } else { comment(d.doc, "") }
+    if d.form == .Record {
+        let out = "${doc}export interface $name {\n"
+        for f in d.fields { out.push("${comment(f.doc, "  ")}  ${write_member(m, f, given)};\n") }
+        return "$out}\n"
+    }
+    let out = "${doc}export type $name =\n"
+    for v in d.variants {
+        out.push(comment(v.doc, "  "))
+        if d.plain {
+            out.push("  | ${quoted(v.name)}\n")
+            continue
+        }
+        let parts: Vec<str> = ["tag: ${quoted(v.name)}"]
+        if v.positional { parts.push("values: ${if given { "readonly " } else { "" }}[${commas([typed(m, f.type, given) for f in v.fields])}]") }
+        else { for f in v.fields { parts.push(write_member(m, f, given)) } }
+        out.push("  | { ${std.text.join(parts, "; ")} }\n")
+    }
+    "${out[..out.len() - 1]};\n"
+}
+
+priv fn write_member(m: Module, f: Param, given: bool) -> str {
+    let open = f.type.shape == .Maybe || (given && f.default is .Some(_))
+    "${camel(f.name)}${if open { "?" } else { "" }}: ${typed(m, f.type, given)}"
+}
+
+/// The TypeScript declarations of what `write_script` writes.
+priv fn write_types(g: Glue, from: str) -> str {
+    let m = g.module
+    let out = "// Written by wasm_bind from $from. Changes are lost when it is written again.\n"
+    if !m.doc.is_empty() { out.push("${comment(m.doc, "", ["@module"])}\n") }
+    let used = used_types(g)
+    if speaks_json(g) { out.push("/** What JSON can say. */\nexport type JsonValue = null | boolean | number | string | JsonValue[] | { [name: string]: JsonValue };\n") }
+    for i in used {
+        let d = m.types[i]
+        if d.form != .Class {
+            out.push(write_def(m, d, false))
+            let seen: Set<u64> = []
+            if has_defaults(m, Type { shape: .Named, def: i }, mut seen) { out.push(write_def(m, d, true)) }
+            continue
+        }
+        let members = ""
+        let made = false
+        for f in m.functions {
+            if f.owner != d.name { continue }
+            let maker = is_maker(m, f, i)
+            let method = is_method(m, f, i)
+            made = made || maker
+            let names = names_of(f, method)
+            let head = if maker { "constructor" } else { "${if method { "" } else { "static " }}${member_name(f)}" }
+            members.push("${described(m, f, "  ")}  $head(${typed_parameters(m, f, names, true)})${if maker { "" } else { ": ${typed(m, f.result, false)}" }};\n")
+        }
+        if !made { members.push("  private constructor();\n") }
+        out.push("${comment(d.doc, "")}export class ${d.name} {\n  private readonly $$: number;\n$members")
+        out.push("  /** Gives the memory back now, and not when the object is collected. */\n  free(): void;\n  [${global(m, "Symbol")}.dispose](): void;\n}\n")
+    }
+    for c in m.constants { out.push("${comment(c.doc, "")}export const ${c.name}: ${c.type};\n") }
+    let owners: Vec<str> = []
+    for f in m.functions { if !f.owner.is_empty() && class_of(g, f.owner) is .None && !owners.contains(f.owner) { owners.push(f.owner.clone()) } }
+    for owner in owners {
+        out.push("export const ${camel(owner)}: {\n")
+        for f in m.functions {
+            if f.owner == owner { out.push("${described(m, f, "  ")}  ${member_name(f)}(${typed_parameters(m, f, names_of(f, false), true)}): ${typed(m, f.result, false)};\n") }
+        }
+        out.push("};\n")
+    }
+    for f in m.functions {
+        if !f.owner.is_empty() { continue }
+        let own = variable(f.name)
+        let exported = own == camel(f.name)
+        out.push("${described(m, f, "")}${if exported { "export " } else { "declare " }}function $own(${typed_parameters(m, f, names_of(f, false), true)}): ${typed(m, f.result, false)};\n")
+        if !exported { out.push("export { $own as ${camel(f.name)} };\n") }
+    }
+    for s in m.services {
+        out.push("${comment(s.doc, "")}export interface ${s.name} {\n")
+        for op in s.ops {
+            let more: Vec<str> = if op.fails.is_empty() { [] } else { ["What this throws, Blood gets as `${m.types[op.fails[0].def].name}`."] }
+            out.push("${comment(op.doc, "  ", more)}  ${camel(op.name)}(${typed_parameters(m, op, names_of(op, false), false)}): ${typed(m, op.result, true)};\n")
+        }
+        out.push("}\n")
+    }
+    if !g.failures.is_empty() {
+        out.push("\n/** What a function of Blood failed with. */\nexport type BloodFailure =\n${std.text.join(["  | { type: ${quoted(m.types[t.def].name)}; value: ${m.types[t.def].name} }" for t in g.failures], "\n")};\n")
+        out.push("export class BloodError<F extends BloodFailure = BloodFailure> extends globalThis.Error {\n  readonly type: F['type'];\n  readonly value: F['value'];\n")
+        out.push("  /** Whether `e` is a failure, of `type` when one is given. */\n  static is<K extends BloodFailure['type'] = BloodFailure['type']>(e: unknown, type?: K): e is BloodError<${global(m, "Extract")}<BloodFailure, { type: K }>>;\n}\n")
+    }
+    out.push("\n/** What stopped Blood in the middle, such as an index out of bounds. The object that it was working on is lost. */\nexport class BloodTrap extends globalThis.Error {\n  /** Such as `bounds_check`. */\n  readonly kind: string;\n}\n")
+    let services = if m.services.is_empty() { "" } else { "  services: { ${std.text.join(["${s.name}: ${s.name}" for s in m.services], "; ")} };\n" }
+    let compiled = "${global(m, "BufferSource")} | ${global(m, "WebAssembly")}.Module"
+    out.push("\nexport interface InitOptions {\n  /** Where the module is; the `.wasm` file beside this one when left out. */\n  source?: InitSource | ${global(m, "PromiseLike")}<InitSource>;\n$services}\n")
+    out.push("export type InitSource = string | ${global(m, "URL")} | ${global(m, "Request")} | ${global(m, "Response")} | $compiled;\n")
+    let open = if m.services.is_empty() { "?" } else { "" }
+    out.push("/** Loads the module; nothing else may be called before it is done. */\nexport default function init(options$open: InitOptions): ${global(m, "Promise")}<void>;\n")
+    out.push("/** As `init`, at once, from what was loaded before. */\nexport function initSync(options: ${global(m, "Omit")}<InitOptions, 'source'> & { source: $compiled }): void;\n")
+    out
+}
+
+priv fn speaks_json(g: Glue) -> bool { g.known.contains("enc_std_json_Value") || g.known.contains("dec_std_json_Value") }
+
+/// The types that a function, a service or a failure names, in the order of the files.
+priv fn used_types(g: Glue) -> Vec<u64> {
+    let m = g.module
+    let seen: Set<u64> = []
+    for f in m.functions {
+        for p in f.params { mark(m, p.type, mut seen) }
+        for t in f.fails { mark(m, t, mut seen) }
+        mark(m, f.result, mut seen)
+    }
+    for s in m.services { for op in s.ops {
+        for p in op.params { mark(m, p.type, mut seen) }
+        for t in op.fails { mark(m, t, mut seen) }
+        mark(m, op.result, mut seen)
+    } }
+    [i for i in 0..m.types.len() if seen.contains(i)]
+}
+
+priv fn mark(m: Module, t: Type, mut seen: Set<u64>) {
+    for a in t.args { mark(m, a, mut seen) }
+    if t.shape != .Named || !seen.insert(t.def) { return }
+    if m.types[t.def].form == .Class { return }
+    for f in m.types[t.def].fields { mark(m, f.type, mut seen) }
+    for v in m.types[t.def].variants { for f in v.fields { mark(m, f.type, mut seen) } }
+}

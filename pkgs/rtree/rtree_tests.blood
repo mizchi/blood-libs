@@ -18,3 +18,35 @@ test "a tree in space, loaded at once" {
     assert found[0].0 == 543 && found[1].0 == 553
     assert t.inside(Bounds { low: [0.0, 0.0, 0.0], high: [1.0, 1.0, 1.0] }).len() == 8
 }
+
+test "a tree that grows and shrinks finds the same as looking at every entry" {
+    let t: RTree<[f64; 2], u64> = RTree.new()
+    assert t.is_empty() && t.nearest([0.0, 0.0]).is_empty() && t.overlapping(.at([0.0, 0.0])).is_empty() && t.bounds(0) is .None
+    let all: Vec<Bounds<[f64; 2]>> = [box_of(i) for i in 0..400]
+    for i in 0..400 { assert t.insert(all[i], i) == i }
+    for i in 0..300 { assert t.remove(i * 7 % 300) == .Some(i * 7 % 300) }
+    assert t.remove(5) is .None && t.remove(1000) is .None && t.len() == 100
+    for i in 0..200 { let id = t.insert(all[i], i); assert values(t, [id]) == [i] && t.bounds(id) is .Some(b) && b.low == all[i].low && b.high == all[i].high }
+    let left: Vec<u64> = [i for i in 0..400 if i < 200 || i >= 300]
+    let area = Bounds { low: [100.0f64, 200.0], high: [500.0f64, 600.0] }
+    let (hit, held) = (values(t, t.overlapping(area)), values(t, t.inside(area)))
+    assert hit == [i for i in left if all[i].overlaps(area)] && held == [i for i in left if area.contains(all[i])]
+    assert hit.len() > held.len() && held.len() > 0
+    let far: Vec<f64> = [all[i].distance2([300.0, 300.0]) for i in left]
+    far.sort_by { a, b => std.Ord.cmp(a, b) }
+    assert [d for (_, d) in t.nearest([300.0, 300.0], 1000)] == far
+    assert [d for (_, d) in t.nearest([300.0, 300.0], 7)] == far[0..7].to_vec()
+    assert t.nearest([300.0, 300.0], 1000, 50.0).len() == [d for d in far if d <= 2500.0].len()
+}
+
+priv fn box_of(i: u64) -> Bounds<[f64; 2]> {
+    let (x, y) = ((i * 7919 % 1009).to_f64(), (i * i * 31 % 997).to_f64())
+    Bounds { low: [x, y], high: [x + (i % 40).to_f64(), y + (i % 23).to_f64()] }
+}
+
+priv fn values(t: RTree<[f64; 2], u64>, ids: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in ids { if t.value(id) is .Some(x) { out.push(x + 0) } }
+    out.sort()
+    out
+}

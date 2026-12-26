@@ -2,10 +2,10 @@
 
 Picks values, or where they are, out of JSON with JSONPath (RFC 9535).
 
-A port of the Rust crate [`jsonpath-rust`](https://crates.io/crates/jsonpath-rust) 1.0.13. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`jsonpath-rust`](https://crates.io/crates/jsonpath-rust) 1.0.13. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@jsonpath-v0.1.0 --path pkgs/jsonpath
+blood pkg add github:mizchi/blood_libs@jsonpath-v0.1.1 --path pkgs/jsonpath
 ```
 
 ```blood
@@ -15,6 +15,16 @@ let names = cheap.query(shop)?
 names[0].as_str() // => .Some("茶")
 cheap.locate(shop)? // => ["$['items'][0]['name']"]
 ```
+
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `query` | Three queries on 300 records | `jsonpath-rust` 1.0.13 | 5.62 |
+<!-- /speed -->
 
 ## Differences from the crate
 

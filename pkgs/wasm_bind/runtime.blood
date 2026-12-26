@@ -1,0 +1,411 @@
+namespace wasm_bind
+
+// JavaScript that the written module needs, in parts: only those that it names are written.
+// $ で始まる名前は生成する側だけが使う。利用者の宣言は $ を含めないので、ぶつからない。
+priv const RUNTIME: [(str, str); 55] = [
+    (r"$text", r#"function $text(p, n) {
+  p >>>= 0;
+  $mem();
+  if (n < 24) {
+    let s = '';
+    for (let i = 0; ; i++) {
+      if (i === n) return s;
+      const c = $b[p + i];
+      if (c > 127) break;
+      s += $String.fromCharCode(c);
+    }
+  }
+  return $decoder.decode($b.subarray(p, p + (n >>> 0)));
+}"#)
+    (r"$put_str", r#"function $put_str(s) {
+  if (typeof s !== 'string') throw $wrong('a string', s);
+  const size = s.length * 3, p = $space(size);
+  let i = 0;
+  if (s.length < 48) for (; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c > 127) break;
+    $b[p + i] = c;
+  }
+  $n = i === s.length ? i : $encoder.encodeInto(s, $b.subarray(p, p + size)).written;
+  return p;
+}"#)
+    (r"$list", r#"function $list(kind, p, n) {
+  p >>>= 0;
+  n >>>= 0;
+  if (kind.whole) {
+    $mem();
+    return kind.from($b.slice(p, p + n * 8).buffer);
+  }
+  const at = p / kind.size;
+  return $all(kind).slice(at, at + n);
+}"#)
+    (r"$put_list", r#"function $put_list(kind, xs, size) {
+  $sized(xs, size);
+  const n = xs.length, p = $space(n * kind.size);
+  if (kind.whole) $b.set(kind.bytes(xs), p);
+  else $all(kind).set(xs, p / kind.size);
+  $n = n;
+  return p;
+}"#)
+    (r"$back", r#"function $back(kind, xs, p) {
+  const now = $list(kind, p, xs.length);
+  if ($ArrayBuffer.isView(xs)) xs.set(now);
+  else for (let i = 0; i < now.length; i++) xs[i] = now[i];
+}"#)
+    (r"$fn", r#"function $fn(f) {
+  if (typeof f !== 'function') throw $wrong('a function', f);
+  return $fns.push(f) - 1;
+}"#)
+    (r"$send", r#"// Moves what was written since `start` into the module's memory.
+function $send(start) {
+  const n = $end - start, p = $space(n);
+  $b.set($o.subarray(start, $end), p);
+  $end = start;
+  $n = n;
+  return p;
+}"#)
+    (r"$say", r#"function $say(type, value) {
+  const start = $end;
+  type.w(value);
+  $reply = $o.slice(start, $end);
+  $end = start;
+  return $reply.length;
+}"#)
+    (r"$say_str", r#"function $say_str(s) {
+  if (typeof s !== 'string') throw $wrong('a string', s);
+  $reply = $encoder.encode(s);
+  return $reply.length;
+}"#)
+    (r"$deny", r#"function $deny(e) {
+  if (e instanceof BloodTrap || e instanceof $WebAssembly.RuntimeError) throw e;
+  $cause = e;
+  $reply = $encoder.encode($String(e?.message ?? e));
+  return -($reply.length + 1);
+}"#)
+    (r"$space", r#"// Room for an argument: from a stack that is ready, or a block of its own when it's large.
+function $space(size) {
+  let p = $top;
+  if (p + size <= $limit) $top = p + ((size + 15) & ~15);
+  else {
+    p = $x.blood_alloc(size, 16) >>> 0;
+    if (p === 0) throw new $RangeError(`no room for ${size} bytes`);
+    $big.push(p, size, $level);
+  }
+  $mem();
+  return p;
+}"#)
+    (r"$enter", r#"function $enter() { $level++; return $top; }"#)
+    (r"$leave", r#"function $leave(top) {
+  $top = top;
+  while ($big.length !== 0 && $big[$big.length - 1] === $level) {
+    const [p, size] = $big.splice(-3);
+    $x.blood_free(p, size);
+  }
+  $level--;
+}"#)
+    (r"$take", r#"function $take() { const out = $got; $got = undefined; return out; }"#)
+    (r"$check", r#"function $check() {
+  if ($refusal === undefined) return;
+  const e = $refusal;
+  $refusal = $got = undefined;
+  throw e;
+}"#)
+    (r"$trap", r#"// Names what stopped Blood; any other exception passes as it is.
+function $trap(e) {
+  $refusal = $got = undefined;
+  // The calls of Blood that `e` passed left the stack as deep as it was.
+  if ($depth === 0 && $stack) $stack.value = $floor;
+  if (!(e instanceof $WebAssembly.RuntimeError)) return e;
+  const at = $x.__blood_last_trap_ptr() >>> 0;
+  $mem();
+  const kind = $v.getInt32(at, true);
+  if (kind < 1 || kind > $TRAPS.length) return e;
+  $v.setInt32(at, 0, true);
+  return new BloodTrap($TRAPS[kind - 1], e);
+}
+const $TRAPS = 'integer_overflow division_by_zero shift_out_of_bounds bounds_check requires_violation ensures_violation arena_out_of_memory step_budget_exceeded assertion_failed utf8_boundary heap_budget_exceeded callback_off_thread host_memory_limit host_depth_limit buffer_copy_budget_exceeded host_step_limit empty_read use_after_free double_free change_under_view deadlock'.split(' ');"#)
+    ("BloodTrap", r#"export class BloodTrap extends $Error {
+  constructor(kind, cause) {
+    super(`Blood stopped: ${kind.replaceAll('_', ' ')}`, { cause });
+    this.kind = kind;
+  }
+}
+BloodTrap.prototype.name = 'BloodTrap';"#)
+    ("BloodError", r#"export class BloodError extends $Error {
+  constructor(type, value, cause) {
+    super($describe(type, value), cause === undefined ? undefined : { cause });
+    this.type = type;
+    this.value = value;
+  }
+  static is(e, type) { return e instanceof BloodError && (type === undefined || e.type === type); }
+}
+BloodError.prototype.name = 'BloodError';
+function $describe(type, value) {
+  if (typeof value === 'string') return `${type}.${value}`;
+  const { tag, message, ...rest } = value;
+  const more = message ?? $JSON.stringify(rest, (_, v) => typeof v === 'bigint' ? $String(v) : v);
+  return `${type}${tag ? `.${tag}` : ''}${more === '{}' ? '' : `: ${more}`}`;
+}"#)
+    (r"$in_use", r#"function $in_use() { return new $Error('the object is in use further up, or was lost when Blood stopped'); }"#)
+    (r"$owned", r#"const $owned = new $FinalizationRegistry(id => { $x.bg__free($bg, id); $refusal = undefined; });"#)
+    (r"$wrap", r#"function $wrap(C, id) { return $adopt($Object.create(C.prototype), id); }"#)
+    (r"$adopt", r#"function $adopt(o, id) {
+  o.$ = id;
+  $owned.register(o, id, o);
+  return o;
+}"#)
+    (r"$id", r#"function $id(o, C, name) {
+  if (!(o instanceof C)) throw $wrong(`a ${name}`, o);
+  if (o.$ < 0) throw new $Error(`this ${name} was freed or given away`);
+  return o.$;
+}"#)
+    (r"$moved", r#"// Blood owns the object now, unless it refused the call.
+function $moved(o) {
+  if ($refusal !== undefined && !('type' in $refusal)) return;
+  $owned.unregister(o);
+  o.$ = -1;
+}"#)
+    (r"$free", r#"function $free(o, C, name) {
+  if (o.$ < 0) return;
+  $x.bg__free($bg, $id(o, C, name));
+  $check();
+  $owned.unregister(o);
+  o.$ = -1;
+}"#)
+    (r"$wrong", r#"function $wrong(what, got) {
+  const type = got === null ? 'null' : typeof got === 'object' ? got.constructor?.name ?? 'an object'
+    : typeof got === 'string' ? $JSON.stringify(got.slice(0, 40)) : typeof got === 'function' ? 'a function' : $String(got);
+  return new $TypeError(`expected ${what}, got ${type}`);
+}"#)
+    (r"$as_u8", r#"function $as_u8(x) { if ((x & 255) !== x) throw $wrong('a whole number from 0 to 255', x); return x; }"#)
+    (r"$as_u16", r#"function $as_u16(x) { if ((x & 65535) !== x) throw $wrong('a whole number from 0 to 65535', x); return x; }"#)
+    (r"$as_u32", r#"function $as_u32(x) { if (x >>> 0 !== x) throw $wrong('a whole number from 0 to 4294967295', x); return x; }"#)
+    (r"$as_i8", r#"function $as_i8(x) { if (x << 24 >> 24 !== x) throw $wrong('a whole number from -128 to 127', x); return x; }"#)
+    (r"$as_i16", r#"function $as_i16(x) { if (x << 16 >> 16 !== x) throw $wrong('a whole number from -32768 to 32767', x); return x; }"#)
+    (r"$as_i32", r#"function $as_i32(x) { if ((x | 0) !== x) throw $wrong('a whole number of 32 bits', x); return x; }"#)
+    (r"$as_u64", r#"function $as_u64(x) { if (!$Number.isSafeInteger(x) || x < 0) throw $wrong('a whole number from 0 to 9007199254740991', x); return x; }"#)
+    (r"$as_i64", r#"function $as_i64(x) { if (!$Number.isSafeInteger(x)) throw $wrong('a whole number up to 9007199254740991', x); return x; }"#)
+    (r"$as_f64", r#"function $as_f64(x) { if (typeof x !== 'number') throw $wrong('a number', x); return x; }"#)
+    (r"$as_big_u64", r#"function $as_big_u64(x) { if (typeof x !== 'bigint' || $BigInt.asUintN(64, x) !== x) throw $wrong('a bigint from 0 to 2n ** 64n - 1n', x); return x; }"#)
+    (r"$as_big_i64", r#"function $as_big_i64(x) { if (typeof x !== 'bigint' || $BigInt.asIntN(64, x) !== x) throw $wrong('a bigint of 64 bits', x); return x; }"#)
+    (r"$some", r#"function $some(x) { return x === x ? $safe(x) : undefined; }"#)
+    (r"$some_bool", r#"function $some_bool(x) { return x < 0 ? undefined : x !== 0; }"#)
+    (r"$some_char", r#"function $some_char(x) { return x < 0 ? undefined : $String.fromCodePoint(x); }"#)
+    (r"$as_char", r#"function $as_char(s) {
+  const c = typeof s === 'string' ? s.codePointAt(0) : undefined;
+  if (c === undefined || s.length !== (c > 65535 ? 2 : 1) || (c >= 0xD800 && c < 0xE000)) throw $wrong('one character', s);
+  return c;
+}"#)
+    (r"$all", r#"function $all(kind) { return kind.all.buffer === $memory.buffer ? kind.all : (kind.all = new kind.T($memory.buffer)); }"#)
+    (r"$kind", r#"// Lists of one type of number, and the whole memory as such a list.
+function $kind(T) {
+  return {
+    T, size: T.BYTES_PER_ELEMENT, all: new T(0),
+    from: buffer => new T(buffer),
+    bytes(xs) {
+      if (!(xs instanceof T)) xs = T.from(xs);
+      return new $Uint8Array(xs.buffer, xs.byteOffset, xs.byteLength);
+    },
+  };
+}"#)
+    (r"$whole", r#"// Lists of 64-bit integers that are plain numbers in JavaScript.
+function $whole(check, High) {
+  return {
+    whole: true, size: 8,
+    from(buffer) {
+      const low = new $Uint32Array(buffer), high = new High(buffer), out = new $Float64Array(low.length / 2);
+      for (let i = 0; i < out.length; i++) out[i] = $safe(high[i * 2 + 1] * 4294967296 + low[i * 2]);
+      return out;
+    },
+    bytes(xs) {
+      const out = new $Uint32Array(xs.length * 2);
+      for (let i = 0; i < xs.length; i++) {
+        const x = check(xs[i]);
+        out[i * 2] = x;
+        out[i * 2 + 1] = $Math.floor(x / 4294967296);
+      }
+      return new $Uint8Array(out.buffer);
+    },
+  };
+}"#)
+    (r"$safe", r#"function $safe(x) {
+  if (x > 9007199254740991 || x < -9007199254740991) throw new $RangeError(`${x} doesn't fit in a number: mark the function or type with @bigint`);
+  return x;
+}"#)
+    (r"$many", r#"function $many(type, size) {
+  return {
+    r() { const out = new $Array($u32.r()); for (let i = 0; i < out.length; i++) out[i] = type.r(); return out; },
+    w(xs) { $sized(xs, size); $u32.w(xs.length); for (let i = 0; i < xs.length; i++) type.w(xs[i]); },
+  };
+}"#)
+    (r"$nums", r#"function $nums(kind, size) {
+  return {
+    r() { const n = $u32.r() * kind.size, p = $at; $at += n; return kind.from($b.slice(p, p + n).buffer); },
+    w(xs) {
+      $sized(xs, size);
+      const bytes = kind.bytes(xs);
+      $u32.w(xs.length);
+      $room(bytes.length);
+      $o.set(bytes, $end);
+      $end += bytes.length;
+    },
+  };
+}"#)
+    (r"$maybe", r#"function $maybe(type) {
+  return {
+    r() { return $bool.r() ? type.r() : undefined; },
+    w(x) { const has = x !== undefined && x !== null; $bool.w(has); if (has) type.w(x); },
+  };
+}"#)
+    (r"$tuple", r#"function $tuple(...types) {
+  return { r() { return types.map(type => type.r()); }, w(xs) { $sized(xs, types.length); types.forEach((type, i) => type.w(xs[i])); } };
+}"#)
+    (r"$map", r#"function $map(key, value) {
+  return {
+    r() { const out = new $Map(); for (let n = $u32.r(); n > 0; n--) { const k = key.r(); out.set(k, value.r()); } return out; },
+    w(xs) { if (!(xs instanceof $Map)) throw $wrong('a Map', xs); $u32.w(xs.size); for (const [k, v] of xs) { key.w(k); value.w(v); } },
+  };
+}"#)
+    (r"$set", r#"function $set(type) {
+  return {
+    r() { const out = new $Set(); for (let n = $u32.r(); n > 0; n--) out.add(type.r()); return out; },
+    w(xs) { if (!(xs instanceof $Set)) throw $wrong('a Set', xs); $u32.w(xs.size); for (const x of xs) type.w(x); },
+  };
+}"#)
+    (r"$names", r#"function $names(...at) {
+  const n = name => { const i = at.indexOf(name); if (i < 0) throw $wrong(`one of ${at.join(', ')}`, name); return i; };
+  return { at, n, r: () => at[$u32.r()], w: name => $u32.w(n(name)) };
+}"#)
+    (r"$object", r#"function $object(x, name) { if (typeof x !== 'object' || x === null) throw $wrong(`a ${name}`, x); return x; }"#)
+    (r"$sized", r#"function $sized(xs, size) {
+  if (typeof xs !== 'object' || !(xs?.length >= 0)) throw $wrong('a list', xs);
+  if (size !== undefined && xs.length !== size) throw $wrong(`${size} items`, xs.length);
+}"#)
+    (r"$room", r#"function $room(n) {
+  if ($end + n <= $o.length) return;
+  const more = new $Uint8Array($Math.max($o.length * 2, $end + n));
+  more.set($o);
+  $o = more;
+  $ov = new $DataView(more.buffer);
+}"#)
+]
+
+/// The parts for values inside others: how to read one from memory, and to write one.
+priv const SCALARS: [(str, str); 28] = [
+    (r"$u8s", r#"$kind($Uint8Array)"#)
+    (r"$u16s", r#"$kind($Uint16Array)"#)
+    (r"$u32s", r#"$kind($Uint32Array)"#)
+    (r"$u64s", r#"$kind($BigUint64Array)"#)
+    (r"$i8s", r#"$kind($Int8Array)"#)
+    (r"$i16s", r#"$kind($Int16Array)"#)
+    (r"$i32s", r#"$kind($Int32Array)"#)
+    (r"$whole_u64s", r#"$whole($as_u64, $Uint32Array)"#)
+    (r"$whole_i64s", r#"$whole($as_i64, $Int32Array)"#)
+    (r"$i64s", r#"$kind($BigInt64Array)"#)
+    (r"$f32s", r#"$kind($Float32Array)"#)
+    (r"$f64s", r#"$kind($Float64Array)"#)
+    (r"$bool", r#"{ r: () => $b[$at++] !== 0, w(x) { $room(1); $o[$end++] = x ? 1 : 0; } }"#)
+    (r"$u8", r#"{ r: () => $b[$at++], w(x) { $room(1); $o[$end++] = $as_u8(x); } }"#)
+    (r"$i8", r#"{ r: () => $b[$at++] << 24 >> 24, w(x) { $room(1); $o[$end++] = $as_i8(x); } }"#)
+    (r"$u16", r#"{ r() { const x = $v.getUint16($at, true); $at += 2; return x; }, w(x) { $room(2); $ov.setUint16($end, $as_u16(x), true); $end += 2; } }"#)
+    (r"$i16", r#"{ r() { const x = $v.getInt16($at, true); $at += 2; return x; }, w(x) { $room(2); $ov.setInt16($end, $as_i16(x), true); $end += 2; } }"#)
+    (r"$u32", r#"{ r() { const x = $v.getUint32($at, true); $at += 4; return x; }, w(x) { $room(4); $ov.setUint32($end, $as_u32(x), true); $end += 4; } }"#)
+    (r"$i32", r#"{ r() { const x = $v.getInt32($at, true); $at += 4; return x; }, w(x) { $room(4); $ov.setInt32($end, $as_i32(x), true); $end += 4; } }"#)
+    (r"$f32", r#"{ r() { const x = $v.getFloat32($at, true); $at += 4; return x; }, w(x) { $room(4); $ov.setFloat32($end, $as_f64(x), true); $end += 4; } }"#)
+    (r"$f64", r#"{ r() { const x = $v.getFloat64($at, true); $at += 8; return x; }, w(x) { $room(8); $ov.setFloat64($end, $as_f64(x), true); $end += 8; } }"#)
+    (r"$big_u64", r#"{ r() { const x = $v.getBigUint64($at, true); $at += 8; return x; }, w(x) { $room(8); $ov.setBigUint64($end, $as_big_u64(x), true); $end += 8; } }"#)
+    (r"$big_i64", r#"{ r() { const x = $v.getBigInt64($at, true); $at += 8; return x; }, w(x) { $room(8); $ov.setBigInt64($end, $as_big_i64(x), true); $end += 8; } }"#)
+    (r"$u64", r#"{ r() { const x = $v.getUint32($at, true) + $v.getUint32($at + 4, true) * 4294967296; $at += 8; return $safe(x); }, w(x) { $room(8); $as_u64(x); $ov.setUint32($end, x >>> 0, true); $ov.setUint32($end + 4, x / 4294967296, true); $end += 8; } }"#)
+    (r"$i64", r#"{ r() { const x = $v.getUint32($at, true) + $v.getInt32($at + 4, true) * 4294967296; $at += 8; return $safe(x); }, w(x) { $room(8); $as_i64(x); $ov.setUint32($end, x >>> 0, true); $ov.setInt32($end + 4, $Math.floor(x / 4294967296), true); $end += 8; } }"#)
+    (r"$char", "{ r: () => $$String.fromCodePoint($$u32.r()), w(s) { $$u32.w($$as_char(s)); } }")
+    (r"$json", r#"{
+  r: () => $JSON.parse($str.r()),
+  w(x) {
+    const s = $JSON.stringify(x);
+    if (s === undefined) throw $wrong('what JSON can say', x);
+    $str.w(s);
+  },
+}"#)
+    (r"$str", r#"{
+  r() { const n = $u32.r(), p = $at; $at += n; return $text(p, n); },
+  w(s) {
+    if (typeof s !== 'string') throw $wrong('a string', s);
+    $room(4 + s.length * 3);
+    const n = $encoder.encodeInto(s, $o.subarray($end + 4)).written;
+    $ov.setUint32($end, n, true);
+    $end += 4 + n;
+  },
+}"#)
+]
+
+/// What the module keeps between and during calls.
+priv const STATE: [(str, str); 18] = [
+    (r"$b", r#"let $b = new $Uint8Array(0);"#)
+    (r"$v", r#"let $v;"#)
+    (r"$o", r#"let $o = new $Uint8Array(1024);"#)
+    (r"$ov", r#"let $ov = new $DataView($o.buffer);"#)
+    (r"$end", r#"let $end = 0;"#)
+    (r"$at", r#"let $at = 0;"#)
+    (r"$n", r#"let $n = 0;"#)
+    (r"$top", r#"let $top = 0;"#)
+    (r"$limit", r#"let $limit = 0;"#)
+    (r"$big", r#"const $big = [];"#)
+    (r"$fns", r#"const $fns = [];"#)
+    (r"$level", r#"let $level = 0;"#)
+    (r"$got", r#"let $got;"#)
+    (r"$refusal", r#"let $refusal;"#)
+    (r"$reply", r#"let $reply;"#)
+    (r"$cause", r#"let $cause;"#)
+    (r"$depth", r#"let $depth = 0;  // how many calls of Blood JavaScript is inside of"#)
+    (r"$stack", r#"let $stack, $floor;"#)
+]
+
+priv const GLOBALS: [str; 35] = [
+    "Array", "BigInt", "BigInt64Array", "BigUint64Array", "DataView", "Error", "FinalizationRegistry", "Float32Array", "Float64Array"
+    "Int16Array", "Int32Array", "Int8Array", "JSON", "Map", "Math", "Number", "Object", "Promise", "RangeError", "Request", "Response", "Set", "String"
+    "Symbol", "TextDecoder", "TextEncoder", "TypeError", "URL", "Uint16Array", "Uint32Array", "Uint8Array", "WebAssembly", "ArrayBuffer", "fetch", "process"
+]
+
+priv const START: str = r#"
+let $ready;
+
+// Loads the module once; later calls give the same promise.
+function $init(options = {}) {
+  return $ready ??= $load(options).catch(e => { $ready = undefined; throw e; });
+}
+
+async function $load(options) {
+  let source = await (options.source ?? new URL('NAME.wasm', import.meta.url));
+  if (source instanceof $URL && source.protocol === 'file:' && $process?.versions?.node) {
+    // Bundlers for browsers would look for a name that they can read.
+    source = await (await import(['node', 'fs/promises'].join(':'))).readFile(source);
+  } else if (typeof source === 'string' || source instanceof $URL || (typeof $Request === 'function' && source instanceof $Request)) {
+    source = await $fetch(source);
+  }
+  const imports = $imports(options);
+  if (typeof $Response !== 'function' || !(source instanceof $Response)) {
+    const made = await $WebAssembly.instantiate(source, imports);
+    return $start(made.instance ?? made);
+  }
+  if (!source.ok) throw new $Error(`${source.url}: ${source.status}`);
+  $start((source.headers.get('content-type')?.startsWith('application/wasm')
+    ? await $WebAssembly.instantiateStreaming(source, imports)
+    : await $WebAssembly.instantiate(await source.arrayBuffer(), imports)).instance);
+}
+
+// For where nothing may wait: `source` is a compiled module, or its bytes.
+function $init_sync(options) {
+  if ($x) return;
+  const module = options.source instanceof $WebAssembly.Module ? options.source : new $WebAssembly.Module(options.source);
+  $start(new $WebAssembly.Instance(module, $imports(options)));
+  $ready = $Promise.resolve();
+}
+
+function $start(instance) {
+  $x = instance.exports;
+  $memory = $x.memory;
+  $x.__wasm_call_ctors?.();
+START
+}
+export { $init as default, $init_sync as initSync };
+"#

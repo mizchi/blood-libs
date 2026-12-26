@@ -2,7 +2,7 @@
 
 Reads and writes PNG images, with SIMD and threads. A port of the PNG part of the MoonBit library [mizchi/image](https://mooncakes.io/docs/mizchi/image@0.5.0) 0.5.0.
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
+Written for [Blood](https://blood-lang.org/) 0.0.23. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
 ```sh
 blood pkg add github:mizchi/blood_libs@png-v0.1.0 --path pkgs/png --caps Scheduler
@@ -48,6 +48,17 @@ Compression uses the standard `std.compress.deflate` of Blood. If the filtered d
 When decoding, if 4 RGBA rows in a row use Paeth, they are processed together, each shifted by one pixel from the last. Where the left and upper left components are equal, Paeth predicts the value right above. In a stretch where that holds and the residuals are zero, the previous row can be copied 48 bytes at a time. The first allocation of the decompression buffer allows for the conversion to RGBA8 and is limited to 16 MiB. It grows as needed.
 
 `just png-test` checks reading and writing against both the published MoonBit package and libpng. It needs Python 3.9 or later, `moon`, `cc`, `pkg-config` and the development files of libpng. See also [the measurements and output sizes](../../bench/PNG.md).
+
+## Speed
+
+With the other library as 1, and 10 threads for this package to use (Apple M5). Above 1, this package is faster.
+
+| What is measured | mizchi/image (MoonBit) | libpng (C) |
+| --- | ---: | ---: |
+| Read | 2.5–10 | 1.2–4.9 |
+| Write, by default | 5.0–71 | 3.3–55 |
+
+[How it was measured](../../bench/PNG.md).
 
 ## Licence
 

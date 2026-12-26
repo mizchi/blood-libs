@@ -1,8 +1,8 @@
 # sand
 
-Falling particles in the style of Noita: sand, water, oil, lava, fire and explosions, with SIMD and threads. It needs only the standard library of Blood.
+Falling particles in the style of Noita: sand, water, oil, lava, fire and explosions, with SIMD and threads. It needs only the standard library of Blood. It is not a port of an engine.
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
+Written for [Blood](https://blood-lang.org/) 0.0.23. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
 ```sh
 blood pkg add github:mizchi/blood_libs@sand-v0.1.0 --path pkgs/sand --caps Scheduler
@@ -44,6 +44,17 @@ provide { std.tasks.PoolTasks } {
 
 - Falling particles have no velocity and fall 1 cell per tick (a mass that crosses the edge of a band can fall 2 cells).
 - Speed was confirmed with AVX2 on x86-64. It has not been measured on other CPUs.
+
+## Speed
+
+With the other engine as 1, on one thread. Above 1, this package is faster.
+
+| Compared with | Speed |
+| --- | ---: |
+| sandengine (Rust) | 13–42 |
+| pixel-lab (Wasm) | 15–24 |
+
+[How it was measured](../../bench/PHYSICS.md).
 
 ## Licence
 

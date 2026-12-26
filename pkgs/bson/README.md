@@ -2,10 +2,10 @@
 
 The documents of MongoDB. Reads and writes every type, including those no longer in use.
 
-A port of the Rust crate [`bson`](https://crates.io/crates/bson) 3.1.0. Written for [Blood](https://blood-lang.org/) 0.0.22.
+A port of the Rust crate [`bson`](https://crates.io/crates/bson) 3.1.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@bson-v0.1.0 --path pkgs/bson
+blood pkg add github:mizchi/blood_libs@bson-v0.1.1 --path pkgs/bson
 ```
 
 ```blood
@@ -13,6 +13,17 @@ let doc = bson.Document { entries: [("n", .Int32 { value: 7 }), ("tags", .List {
 let back = bson.decode(bson.encode(doc)?)?
 back.get("n") is .Some(.Int32 { value: 7 }) // => true
 ```
+
+<!-- speed -->
+## Speed
+
+How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. Both got the same input and gave the same output. [How it was measured](../../bench/CRATES.md).
+
+| | What is measured | Crate | Speed |
+| --- | --- | --- | ---: |
+| `decode` | 300 records | `bson` 3.1.0 | 2.54 |
+| `encode` | 300 records | `bson` 3.1.0 | 1.07 |
+<!-- /speed -->
 
 ## Differences from the crate
 

@@ -106,7 +106,9 @@ pub fn encode(data: [u8], format: Format) -> Vec<u8> fails { Error } requires fo
 pub fn decode(data: [u8], format: Format, max_out: u64) -> Vec<u8> fails { Error } requires format.size >= 2 && format.size <= 8 {
     let clear: u64 = 1 << format.size
     let early: u64 = if format.early { 1 } else { 0 }
+    // 書き終えたのは done まで。その先は余白。
     let out: Vec<u8> = []
+    let done: u64 = 0
     // 項目は「前の符号の列と次の 1 文字」なので、出力の中のその場所を覚えれば足りる。
     let starts: [u64; 4096] = [0; 4096]
     let sizes: [u64; 4096] = [0; 4096]
@@ -131,7 +133,7 @@ pub fn decode(data: [u8], format: Format, max_out: u64) -> Vec<u8> fails { Error
         let code = if format.order == .Msb { (held >> count) & mask } else { held & mask }
         if format.order == .Lsb { held = held >> width }
 
-        if code == clear + 1 { return out }
+        if code == clear + 1 { out.truncate(done); return out }
         if code == clear {
             next = clear + 2
             width = format.size + 1
@@ -145,10 +147,22 @@ pub fn decode(data: [u8], format: Format, max_out: u64) -> Vec<u8> fails { Error
             next += 1
             if next + early > mask && width < LONGEST { width += 1 }
         }
-        last = out.len()
+        last = done
         last_size = if code < clear { 1 } else { sizes[code] }
-        if last_size > max_out - out.len() { fail Error.TooLarge }
-        if code < clear { out.push(code.to_u8()) }
-        else { for k in 0..last_size { out.push(out[starts[code] + k]) } }
+        if last_size > max_out - done { fail Error.TooLarge }
+        if done + last_size + 8 > out.len() { out.resize_u8(2 * out.len() + last_size + 64, 0) }
+        if code < clear { out[done] = code.to_u8() } else {
+            let from = starts[code]
+            if done - from >= 8 {
+                // 8 バイトずつ、はみ出してもよいように写す。
+                let k: u64 = 0
+                while k < last_size {
+                    let eight = std.bytes.load_u64_le(out, from + k)
+                    std.bytes.store_u64_le_slice(mut out, done + k, eight)
+                    k += 8
+                }
+            } else { for k in 0..last_size { out[done + k] = out[from + k] } }
+        }
+        done += last_size
     }
 }

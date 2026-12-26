@@ -2,7 +2,7 @@
 
 Counts and draws the pixels that differ between two RGBA8 images, with SIMD and threads. A port of the MoonBit library [mizchi/pixelmatch](https://github.com/mizchi/pixelmatch-mbt) 0.6.2, whose algorithm comes from [mapbox/pixelmatch](https://github.com/mapbox/pixelmatch).
 
-Written for [Blood](https://blood-lang.org/) 0.0.22. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
+Written for [Blood](https://blood-lang.org/) 0.0.23. The `just` commands here run in a checkout of [the repository](https://github.com/mizchi/blood_libs).
 
 ```sh
 blood pkg add github:mizchi/blood_libs@pixelmatch-v0.1.0 --path pkgs/pixelmatch --caps Scheduler
@@ -37,6 +37,17 @@ provide { std.tasks.PoolTasks } {
 ```
 
 It runs on a single thread if the input has fewer than 65,536 pixels or only 1 row, or if the pool is 1 wide. The whole input is shared read-only, so the pixels needed to detect anti-aliasing can be read above and below the rows of a task as well. The outputs of the tasks do not overlap. See also [the results of `just ports-bench` and how they are measured](../../bench/PORTS.md).
+
+## Speed
+
+With the RGBA8 function of the original in MoonBit as 1, on one thread and an image of 1920 × 1080 (Apple M5). Above 1, the port is faster.
+
+| What is measured | Speed |
+| --- | ---: |
+| Count the pixels that differ | 1.1–2.9 |
+| Draw them too | 1.9–4.1 |
+
+[How it was measured](../../bench/PORTS.md).
 
 ## Licence
 

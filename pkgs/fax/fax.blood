@@ -41,23 +41,71 @@ const BOTH: [str; 2] = [
 
 const LONGEST: u64 = 13
 
+// LONGEST ビットから、符号の番号と長さを引く表。0 は、そのような符号がないこと。
+priv const WHITE_RUNS: Vec<u16> = table(WHITE)
+priv const BLACK_RUNS: Vec<u16> = table(BLACK)
+priv fn table(own: [str]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.filled(1 << LONGEST, 0u16)
+    let k = 0u16
+    for code in codes(own) {
+        k += 1
+        let rest = LONGEST - code.length
+        for i in code.bits << rest..(code.bits + 1) << rest { out[i] = k << 4 | code.length.to_u16() }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Code { bits: u64, length: u64 }
+
+// 番号から引く符号。
+priv const WHITE_CODES: Vec<Code> = codes(WHITE)
+priv const BLACK_CODES: Vec<Code> = codes(BLACK)
+priv fn codes(own: [str]) -> Vec<Code> {
+    let out: Vec<Code> = []
+    for lines in [own, BOTH] { for line in lines { for code in line.split(" ") { out.push(code_of(code)) } } }
+    out
+}
+priv fn code_of(text: str) -> Code {
+    let digits: [u8] = text
+    let bits = 0u64
+    for c in digits { bits = bits << 1 | (c - '0').to_u64() }
+    Code { bits, length: digits.len }
+}
+
+// 上の行の変わり目とのずれが -3 から 3 のときの符号と、始めの 7 ビットから引く「ずれ + 3」と長さの表。
+priv const SHIFT_CODES: Vec<Code> = [code_of(c) for c in ["0000010", "000010", "010", "1", "011", "000011", "0000011"]]
+priv const SHIFTS: [u8; 128] = make_shifts()
+priv fn make_shifts() -> [u8; 128] {
+    let out: [u8; 128] = [0; 128]
+    for k in 0u64..7 {
+        let code = SHIFT_CODES[k]
+        for i in code.bits << 7 - code.length..(code.bits + 1) << 7 - code.length { out[i] = (k << 4 | code.length).to_u8() }
+    }
+    out
+}
+
 /// Reads a Group 4 image. Stops after `rows` rows, or before at the mark for the end.
 pub fn decode_g4(data: [u8], width: u64, rows: u64) -> Vec<u8> fails { Error } {
-    let d = Decoder { width, white: table(WHITE), black: table(BLACK) }
-    // 上の行の、色の変わる位置。
+    let d = Decoder { width }
+    // 上の行と今の行の、色の変わる位置。
     let above: Vec<u64> = []
+    let changes: Vec<u64> = []
     while d.row < rows {
         if width == 0 { fail .Malformed { row: 0 } }
         if peek(data, d.at, 12) == 1 { return d.out }
-        above = d.two_dimensional(data, above)?
-        d.paint(above)
+        changes.clear()
+        d.two_dimensional(data, above, mut changes)?
+        d.paint(changes)
+        std.mem.swap(mut above, mut changes)
     }
     d.out
 }
 
 /// Reads a Group 3 image whose rows are all one-dimensional. Stops after `rows` rows, or before at the mark for the end.
 pub fn decode_g3(data: [u8], width: u64, rows: u64) -> Vec<u8> fails { Error } {
-    let d = Decoder { width, white: table(WHITE), black: table(BLACK) }
+    let d = Decoder { width }
+    let changes: Vec<u64> = []
     while d.row < rows {
         if width == 0 { fail .Malformed { row: 0 } }
         d.end_of_line(data)?
@@ -66,7 +114,7 @@ pub fn decode_g3(data: [u8], width: u64, rows: u64) -> Vec<u8> fails { Error } {
             for _ in 0..5 { d.end_of_line(data)? }
             return d.out
         }
-        let changes: Vec<u64> = []
+        changes.clear()
         let at = 0u64
         while at < width {
             let black = changes.len() % 2 == 1
@@ -80,43 +128,23 @@ pub fn decode_g3(data: [u8], width: u64, rows: u64) -> Vec<u8> fails { Error } {
 
 priv struct Decoder {
     width: u64
-    white: Vec<u16>
-    black: Vec<u16>
     out: Vec<u8> = []
     row: u64 = 0
     // 次に読むビット。
     at: u64 = 0
 }
 
-// 終わりを越えたところは 0 とみなす。
-priv fn peek(data: [u8], at: u64, count: u64) -> u64 {
+// i 番目からの 8 バイト。終わりを越えたところは 0 とみなす。
+@inline(always)
+priv fn load(data: [u8], i: u64) -> u64 { if i + 8 <= data.len { std.bytes.load_u64_be(data, i) } else { load_end(data, i) } }
+priv fn load_end(data: [u8], i: u64) -> u64 {
     let n = 0u64
-    for i in at / 8..at / 8 + 3 { n = n << 8 | if i < data.len { data[i].to_u64() } else { 0 } }
-    n >> 24 - at % 8 - count & ((1 << count) - 1)
-}
-
-// LONGEST ビットから、符号の番号と長さを引く表。0 は、そのような符号がないこと。
-priv fn table(codes: [str]) -> Vec<u16> {
-    let out: Vec<u16> = Vec.filled(1 << LONGEST, 0u16)
-    let k = 0u16
-    for lines in [codes, BOTH] {
-        for line in lines {
-            for code in line.split(" ") {
-                k += 1
-                let (from, step) = (value(code) << LONGEST - code.len, 1u64 << LONGEST - code.len)
-                for i in from..from + step { out[i] = k << 4 | code.len.to_u16() }
-            }
-        }
-    }
-    out
-}
-
-priv fn value(code: str) -> u64 {
-    let d: [u8] = code
-    let n = 0u64
-    for c in d { n = n << 1 | (c - '0').to_u64() }
+    for k in i..i + 8 { n = n << 8 | if k < data.len { data[k].to_u64() } else { 0 } }
     n
 }
+
+@inline(always)
+priv fn peek(data: [u8], at: u64, count: u64) -> u64 { load(data, at / 8) << at % 8 >> 64 - count }
 
 priv fn Decoder.skip(mut d: Decoder, data: [u8], count: u64) fails { Error } {
     d.at += count
@@ -125,9 +153,10 @@ priv fn Decoder.skip(mut d: Decoder, data: [u8], count: u64) fails { Error } {
 
 // from から始まる同じ色の並びの終わり。
 priv fn Decoder.run(mut d: Decoder, data: [u8], from: u64, black: bool) -> u64 fails { Error } {
+    let runs: [u16] = if black { BLACK_RUNS } else { WHITE_RUNS }
     let to = from
     loop {
-        let found = (if black { d.black } else { d.white })[peek(data, d.at, LONGEST)].to_u64()
+        let found = runs[peek(data, d.at, LONGEST)].to_u64()
         if found == 0 { fail .Malformed { row: d.row } }
         d.skip(data, found & 15)?
         let k = (found >> 4) - 1
@@ -145,9 +174,8 @@ priv fn Decoder.end_of_line(mut d: Decoder, data: [u8]) fails { Error } {
     d.skip(data, 1)?
 }
 
-// 上の行との違いで書いた行の、色の変わる位置。
-priv fn Decoder.two_dimensional(mut d: Decoder, data: [u8], above: [u64]) -> Vec<u64> fails { Error } {
-    let changes: Vec<u64> = []
+// 上の行との違いで書いた行の、色の変わる位置を changes に足す。
+priv fn Decoder.two_dimensional(mut d: Decoder, data: [u8], above: [u64], mut changes: Vec<u64>) fails { Error } {
     let (at, k, start) = (0u64, 0u64, true)
     while at < d.width {
         let black = changes.len() % 2 == 1
@@ -157,13 +185,13 @@ priv fn Decoder.two_dimensional(mut d: Decoder, data: [u8], above: [u64]) -> Vec
         if (k % 2 == 1) != black { k += 1 }
         let turn = if k < above.len { above[k] } else { d.width }
         let code = peek(data, d.at, 7)
-        // 右への近さと、左への近さと、符号の長さ。
-        let (right, left, length): (u64, u64, u64) = if code >= 64 { (0, 0, 1) } else if code >> 4 == 3 { (1, 0, 3) } else if code >> 4 == 2 { (0, 1, 3) }
-            else if code >> 1 == 3 { (2, 0, 6) } else if code >> 1 == 2 { (0, 2, 6) } else if code == 3 { (3, 0, 7) } else if code == 2 { (0, 3, 7) } else { (0, 0, 0) }
-        if length > 0 {
-            d.skip(data, length)?
-            if turn + right > d.width || turn + right < at + left || turn + right == at + left && !start { fail .Malformed { row: d.row } }
-            at = turn + right - left
+        let found = SHIFTS[code].to_u64()
+        if found > 0 {
+            d.skip(data, found & 15)?
+            // 3 だけ右にずらして、負の数を避ける。
+            let to = turn + (found >> 4)
+            if to > d.width + 3 || to < at + 3 || to == at + 3 && !start { fail .Malformed { row: d.row } }
+            at = to - 3
             changes.push(at)
         } else if code >> 4 == 1 {
             d.skip(data, 3)?
@@ -179,69 +207,104 @@ priv fn Decoder.two_dimensional(mut d: Decoder, data: [u8], above: [u64]) -> Vec
         start = false
     }
     while changes.len() > 0 && changes[changes.len() - 1] == d.width { let _ = changes.try_pop() }
-    changes
 }
 
 priv fn Decoder.paint(mut d: Decoder, changes: [u64]) {
-    let base = d.out.len()
-    for _ in 0..(d.width + 7) / 8 { d.out.push(0) }
+    let base = 8 * d.out.len()
+    d.out.resize_u8(d.out.len() + (d.width + 7) / 8, 0)
     for i in 0..(changes.len + 1) / 2 {
-        let to = if 2 * i + 1 < changes.len { changes[2 * i + 1] } else { d.width }
-        for x in changes[2 * i]..to { d.out[base + x / 8] |= 128 >> (x % 8).to_u8() }
+        fill(mut d.out, base + changes[2 * i], base + if 2 * i + 1 < changes.len { changes[2 * i + 1] } else { d.width })
     }
     d.row += 1
 }
 
+// from から to の手前までのビットを 1 にする。
+priv fn fill(mut out: [u8], from: u64, to: u64) {
+    if from >= to { return }
+    let (first, last) = (from / 8, (to - 1) / 8)
+    let head = 255u8 >> (from % 8).to_u8()
+    let tail = 255u8 << (7 - (to - 1) % 8).to_u8()
+    if first == last { out[first] |= head & tail; return }
+    out[first] |= head
+    for i in first + 1..last { out[i] = 255 }
+    out[last] |= tail
+}
+
 /// Writes a Group 4 image with the mark for the end.
 pub fn encode_g4(pixels: [u8], width: u64) -> Vec<u8> requires width > 0 && pixels.len % ((width + 7) / 8) == 0 {
-    let w = Writer { white: codes(WHITE), black: codes(BLACK) }
+    let w = Writer {}
     let above: Vec<u64> = []
+    let changes: Vec<u64> = []
     let stride = (width + 7) / 8
     for row in 0..pixels.len / stride {
-        let line = pixels[row * stride..(row + 1) * stride]
-        let changes: Vec<u64> = []
-        for x in 0..width {
-            let black = line[x / 8] >> 7 - (x % 8).to_u8() & 1 == 1
-            if black != (changes.len() % 2 == 1) { changes.push(x) }
-        }
+        changes.clear()
+        find_changes(pixels[row * stride..(row + 1) * stride], width, mut changes)
         w.row(changes, above, width)
-        above = changes
+        std.mem.swap(mut above, mut changes)
     }
-    w.put("000000000001000000000001")
-    while w.count % 8 > 0 { w.put("0") }
-    w.out
+    w.put(Code { bits: 0x001001, length: 24 })
+    w.finish()
+}
+
+// 色の変わる位置。左隣との排他的論理和で、64 画素ずつ調べる。
+priv fn find_changes(line: [u8], width: u64, mut changes: Vec<u64>) {
+    let last = 0u64
+    let start = 0u64
+    while start < width {
+        let pixels = load(line, start / 8)
+        let edges = pixels ^ (pixels >> 1 | last << 63)
+        while edges != 0 {
+            let x = edges.leading_zeros()
+            if start + x >= width { return }
+            changes.push(start + x)
+            edges &= ~(1u64 << 63 - x)
+        }
+        last = pixels & 1
+        start += 64
+    }
 }
 
 priv struct Writer {
-    white: Vec<str>
-    black: Vec<str>
     out: Vec<u8> = []
-    count: u64 = 0
+    size: u64 = 0
+    // まだ out にない、上に詰めた used ビット。put の合間は 32 より少ない。
+    bits: u64 = 0
+    used: u64 = 0
 }
 
-priv fn codes(own: [str]) -> Vec<str> {
-    let out: Vec<str> = []
-    for lines in [own, BOTH] { for line in lines { for code in line.split(" ") { out.push(code.clone()) } } }
-    out
-}
-
-priv fn Writer.put(mut w: Writer, code: str) {
-    let d: [u8] = code
-    for c in d {
-        if w.count % 8 == 0 { w.out.push(0) }
-        if c == '1' { w.out[w.count / 8] |= 128 >> (w.count % 8).to_u8() }
-        w.count += 1
+// 長さは 32 まで。
+@inline(always)
+priv fn Writer.put(mut w: Writer, code: Code) {
+    w.bits |= code.bits << 64 - w.used - code.length
+    w.used += code.length
+    if w.used >= 32 {
+        w.flush()
+        w.size += 4
+        w.bits <<= 32
+        w.used -= 32
     }
+}
+
+priv fn Writer.flush(mut w: Writer) {
+    if w.size + 8 > w.out.len() { w.out.resize_u8(2 * w.out.len() + 64, 0) }
+    w.out.put_u64_be(w.size, w.bits)
+}
+
+priv fn Writer.finish(move w: Writer) -> Vec<u8> {
+    w.flush()
+    w.out.truncate(w.size + (w.used + 7) / 8)
+    w.out
 }
 
 priv fn Writer.run(mut w: Writer, black: bool, length: u64) {
+    let codes: [Code] = if black { BLACK_CODES } else { WHITE_CODES }
     let left = length
     while left >= 64 {
         let n = std.num.min(left / 64, 40)
-        w.put(if black { w.black[63 + n].clone() } else { w.white[63 + n].clone() })
+        w.put(codes[63 + n])
         left -= 64 * n
     }
-    w.put(if black { w.black[left].clone() } else { w.white[left].clone() })
+    w.put(codes[left])
 }
 
 priv fn Writer.row(mut w: Writer, changes: [u64], above: [u64], width: u64) {
@@ -254,15 +317,15 @@ priv fn Writer.row(mut w: Writer, changes: [u64], above: [u64], width: u64) {
         let turn = if k < above.len { above[k] } else { width }
         let next = if done < changes.len { changes[done] } else { width }
         if k + 1 < above.len && above[k + 1] < next {
-            w.put("0001")
+            w.put(Code { bits: 1, length: 4 })
             at = above[k + 1]
         } else if next + 3 >= turn && next <= turn + 3 {
-            w.put(["0000010", "000010", "010", "1", "011", "000011", "0000011"][next + 3 - turn])
+            w.put(SHIFT_CODES[next + 3 - turn])
             at = next
             done += 1
         } else {
             let after = if done + 1 < changes.len { changes[done + 1] } else { width }
-            w.put("001")
+            w.put(Code { bits: 1, length: 3 })
             w.run(done % 2 == 1, next - at)
             w.run(done % 2 == 0, after - next)
             at = after

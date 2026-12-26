@@ -9,40 +9,56 @@ pub enum Error {
 
 priv const HEX: [u8; 16] = b"0123456789ABCDEF"
 
+// そのまま書ける字と、行末でなければそのまま書ける空白。
+priv const AS_IS: [bool; 256] = make_as_is()
+priv fn make_as_is() -> [bool; 256] {
+    let out: [bool; 256] = [false; 256]
+    for c in 32..127 { out[c] = true }
+    let (equals, tab): (u8, u8) = ('=', '\t')
+    out[equals.to_u64()] = false
+    out[tab.to_u64()] = true
+    out
+}
+
 /// Encodes with lines of at most 76 characters. In text, CR LF stays a line end;
 /// with `binary` it is escaped like any other byte, and a lone CR or LF always is.
 pub fn encode(data: [u8], binary: bool = false) -> str {
-    let out: str = ""
+    let out: Vec<u8> = Vec.with_capacity(data.len() + data.len() / 16 + 16)
     let column: u64 = 0
     let i: u64 = 0
     while i < data.len() {
-        let c = data[i]
+        // 行の最後の桁は、次で行が終わるかどうかによるので、1 字ずつの方で見る。
+        let stop = std.num.min(data.len(), i + (75 - std.num.min(column, 75)))
+        let j = i
+        while j < stop && AS_IS[data[j].to_u64()] { j += 1 }
+        // 行末の空白は配送の途中で消されうる。
+        if j > i && data[j - 1] <= ' ' && (j == data.len() || line_ends(data, j)) { j -= 1 }
+        if j > i {
+            out.push_bytes(data[i..j])
+            column += j - i
+            i = j
+            continue
+        }
         if !binary && line_ends(data, i) {
-            out.push("\r\n")
+            out.push_bytes(b"\r\n")
             column = 0
             i += 2
             continue
         }
+        let c = data[i]
         let ends = i + 1 == data.len() || line_ends(data, i + 1)
         let last = ends && (!binary || i + 1 == data.len())
-        // 行末の空白は配送の途中で消されうる。
-        let plain = c > 32 && c < 127 && c != '=' || (c == ' ' || c == '\t') && !ends
+        let plain = AS_IS[c.to_u64()] && !(c <= ' ' && ends)
         let width: u64 = if plain { 1 } else { 3 }
         if column + width > (if last { 76 } else { 75 }) {
-            out.push("=\r\n")
+            out.push_bytes(b"=\r\n")
             column = 0
         }
-        if plain {
-            out.push_char(std.text.Char(c.to_u32()))
-        } else {
-            out.push("=")
-            out.push_char(std.text.Char(HEX[(c >> 4).to_u64()].to_u32()))
-            out.push_char(std.text.Char(HEX[(c & 15).to_u64()].to_u32()))
-        }
+        if plain { out.push(c) } else { out.push_bytes(['=', HEX[(c >> 4).to_u64()], HEX[(c & 15).to_u64()]]) }
         column += width
         i += 1
     }
-    out
+    out.into_str() ?? ""
 }
 
 priv fn line_ends(data: [u8], at: u64) -> bool { at + 1 < data.len() && data[at] == '\r' && data[at + 1] == '\n' }

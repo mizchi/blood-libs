@@ -22,7 +22,7 @@ import suites
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-OUT = ROOT / ".blood/oracle"
+OUT = ROOT / "dist/crates/oracle"
 
 
 def itertools():

@@ -4,21 +4,48 @@ namespace cobs
 
 /// Appends the encoded packet, without the closing zero.
 pub fn encode_into(data: [u8], mut out: Vec<u8>) {
-    // 各区間の先頭に「次の 0 までの距離」を置く。長さは後で分かるので、場所だけ先に取る。
-    let head = out.len()
-    out.push(1)
-    for i in 0..data.len() {
-        if data[i] == 0 { head = out.len(); out.push(1); continue }
-        out.push(data[i])
-        out[head] += 1
-        if out[head] == 255 && i + 1 < data.len() { head = out.len(); out.push(1) }
-    }
+    // 8 バイトずつ写すので、最後に書く語の分だけ余らせておき、後で切る。
+    let from = out.len()
+    out.resize_u8(from + room(data.len()) + 8, 0)
+    let len = write(data, mut out.slice_mut(from, out.len()))
+    out.truncate(from + len)
 }
 
 pub fn encode(data: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity<u8>(data.len() + data.len() / 254 + 1)
+    let out = Vec.with_capacity<u8>(room(data.len()) + 8)
     encode_into(data, mut out)
     out
+}
+
+// 符号化した長さの上限。
+priv fn room(len: u64) -> u64 { len + len / 254 + 1 }
+
+priv fn write(data: [u8], mut out: [u8]) -> u64 {
+    let (at, to) = (0u64, 0u64)
+    loop {
+        // 0 が続く所は、語で読むより 1 つずつの方が速い。
+        while at < data.len && data[at] == 0 { out[to] = 1; at += 1; to += 1 }
+        // 各区間の先頭に「次の 0 までの距離」を置く。254 バイトのうちに 0 が無ければ、そこで区切る。
+        let end = std.num.min(at + 254, data.len)
+        let head = to
+        to += 1
+        let zero = false
+        while !zero && at + 8 <= end {
+            let word = std.bytes.load_u64_le(data, at)
+            std.bytes.store_u64_le_slice(mut out, to, word)
+            let marks = word.wrapping_sub(0x0101010101010101) & ~word & 0x8080808080808080
+            zero = marks != 0
+            let n = if zero { marks.trailing_zeros() / 8 } else { 8 }
+            at += n
+            to += n
+        }
+        while !zero && at < end {
+            zero = data[at] == 0
+            if !zero { out[to] = data[at]; at += 1; to += 1 }
+        }
+        out[head] = (to - head).to_u8()
+        if zero { at += 1 } else if at == data.len { return to }
+    }
 }
 
 /// Decodes one packet, given without its closing zero.

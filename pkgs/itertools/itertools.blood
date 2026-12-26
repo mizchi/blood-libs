@@ -157,45 +157,63 @@ pub fn intersperse<T: Clone>(xs: [T], sep: T) -> Vec<T> {
 
 /// Merges sorted lists into one sorted list. Equal items keep the order of their lists.
 pub fn kmerge<T: Ord + Clone>(lists: [Vec<T>]) -> Vec<T> {
-    let total: u64 = 0
-    // heap[i] は (リスト番号, 次の添字)。先頭が最小。
-    let heap: Vec<(u64, u64)> = []
+    let total = 0u64
+    // 残りのあるリストの、先頭の要素と次の添字。
+    let fronts: Vec<T> = []
+    let rest: Vec<(u64, u64)> = []
     for i in 0..lists.len() {
         total += lists[i].len()
-        if lists[i].len() > 0 { heap.push((i, 0)) }
+        if lists[i].len() > 0 { fronts.push(lists[i][0].clone()); rest.push((i, 1)) }
     }
-    let i = heap.len() / 2
-    while i > 0 { i -= 1; sift(lists, mut heap, i) }
+    // 勝ち抜き戦の表。試合 i の勝者は試合 i / 2 へ進み、前のリストほど左にいる。
+    // 敗者を残しておけば、先頭が替わったリストの道筋だけを、1 段 1 度の比較でやり直せる。
+    let size = 1u64
+    while size < fronts.len() { size *= 2 }
+    let winners: Vec<u64> = [if i >= size && i - size < fronts.len() { i - size } else { NOBODY } for i in 0..2 * size]
+    let losers: Vec<u64> = Vec.filled(size, NOBODY)
+    for k in 1..size {
+        let i = size - k
+        winners[i] = winner(fronts, winners[2 * i], winners[2 * i + 1])
+        losers[i] = winners[2 * i] ^ winners[2 * i + 1] ^ winners[i]
+    }
+    let top = winners[1]
     let out: Vec<T> = Vec.with_capacity(total)
-    while heap.len() > 0 {
-        let (list, at) = heap[0]
-        out.push(lists[list][at].clone())
-        if at + 1 < lists[list].len() { heap[0] = (list, at + 1) } else {
-            let _ = heap.swap_remove(0) ?? (0, 0)
+    while top < fronts.len() {
+        let (list, at) = rest[top]
+        let i = size + top
+        if at < lists[list].len() {
+            // 末尾に足したものと入れ替えて取り出す。
+            fronts.push(lists[list][at].clone())
+            let .Ok(x) = try fronts.swap_remove(top) else { break }
+            out.push(move x)
+            rest[top] = (list, at + 1)
+        } else {
+            out.push(fronts[top].clone())
+            top = NOBODY
         }
-        sift(lists, mut heap, 0)
+        while i > 1 {
+            let other = losers[i / 2]
+            let (front, back) = if i % 2 == 1 { (other, top) } else { (top, other) }
+            let best = winner(fronts, front, back)
+            losers[i / 2] = other ^ top ^ best
+            top = best
+            i = i / 2
+        }
     }
     out
 }
 
-priv fn before<T: Ord>(lists: [Vec<T>], a: (u64, u64), b: (u64, u64)) -> bool {
-    match lists[a.0][a.1].cmp(lists[b.0][b.1]) {
-        .Less => true
-        .Equal => a.0 < b.0
-        .Greater => false
-    }
-}
+// 使い切ったリストの代わり。
+priv const NOBODY: u64 = 0xffff_ffff_ffff_ffff
 
-priv fn sift<T: Ord>(lists: [Vec<T>], mut heap: Vec<(u64, u64)>, start: u64) {
-    let i = start
-    loop {
-        let child = i * 2 + 1
-        if child >= heap.len() { return }
-        if child + 1 < heap.len() && before(lists, heap[child+1], heap[child]) { child += 1 }
-        if !before(lists, heap[child], heap[i]) { return }
-        heap.swap(i, child)
-        i = child
-    }
+// 先に出す方のリスト。同じなら前のリスト。
+@inline(always) @overflow(wrap)
+priv fn winner<T: Ord>(fronts: [T], front: u64, back: u64) -> u64 {
+    if back >= fronts.len() { return front }
+    if front >= fronts.len() { return back }
+    // どちらが勝つかは読めない。分岐に直されないよう、比べた結果を隠してから選ぶ。
+    let late: u64 = if fronts[back].cmp(fronts[front]) == .Less { 0xffff_ffff_ffff_ffff } else { 0 }
+    front ^ (front ^ back) & late.black_box()
 }
 
 /// The first item for each key, in order of appearance.

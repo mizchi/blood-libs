@@ -4,8 +4,10 @@ namespace strsim
 // std.text.damerau_levenshtein は候補の絞り込み用で、バイト単位の OSA 距離を上限付きで返す。
 
 priv fn scalars(s: str) -> Vec<u32> {
+    let bytes: [u8] = s
     let out: Vec<u32> = Vec.with_capacity(s.len())
-    for c: u32 in s.chars() { out.push(c) }
+    if bytes.all({ b => b < 128 }) { for b in bytes { out.push(b.to_u32()) } }
+    else { for c: u32 in s.chars() { out.push(c) } }
     out
 }
 
@@ -22,22 +24,29 @@ pub fn hamming(a: str, b: str) -> Option<u64> {
 pub fn levenshtein(a: str, b: str) -> u64 { distance(scalars(a), scalars(b)) }
 
 // 共通の先頭と末尾は距離に影響しない。残りを 1 行分の表で計算する。
+// 左隣の結果を待つ計算が短いほど速いので、left は最後に比べる。swap_distance も同じ。
+@overflow(wrap)
 priv fn distance(xs: [u32], ys: [u32]) -> u64 {
     let lo: u64 = 0
     let (m, n) = (xs.len(), ys.len())
     while lo < m && lo < n && xs[lo] == ys[lo] { lo += 1 }
     while m > lo && n > lo && xs[m-1] == ys[n-1] { m -= 1; n -= 1 }
-    let row: Vec<u64> = [j for j in 0..=n - lo]
+    let rest = ys[lo..n]
+    // 表の左端の列は持たず、left で渡す。
+    let row: Vec<u64> = [j + 1 for j in 0..rest.len()]
+    let left = rest.len()
     for i in lo..m {
-        let corner = row[0]
-        row[0] = i - lo + 1
-        for j in 1..=n - lo {
-            let swap = corner + if xs[i] == ys[lo+j-1] { 0 } else { 1 }
-            corner = row[j]
-            row[j] = std.num.min(swap, std.num.min(corner, row[j-1]) + 1)
+        let x = xs[i]
+        let corner = i - lo
+        left = corner + 1
+        for j in 0..rest.len() {
+            let up = row[j]
+            left = std.num.min(std.num.min(corner + if x == rest[j] { 0 } else { 1 }, up + 1), left + 1)
+            corner = up
+            row[j] = left
         }
     }
-    row[n-lo]
+    left
 }
 
 /// Optimal string alignment: Levenshtein plus swaps of neighbours, editing no substring twice.
@@ -67,39 +76,52 @@ pub fn osa_distance(a: str, b: str) -> u64 {
 /// the two characters, so the triangle inequality holds.
 pub fn damerau_levenshtein(a: str, b: str) -> u64 { swap_distance(scalars(a), scalars(b)) }
 
-// Zhao と Sahni の線形領域版。swapped[j] は ys[j] と直前に一致した行の一つ左上の距離、
-// corner は現在の行で最後に一致した列の一つ左上の距離を持つ。
+// ys の 1 文字と、Zhao と Sahni の線形領域版がその列に要るもの。
+@derive(Copy)
+priv struct Column {
+    y: u32
+    // 1 つ上と 2 つ上の行の距離。
+    up: u64
+    up2: u64
+    // y と直前に一致した行と、その 1 つ上の行の 2 つ左の距離。
+    row: u64
+    swapped: u64
+}
+
+// どの文字が一致するかは予測できないので、内側のループは分岐を使わずに書く。桁があふれるほどの長さは来ない。
+@overflow(wrap)
 priv fn swap_distance(xs: [u32], ys: [u32]) -> u64 {
-    let n = ys.len()
-    let far = std.num.max(xs.len(), n) + 1
-    let swapped: Vec<u64> = Vec.filled(n + 1, far)
-    let prev: Vec<u64> = Vec.filled(n + 1, far)
-    let row: Vec<u64> = [j for j in 0..=n]
-    let seen = Map.new<u32, u64>()
-    for i in 1..=xs.len() {
-        std.mem.swap(mut row, mut prev)
-        let above = row[0]
-        row[0] = i
-        let corner = far
-        let col: u64 = 0
-        for j in 1..=n {
-            let same = xs[i-1] == ys[j-1]
-            let best = std.num.min(prev[j-1] + if same { 0 } else { 1 }, std.num.min(prev[j], row[j-1]) + 1)
-            if same {
-                col = j
-                swapped[j] = if j > 1 { prev[j-2] } else { far }
-                corner = above
-            } else {
-                let last = seen.lookup(ys[j-1]) ?? 0
-                if col > 0 && j - col == 1 { best = std.num.min(best, swapped[j] + i - last) }
-                else if last > 0 && i - last == 1 { best = std.num.min(best, corner + j - col) }
-            }
-            above = row[j]
-            row[j] = best
+    let far = std.num.max(xs.len(), ys.len()) + 1
+    let columns: Vec<Column> = [Column { y: ys[j], up: j + 1, up2: far, row: 0, swapped: far } for j in 0..ys.len()]
+    let left: u64 = ys.len()
+    // 行を 2 から数え、row の 0 が 1 つ上の行に見えないようにする。
+    for i in 2..xs.len() + 2 {
+        let x = xs[i - 2]
+        // diag は左上、diag2 はその左、above は 2 つ上の行の左。
+        let (diag2, diag, above) = (far, i - 2, if i == 2 { far } else { i - 3 })
+        left = i - 1
+        // この行で最後に一致した列と、その 2 つ上の行の左の距離。
+        let (col, corner): (u64, u64) = (0, far)
+        let j: u64 = 0
+        for c in mut columns {
+            j += 1
+            let same = x == c.y
+            let best = std.num.min(diag, c.up) + 1
+            if col > 0 && col + 1 == j { best = std.num.min(best, c.swapped + i - c.row) }
+            if c.row + 1 == i { best = std.num.min(best, corner + j - col) }
+            left = if same { diag } else { std.num.min(best, left + 1) }
+            corner = if same { above } else { corner }
+            col = if same { j } else { col }
+            above = c.up2
+            c.up2 = c.up
+            c.row = if same { i } else { c.row }
+            c.swapped = if same { diag2 } else { c.swapped }
+            diag2 = diag
+            diag = c.up
+            c.up = left
         }
-        seen.insert(xs[i-1], i)
     }
-    row[n]
+    left
 }
 
 priv fn normalized(d: u64, longest: u64) -> f64 {
@@ -124,14 +146,18 @@ priv fn jaro_scalars(xs: [u32], ys: [u32]) -> f64 {
     if xs.len() == 0 && ys.len() == 0 { return 1.0 }
     if xs.len() == 0 || ys.len() == 0 { return 0.0 }
     let reach = std.num.max(std.num.max(xs.len(), ys.len()) / 2, 1) - 1
-    let used: Vec<bool> = Vec.filled(ys.len(), false)
-    let matched: Vec<u32> = []
+    // 一致した文字は、どの文字とも違う値に置き換えて、2 度使わないようにする。
+    let used = std.u32.MAX
+    let rest: Vec<u32> = Vec.with_capacity(ys.len())
+    for y in ys { rest.push(y) }
+    let matched: Vec<u32> = Vec.with_capacity(xs.len())
     for i in 0..xs.len() {
         let end = std.num.min(ys.len(), i + reach + 1)
+        let x = xs[i]
         for j in i - std.num.min(i, reach)..end {
-            if !used[j] && xs[i] == ys[j] {
-                used[j] = true
-                matched.push(xs[i])
+            if rest[j] == x {
+                rest[j] = used
+                matched.push(x)
                 break
             }
         }
@@ -139,7 +165,7 @@ priv fn jaro_scalars(xs: [u32], ys: [u32]) -> f64 {
     if matched.is_empty() { return 0.0 }
     let (k, moved): (u64, u64) = (0, 0)
     for j in 0..ys.len() {
-        if used[j] {
+        if rest[j] == used {
             if ys[j] != matched[k] { moved += 1 }
             k += 1
         }

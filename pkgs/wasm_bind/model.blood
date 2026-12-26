@@ -1,0 +1,148 @@
+namespace wasm_bind
+
+/// A Blood file to read.
+pub struct Source { path: str, text: str }
+
+/// Why something can't cross, and where it is written.
+@derive(Eq, Show)
+pub struct Error { path: str, line: u64, column: u64, reason: str }
+
+@derive(Copy, Eq)
+priv enum Number { U8, U16, U32, U64, I8, I16, I32, I64, F32, F64 }
+
+@derive(Copy, Eq)
+priv enum Shape {
+    Unit, Bool, Number, Text
+    /// `std.bytes.Bytes`.
+    Bytes
+    /// `std.text.Char`: a text of one character.
+    Char
+    /// `std.json.Value`: what JSON can say.
+    Json
+    /// `Vec<T>`, or `[T]` when `slice` is set.
+    List
+    /// `[T; N]`.
+    Array
+    Maybe, Tuple, Map, Set
+    /// A function: its parameters, then its result.
+    Call
+    /// A type of the sources, `Module.types[def]`.
+    Named
+    /// Not looked up yet.
+    Name
+}
+
+priv struct Type {
+    shape: Shape
+    args: Vec<Type> = []
+    number: Number = .U8
+    /// Whether 64-bit integers cross as `bigint`.
+    big: bool = false
+    slice: bool = false
+    /// Whether it is spelled `view`.
+    view: bool = false
+    len: u64 = 0
+    def: u64 = 0
+    name: str = ""
+    at: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Mode { Read, Change, Move }
+
+priv struct Param {
+    name: str
+    type: Type
+    mode: Mode = .Read
+    /// The default, written in JavaScript.
+    default: Option<str> = .None
+    doc: str = ""
+}
+
+priv struct Variant { name: str, fields: Vec<Param>, positional: bool, doc: str }
+
+@derive(Copy, Eq)
+priv enum Form {
+    /// A struct with public fields only: a plain object.
+    Record
+    /// An enum: one of its names, or an object with a `tag`.
+    Choice
+    /// Anything that JavaScript holds by number: an object of a class.
+    Class
+}
+
+priv struct Def {
+    name: str
+    path: str
+    doc: str
+    form: Form
+    fields: Vec<Param> = []
+    variants: Vec<Variant> = []
+    /// Whether no variant has fields.
+    plain: bool = false
+    source: u64
+    at: u64
+    big: bool = false
+    /// Whether it has to cross as a value.
+    keep: bool = false
+    /// Whether its private fields couldn't be read.
+    unread: bool = false
+    /// Whether its fields look into what it was made from.
+    borrows: bool = false
+    /// Why it is an object.
+    why: str = ""
+    /// Why values of it can't cross, or empty.
+    refused: str = ""
+}
+
+priv struct Function {
+    /// The type before the dot, or empty.
+    owner: str
+    name: str
+    path: str
+    params: Vec<Param>
+    result: Type
+    fails: Vec<Type>
+    needs: Vec<str>
+    doc: str
+    source: u64
+    at: u64
+    big: bool = false
+    /// Why it can't cross, or empty.
+    refused: str = ""
+}
+
+priv struct Service { name: str, path: str, doc: str, ops: Vec<Function>, source: u64, at: u64 }
+
+/// A constant that is a literal, written in JavaScript.
+priv struct Constant { name: str, value: str, type: str, doc: str }
+
+priv struct Module {
+    space: str = ""
+    doc: str = ""
+    types: Vec<Def> = []
+    /// The types that JavaScript doesn't get to see, for what the others hold.
+    hidden: Vec<Def> = []
+    functions: Vec<Function> = []
+    services: Vec<Service> = []
+    constants: Vec<Constant> = []
+}
+
+priv const NUMBERS: [(str, Number); 10] = [
+    ("u8", .U8), ("u16", .U16), ("u32", .U32), ("u64", .U64), ("i8", .I8), ("i16", .I16), ("i32", .I32), ("i64", .I64)
+    ("f32", .F32), ("f64", .F64)
+]
+
+priv fn number_name(n: Number) -> str {
+    for (name, number) in NUMBERS { if number == n { return name.clone() } }
+    ""
+}
+
+priv fn is_wide(n: Number) -> bool { n == .U64 || n == .I64 }
+
+/// Whether `t` is a list of numbers, which crosses as it lies in memory.
+priv fn is_numbers(t: Type) -> bool {
+    t.shape == .Bytes || ((t.shape == .List || t.shape == .Array) && t.args[0].shape == .Number)
+}
+
+priv fn item_number(t: Type) -> Number { if t.shape == .Bytes { .U8 } else { t.args[0].number } }

@@ -36,7 +36,7 @@ just model-test
 just kv-model
 ```
 
-This uses [verify](https://github.com/anomalyco/blood/tree/v0.0.22/pkg/verify) of Blood. `just test` runs these 4 checks too.
+This uses [verify](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/verify) of Blood. `just test` runs these 4 checks too.
 
 1. [Syncing the parent directory](kv_protocol_tests.blood) is modelled as a state machine with 1 key. A successful write counts as one step, and 12 states and 42 transitions are explored, including power loss before and after the replacement, a failed sync, and reopening. It checks that the recovered value is that of the last update that succeeded. Deletions count as updates too.
 2. Only the model is changed to leave out the sync, and it checks that the shortest counterexample below appears. Then the same operations are run on the current `Store`, with a power loss from `SimDisk`, to confirm that `new` survives.
