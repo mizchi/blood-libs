@@ -18,19 +18,110 @@ priv struct Leaf { section: Section, exception: bool }
 
 /// The rules, keyed by their labels from the right.
 pub struct Rules {
-    priv children: Vec<Map<str, u64>>
-    // * の子。無ければ 0。
-    priv stars: Vec<u64>
-    priv rules: Vec<Option<Leaf>>
+    priv nodes: Vec<Node>
+    // 節とラベルの組から、次の節を引く表。大きさは 2 の累乗で、半分より多くは埋めない。
+    priv edges: Vec<Edge>
+    // 8 バイトを超えるラベルだけを、つなげて置く。
+    priv names: Vec<u8>
 }
+
+// star は * の子。無ければ 0。
+@derive(Copy)
+priv struct Node { star: u32, rule: Option<Leaf> }
+
+// to が 0 なら空き。根は誰の子にもならない。
+@derive(Copy)
+priv struct Edge { word: u64, len: u32, from: u32, to: u32, at: u32 }
 
 @derive(Copy)
 priv struct Match { start: u64, section: Option<Section> }
 
+// name の end の手前にある 1 つのラベル。word は長さと合わせて引く数で、8 バイトまでは元の並びがそのまま分かる。
+// low は、小文字にしても変わらないことが分かっているか。
+@derive(Copy)
+priv struct Label { start: u64, word: u64, low: bool }
+
+@inline(always) @overflow(wrap)
+priv fn label_before(name: [u8], end: u64) -> Label {
+    let (start, word, seen): (u64, u64, u64) = (end, 0, 0)
+    loop {
+        // start の手前の 8 バイト。一番上が start - 1 のバイトで、足りない分は 0。
+        let near: u64 = if start >= 8 { std.bytes.load_u64_le(name, start - 8) }
+            else if start == 0 { 0 }
+            else if name.len() >= 8 { std.bytes.load_u64_le(name, 0) << 64 - 8 * start }
+            else { few(name, start) }
+        let x = near ^ 0x2e2e_2e2e_2e2e_2e2e
+        let dots = ~((x & 0x7f7f_7f7f_7f7f_7f7f) + 0x7f7f_7f7f_7f7f_7f7f | x | 0x7f7f_7f7f_7f7f_7f7f)
+        let count = std.num.min(dots.leading_zeros() / 8, start)
+        if count > 0 {
+            let part = near >> 64 - 8 * count
+            seen |= part & 0x8080_8080_8080_8080 | uppers(part)
+            word = word.rotate_left(29) * 0x9e37_79b9_7f4a_7c15 + part
+            start -= count
+        }
+        if dots != 0 || start == 0 { return Label { start, word, low: seen == 0 } }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn uppers(x: u64) -> u64 {
+    let low = x & 0x7f7f_7f7f_7f7f_7f7f
+    low + 0x3f3f_3f3f_3f3f_3f3f & ~(low + 0x2525_2525_2525_2525) & 0x8080_8080_8080_8080
+}
+
+@cold
+priv fn few(name: [u8], end: u64) -> u64 {
+    let x: u64 = 0
+    for i in 0..end { x |= name[i].to_u64() << 64 - 8 * (end - i) }
+    x
+}
+
+@inline(always) @overflow(wrap)
+priv fn slot(word: u64, len: u64, from: u32) -> u64 {
+    let h = (word ^ from.to_u64() << 40 ^ len) * 0x9e37_79b9_7f4a_7c15
+    h ^ h >> 32
+}
+
+// from の子のうち、label の指すもの。無ければ 0。
+@inline(always)
+priv fn Rules.child(list: Rules, from: u32, word: u64, label: [u8]) -> u32 {
+    let mask = list.edges.len() - 1
+    let i = slot(word, label.len(), from) & mask
+    loop {
+        let e = list.edges[i]
+        if e.to == 0 { return 0 }
+        if e.word == word && e.from == from && e.len.to_u64() == label.len() && (label.len() <= 8 || std.bytes.eq(list.names[e.at.to_u64()..e.at.to_u64() + label.len()], label)) { return e.to }
+        i = i + 1 & mask
+    }
+}
+
+priv fn Rules.connect(mut list: Rules, from: u32, word: u64, label: [u8]) -> u32 {
+    let to = list.nodes.len().to_u32()
+    list.nodes.push(Node { star: 0, rule: .None })
+    if label.len() == 1 && label[0] == '*' { list.nodes[from.to_u64()].star = to }
+    let e = Edge { word, len: label.len().to_u32(), from, to, at: list.names.len().to_u32() }
+    if label.len() > 8 { list.names.push_bytes(label) }
+    if 2 * list.nodes.len() > list.edges.len() {
+        let old = std.mem.take(mut list.edges)
+        list.edges = blank(2 * old.len())
+        for x in old { if x.to != 0 { place(mut list.edges, x) } }
+    }
+    place(mut list.edges, e)
+    to
+}
+
+priv fn blank(size: u64) -> Vec<Edge> { [Edge { word: 0, len: 0, from: 0, to: 0, at: 0 } for _ in 0..size] }
+
+priv fn place(mut edges: Vec<Edge>, e: Edge) {
+    let mask = edges.len() - 1
+    let i = slot(e.word, e.len.to_u64(), e.from) & mask
+    while edges[i].to != 0 { i = i + 1 & mask }
+    edges[i] = e
+}
+
 /// Reads the list in the form it is published in.
 pub fn Rules.parse(text: str) -> Rules fails { Error } {
-    let list = Rules { children: [], stars: [], rules: [] }
-    list.grow()
+    let list = Rules { nodes: [Node { star: 0, rule: .None }], edges: blank(256), names: [] }
     let section: Option<Section> = .None
     let line: u64 = 0
     for row in text.lines_views() {
@@ -51,83 +142,72 @@ pub fn Rules.parse(text: str) -> Rules fails { Error } {
             break
         }
     }
-    if list.children.len() == 1 { fail .Empty }
+    if list.nodes.len() == 1 { fail .Empty }
     list
-}
-
-priv fn Rules.grow(mut list: Rules) {
-    list.children.push(Map.new<str, u64>())
-    list.stars.push(0)
-    list.rules.push(.None)
 }
 
 priv fn Rules.add(mut list: Rules, rule: str, section: Section) -> bool {
     let exception = rule.starts_with("!")
-    let name = if exception { rule[1..rule.len()].clone() } else { rule.clone() }
-    let labels: Vec<str> = [l.clone() for l in name.split(".")]
-    if exception && labels.len() == 1 { return false }
-    for l in labels { if l.is_empty() { return false } }
-    let node: u64 = 0
-    for i in 0..labels.len() {
-        let label = labels[labels.len() - 1 - i]
-        match try list.children[node].get(label) {
-            .Ok(next) => node = next
-            .Err(_) => {
-                let next = list.children.len()
-                if label == "*" { list.stars[node] = next }
-                list.children[node].insert(label.clone(), next)
-                list.grow()
-                node = next
-            }
-        }
+    let skip: u64 = if exception { 1 } else { 0 }
+    let name: [u8] = rule[skip..rule.len()]
+    let dots: u64 = 0
+    for i in 0..name.len() { if name[i] == '.' { dots += 1; if i == 0 || name[i - 1] == '.' { return false } } }
+    if name.is_empty() || name[name.len() - 1] == '.' || exception && dots == 0 { return false }
+    let node: u32 = 0
+    let after = name.len() + 1
+    while after > 0 {
+        let l = label_before(name, after - 1)
+        let label = name[l.start..after - 1]
+        let next = list.child(node, l.word, label)
+        node = if next != 0 { next } else { list.connect(node, l.word, label) }
+        after = l.start
     }
-    list.rules[node] = .Some(Leaf { section, exception })
+    list.nodes[node.to_u64()].rule = .Some(Leaf { section, exception })
     true
 }
 
 priv fn dot(host: [u8]) -> u64 { if host.len() > 0 && host[host.len() - 1] == '.' { 1 } else { 0 } }
 
-// 規則の * は途中にも書けるので、合いうる節をすべて並べて右から進める。
+// 規則の * は途中にも書けるので、合いうる節をすべて持って右から進める。ほとんどの名前では 1 つしかない。
 priv fn Rules.find(list: Rules, host: str, private: bool) -> Option<Match> {
     let b: [u8] = host
     let end = b.len() - dot(host)
     let best = Match { start: 0, section: .None }
-    // from から先が、今の区切りまでに合った節。
-    let nodes: Vec<u64> = [0]
-    let from: u64 = 0
+    let (node, others): (Option<u32>, Vec<u32>) = (.Some(0), [])
     let after = end + 1
-    let first = true
     while after > 0 {
-        let start = after - 1
-        // 小文字にしても変わらないことが分かっているか。
-        let low = true
-        while start > 0 && b[start - 1] != '.' {
-            start -= 1
-            if b[start] >= 128 || std.text.is_ascii_upper(b[start]) { low = false }
-        }
+        let l = label_before(b, after - 1)
+        let start = l.start
         if start + 1 == after { return .None }
         // どの規則にも合わなければ、一番右の区切りだけが登録先になる。
-        if first { best.start = start }
-        first = false
-        let next = nodes.len()
-        if from < next {
-            let lowered = if low { "" } else { std.text.lower(host[start..after - 1]) }
-            let label: view str = if low { host[start..after - 1] } else { lowered }
-            for i in from..next {
-                let node = nodes[i]
-                if (try list.children[node].get(label)) is .Ok(n) { nodes.push(n) }
-                if list.stars[node] > 0 { nodes.push(list.stars[node]) }
-            }
-        }
-        for i in next..nodes.len() {
-            if list.rules[nodes[i]] is .Some(rule) {
-                if !private && rule.section == .Private { continue }
-                // 例外は、自分より 1 つ短いところで切れることを言う。
+        if after > end { best.start = start }
+        let .Some(from) = node else { after = start; continue }
+        let lowered = if l.low { "" } else { std.text.lower(host[start..after - 1]) }
+        let label: view str = if l.low { host[start..after - 1] } else { lowered }
+        let word = if l.low { l.word } else { label_before(label, label.len()).word }
+        let (next, star) = (list.child(from, word, label), list.nodes[from.to_u64()].star)
+        if others.is_empty() && (next == 0 || star == 0) {
+            let to = next | star
+            node = if to == 0 { .None } else { .Some(to) }
+            if to != 0 && list.nodes[to.to_u64()].rule is .Some(rule) && (private || rule.section == .Icann) {
                 if rule.exception { return .Some(Match { start: after, section: .Some(rule.section) }) }
                 best = Match { start, section: .Some(rule.section) }
             }
+        } else {
+            let all: Vec<u32> = [n for n in [next, star] if n != 0]
+            for x in others {
+                for n in [list.child(x, word, label), list.nodes[x.to_u64()].star] { if n != 0 { all.push(n) } }
+            }
+            for n in all {
+                if list.nodes[n.to_u64()].rule is .Some(rule) && (private || rule.section == .Icann) {
+                    // 例外は、自分より 1 つ短いところで切れることを言う。
+                    if rule.exception { return .Some(Match { start: after, section: .Some(rule.section) }) }
+                    best = Match { start, section: .Some(rule.section) }
+                }
+            }
+            node = if all.is_empty() { .None } else { .Some(all[0]) }
+            others = if all.len() > 1 { all[1..all.len()].to_vec() } else { [] }
         }
-        from = next
         after = start
     }
     .Some(best)
@@ -136,21 +216,24 @@ priv fn Rules.find(list: Rules, host: str, private: bool) -> Option<Match> {
 /// The part of a name under which anyone can register, such as `co.uk`. Unknown top-level domains count as one.
 /// Nothing for a name with an empty label. A final dot is left out. `private` also uses the rules of companies.
 pub fn Rules.suffix(list: Rules, host: str, private: bool = true) -> Option<str> {
-    match list.find(host, private) { .Some(m) => .Some(host[m.start..host.len() - dot(host)].clone()), .None => .None }
+    if list.suffix_view(host, private) is .Some(s) { .Some(s.to_owned()) } else { .None }
+}
+
+/// The same as a part of `host`, without a copy.
+pub fn Rules.suffix_view(list: Rules, host: str, private: bool = true) -> Option<view str> from { host } {
+    if list.find(host, private) is .Some(m) { return .Some(host[m.start..host.len() - dot(host)]) }
+    .None
 }
 
 /// The part of a name that one owner registered: the suffix and one label more. Nothing when the name is itself a suffix.
 pub fn Rules.domain(list: Rules, host: str, private: bool = true) -> Option<str> {
-    match list.find(host, private) {
-        .Some(m) => {
-            if m.start == 0 { return .None }
-            let b: [u8] = host
-            let start = m.start - 1
-            while start > 0 && b[start - 1] != '.' { start -= 1 }
-            .Some(host[start..host.len() - dot(host)].clone())
-        }
-        .None => .None
-    }
+    if list.domain_view(host, private) is .Some(s) { .Some(s.to_owned()) } else { .None }
+}
+
+/// The same as a part of `host`, without a copy.
+pub fn Rules.domain_view(list: Rules, host: str, private: bool = true) -> Option<view str> from { host } {
+    if list.find(host, private) is .Some(m) && m.start > 0 { return .Some(host[label_before(host, m.start - 1).start..host.len() - dot(host)]) }
+    .None
 }
 
 /// Which half of the list decided. Nothing when no rule matched.

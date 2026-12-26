@@ -57,57 +57,77 @@ pub fn parse(text: [u8]) -> Config fails { Problem } {
 pub fn read(text: [u8]) -> (Config, Vec<Problem>) {
     let config = Config {}
     let problems: Vec<Problem> = Vec.new()
+    // 壊れた並びがあるときだけ、行ごとに確かめる。
+    let whole: Option<str> = try std.text.from_utf8_slice(text)
     let (number, start): (u64, u64) = (0, 0)
-    for end in 0..=text.len() {
-        if end < text.len() && text[end] != '\n' { continue }
-        let line = text[start..end]
+    while start <= text.len() {
+        let (from, end) = (start, std.bytes.find_byte(text, start, text.len(), '\n'))
+        let line = text[from..end]
         start = end + 1
         number += 1
         // 注釈だけの行は、UTF-8 でなくてもよい。
         let first: u64 = 0
         while first < line.len() && (line[first] == ' ' || line[first] == '\t') { first += 1 }
-        if first < line.len() && (line[first] == ';' || line[first] == '#') { continue }
-        match try std.text.from_utf8_slice(line) {
-            .Ok(whole) => {
-                let cut: u64 = 0
-                while cut < line.len() && line[cut] != ';' && line[cut] != '#' { cut += 1 }
-                let told: view str = whole[0..cut]
-                let words = std.text.split_whitespace(told)
-                if words.is_empty() { continue }
-                for reason in config.directive(words[0], words[1..words.len()]) { problems.push(Problem { line: number, reason }) }
+        if first == line.len() || line[first] == ';' || line[first] == '#' { continue }
+        let cut = first
+        while cut < line.len() && line[cut] != ';' && line[cut] != '#' { cut += 1 }
+        if whole is .Some(all) {
+            config.line(all[from + first..from + cut], number, mut problems)
+        } else {
+            match try std.text.from_utf8_slice(line) {
+                .Ok(one) => config.line(one[first..cut], number, mut problems)
+                .Err(_) => problems.push(Problem { line: number, reason: .Utf8 })
             }
-            .Err(_) => problems.push(Problem { line: number, reason: .Utf8 })
         }
     }
     (config, problems)
 }
 
-priv fn Config.directive(mut c: Config, name: str, words: [str]) -> Vec<Reason> {
-    let bad: Vec<Reason> = Vec.new()
+// 行を空白で切った語を、前から順に取り出す。
+priv struct Words { line: view str, at: u64 }
+
+@inline
+priv fn Words.next(mut w: Words) -> Option<view str> {
+    let b: [u8] = w.line
+    let from = w.at
+    while from < b.len() && std.text.is_ascii_space(b[from]) { from += 1 }
+    let to = from
+    while to < b.len() && !std.text.is_ascii_space(b[to]) { to += 1 }
+    w.at = to
+    if from == to { .None } else { .Some(w.line[from..to]) }
+}
+
+priv fn Config.line(mut c: Config, text: view str, line: u64, mut problems: Vec<Problem>) {
+    let words = Words { line: text, at: 0 }
+    if words.next() is .Some(name) { c.directive(name, mut words, line, mut problems) }
+}
+
+priv fn Config.directive(mut c: Config, name: str, mut words: Words, line: u64, mut problems: Vec<Problem>) {
     match name {
         "nameserver" | "domain" => {
-            if words.is_empty() { return [.Value] }
+            let .Some(word) = words.next() else { problems.push(Problem { line, reason: .Value }); return }
             if name == "domain" {
-                c.domain = .Some(words[0].clone())
+                c.domain = .Some(word.to_owned())
                 c.domain_wins = true
-            } else if server(words[0]) is .Some(s) { c.servers.push(s) } else { bad.push(.Address) }
-            if words.len() > 1 { bad.push(.Extra) }
+            } else if server(word) is .Some(s) { c.servers.push(s) } else { problems.push(Problem { line, reason: .Address }) }
+            if words.next() is .Some(_) { problems.push(Problem { line, reason: .Extra }) }
         }
         "search" => {
             // 名前をコンマで区切るのは、よくある書き間違い。その語は使わない。
-            c.search = .Some([w.clone() for w in words if !w.contains(",")])
+            let names: Vec<str> = []
+            while words.next() is .Some(w) { if !w.contains(",") { names.push(w.to_owned()) } }
+            c.search = .Some(names)
             c.domain_wins = false
         }
         "sortlist" => {
             c.sortlist = Vec.new()
-            for w in words { if network(w) is .Some(n) { c.sortlist.push(n) } else { bad.push(.Address) } }
+            while words.next() is .Some(w) { if network(w) is .Some(n) { c.sortlist.push(n) } else { problems.push(Problem { line, reason: .Address }) } }
         }
-        "options" => for w in words { if c.option(w) is .Some(reason) { bad.push(reason) } }
-        "lookup" => for w in words { c.lookup.push(w.clone()) }
-        "family" => for w in words { if w == "inet4" || w == "inet6" { c.family.push(w.clone()) } else { bad.push(.Value) } }
-        _ => bad.push(.UnknownDirective)
+        "options" => while words.next() is .Some(w) { if c.option(w) is .Some(reason) { problems.push(Problem { line, reason }) } }
+        "lookup" => while words.next() is .Some(w) { c.lookup.push(w.to_owned()) }
+        "family" => while words.next() is .Some(w) { if w == "inet4" || w == "inet6" { c.family.push(w.to_owned()) } else { problems.push(Problem { line, reason: .Value }) } }
+        _ => problems.push(Problem { line, reason: .UnknownDirective })
     }
-    bad
 }
 
 priv fn Config.option(mut c: Config, word: str) -> Option<Reason> {
@@ -117,9 +137,9 @@ priv fn Config.option(mut c: Config, word: str) -> Option<Reason> {
         c.flags = [f for f in c.flags if f != .Ip6Dotint]
         return .None
     }
-    for (name, flag) in FLAGS {
-        if key == name {
-            if !c.has(flag) { c.flags.push(flag) }
+    for i in 0..FLAGS.len() {
+        if key == FLAGS[i].0 {
+            if !c.has(FLAGS[i].1) { c.flags.push(FLAGS[i].1) }
             return .None
         }
     }
@@ -174,18 +194,19 @@ pub fn Config.to_text(c: Config) -> str {
 priv fn Config.words(_: Config, mut out: str, name: str, words: Vec<str>) { if !words.is_empty() { out.push("$name ${std.text.join(words, " ")}\n") } }
 
 priv fn server(word: str) -> Option<Server> {
-    let (address, scope): (str, Option<str>) = match try std.text.split_once(word, "%") { .Ok(p) => (p.before, .Some(p.after)), .Err(_) => (word.clone(), .None) }
-    let ip = match try std.sys.IpAddr.parse(address) { .Ok(ip) => ip, .Err(_) => return .None }
-    if scope is .Some(s) && (ip is .V4(_) || s == "") { return .None }
-    .Some(Server { address: ip, scope })
+    let cut = std.bytes.find_byte(word, 0, word.len(), '%')
+    let ip = match try std.sys.IpAddr.parse(word[0..cut]) { .Ok(ip) => ip, .Err(_) => return .None }
+    if cut == word.len() { return .Some(Server { address: ip }) }
+    if ip is .V4(_) || cut + 1 == word.len() { return .None }
+    .Some(Server { address: ip, scope: .Some(word[cut + 1..word.len()].clone()) })
 }
 
 priv fn network(word: str) -> Option<Network> {
-    let (address, mask): (str, Option<str>) = match try std.text.split_once(word, "/") { .Ok(p) => (p.before, .Some(p.after)), .Err(_) => (word.clone(), .None) }
-    let ip = match try std.sys.IpAddr.parse(address) { .Ok(ip) => ip, .Err(_) => return .None }
+    let cut = std.bytes.find_byte(word, 0, word.len(), '/')
+    let ip = match try std.sys.IpAddr.parse(word[0..cut]) { .Ok(ip) => ip, .Err(_) => return .None }
     if ip == .V4(std.sys.Ipv4Addr.UNSPECIFIED) { return .None }
-    if mask is .Some(m) {
-        let bits = match try std.sys.IpAddr.parse(m) { .Ok(bits) => bits, .Err(_) => return .None }
+    if cut < word.len() {
+        let bits = match try std.sys.IpAddr.parse(word[cut + 1..word.len()]) { .Ok(bits) => bits, .Err(_) => return .None }
         return if ip.family() == bits.family() { .Some(Network { address: ip, mask: bits }) } else { .None }
     }
     // 範囲を書かないときは、末尾に並ぶ 0 の数で決める。

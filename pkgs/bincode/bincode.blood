@@ -27,84 +27,94 @@ pub enum Error {
     Leftover { at: u64 }
 }
 
-// 書いたのは out の at まで。先に広げておくと、数を 8 バイトのまま置いて at だけを進められる。
-pub struct Writer { priv format: Format, priv out: Vec<u8>, priv at: u64 }
+// 数は 1 つずつが小さいので、どの関数も呼び出しにせず、書く場所に展開させる。
+pub struct Writer { priv format: Format, priv out: std.bytes.Bytes }
 
-pub fn Writer.new(format: Format = .Standard) -> Writer { Writer { format, out: Vec.new(), at: 0 } }
+pub fn Writer.new(format: Format = .Standard) -> Writer { Writer { format, out: std.bytes.Bytes.new() } }
+pub fn Writer.finish(move w: Writer) -> Vec<u8> { w.out.into_vec() }
 
-pub fn Writer.finish(move w: Writer) -> Vec<u8> {
-    w.out.truncate(w.at)
-    w.out
-}
-
-pub fn Writer.u8(mut w: Writer, x: u8) { w.put(x.to_u64(), 1) }
-pub fn Writer.u16(mut w: Writer, x: u16) { w.number(x.to_u64(), 2) }
-pub fn Writer.u32(mut w: Writer, x: u32) { w.number(x.to_u64(), 4) }
-pub fn Writer.u64(mut w: Writer, x: u64) { w.number(x, 8) }
-pub fn Writer.i8(mut w: Writer, x: i8) { w.put(x.to_i64().cast_unsigned(), 1) }
-pub fn Writer.i16(mut w: Writer, x: i16) { w.signed(x.to_i64(), 2) }
-pub fn Writer.i32(mut w: Writer, x: i32) { w.signed(x.to_i64(), 4) }
-pub fn Writer.i64(mut w: Writer, x: i64) { w.signed(x, 8) }
-pub fn Writer.f32(mut w: Writer, x: f32) { w.put(x.to_bits().to_u64(), 4) }
-pub fn Writer.f64(mut w: Writer, x: f64) { w.put(x.to_bits(), 8) }
-pub fn Writer.bool(mut w: Writer, x: bool) { w.put(if x { 1 } else { 0 }, 1) }
+@inline(always) pub fn Writer.u8(mut w: Writer, x: u8) { w.out.push_byte(x) }
+@inline(always) pub fn Writer.u16(mut w: Writer, x: u16) { if w.format == .Fixed { w.out.push_u16_le(x) } else { w.number(x.to_u64()) } }
+@inline(always) pub fn Writer.u32(mut w: Writer, x: u32) { if w.format == .Fixed { w.out.push_u32_le(x) } else { w.number(x.to_u64()) } }
+@inline(always) pub fn Writer.u64(mut w: Writer, x: u64) { if w.format == .Fixed { w.out.push_u64_le(x) } else { w.number(x) } }
+@inline(always) pub fn Writer.i8(mut w: Writer, x: i8) { w.out.push_byte((x.to_i64().cast_unsigned() & 0xff).to_u8()) }
+@inline(always) pub fn Writer.i16(mut w: Writer, x: i16) { if w.format == .Fixed { w.out.push_u16_le((x.to_i64().cast_unsigned() & 0xffff).to_u16()) } else { w.number(folded(x.to_i64())) } }
+@inline(always) pub fn Writer.i32(mut w: Writer, x: i32) { if w.format == .Fixed { w.out.push_u32_le(x.cast_unsigned()) } else { w.number(folded(x.to_i64())) } }
+@inline(always) pub fn Writer.i64(mut w: Writer, x: i64) { if w.format == .Fixed { w.out.push_u64_le(x.cast_unsigned()) } else { w.number(folded(x)) } }
+@inline(always) pub fn Writer.f32(mut w: Writer, x: f32) { w.out.push_u32_le(x.to_bits()) }
+@inline(always) pub fn Writer.f64(mut w: Writer, x: f64) { w.out.push_u64_le(x.to_bits()) }
+@inline(always) pub fn Writer.bool(mut w: Writer, x: bool) { w.out.push_byte(if x { 1 } else { 0 }) }
 
 /// How many items follow.
-pub fn Writer.len(mut w: Writer, n: u64) { w.number(n, 8) }
+@inline(always) pub fn Writer.len(mut w: Writer, n: u64) { w.u64(n) }
 
 /// Which variant of an enum follows, counted from zero.
-pub fn Writer.variant(mut w: Writer, n: u32) { w.number(n.to_u64(), 4) }
+@inline(always) pub fn Writer.variant(mut w: Writer, n: u32) { w.u32(n) }
 
-pub fn Writer.bytes(mut w: Writer, data: [u8]) {
-    w.len(data.len())
-    let at = w.at
-    if w.out.len() < at + data.len() { w.grow(data.len()) }
-    w.out.copy_from_slice(at, data, 0, data.len())
-    w.at = at + data.len()
+@inline(always) pub fn Writer.bytes(mut w: Writer, data: [u8]) { w.len(data.len()); append(mut w.out, data) }
+@inline(always) pub fn Writer.str(mut w: Writer, s: str) { w.len(s.len()); append(mut w.out, s) }
+
+@inline(always)
+priv fn Writer.number(mut w: Writer, x: u64) {
+    if w.format == .Standard {
+        if x < 251 { w.out.push_byte(x.to_u8()) }
+            else if x < 1 << 16 { w.out.push_byte(251); w.out.push_u16_le(x.to_u16()) }
+            else if x < 1 << 32 { w.out.push_byte(252); w.out.push_u32_le(x.to_u32()) }
+            else { w.out.push_byte(253); w.out.push_u64_le(x) }
+    } else if x < 128 { w.out.push_byte(x.to_u8()) } else { push_sevens(mut w.out, x) }
 }
 
-pub fn Writer.str(mut w: Writer, s: str) { w.bytes(s) }
-
-@cold
-priv fn Writer.grow(mut w: Writer, room: u64) { w.out.resize_u8(2 * w.out.len() + room + 64, 0) }
-
-/// Writes the lowest `size` bytes, up to eight.
-priv fn Writer.put(mut w: Writer, x: u64, size: u64) {
-    let at = w.at
-    if w.out.len() < at + 8 { w.grow(8) }
-    w.out.put_u64_le(at, x)
-    w.at = at + size
-}
-
-priv fn Writer.number(mut w: Writer, x: u64, width: u64) {
-    match w.format {
-        .Fixed => w.put(x, width)
-        .Standard => {
-            if x < 251 { w.put(x, 1) }
-                else if x < 1 << 16 { w.put(x << 8 | 251, 3) }
-                else if x < 1 << 32 { w.put(x << 8 | 252, 5) }
-                else { w.put(253, 1); w.put(x, 8) }
-        }
-        .Postcard => {
-            let rest = x
-            loop {
-                let (word, size): (u64, u64) = (0, 0)
-                while rest >= 128 && size < 7 {
-                    word |= (rest & 127 | 128) << 8 * size
-                    rest >>= 7
-                    size += 1
-                }
-                if rest < 128 { w.put(word | rest << 8 * size, size + 1); return }
-                w.put(word, size)
-            }
-        }
+// 7 ビットずつ、続きがあれば上に 1 を付けて並べる。56 ビットまでは、8 バイトへ一度に散らす。
+@inline(always)
+@overflow(wrap)
+priv fn push_sevens(mut out: std.bytes.Bytes, x: u64) {
+    if x >> 56 != 0 {
+        out.push_u64_le(spread(x & 0xff_ffff_ffff_ffff) | 0x8080_8080_8080_8080)
+        if x >> 63 == 0 { out.push_byte((x >> 56).to_u8()) } else { out.push_u16_le((x >> 56 | 0x100).to_u16()) }
+        return
     }
+    let word = spread(x)
+    let more = 7 - word.leading_zeros() / 8
+    let end = out.len() + more + 1
+    out.push_u64_le(word | 0x8080_8080_8080_8080 & (1 << 8 * more) - 1)
+    out.truncate(end)
+}
+
+// 7 ビットの組 8 つを、1 バイトに 1 つずつ置く。gathered はその逆。
+@inline(always) @overflow(wrap)
+priv fn spread(x: u64) -> u64 {
+    let w = x & 0xfff_ffff | (x & 0xff_ffff_f000_0000) << 4
+    w = w & 0x0000_3fff_0000_3fff | (w & 0x0fff_c000_0fff_c000) << 2
+    w & 0x007f_007f_007f_007f | (w & 0x3f80_3f80_3f80_3f80) << 1
+}
+
+@inline(always) @overflow(wrap)
+priv fn gathered(w: u64) -> u64 {
+    let x = w & 0x007f_007f_007f_007f | (w & 0x7f00_7f00_7f00_7f00) >> 1
+    x = x & 0x0000_3fff_0000_3fff | (x & 0x3fff_0000_3fff_0000) >> 2
+    x & 0xfff_ffff | (x & 0x0fff_ffff_0000_0000) >> 4
 }
 
 // 0 に近い数が短くなるように、符号を最下位のビットへ移す。
-priv fn Writer.signed(mut w: Writer, x: i64, width: u64) {
-    let bits = x.cast_unsigned()
-    if w.format == .Fixed { w.put(bits, width) } else { w.number(bits << 1 ^ (if x < 0 { ~0 } else { 0 }), width) }
+@inline(always)
+priv fn folded(x: i64) -> u64 { x.cast_unsigned() << 1 ^ (if x < 0 { ~0 } else { 0 }) }
+
+// 名前のような短い列を、memcpy を呼ばずに写す。両端から読んで重ねる。
+@inline(always) @overflow(wrap)
+priv fn append(mut out: std.bytes.Bytes, s: [u8]) {
+    let n = s.len()
+    if n > 16 { out.push_bytes(s); return }
+    let end = out.len() + n
+    if n >= 8 {
+        out.push_u64_le(std.bytes.load_u64_le(s, 0))
+        out.push_u64_le(0)
+        out.put_u64_le(end - 8, std.bytes.load_u64_le(s, n - 8))
+    } else if n >= 4 {
+        out.push_u64_le(std.bytes.load_u32_le(s, 0).to_u64() | std.bytes.load_u32_le(s, n - 4).to_u64() << 8 * (n - 4))
+    } else if n > 0 {
+        out.push_u64_le(s[0].to_u64() | s[n / 2].to_u64() << 8 * (n / 2) | s[n - 1].to_u64() << 8 * (n - 1))
+    }
+    out.truncate(end)
 }
 
 /// Reads values in the order they were written. End with [[Reader.finish]] to be sure nothing was left out.
@@ -149,6 +159,7 @@ pub fn Reader.str(mut r: Reader) -> str fails { Error } {
     std.bytes.to_str(r.data[at..at + n]) catch { std.Malformed { .. } => fail Error.Text { at: from } }
 }
 
+@inline(always)
 priv fn Reader.take(mut r: Reader, n: u64) -> u64 fails { Error } {
     let from = r.at
     if n > r.data.len() - from { fail .End { at: from } }
@@ -156,6 +167,7 @@ priv fn Reader.take(mut r: Reader, n: u64) -> u64 fails { Error } {
     from
 }
 
+@inline(always)
 priv fn Reader.fixed(mut r: Reader, width: u64) -> u64 fails { Error } {
     let at = r.take(width)?
     match width {
@@ -166,30 +178,48 @@ priv fn Reader.fixed(mut r: Reader, width: u64) -> u64 fails { Error } {
     }
 }
 
+// 1 バイトで済む数が多いので、それだけを呼ぶ側に展開する。
+@inline(always)
 priv fn Reader.number(mut r: Reader, width: u64) -> u64 fails { Error } {
+    if r.format == .Fixed { return r.fixed(width)? }
+    if r.at < r.data.len() {
+        let first = r.data[r.at].to_u64()
+        if first < (if r.format == .Standard { 251 } else { 128 }) { r.at += 1; return first }
+    }
+    r.long_number(width)?
+}
+
+@overflow(wrap)
+priv fn Reader.long_number(mut r: Reader, width: u64) -> u64 fails { Error } {
     let from = r.at
-    match r.format {
-        .Fixed => r.fixed(width)?
-        .Standard => {
-            let first = r.fixed(1)?
-            if first < 251 { return first }
-            // 印は 251 から順に 2・4・8 バイト。254 は 16 バイトの数で、ここでは収まらない。
-            let size: u64 = 1 << first - 250
-            if size > width { fail .Number { at: from } }
-            r.fixed(size)?
-        }
-        .Postcard => {
-            let x: u64 = 0
-            for i in 0..(8 * width + 6) / 7 {
-                let b = r.fixed(1)?
-                let room = 8 * width - 7 * i
-                if room < 7 && b >> room != 0 { fail .Number { at: from } }
-                x |= (b & 127) << 7 * i
-                if b < 128 { return x }
-            }
-            fail .Number { at: from }
+    if r.format == .Standard {
+        // 印は 251 から順に 2・4・8 バイト。254 は 16 バイトの数で、ここでは収まらない。
+        let size: u64 = 1 << r.fixed(1)? - 250
+        if size > width { fail .Number { at: from } }
+        return r.fixed(size)?
+    }
+    let most = (8 * width + 6) / 7
+    if r.data.len() - from >= 8 {
+        let word = std.bytes.load_u64_le(r.data, from)
+        // 上のビットが 0 の、最初のバイトが終わり。
+        let stop = ~word & 0x8080_8080_8080_8080
+        if stop != 0 {
+            let size = stop.trailing_zeros() / 8 + 1
+            let x = gathered(word & (stop ^ stop - 1))
+            if size > most || width < 8 && x >> 8 * width != 0 { fail .Number { at: from } }
+            r.at += size
+            return x
         }
     }
+    let x: u64 = 0
+    for i in 0..most {
+        let b = r.fixed(1)?
+        let room = 8 * width - 7 * i
+        if room < 7 && b >> room != 0 { fail .Number { at: from } }
+        x |= (b & 127) << 7 * i
+        if b < 128 { return x }
+    }
+    fail .Number { at: from }
 }
 
 priv fn Reader.signed(mut r: Reader, width: u64) -> i64 fails { Error } {

@@ -53,15 +53,20 @@ priv fn short(s: [u8], version: Version) -> u64 {
 }
 
 /// The two 64-bit halves, the low one first.
-@overflow(wrap)
 pub fn hash128(data: [u8], version: Version = .V110) -> (u64, u64) {
+    // 版ごとに展開し、ループの中で版を確かめずに済ませる。
+    match version { .V102 => hashed(data, .V102), .V103 => hashed(data, .V103), .V110 => hashed(data, .V110) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn hashed(data: [u8], version: Version) -> (u64, u64) {
     let n = data.len()
-    if n >= 16 {
-        let seed = if version == .V110 { Pair { a: load(data, 0), b: load(data, 8) + K0 } } else { Pair { a: load(data, 0) ^ K3, b: load(data, 8) } }
-        return seeded(data[16..n], seed, version)
-    }
-    if n >= 8 && version != .V110 { return seeded([], Pair { a: load(data, 0) ^ n * K0, b: load(data, n - 8) ^ K1 }, version) }
-    seeded(data, Pair { a: K0, b: K1 }, version)
+    let (rest, seed): ([u8], Pair) = if n >= 16 {
+        (data[16..n], if version == .V110 { Pair { a: load(data, 0), b: load(data, 8) + K0 } } else { Pair { a: load(data, 0) ^ K3, b: load(data, 8) } })
+    } else if n >= 8 && version != .V110 {
+        ([], Pair { a: load(data, 0) ^ n * K0, b: load(data, n - 8) ^ K1 })
+    } else { (data, Pair { a: K0, b: K1 }) }
+    seeded(rest, seed, version)
 }
 
 @overflow(wrap)
@@ -91,7 +96,7 @@ priv fn murmur(s: [u8], seed: Pair, version: Version) -> (u64, u64) {
     (a ^ b, joined(b, a))
 }
 
-@overflow(wrap)
+@inline(always) @overflow(wrap)
 priv fn seeded(s: [u8], seed: Pair, version: Version) -> (u64, u64) {
     let n = s.len()
     if n < 128 { return murmur(s, seed, version) }

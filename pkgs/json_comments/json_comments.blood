@@ -11,55 +11,110 @@ pub enum Error {
 
 /// Replaces `//`, `#` and `/* */` comments and trailing commas with spaces. Everything else, line ends included,
 /// stays where it was, so the positions in a JSON error still fit the original text.
+@overflow(wrap)
 pub fn strip(text: str) -> str fails { Error } {
-    let out = std.bytes.of_str(text)
     let b: [u8] = text
-    let n = b.len()
-    let comma: Option<u64> = .None
-    // 値の後のコンマだけが、消してよい余分なコンマになりうる。
-    let after_value = false
+    let out: Vec<u8> = b.to_vec()
     let i: u64 = 0
-    while i < n {
-        let c = b[i]
-        match c {
-            ' ' | '\t' | '\n' | '\r' => i += 1
-            '/' | '#' => {
-                let end = comment_end(text, i)?
-                for k in i..end { if out[k] != '\n' { out[k] = ' ' } }
-                i = end
-            }
-            '"' => {
-                i = string_end(text, i)?
-                comma = .None
-                after_value = true
-            }
-            _ => {
-                if (c == ']' || c == '}') && comma is .Some(k) { out[k] = ' ' }
-                comma = if c == ',' && after_value { .Some(i) } else { .None }
-                after_value = c != ',' && c != ':' && c != '[' && c != '{'
-                i += 1
-            }
+    // i が文字列の中ならすべて 1、外なら 0。open は、最後に始まった文字列の位置。
+    let (carry, open): (u64, u64) = (0, 0)
+    while i < b.len() {
+        let m = marks(b, i)
+        // 引用符ごとに内と外が入れ替わるので、下からの和で内側が分かる。始まりの引用符は内、終わりは外。
+        let inside = running(m.quotes) ^ carry
+        // \ と、文字列の外の注釈の始まりだけは、1 つずつ見る。その手前までは、まとめて済ませられる。
+        let stops = m.escapes | m.comments & ~inside
+        let sure = if stops == 0 { ~0 } else { (stops & (0 - stops)) - 1 }
+        let closers = m.closers & ~inside & sure
+        while closers != 0 {
+            drop_comma(mut out, i + closers.trailing_zeros())
+            closers &= closers - 1
+        }
+        let opens = m.quotes & inside & sure
+        if opens != 0 { open = i + 63 - opens.leading_zeros() }
+        if stops == 0 {
+            carry = 0 - (inside >> 63)
+            i += 64
+            continue
+        }
+        let at = stops.trailing_zeros()
+        carry = 0 - (inside >> at & 1)
+        i += at
+        if b[i] == '\\' {
+            i += if carry != 0 { 2 } else { 1 }
+        } else {
+            let end = comment_end(b, i)?
+            for k in i..end { if out[k] != '\n' { out[k] = ' ' } }
+            i = end
         }
     }
+    if carry != 0 { fail .Unclosed { at: open } }
     out.into_str() catch { std.Malformed { .. } => text.clone() }
 }
 
-priv fn string_end(text: str, from: u64) -> u64 fails { Error } {
-    let b: [u8] = text
-    let i = from + 1
-    while i < b.len() {
-        let c = b[i]
-        if c == '"' { return i + 1 }
-        i += if c == '\\' { 2 } else { 1 }
+// 64 バイトのうち、どこに何があるか。
+@derive(Copy)
+priv struct Marks { quotes: u64, escapes: u64, comments: u64, closers: u64 }
+
+@inline(always) @overflow(wrap)
+priv fn marks(b: [u8], at: u64) -> Marks {
+    let (x, y) = if at + 64 <= b.len() {
+        (std.simd.u8x32.load_slice(b, at), std.simd.u8x32.load_slice(b, at + 32))
+    } else {
+        (std.simd.u8x32.load_tail(b, at, 0), std.simd.u8x32.load_tail(b, std.num.min(at + 32, b.len()), 0))
     }
-    fail .Unclosed { at: from }
+    // ] と } は 0x20 のビットだけが違う。
+    let (x_folded, y_folded) = (x | std.simd.u8x32.splat(0x20), y | std.simd.u8x32.splat(0x20))
+    Marks {
+        quotes: joined((x == '"').bitmask(), (y == '"').bitmask())
+        escapes: joined((x == '\\').bitmask(), (y == '\\').bitmask())
+        comments: joined(((x == '/') | (x == '#')).bitmask(), ((y == '/') | (y == '#')).bitmask())
+        closers: joined((x_folded == '}').bitmask(), (y_folded == '}').bitmask())
+    }
 }
 
-priv fn comment_end(text: str, from: u64) -> u64 fails { Error } {
-    let next = if from + 1 < text.len() { text.byte(from + 1) } else { 0 }
-    if text.byte(from) == '#' || next == '/' {
-        return text.find_from("\n", from) catch { NotFound { .. } => text.len() }
-    }
+@inline(always)
+priv fn joined(low: u32, high: u32) -> u64 { low.to_u64() | high.to_u64() << 32 }
+
+// どのビットも、そこから下のビットの和にする。
+@inline(always) @overflow(wrap)
+priv fn running(bits: u64) -> u64 {
+    let x = bits ^ bits << 1
+    x ^= x << 2
+    x ^= x << 4
+    x ^= x << 8
+    x ^= x << 16
+    x ^ x << 32
+}
+
+// 閉じかっこの前にあるコンマは、その前に値があれば余分なので消す。注釈はもう空白になっている。
+@inline
+@overflow(wrap)
+priv fn drop_comma(mut out: Vec<u8>, at: u64) {
+    let comma = before_spaces(out, at)
+    if comma == 0 || out[comma - 1] != ',' { return }
+    let value = before_spaces(out, comma - 1)
+    if value == 0 { return }
+    match out[value - 1] { ',' | ':' | '[' | '{' => {}, _ => out[comma - 1] = ' ' }
+}
+
+@inline(always) @overflow(wrap)
+priv fn before_spaces(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i > 0 && (b[i - 1] == ' ' || b[i - 1] == '\n' || b[i - 1] == '\t' || b[i - 1] == '\r') { i -= 1 }
+    i
+}
+
+@inline
+@overflow(wrap)
+priv fn comment_end(b: [u8], from: u64) -> u64 fails { Error } {
+    let next = if from + 1 < b.len() { b[from + 1] } else { 0 }
+    if b[from] == '#' || next == '/' { return std.bytes.find_byte(b, from, b.len(), '\n') }
     if next != '*' { fail .Slash { at: from } }
-    (text.find_from("*/", from + 2) catch { NotFound { .. } => fail Error.Unclosed { at: from } }) + 2
+    let star = std.bytes.find_byte(b, from + 2, b.len(), '*')
+    while star + 1 < b.len() {
+        if b[star + 1] == '/' { return star + 2 }
+        star = std.bytes.find_byte(b, star + 1, b.len(), '*')
+    }
+    fail .Unclosed { at: from }
 }

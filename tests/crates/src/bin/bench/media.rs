@@ -230,13 +230,10 @@ pub fn all() -> Vec<Bench> {
             let x = if k % 2 == 0 { x[0] } else { numbers(200, 1 << 16)[k % 200] };
             format!("{}.{}.1.2", x >> 8, x & 255)
         }).collect(), ..Input::default() }, |i, t, out| {
-            #[derive(serde::Deserialize)]
-            struct Country<'a> { iso_code: &'a str }
-            #[derive(serde::Deserialize)]
-            struct City<'a> { #[serde(borrow)] country: Country<'a> }
+            let path = maxminddb::path!["country", "iso_code"];
             let db = maxminddb::Reader::from_source(&i.b[..]).unwrap();
             let addresses: Vec<std::net::IpAddr> = i.ss.iter().map(|s| s.parse().unwrap()).collect();
-            out.texts(t.time(&(db, addresses), |(db, all)| all.iter().map(|&a| db.lookup(a).unwrap().decode::<City>().unwrap().map_or("-".to_string(), |c| c.country.iso_code.to_string())).collect::<Vec<_>>()))
+            out.texts(t.time(&(db, addresses), |(db, all)| all.iter().map(|&a| db.lookup(a).unwrap().decode_path::<&str>(&path).unwrap().map_or("-".to_string(), str::to_string)).collect::<Vec<_>>()))
         }),
         bench("iso8601.parse", "ixdtf", "1,000 moments", Input::texts((0..1000).map(|k| format!("20{:02}-{:02}-{:02}T{:02}:{:02}:09.{k:03}{}", k % 90 + 10, k % 12 + 1, k % 28 + 1, k % 24, k % 60, ["Z", "+09:00", "-03:30[America/St_Johns]", "+01:00[Europe/Paris][u-ca=gregory]"][k % 4])).collect()), |i, t, out| {
             out.num(t.time(i, |i| i.ss.iter().fold(0, |s, x| {

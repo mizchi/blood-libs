@@ -1,7 +1,7 @@
 /// Borsh, the binary format of NEAR and Solana: every value has one encoding, so it can be hashed.
 ///
-/// Integers are little-endian: write them with `out.push_u32_le(x)` and the like. An option is a `bool` and then
-/// the value, an enum one byte with the number of the variant, a list its length and then the items, and a map
+/// Integers are little-endian: write them with `out.push_u32_le(x)` and the like, or everything with a [[Writer]], which
+/// is faster where most values are small. An option is a `bool` and then the value, an enum one byte with the number of the variant, a list its length and then the items, and a map
 /// or a set a list in the order of the keys.
 namespace borsh
 
@@ -37,6 +37,58 @@ pub fn push_f32(mut out: Vec<u8>, x: f32) fails { Error } {
 pub fn push_f64(mut out: Vec<u8>, x: f64) fails { Error } {
     if x != x { fail .NaN { at: out.len() } }
     out.push_u64_le(x.to_bits())
+}
+
+/// Writes values one after another, and holds them until [[Writer.finish]].
+pub struct Writer { priv out: std.bytes.Bytes }
+
+pub fn Writer.new() -> Writer { Writer { out: std.bytes.Bytes.new() } }
+pub fn Writer.finish(move w: Writer) -> Vec<u8> { w.out.into_vec() }
+
+// 数は 1 つずつが小さいので、呼び出しにせず、書く場所に展開させる。
+@inline(always) pub fn Writer.u8(mut w: Writer, x: u8) { w.out.push_byte(x) }
+@inline(always) pub fn Writer.u16(mut w: Writer, x: u16) { w.out.push_u16_le(x) }
+@inline(always) pub fn Writer.u32(mut w: Writer, x: u32) { w.out.push_u32_le(x) }
+@inline(always) pub fn Writer.u64(mut w: Writer, x: u64) { w.out.push_u64_le(x) }
+@inline(always) pub fn Writer.bool(mut w: Writer, x: bool) { w.out.push_byte(if x { 1 } else { 0 }) }
+
+@inline(always)
+pub fn Writer.f32(mut w: Writer, x: f32) fails { Error } {
+    if x != x { fail .NaN { at: w.out.len() } }
+    w.out.push_u32_le(x.to_bits())
+}
+
+@inline(always)
+pub fn Writer.f64(mut w: Writer, x: f64) fails { Error } {
+    if x != x { fail .NaN { at: w.out.len() } }
+    w.out.push_u64_le(x.to_bits())
+}
+
+/// How many items follow.
+@inline(always) pub fn Writer.len(mut w: Writer, n: u64) requires n <= 0xffffffff { w.out.push_u32_le(n.to_u32()) }
+
+@inline(always)
+pub fn Writer.bytes(mut w: Writer, data: [u8]) requires data.len() <= 0xffffffff { w.len(data.len()); append(mut w.out, data) }
+
+@inline(always)
+pub fn Writer.str(mut w: Writer, s: str) requires s.len() <= 0xffffffff { w.len(s.len()); append(mut w.out, s) }
+
+// 名前のような短い列を、memcpy を呼ばずに写す。両端から読んで重ねる。
+@inline(always) @overflow(wrap)
+priv fn append(mut out: std.bytes.Bytes, s: [u8]) {
+    let n = s.len()
+    if n > 16 { out.push_bytes(s); return }
+    let end = out.len() + n
+    if n >= 8 {
+        out.push_u64_le(std.bytes.load_u64_le(s, 0))
+        out.push_u64_le(0)
+        out.put_u64_le(end - 8, std.bytes.load_u64_le(s, n - 8))
+    } else if n >= 4 {
+        out.push_u64_le(std.bytes.load_u32_le(s, 0).to_u64() | std.bytes.load_u32_le(s, n - 4).to_u64() << 8 * (n - 4))
+    } else if n > 0 {
+        out.push_u64_le(s[0].to_u64() | s[n / 2].to_u64() << 8 * (n / 2) | s[n - 1].to_u64() << 8 * (n - 1))
+    }
+    out.truncate(end)
 }
 
 /// Reads values in the order they were written. End with [[Reader.finish]] to be sure nothing was left out.
