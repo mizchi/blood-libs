@@ -21,8 +21,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `level` | 500 names | `unicode-security` 0.1.3 | 1.19 |
-| `skeleton` | 32 KiB in many scripts | `unicode-security` 0.1.3 | 1.71 |
+| `level` | 500 names | `unicode-security` 0.1.3 | 1.30 |
+| `skeleton` | 32 KiB in many scripts | `unicode-security` 0.1.3 | 1.53 |
 <!-- /speed -->
 
 ## Licence

@@ -23,8 +23,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `edit` | 1,000 insertions and removals in 64 KiB | `ropey` 1.6.1 | 1.40 |
-| `lines` | Read 500 lines and their positions in 64 KiB | `ropey` 1.6.1 | 1.99 |
+| `edit` | 1,000 insertions and removals in 64 KiB | `ropey` 1.6.1 | 1.44 |
+| `lines` | Read 500 lines and their positions in 64 KiB | `ropey` 1.6.1 | 1.97 |
 <!-- /speed -->
 
 ## Differences from the crate

@@ -215,7 +215,7 @@ priv fn fill(mut v: Vec<u64>, n: u64) {
 | Changing the case of each character while writing | One copy in lower and one in upper case, then whole slices of them. Only for ASCII | `heck` | 409 → 142 µs |
 | `sheet.rows[y][x] = c` for each character of a text | Take the row out, write the text, put the row back | `diagnostic` | 4.6 → 4.2 µs |
 | A list of children for each node, pushed on a stack | All nodes in one list in the order they are visited, each with the index of its end | `pretty` | 0.6 → 1.0 times the speed of the crate |
-| Making a lower-case copy of a name and then looking for it | Look first, and copy only if the text has capitals | `selectors`, `public_suffix` | 0.6 → 1.1 times the speed of the crate |
+| Making a lower-case copy of a name and then looking for it | Look first, and copy only if the text has capitals | `selectors` | 0.6 → 1.1 times the speed of the crate |
 | Reading a whole record to use one field | A function that takes the path to the field and skips the rest | `maxminddb` | 0.35 → 1.1 times the speed of the crate |
 
 **A closure is only free when it is inlined.** Passed to a generic function that is used in two places of the program, it becomes a call through a pointer: 1.5–2 ns per element, against less than 0.5 ns. The same happens when a closure is called from inside another closure.
@@ -224,7 +224,7 @@ priv fn fill(mut v: Vec<u64>, n: u64) {
 
 **A `mut` argument stays in memory.** As long as a function that isn't inlined takes `mut x`, every change to `x` is written back. Return the new value, or make the helper `@inline(always)`. For AES in modes where each block depends on the one before, that alone was 6 times as fast.
 
-This matters most for something like a writer, whose position changes with every call. Make its small methods `@inline(always)`, and let the rare step that grows the buffer take the buffer and return it, not the writer. `out.push_u32_le(x)` of the standard library stays a call, so for many small values it pays to make room once, store 8 bytes with `put_u64_le` and move the position by fewer. Together these made `bincode` and `borsh` twice as fast at writing.
+This matters most for something like a writer, whose position changes with every call. Make its small methods `@inline(always)`, and let the rare step that grows the buffer take the buffer and return it, not the writer. `out.push_u32_le(x)` of the standard library stays a call, so for many small values it pays to make room once, store 8 bytes with `put_u64_le` and move the position by fewer. Together these made writing with `bincode` 1.6 times and with `borsh` 1.9 times as fast.
 
 ```blood
 @inline(always)

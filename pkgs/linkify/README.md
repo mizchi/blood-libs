@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `links` | 70 KiB of text with 300 links | `linkify` 0.12.0 | 1.02 |
+| `links` | 70 KiB of text with 300 links | `linkify` 0.12.0 | 1.24 |
 <!-- /speed -->
 
 ## Differences from the crate

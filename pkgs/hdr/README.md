@@ -23,8 +23,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `encode` | Write a histogram of 10,000 values | `hdrhistogram` 7.6.0 | 1.44 |
-| `record` | Record 10,000 values, read 4 quantiles | `hdrhistogram` 7.6.0 | 1.46 |
+| `encode` | Write a histogram of 10,000 values | `hdrhistogram` 7.6.0 | 1.25 |
+| `record` | Record 10,000 values, read 4 quantiles | `hdrhistogram` 7.6.0 | 1.36 |
 <!-- /speed -->
 
 ## Differences from the crate
