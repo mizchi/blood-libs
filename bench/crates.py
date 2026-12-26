@@ -5,7 +5,8 @@
     python3 bench/crates.py css.parse     場面を 1 つだけ
     python3 bench/crates.py --quick css   直しながら測る。つなぎ直しが速い代わりに、crate は遅くなる (場面によっては 5 倍)。比べるときは使わない
     python3 bench/crates.py --check 500   測る代わりに、データ構造の移植を乱数の入力 500 個ずつで照合する
-    python3 bench/crates.py --write       全部を測り、bench/CRATES.md と CRATES.md、各パッケージの README を書き直す
+    python3 bench/crates.py --write       全部を測り、bench/CRATES.md と CRATES.md、pkgs/README.md、各パッケージの README を書き直す
+    python3 bench/crates.py --index       測らずに、bench/CRATES.md と CRATES.md にある値から pkgs/README.md の表を作り直す
 
 出力が 1 つでも違えば失敗する。計測した値は dist/crates/bench.json に残す。
 """
@@ -27,6 +28,7 @@ REPORT = ROOT / "dist/crates/bench.json"
 TABLE = Path(__file__).with_name("CRATES.md")
 START, END = "<!-- results -->", "<!-- /results -->"
 LIST = ROOT / "CRATES.md"
+INDEX = ROOT / "pkgs/README.md"
 SPEED, SPEED_END = "<!-- speed -->", "<!-- /speed -->"
 
 
@@ -57,6 +59,18 @@ def time(ns):
 
 def ratio(x):
     return f"{x:.4f}" if x < 0.01 else f"{x:.2f}"
+
+
+def summary(names, ratios):
+    """場面の数と、速い・同じくらい・遅いの内訳。ratios は表に載せる桁に丸めた値。"""
+    faster, slower, far = sum(r > 1.1 for r in ratios), sum(map(is_slower, ratios)), sum(r < 0.2 for r in ratios)
+    return (f"{len(ratios)} scenes from {len(set(names))} packages. The port is more than 1.1 times as fast in {faster}, about the same in "
+            f"{len(ratios) - faster - slower}, and slower in {slower}, of which {far} are more than 5 times slower. "
+            f"The median ratio is {statistics.median(ratios):.2f}.")
+
+
+def is_slower(r):
+    return r < 0.91
 
 
 def medians(row):
@@ -114,11 +128,7 @@ def originals():
 
 def table(rows):
     crates = originals()
-    ratios = sorted(row["speedup"] for row in rows)
-    faster, slower, far = sum(r > 1.1 for r in ratios), sum(r < 1 / 1.1 for r in ratios), sum(r < 0.2 for r in ratios)
-    packages = len({row["name"].split(".")[0] for row in rows})
-    lines = [f"{len(rows)} scenes from {packages} packages. The port is more than 1.1 times as fast in {faster}, about the same in "
-             f"{len(rows) - faster - slower}, and slower in {slower}, of which {far} are more than 5 times slower. The median ratio is {statistics.median(ratios):.2f}.",
+    lines = [summary([row["name"].split(".")[0] for row in rows], [float(ratio(row["speedup"])) for row in rows]),
              "", "| Package and scene | What is measured | Original | Its time | Port | Ratio |", "| --- | --- | --- | ---: | ---: | ---: |"]
     for row in sorted(rows, key=lambda r: r["name"]):
         package, scene = row["name"].split(".")
@@ -156,9 +166,38 @@ def listed(text, packages):
     return re.sub(r"^(\| \d+\+? \| \[[^]]*\]\(pkgs/(\w+)\) \| `\w+` \|) [\d.–]+ \|", row, text, flags=re.M)
 
 
+def between(path, new):
+    head, rest = path.read_text().split(START)
+    path.write_text(f"{head}{START}\n{new}\n{END}{rest.split(END)[1]}")
+
+
+def index():
+    """pkgs/README.md の表。どのパッケージがどの crate の何倍の速さかを、1 か所で見られるようにする。"""
+    scenes = re.findall(r"^\| \[`(\w+)`\]\S+ `(\w+)` \| (.*) \| (`[^`]+` \S+) \| [^|]+ \| [^|]+ \| ([\d.]+) \|$", TABLE.read_text(), re.M)
+    packages, about = {}, {}
+    for name, *scene in scenes:
+        packages.setdefault(name, []).append(scene)
+    # 1 つのパッケージが、説明の違う crate をいくつか兼ねることがある。
+    for name, speed, does in re.findall(r"^\| \d+\+? \| \[[^]]*\]\(pkgs/(\w+)\) \| `\w+` \| ([\d.–]+) \| (.*) \|$", LIST.read_text(), re.M):
+        found = about.setdefault(name, (speed, []))[1]
+        if does not in found:
+            found.append(does)
+    lines = [summary([s[0] for s in scenes], [float(s[4]) for s in scenes]), "", "### Slower than the crate", "",
+             "The scenes in which the port takes more than 1.1 times as long, the slowest first.", "",
+             "| Package and scene | What is measured | Crate | Speed |", "| --- | --- | --- | ---: |"]
+    for name, scene, what, crate, r in sorted((s for s in scenes if is_slower(float(s[4]))), key=lambda s: float(s[4])):
+        lines.append(f"| [`{name}`]({name}#speed) `{scene}` | {what} | {crate} | {r} |")
+    lines += ["", "### All ports", "", "| Package | Crate | Speed | Each scene | What it does |", "| --- | --- | ---: | --- | --- |"]
+    for name, (speed, does) in sorted(about.items()):
+        own = packages.get(name, [])
+        crates = ", ".join(dict.fromkeys(crate for _, _, crate, _ in own))
+        each = ", ".join(f"`{scene}` {r}" for scene, _, _, r in own)
+        lines.append(f"| [`{name}`]({name}#speed) | {crates} | {speed} | {each} | {'. '.join(does)} |")
+    return "\n".join(lines)
+
+
 def write(rows):
-    head, rest = TABLE.read_text().split(START)
-    TABLE.write_text(f"{head}{START}\n{table(rows)}\n{END}{rest.split(END)[1]}")
+    between(TABLE, table(rows))
     crates = originals()
     packages = {}
     for row in rows:
@@ -167,6 +206,7 @@ def write(rows):
         readme = ROOT / "pkgs" / name / "README.md"
         readme.write_text(placed(readme.read_text(), section(own, crates)))
     LIST.write_text(listed(LIST.read_text(), packages))
+    between(INDEX, index())
 
 
 def main():
@@ -176,10 +216,13 @@ def main():
     parser.add_argument("--rounds", type=int, default=3, help="全体を測る周の数 (既定は 3)")
     parser.add_argument("--quick", action="store_true", help="つなぎ直しの速いビルドで測る")
     parser.add_argument("--check", type=int, metavar="N", help="測る代わりに、場面ごとに N 個の乱数の入力で照合する")
-    parser.add_argument("--write", action="store_true", help="bench/CRATES.md と CRATES.md、各パッケージの README を書き直す")
+    parser.add_argument("--write", action="store_true", help="bench/CRATES.md と CRATES.md、pkgs/README.md、各パッケージの README を書き直す")
+    parser.add_argument("--index", action="store_true", help="測らずに、今ある値から pkgs/README.md の表を作り直す")
     args = parser.parse_args()
     if args.write and (args.names or args.quick):
         parser.error("--write は全部を、ふつうのビルドで測るときだけ使える")
+    if args.index:
+        return between(INDEX, index())
     exe = build("quick" if args.quick or args.check else "speed")
     if args.check:
         return check(exe, args.check, args.names)

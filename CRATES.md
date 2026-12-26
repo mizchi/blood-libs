@@ -26,7 +26,7 @@ The ports do not copy the original APIs. They follow Blood conventions, with def
 
 ## Ported crates
 
-"Speed" is how fast the port is when the original crate is 1: above 1 it is faster, below 1 slower. It is the median of [what was measured](bench/CRATES.md) for the package, and `just crates-bench --write` fills it in. A dash means that nothing was measured.
+"Speed" is how fast the port is when the original crate is 1: above 1 it is faster, below 1 slower. It is the median of [what was measured](pkgs/README.md#all-ports) for the package, and `just crates-bench --write` fills it in. A dash means that nothing was measured.
 
 | Rank | Crate | Module | Speed | What it does |
 | ---: | --- | --- | ---: | --- |

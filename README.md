@@ -18,7 +18,7 @@ My personal collection of libraries for [Blood](https://blood-lang.org/) 0.0.23.
 
 ## Adding a package to your project
 
-Every library of either kind is a package of its own in [`pkgs/`](pkgs), with a README that says how to use it, where it comes from and how fast it is next to the original.
+Every library of either kind is a package of its own in [`pkgs/`](pkgs), with a README that says how to use it, where it comes from and how fast it is next to the original. [One page](pkgs/README.md) lists the speed of those that can be compared with Rust.
 
 To add one to your project, name its tag and its folder. The packages it needs from this repository come along.
 
@@ -196,7 +196,7 @@ just crates-bench                    # compare the speed with the original crate
 just crates-tables                   # regenerate the *_data.blood files, such as character tables
 ```
 
-[Speed of the ports against the original crates](bench/CRATES.md) has the measurements, and says what made ports slow and what fixed them.
+[The speed of every port](pkgs/README.md) is on one page. [Speed of the ports against the original crates](bench/CRATES.md) has the measurements, and says what made ports slow and what fixed them.
 
 ## Working on this repository
 
@@ -210,7 +210,7 @@ To add a package, make a folder in `pkgs/` with a `package.blood`, a `README.md`
 - `caps` in `package.blood` lists the access that the package needs, such as files or threads. `blood pkg add` then tells the user what to allow.
 - Programs that set up real services, like `provide { std.tasks.PoolTasks }`, go in `cli/`. Tests that do so go in a file named `*_tests.blood`.
 
-Then list it in this README under [my picks](#my-picks), or, if it is a port of a top crate, in [CRATES.md](CRATES.md#ported-crates) and in [the table by field](#ports-of-the-top-crates).
+Then list it in this README under [my picks](#my-picks), or, if it is a port of a top crate, in [CRATES.md](CRATES.md#ported-crates) and in [the table by field](#ports-of-the-top-crates). For a port, `just crates-bench --write` then measures it and fills in its README and [the page with all speeds](pkgs/README.md).
 
 ### Releasing
 
