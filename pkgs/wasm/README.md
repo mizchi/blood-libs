@@ -150,15 +150,15 @@ Besides these, random modules made with `wasm-tools smith` were run with both tr
 
 ## Speed
 
-With the other runtime as 1, by the geometric mean of the run time of 97 programs. Above 1, this package is faster.
+With the other runtime as 1, by the geometric mean of the run time of 95 programs. Above 1, this package is faster.
 
 | Compared with | Speed |
 | --- | ---: |
-| Wasmtime (Rust) | 1.77 |
-| Wasmer (Rust) | 1.77 |
-| WasmEdge (C++) | 1.56 |
-| WAMR (C) | 1.35 |
-| WAVM (C++) | 1.33 |
+| Wasmtime (Rust) | 1.81 |
+| Wasmer (Rust) | 1.86 |
+| WasmEdge (C++) | 1.57 |
+| WAMR (C) | 1.39 |
+| WAVM (C++) | 1.40 |
 
 [How it was measured](../../bench/WASM.md).
 
