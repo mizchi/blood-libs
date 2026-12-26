@@ -207,6 +207,7 @@ wasm-rt-test:
     python3 tests/wasm/arithmetic.py --quiet --tool "$tools/wast"
     python3 tests/wasm/loops.py --quiet --tool "$tools/wast"
     python3 tests/wasm/lanes.py --quiet --tool "$tools/wast"
+    python3 tests/wasm/bulk.py --wasm "$tools/wasm"
     python3 tests/wasm/tiers.py --wasm "$tools/wasm"
     python3 tests/wasm/wasi.py --wasm "$tools/wasm"
     case "$(uname -sm)" in
