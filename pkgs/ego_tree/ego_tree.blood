@@ -1,0 +1,221 @@
+/// A tree whose nodes are in one vector and are named by number, so any of them can be reached, moved and linked in constant time.
+namespace ego_tree
+
+/// Names a node of the tree that gave it. Stays the same when the node moves.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NodeId { priv index: u32 }
+
+const NONE: u32 = 0xffff_ffff
+
+/// Nodes are never freed: those that are not under the root any more stay as trees of their own.
+pub struct Tree<T> { priv values: Vec<T>, priv links: Vec<Links> }
+
+@derive(Copy, Eq)
+priv struct Links { parent: u32 = NONE, prev: u32 = NONE, next: u32 = NONE, first: u32 = NONE, last: u32 = NONE }
+
+pub fn Tree.new<T>(move root: T) -> Tree<T> { Tree { values: [root], links: [Links {}] } }
+
+pub fn Tree.root<T>(_t: Tree<T>) -> NodeId { NodeId { index: 0 } }
+/// Node `i` in the order in which the nodes were added.
+pub fn Tree.node<T>(t: Tree<T>, i: u64) -> NodeId requires i < t.values.len() { NodeId { index: i.to_u32() } }
+/// The number of nodes, those outside the root included.
+pub fn Tree.len<T>(t: Tree<T>) -> u64 { t.values.len() }
+
+@inline
+pub fn Tree.value<T>(t: Tree<T>, id: NodeId) -> view T from { t } { t.values[id.at()] }
+/// Lends the value for a change in place.
+pub fn Tree.edit<T>(mut t: Tree<T>, id: NodeId, f: |mut T| -> ()) { f(mut t.values[id.at()]) }
+
+pub fn Tree.parent<T>(t: Tree<T>, id: NodeId) -> Option<NodeId> { found(t.links[id.at()].parent) }
+pub fn Tree.prev_sibling<T>(t: Tree<T>, id: NodeId) -> Option<NodeId> { found(t.links[id.at()].prev) }
+pub fn Tree.next_sibling<T>(t: Tree<T>, id: NodeId) -> Option<NodeId> { found(t.links[id.at()].next) }
+pub fn Tree.first_child<T>(t: Tree<T>, id: NodeId) -> Option<NodeId> { found(t.links[id.at()].first) }
+pub fn Tree.last_child<T>(t: Tree<T>, id: NodeId) -> Option<NodeId> { found(t.links[id.at()].last) }
+pub fn Tree.has_children<T>(t: Tree<T>, id: NodeId) -> bool { t.links[id.at()].first != NONE }
+pub fn Tree.has_siblings<T>(t: Tree<T>, id: NodeId) -> bool { let l = t.links[id.at()]; l.prev != NONE || l.next != NONE }
+
+/// Adds a node that is not linked to any other.
+pub fn Tree.orphan<T>(mut t: Tree<T>, move value: T) -> NodeId {
+    let id = NodeId { index: t.values.len().to_u32() }
+    t.values.push(move value)
+    t.links.push(Links {})
+    id
+}
+
+/// Adds a node as the last child.
+pub fn Tree.append<T>(mut t: Tree<T>, parent: NodeId, move value: T) -> NodeId { let id = t.orphan(move value); t.link(id, parent.index, t.links[parent.at()].last, NONE); id }
+/// Adds a node as the first child.
+pub fn Tree.prepend<T>(mut t: Tree<T>, parent: NodeId, move value: T) -> NodeId { let id = t.orphan(move value); t.link(id, parent.index, NONE, t.links[parent.at()].first); id }
+/// Adds a node just before another, which must have a parent.
+pub fn Tree.insert_before<T>(mut t: Tree<T>, sibling: NodeId, move value: T) -> NodeId { let id = t.orphan(move value); t.insert_id_before(sibling, id); id }
+/// Adds a node just after another, which must have a parent.
+pub fn Tree.insert_after<T>(mut t: Tree<T>, sibling: NodeId, move value: T) -> NodeId { let id = t.orphan(move value); t.insert_id_after(sibling, id); id }
+
+/// Moves a node, with everything under it, to the end of the children of `parent`.
+/// Like all moves, it must not put a node under itself.
+pub fn Tree.append_id<T>(mut t: Tree<T>, parent: NodeId, id: NodeId) requires parent != id {
+    if t.links[parent.at()].last == id.index { return }
+    t.detach(id)
+    t.link(id, parent.index, t.links[parent.at()].last, NONE)
+}
+
+pub fn Tree.prepend_id<T>(mut t: Tree<T>, parent: NodeId, id: NodeId) requires parent != id {
+    if t.links[parent.at()].first == id.index { return }
+    t.detach(id)
+    t.link(id, parent.index, NONE, t.links[parent.at()].first)
+}
+
+pub fn Tree.insert_id_before<T>(mut t: Tree<T>, sibling: NodeId, id: NodeId) requires sibling != id && t.parent(sibling) is .Some(_) {
+    t.detach(id)
+    let there = t.links[sibling.at()]
+    t.link(id, there.parent, there.prev, sibling.index)
+}
+
+pub fn Tree.insert_id_after<T>(mut t: Tree<T>, sibling: NodeId, id: NodeId) requires sibling != id && t.parent(sibling) is .Some(_) {
+    t.detach(id)
+    let there = t.links[sibling.at()]
+    t.link(id, there.parent, sibling.index, there.next)
+}
+
+/// Unlinks a node, with everything under it, from its parent and siblings.
+pub fn Tree.detach<T>(mut t: Tree<T>, id: NodeId) {
+    let at = id.at()
+    let old = t.links[at]
+    if old.parent == NONE { return }
+    if old.prev == NONE { t.links[old.parent.to_u64()].first = old.next } else { t.links[old.prev.to_u64()].next = old.next }
+    if old.next == NONE { t.links[old.parent.to_u64()].last = old.prev } else { t.links[old.next.to_u64()].prev = old.prev }
+    t.links[at] = Links { first: old.first, last: old.last }
+}
+
+// 離れている節点を、prev と next の間に置く。
+priv fn Tree.link<T>(mut t: Tree<T>, id: NodeId, parent: u32, prev: u32, next: u32) {
+    if prev == NONE { t.links[parent.to_u64()].first = id.index } else { t.links[prev.to_u64()].next = id.index }
+    if next == NONE { t.links[parent.to_u64()].last = id.index } else { t.links[next.to_u64()].prev = id.index }
+    let at = id.at()
+    t.links[at].parent = parent
+    t.links[at].prev = prev
+    t.links[at].next = next
+}
+
+/// Moves all children of `from` behind those of `to`.
+pub fn Tree.reparent_append<T>(mut t: Tree<T>, to: NodeId, from: NodeId) requires to != from {
+    while t.first_child(from) is .Some(id) { t.append_id(to, id) }
+}
+
+/// Moves all children of `from` before those of `to`.
+pub fn Tree.reparent_prepend<T>(mut t: Tree<T>, to: NodeId, from: NodeId) requires to != from {
+    while t.last_child(from) is .Some(id) { t.prepend_id(to, id) }
+}
+
+/// Takes over all nodes of another tree. Returns its root, which is not linked to any other node.
+pub fn Tree.extend_tree<T>(mut t: Tree<T>, move other: Tree<T>) -> NodeId {
+    let n = t.values.len().to_u32()
+    let Tree { values, links } = move other
+    t.values.append_move(move values)
+    for l in links {
+        t.links.push(Links { parent: shifted(l.parent, n), prev: shifted(l.prev, n), next: shifted(l.next, n), first: shifted(l.first, n), last: shifted(l.last, n) })
+    }
+    NodeId { index: n }
+}
+pub fn Tree.append_subtree<T>(mut t: Tree<T>, parent: NodeId, move other: Tree<T>) -> NodeId { let id = t.extend_tree(move other); t.append_id(parent, id); id }
+pub fn Tree.prepend_subtree<T>(mut t: Tree<T>, parent: NodeId, move other: Tree<T>) -> NodeId { let id = t.extend_tree(move other); t.prepend_id(parent, id); id }
+
+/// Puts the children in the order of `cmp`. Equal ones stay in order.
+pub fn Tree.sort_children<T>(mut t: Tree<T>, parent: NodeId, cmp: |T, T| -> Ordering) {
+    let ids: Vec<NodeId> = []
+    t.for_each_child(parent) { id => ids.push(id) }
+    ids.sort_by() { a: NodeId, b: NodeId => cmp(t.values[a.at()], t.values[b.at()]) }
+    let prev = NONE
+    for id in ids {
+        t.links[id.at()].prev = prev
+        if prev == NONE { t.links[parent.at()].first = id.index } else { t.links[prev.to_u64()].next = id.index }
+        prev = id.index
+    }
+    if prev != NONE { t.links[prev.to_u64()].next = NONE; t.links[parent.at()].last = prev }
+}
+
+/// A tree of the same shape with what `f` makes of each value.
+pub fn Tree.map<T, U>(t: Tree<T>, f: |T| -> U from { f }) -> Tree<U> { Tree { values: t.values.map(f), links: t.links.clone() } }
+
+pub fn Tree.for_each_child<T>(t: Tree<T>, id: NodeId, f: |NodeId| -> ()) {
+    let at = t.links[id.at()].first
+    while at != NONE { f(NodeId { index: at }); at = t.links[at.to_u64()].next }
+}
+
+/// Calls `f` with the parent, its parent, and so on up to the root.
+pub fn Tree.for_each_ancestor<T>(t: Tree<T>, id: NodeId, f: |NodeId| -> ()) {
+    let at = t.links[id.at()].parent
+    while at != NONE { f(NodeId { index: at }); at = t.links[at.to_u64()].parent }
+}
+
+/// Calls `f` with the node and everything under it, each node before its children.
+pub fn Tree.for_each_descendant<T>(t: Tree<T>, id: NodeId, f: |NodeId| -> ()) {
+    let at = id.index
+    loop {
+        f(NodeId { index: at })
+        let next = t.links[at.to_u64()].first
+        while next == NONE {
+            if at == id.index { return }
+            next = t.links[at.to_u64()].next
+            if next == NONE { at = t.links[at.to_u64()].parent }
+        }
+        at = next
+    }
+}
+
+/// One step of a walk: into a node, or out of it after all its children.
+@derive(Copy, Eq, Show)
+pub enum Edge { Open { id: NodeId }, Close { id: NodeId } }
+
+/// Calls `f` on the way into the node and everything under it, and on the way out.
+pub fn Tree.traverse<T>(t: Tree<T>, id: NodeId, f: |Edge| -> ()) {
+    let at = id.index
+    let opening = true
+    loop {
+        if opening {
+            f(.Open(NodeId { index: at }))
+            let first = t.links[at.to_u64()].first
+            if first == NONE { opening = false } else { at = first }
+        } else {
+            f(.Close(NodeId { index: at }))
+            if at == id.index { return }
+            let next = t.links[at.to_u64()].next
+            if next == NONE { at = t.links[at.to_u64()].parent } else { at = next; opening = true }
+        }
+    }
+}
+
+/// Equal when all nodes and links are, those outside the root included.
+impl<T: Eq> Eq for Tree<T> { fn eq(a: Self, b: Self) -> bool { a.values == b.values && a.links == b.links } }
+
+/// Draws everything under the root, one node to a line.
+impl<T: Show> Show for Tree<T> {
+    fn show(t: Self, mut s: str) {
+        // 深さごとの、線の始まり。
+        let bars: Vec<bool> = []
+        let at = 0u32
+        loop {
+            let l = t.links[at.to_u64()]
+            if at != 0 {
+                for more in bars { s.push(if more { "│   " } else { "    " }) }
+                s.push(if l.next != NONE { "├── " } else { "└── " })
+                bars.push(l.next != NONE)
+            }
+            Show.show(t.values[at.to_u64()], mut s)
+            s.push("\n")
+            let next = l.first
+            while next == NONE {
+                if at == 0 { return }
+                let _ = bars.try_pop()
+                next = t.links[at.to_u64()].next
+                if next == NONE { at = t.links[at.to_u64()].parent }
+            }
+            at = next
+        }
+    }
+}
+
+@inline(always)
+priv fn NodeId.at(id: NodeId) -> u64 { id.index.to_u64() }
+priv fn found(at: u32) -> Option<NodeId> { if at == NONE { .None } else { .Some(NodeId { index: at }) } }
+priv fn shifted(at: u32, by: u32) -> u32 { if at == NONE { NONE } else { at + by } }

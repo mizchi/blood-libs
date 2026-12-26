@@ -7,6 +7,7 @@ mod formats;
 mod input;
 mod media;
 mod strings;
+mod structs;
 mod web;
 
 pub use input::*;
@@ -85,6 +86,16 @@ pub fn bench(name: &'static str, original: &'static str, what: &'static str, inp
     Bench { name, original, what, input, run }
 }
 
+/// 乱数の入力で、出力の全体を比べる。`make` は、だんだん大きくなる 0 からの大きさを受け取る。
+pub struct Check {
+    /// "パッケージ.check" の形。計測の場面と同じように、移植の側はこの名前で処理を選ぶ。
+    name: &'static str,
+    make: fn(&mut Dice, usize) -> Input,
+    run: fn(&Input, &mut Out),
+}
+
+pub fn check(name: &'static str, make: fn(&mut Dice, usize) -> Input, run: fn(&Input, &mut Out)) -> Check { Check { name, make, run } }
+
 type Outcome = Result<(Vec<u8>, u64), String>;
 
 fn original(bench: &Bench, passes: u64) -> Outcome {
@@ -93,13 +104,12 @@ fn original(bench: &Bench, passes: u64) -> Outcome {
     Ok((out.0, clock.ns))
 }
 
-fn port(bench: &Bench, passes: u64) -> Outcome {
-    let i = &bench.input;
+fn port(name: &str, i: &Input, passes: u64) -> Outcome {
     let ss: String = i.ss.iter().flat_map(|s| [s.as_str(), "\0"]).collect();
     let (mut out, mut done) = (vec![0u8; 1 << 23], [0u64; 2]);
     let ok = unsafe {
         ports_bench(
-            bench.name.as_ptr(), bench.name.len(), i.s.as_ptr(), i.s.len(), ss.as_ptr(), ss.len(), i.b.as_ptr(), i.b.len(),
+            name.as_ptr(), name.len(), i.s.as_ptr(), i.s.len(), ss.as_ptr(), ss.len(), i.b.as_ptr(), i.b.len(),
             i.xs.as_ptr(), i.xs.len(), i.fs.as_ptr(), i.fs.len(), i.n, passes,
             out.as_mut_ptr(), out.len(), done.as_mut_ptr(), done.len(),
         )
@@ -136,7 +146,7 @@ fn measure(bench: &Bench, samples: u32) -> serde_json::Value {
         .case("input", ())
         .reference("original", |_| Observation::value(Rc::new(original(bench, 1).unwrap().0)))
         .test_function("rust", timed(&now, sample, |passes| original(bench, passes)))
-        .test_function("blood", timed(&now, sample, |passes| port(bench, passes)));
+        .test_function("blood", timed(&now, sample, |passes| port(bench.name, &bench.input, passes)));
     let config = BenchConfig { baseline: "rust".into(), scope: "one pass over the input".into(), samples, warmup: 1, ..Default::default() };
     let report = group.bench_with_clock(config, || now.get()).unwrap();
     if report.status != Status::Matched {
@@ -159,6 +169,74 @@ fn measure(bench: &Bench, samples: u32) -> serde_json::Value {
     })
 }
 
+/// 入力の並びから、`at` 番目のかたまりを抜いたものを順に作る。食い違いの残る小さい入力を探すのに使う。
+fn smaller(i: &Input) -> Vec<Input> {
+    fn cut<T: Clone>(all: &[T]) -> Vec<Vec<T>> {
+        let mut out = Vec::new();
+        let mut size = all.len().div_ceil(2);
+        while size > 0 && out.len() < 400 {
+            out.extend((0..all.len()).step_by(size).map(|at| [&all[..at], &all[(at + size).min(all.len())..]].concat()));
+            size = if size == 1 { 0 } else { size.div_ceil(2) };
+        }
+        out
+    }
+    let xs = cut(&i.xs).into_iter().map(|xs| Input { xs, ..i.clone() });
+    let fs = cut(&i.fs).into_iter().map(|fs| Input { fs, ..i.clone() });
+    let ss = cut(&i.ss).into_iter().map(|ss| Input { ss, ..i.clone() });
+    let b = cut(&i.b).into_iter().map(|b| Input { b, ..i.clone() });
+    xs.chain(ss).chain(b).chain(fs).collect()
+}
+
+fn compared(check: &Check, inputs: Vec<Input>) -> roracle::CheckReport<Input, Rc<Vec<u8>>> {
+    let mut group = OracleGroup::new(check.name);
+    inputs.into_iter().enumerate().for_each(|(k, input)| { group.case(k.to_string(), input); });
+    group
+        .reference("original", |i: &Input| {
+            let mut out = Out::default();
+            (check.run)(i, &mut out);
+            Observation::value(Rc::new(out.0))
+        })
+        .test_function("blood", |i: &Input| match port(check.name, i, 1) {
+            Ok((out, _)) => Observation::value(Rc::new(out)),
+            Err(message) => Observation::Error { message },
+        });
+    group.check().unwrap()
+}
+
+/// `count` 個の入力で比べる。食い違ったら、入力を縮めてから見せる。
+fn verify(check: &Check, count: usize) -> serde_json::Value {
+    let mut dice = Dice::new(99);
+    let inputs = (0..count).map(|k| (check.make)(&mut dice, k)).collect();
+    let mut report = compared(check, inputs);
+    let bytes: usize = report.cases.iter().map(|c| match &c.reference { Observation::Value { value } => value.len(), _ => 0 }).sum();
+    let wrong = report.cases.iter().filter(|c| c.comparisons[0].status != Status::Matched).count();
+    while let Some(at) = report.cases.iter().position(|c| c.comparisons[0].status != Status::Matched) {
+        let found = report.cases.swap_remove(at);
+        // 小さい順に並んでいないので、いちばん多く抜いたものから 1 つだけ採り、また縮める。
+        let next = smaller(&found.case.input).into_iter().find_map(|i| {
+            let one = compared(check, vec![i]);
+            (one.status != Status::Matched).then_some(one)
+        });
+        match next {
+            Some(next) => report = next,
+            None => {
+                let show = |o: &Observation<Rc<Vec<u8>>>| match o {
+                    Observation::Value { value } => String::from_utf8_lossy(value).split_terminator('\n').collect::<Vec<_>>().join(" "),
+                    Observation::Error { message } => message.clone(),
+                    _ => String::new(),
+                };
+                let i = &found.case.input;
+                return serde_json::json!({
+                    "name": check.name, "status": found.comparisons[0].status, "cases": count, "wrong": wrong,
+                    "input": format!("xs={:?} ss={:?} b={:?} fs={:?} s={:?} n={}", i.xs, i.ss, i.b, i.fs, i.s, i.n),
+                    "rust": show(&found.reference), "blood": show(&found.comparisons[0].actual),
+                });
+            }
+        }
+    }
+    serde_json::json!({"name": check.name, "status": Status::Matched, "cases": count, "bytes": bytes})
+}
+
 trait ReferenceLen {
     fn reference_len(&self) -> usize;
 }
@@ -169,11 +247,22 @@ impl ReferenceLen for roracle::CaseReport<(), Rc<Vec<u8>>> {
 }
 
 /// 引数は、計測の回数と、測るパッケージの名前か場面の名前。名前がなければ全部を測る。
+/// 先頭が check なら、測る代わりに、続く数だけ乱数の入力を作って比べる。
 fn main() {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    let checking = args.next_if_eq("check").is_some();
     let samples = args.next().and_then(|n| n.parse().ok()).expect("samples");
     let only: Vec<String> = args.collect();
-    for bench in [basic::all(), crypto::all(), data::all(), formats::all(), strings::all(), media::all(), web::all()].into_iter().flatten() {
+    if checking {
+        for one in structs::checks() {
+            let package = one.name.split('.').next().unwrap();
+            if only.is_empty() || only.iter().any(|o| o == package || o == one.name) {
+                println!("{}", verify(&one, samples as usize));
+            }
+        }
+        return;
+    }
+    for bench in [basic::all(), crypto::all(), data::all(), formats::all(), strings::all(), structs::all(), media::all(), web::all()].into_iter().flatten() {
         let package = bench.name.split('.').next().unwrap();
         if only.is_empty() || only.iter().any(|o| o == package || o == bench.name) {
             println!("{}", measure(&bench, samples));

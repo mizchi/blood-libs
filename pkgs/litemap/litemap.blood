@@ -1,0 +1,150 @@
+/// A map kept as one sorted vector: small, quick to read, and quick to build in order.
+namespace litemap
+
+@derive(Eq, Show)
+pub struct LiteMap<K, V> { priv items: Vec<(K, V)> }
+
+pub fn LiteMap.new<K, V>() -> LiteMap<K, V> { LiteMap { items: [] } }
+pub fn LiteMap.with_capacity<K, V>(n: u64) -> LiteMap<K, V> { LiteMap { items: Vec.with_capacity(n) } }
+
+/// Takes the pairs in any order. Of several with the same key, the last one stays.
+pub fn LiteMap.from_vec<K: Ord + Storable, V: Storable>(move items: Vec<(K, V)>) -> LiteMap<K, V> {
+    let m: LiteMap<K, V> = LiteMap.new()
+    m.extend(move items)
+    m
+}
+
+/// All pairs, by key.
+pub fn LiteMap.view_of<K, V>(m: LiteMap<K, V>) -> [(K, V)] from { m } { m.items.view_of() }
+pub fn LiteMap.into_vec<K, V>(move m: LiteMap<K, V>) -> Vec<(K, V)> { let LiteMap { items } = move m; items }
+
+pub fn LiteMap.len<K, V>(m: LiteMap<K, V>) -> u64 { m.items.len() }
+pub fn LiteMap.is_empty<K, V>(m: LiteMap<K, V>) -> bool { m.items.is_empty() }
+pub fn LiteMap.clear<K, V>(mut m: LiteMap<K, V>) { m.items.clear() }
+
+pub fn LiteMap.first<K, V>(m: LiteMap<K, V>) -> Option<view (K, V)> from { m } { m.items.get_view(0) }
+pub fn LiteMap.last<K, V>(m: LiteMap<K, V>) -> Option<view (K, V)> from { m } {
+    if m.items.is_empty() { .None } else { .Some(m.items[m.items.len() - 1]) }
+}
+
+/// The index of the key, or in `.Err` the index where it would go.
+@overflow(wrap)
+pub fn LiteMap.place<K: Ord, V>(m: LiteMap<K, V>, key: K) -> Result<u64, u64> {
+    let items = m.items.view_of()
+    let (at, n) = (0u64, items.len())
+    if n == 0 { return .Err(0) }
+    // どちらの半分かは予測できない。if のままだと分岐に戻されるので、比べた結果を掛けて進める。
+    while n > 1 {
+        let half = n / 2
+        at += half * (if items[at + half].0 <= key { 1u64 } else { 0 }).black_box()
+        n -= half
+    }
+    match items[at].0.cmp(key) {
+        .Equal => .Ok(at)
+        .Less => .Err(at + 1)
+        .Greater => .Err(at)
+    }
+}
+
+pub fn LiteMap.contains<K: Ord, V>(m: LiteMap<K, V>, key: K) -> bool { m.place(key) is .Ok(_) }
+pub fn LiteMap.get_view<K: Ord, V>(m: LiteMap<K, V>, key: K) -> Option<view V> from { m } {
+    match m.place(key) { .Ok(at) => .Some(m.items[at].1), .Err(_) => .None }
+}
+
+/// Lends the value for a change in place. Tells whether the key is there.
+pub fn LiteMap.edit<K: Ord, V>(mut m: LiteMap<K, V>, key: K, f: |mut V| -> ()) -> bool {
+    let .Ok(at) = m.place(key) else { return false }
+    f(mut m.items[at].1)
+    true
+}
+
+/// Adds the pair and returns the value it replaces.
+pub fn LiteMap.insert<K: Ord + Storable, V: Storable>(mut m: LiteMap<K, V>, move key: K, move value: V) -> Option<V> {
+    if m.is_past(key) { m.items.push((key, value)); return .None }
+    match m.place(key) {
+        .Ok(at) => .Some(std.mem.replace(mut m.items[at].1, move value))
+        .Err(at) => { m.put(at, move key, move value); .None }
+    }
+}
+
+/// Adds the pair if its key is new. Returns it if not.
+pub fn LiteMap.insert_new<K: Ord + Storable, V: Storable>(mut m: LiteMap<K, V>, move key: K, move value: V) -> Option<(K, V)> {
+    match m.place(key) {
+        .Ok(_) => .Some((key, value))
+        .Err(at) => { m.put(at, move key, move value); .None }
+    }
+}
+
+/// Adds the pair at the end without a search. Returns it if its key is not above all the others.
+pub fn LiteMap.append<K: Ord, V>(mut m: LiteMap<K, V>, move key: K, move value: V) -> Option<(K, V)> {
+    if !m.items.is_empty() && !m.is_past(key) { return .Some((key, value)) }
+    m.items.push((key, value))
+    .None
+}
+
+pub fn LiteMap.remove<K: Ord, V>(mut m: LiteMap<K, V>, key: K) -> Option<V> {
+    let .Ok(at) = m.place(key) else { return .None }
+    let .Some(gone) = m.items.try_remove(at) else { return .None }
+    .Some(gone.1)
+}
+
+pub fn LiteMap.retain<K, V>(mut m: LiteMap<K, V>, keep: |K, V| -> bool) { m.items.retain() { x => keep(x.0, x.1) } }
+
+/// Adds the pairs, in any order. Of several with the same key, the last one stays.
+pub fn LiteMap.extend<K: Ord + Storable, V: Storable>(mut m: LiteMap<K, V>, move more: Vec<(K, V)>) {
+    let at = m.items.len()
+    m.items.append_move(move more)
+    // 並んだまま続くなら、並べ替えなくてよい。
+    if at == 0 { at = 1 }
+    while at < m.items.len() && m.items[at - 1].0 < m.items[at].0 { at += 1 }
+    if at >= m.items.len() { return }
+    let all: Vec<Placed<K, V>> = Vec.with_capacity(m.items.len())
+    for pair in move std.mem.take(mut m.items) { all.push(Placed { pair: move pair, at: all.len() }) }
+    all.sort_unstable()
+    m.items = Vec.with_capacity(all.len())
+    for x in move all {
+        let Placed { pair, .. } = move x
+        if !m.items.is_empty() && m.items[m.items.len() - 1].0 >= pair.0 { let _ = m.items.try_pop() }
+        m.items.push(move pair)
+    }
+}
+
+// 比較を関数で渡す sort_by は遅い。Ord を持つ型にし、順の保たれない並べ替えでも元の順が残るように番号を添える。
+priv struct Placed<K, V> { pair: (K, V), at: u64 }
+impl<K: Ord, V> Eq for Placed<K, V> { fn eq(a: Self, b: Self) -> bool { a.at == b.at } }
+impl<K: Ord, V> Ord for Placed<K, V> {
+    @inline
+    fn cmp(a: Self, b: Self) -> Ordering { match a.pair.0.cmp(b.pair.0) { .Equal => a.at.cmp(b.at), other => other } }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+/// Adds everything from `other` and returns what it replaced.
+pub fn LiteMap.merge<K: Ord + Storable, V: Storable>(mut m: LiteMap<K, V>, move other: LiteMap<K, V>) -> LiteMap<K, V> {
+    let LiteMap { items } = move other
+    let out: LiteMap<K, V> = LiteMap.new()
+    for pair in move items {
+        let (key, value) = pair
+        if m.is_past(key) { m.items.push((key, value)); continue }
+        match m.place(key) {
+            .Ok(at) => out.items.push((key, std.mem.replace(mut m.items[at].1, move value)))
+            .Err(at) => m.put(at, move key, move value)
+        }
+    }
+    out
+}
+
+@inline
+priv fn LiteMap.is_past<K: Ord, V>(m: LiteMap<K, V>, key: K) -> bool { !m.items.is_empty() && m.items[m.items.len() - 1].0 < key }
+
+
+@inline(always)
+priv fn shift<T: Storable>(mut tail: [T], mut hold: T) { for x in mut tail { std.mem.swap(mut x, mut hold) } }
+
+// Vec.insert は隣どうしを入れ替えていく。手元の 1 つと順に取り替えるほうが、読み書きが半分で済む。
+@inline
+priv fn LiteMap.put<K: Storable, V: Storable>(mut m: LiteMap<K, V>, at: u64, move key: K, move value: V) {
+    let hold = (key, value)
+    let items = m.items.view_of_mut()
+    shift(mut items[at..], mut hold)
+    m.items.push(move hold)
+}

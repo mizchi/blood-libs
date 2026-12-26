@@ -1,0 +1,432 @@
+namespace oracle.bench
+
+// src/bin/bench/structs.rs と対になる。check で終わる場面は、乱数で作った手順を順に行い、途中の答えと最後の中身をすべて書き出す。
+
+// 1 つの数を手順の種類とキーと値に分ける。
+@derive(Copy)
+priv struct Step { op: u64, key: u64, value: u64 }
+priv fn step(i: Input, x: u64) -> Step { Step { op: x & 255, key: (x >> 8 & 0xffff) % i.n, value: x >> 24 & 0xffff } }
+
+priv fn Out.flag(mut o: Out, x: bool) { o.num(if x { 1 } else { 0 }) }
+priv fn Out.maybe(mut o: Out, x: Option<u64>) { match x { .Some(x) => o.num(x), .None => o.text("-") } }
+priv fn Out.seen(mut o: Out, x: Option<view u64>) { match x { .Some(x) => o.num(x), .None => o.text("-") } }
+
+fn structs(op: str, i: [Input], mut c: Clock, mut o: Out) -> bool {
+    match op {
+        "litemap.check" => litemap_check(i[0], mut o)
+        "bit_vec.check" => bit_vec_check(i[0], mut o)
+        "arraydeque.check" => arraydeque_check(i[0], mut o)
+        "ordered_multimap.check" => ordered_multimap_check(i[0], mut o)
+        "hashbag.check" => hashbag_check(i[0], mut o)
+        "min_max_heap.check" => min_max_heap_check(i[0], mut o)
+        "interval_tree.check" => interval_tree_check(i[0], mut o)
+        "grid.check" => grid_check(i[0], mut o)
+        "ego_tree.check" => ego_tree_check(i[0], mut o)
+        "litemap.build" => pairs(time(mut c, i) { i => litemap.LiteMap.from_vec([(x, x + 1) for x in i.xs]) }, mut o)
+        "litemap.insert" => pairs(time(mut c, i) { i =>
+            let m: litemap.LiteMap<u64, u64> = litemap.LiteMap.new()
+            for x in i.xs { let _ = m.insert(x, x + 1) }
+            m
+        }, mut o)
+        "litemap.get" => {
+            let m = litemap.LiteMap.from_vec([(x, x + 1) for x in i[0].xs])
+            o.num(time(mut c, [(m, i[0].xs.clone())]) { p =>
+                let sum = 0u64
+                for x in p.1 { sum = mix(sum, match p.0.get_view(x ^ 1) { .Some(v) => v.to_owned(), .None => 7 }) }
+                sum
+            })
+        }
+        "bit_vec.push" => o.bytes(time(mut c, i) { i =>
+            let v = bit_vec.BitVec.new()
+            for k in 0..20000 { v.push(k % 3 == 1) }
+            for x in i.xs { v.set(x, x % 2 == 0) }
+            v
+        }.to_bytes().view_of())
+        "bit_vec.logic" => {
+            let b = i[0].b
+            let v = time(mut c, [(bit_vec.BitVec.from_bytes(b[..12500]), bit_vec.BitVec.from_bytes(b[12500..]))]) { p =>
+                let v = p.0.clone()
+                let _ = v.or(p.1)
+                let _ = v.xor(p.0)
+                let _ = v.and(p.1)
+                let n = v.count_ones()
+                (v, n)
+            }
+            o.num(v.1)
+            o.bytes(v.0.to_bytes().view_of())
+        }
+        "bit_vec.read" => o.num(time(mut c, [bit_vec.BitVec.from_bytes(i[0].b)]) { v =>
+            let (sum, k) = (0u64, 0u64)
+            v.for_each() { bit => sum = sum ^ (if bit { k } else { 0 }); k += 1 }
+            sum
+        })
+        "arraydeque.queue" => o.num(time(mut c, i) { i =>
+            let d: arraydeque.ArrayDeque<u64> = arraydeque.ArrayDeque.new(256)
+            let sum = 0u64
+            for x in i.xs {
+                match x % 5 {
+                    0 | 1 => { let _ = d.force_back(x) }
+                    2 => { let _ = d.force_front(x) }
+                    3 => sum = mix(sum, d.pop_front() ?? 1)
+                    _ => sum = mix(sum, d.pop_back() ?? 2)
+                }
+            }
+            sum
+        })
+        "ordered_multimap.build" => time(mut c, i) { i => mapped(i.xs) }.for_each() { k, v => o.num(k ^ v << 20) }
+        "ordered_multimap.read" => o.num(time(mut c, [mapped(i[0].xs)]) { m =>
+            let sum = 0u64
+            for k in 0..1000 { m.for_each_of(k) { v => sum = mix(sum, v) } }
+            m.for_each() { _, v => sum = mix(sum, v) }
+            sum
+        })
+        "ordered_multimap.remove" => time(mut c, i) { i =>
+            let m = mapped(i.xs)
+            for k in 0..500 { let _ = m.remove(k * 2) }
+            m
+        }.for_each() { k, v => o.num(k ^ v << 20) }
+        "hashbag.count" => {
+            let bag = time(mut c, i) { i => let bag: hashbag.HashBag<u64> = hashbag.HashBag.new(); for x in i.xs { let _ = bag.insert(x) }; bag }
+            for k in 0..1000 { o.num(bag.count(k)) }
+        }
+        "hashbag.difference" => {
+            let xs = i[0].xs
+            let bag = time(mut c, [(hashbag.HashBag.from_vec(xs[..5000].to_vec()), hashbag.HashBag.from_vec(xs[5000..].to_vec()))]) { p => p.0.difference(p.1) }
+            for k in 0..2000 { o.num(bag.count(k)) }
+        }
+        "min_max_heap.push_pop" => o.num(time(mut c, i) { i =>
+            let h: min_max_heap.MinMaxHeap<u64> = min_max_heap.MinMaxHeap.new()
+            for x in i.xs { h.push(x) }
+            let sum = 0u64
+            while h.pop_min() is .Some(a) { sum = mix(mix(sum, a), h.pop_max() ?? 0) }
+            sum
+        })
+        "min_max_heap.build" => o.nums(time(mut c, i) { i => min_max_heap.MinMaxHeap.from_vec(i.xs.clone()) }.view_of())
+        "interval_tree.build" => { let t = time(mut c, i) { i => spans(i.xs) }; for x in t.view_of() { o.num(x.start) } }
+        "interval_tree.query" => o.num(time(mut c, [(spans(i[0].xs), i[0].xs.clone())]) { p =>
+            let sum = 0u64
+            for x in p.1[..2000] { let _ = p.0.query(x + 5, x + 60) { found => sum += found.value; true } }
+            sum
+        })
+        "grid.turn" => by_rows(time(mut c, i) { i =>
+            let g = grid.Grid.from_vec(i.xs.clone(), 80)
+            g.rotate_left(); g.flip_cols(); g.rotate_right()
+            g
+        }, mut o)
+        "grid.insert" => by_rows(time(mut c, i) { i =>
+            let g = grid.Grid.from_vec(i.xs.clone(), 50)
+            for k in 0..20 { g.insert_col(k * 2, i.xs[k..k + 100].to_vec()) }
+            for k in 0..20 { g.insert_row(k * 3, i.xs[k..k + 70].to_vec()) }
+            for k in 0..10 { let _ = g.remove_col(k * 5); let _ = g.remove_row(k * 7) }
+            g
+        }, mut o)
+        "ego_tree.build" => { let t = time(mut c, i) { i => branched(i.xs) }; t.for_each_descendant(t.root()) { id => o.num(t.value(id)) } }
+        "ego_tree.walk" => o.num(time(mut c, [branched(i[0].xs)]) { t =>
+            let sum = 0u64
+            t.for_each_descendant(t.root()) { id => sum = mix(sum, t.value(id)) }
+            sum
+        })
+        "ego_tree.move" => {
+            let t = time(mut c, [branched(i[0].xs)]) { t =>
+                let t = t.clone()
+                let root = t.root()
+                for k in 1..t.len() { t.prepend_id(root, t.node(k)) }
+                t
+            }
+            t.for_each_child(t.root()) { id => o.num(t.value(id)) }
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn pairs(m: litemap.LiteMap<u64, u64>, mut o: Out) { for x in m.view_of() { o.num(x.0 ^ x.1 << 20) } }
+
+priv fn spans(xs: [u64]) -> interval_tree.IntervalTree<u64, u64> {
+    interval_tree.IntervalTree.from_vec([interval_tree.Item { start: xs[k], end: xs[k] + k % 90, value: k } for k in 0..xs.len()])
+}
+
+priv fn branched(xs: [u64]) -> ego_tree.Tree<u64> {
+    let t: ego_tree.Tree<u64> = ego_tree.Tree.new(0)
+    let ids: Vec<ego_tree.NodeId> = [t.root()]
+    for x in xs { ids.push(t.append(ids[x % ids.len()], x)) }
+    t
+}
+
+priv fn mapped(xs: [u64]) -> ordered_multimap.OrderedMultimap<u64, u64> {
+    let m: ordered_multimap.OrderedMultimap<u64, u64> = ordered_multimap.OrderedMultimap.new()
+    for k in 0..xs.len() { let _ = m.append(xs[k], k) }
+    m
+}
+
+priv fn by_rows(g: grid.Grid<u64>, mut o: Out) { for row in 0..g.rows() { g.for_each_in_row(row) { x => o.num(x) } } }
+
+priv fn litemap_check(i: Input, mut o: Out) {
+    let m: litemap.LiteMap<u64, u64> = litemap.LiteMap.new()
+    let kept: Vec<(u64, u64)> = []
+    for x in i.xs {
+        let s = step(i, x)
+        match s.op % 8 {
+            0 | 1 => o.maybe(m.insert(s.key, s.value))
+            2 => { let _ = m.remove(s.key); o.num(m.len()) }
+            3 => o.flag(m.append(s.key, s.value) is .None)
+            4 => o.flag(m.insert_new(s.key, s.value) is .None)
+            5 => { o.seen(m.get_view(s.key)); match m.place(s.key) { .Ok(at) => o.num(at), .Err(at) => o.num(at + 1000) } }
+            6 => kept.push((s.key, s.value))
+            _ => {
+                let more = std.mem.take(mut kept)
+                if s.value % 3 == 0 { m.extend(move more) } else if s.value % 3 == 1 {
+                    for x in m.merge(litemap.LiteMap.from_vec(move more)).view_of() { o.num(x.0); o.num(x.1) }
+                } else { m.retain() { k, v => (k + v) % 5 != 0 } }
+            }
+        }
+    }
+    for x in m.view_of() { o.num(x.0); o.num(x.1) }
+}
+
+priv fn bit_vec_check(i: Input, mut o: Out) {
+    let v = bit_vec.BitVec.from_bytes(i.b)
+    let w = bit_vec.BitVec.from_fn(i.n * 3) { k => k % 3 == 1 }
+    for x in i.xs {
+        let s = step(i, x)
+        let n = v.len()
+        let bit = s.value % 2 == 1
+        match s.op % 16 {
+            0 | 1 => v.push(bit)
+            2 => o.num(match v.pop() { .Some(b) => if b { 1 } else { 0 }, .None => 9 })
+            3 => v.insert(s.value % (n + 1), bit)
+            4 => if n > 0 { v.set(s.value % n, bit); o.flag(v.get(s.key % n)) }
+            5 => v.append(w)
+            6 => w = v.split_off(s.value % (n + 1))
+            7 => v.truncate(s.value)
+            8 => v.grow(s.key * 2, bit)
+            9 => v.negate()
+            10 | 11 => {
+                w.truncate(n)
+                w.grow(n - w.len(), bit)
+                o.flag(match s.value / 2 % 7 {
+                    0 => v.or(w), 1 => v.and(w), 2 => v.xor(w), 3 => v.difference(w), 4 => v.nor(w), 5 => v.nand(w), _ => v.xnor(w)
+                })
+            }
+            12 => { o.num(v.count_ones()); o.num(v.count_zeros()); o.flag(v.all()); o.flag(v.none()) }
+            13 => o.text(match v.cmp(w) { .Less => "<", .Equal => "=", .Greater => ">" })
+            14 => o.bytes(v.to_bytes().view_of())
+            _ => if !bit { v.fill(s.value % 4 == 0) } else { o.flag(v == w) }
+        }
+    }
+    o.text("$v")
+    o.text("$w")
+    let n = 0u64
+    v.for_each_set() { k => n = n * 31 % 1_000_003 + k }
+    o.num(n)
+}
+
+priv fn arraydeque_check(i: Input, mut o: Out) {
+    let d: arraydeque.ArrayDeque<u64> = arraydeque.ArrayDeque.new(7)
+    let r: arraydeque.ArrayDeque<u64> = arraydeque.ArrayDeque.new(7)
+    for x in i.xs {
+        let s = step(i, x)
+        match s.op % 20 {
+            0 | 1 | 2 => o.flag(d.push_back(s.value) is .None)
+            3 | 4 => o.flag(d.push_front(s.value) is .None)
+            5 | 6 => o.maybe(r.force_back(s.value))
+            7 => o.maybe(r.force_front(s.value))
+            8 => o.maybe(d.pop_front())
+            9 => o.maybe(d.pop_back())
+            10 => o.maybe(r.pop_back())
+            11 => o.flag(d.insert(s.key % (d.len() + 1), s.value) is .None)
+            12 => o.maybe(d.remove(s.key % 8))
+            13 => o.maybe(d.swap_remove_back(s.key % 8))
+            14 => o.maybe(d.swap_remove_front(s.key % 8))
+            15 => d.retain() { x => x % 3 != 0 }
+            16 => {
+                let from = s.key % (r.len() + 1)
+                for x in r.drain(from, from + s.value % (r.len() + 1 - from)) { o.num(x) }
+            }
+            17 => { let rest = d.split_off(s.key % (d.len() + 1)); o.nums(rest.linearize()); o.flag(rest == d) }
+            18 => { o.seen(d.front()); o.seen(d.back()); o.seen(d.get_view(s.key % 8)); o.flag(d.contains(s.value)) }
+            _ => if s.value % 2 == 0 { o.nums(d.linearize()) } else { let (a, b) = r.views(); o.nums(a); o.nums(b) }
+        }
+    }
+    d.for_each() { x => o.num(x) }
+    o.nums(r.into_vec().view_of())
+}
+
+priv fn ordered_multimap_check(i: Input, mut o: Out) {
+    let m: ordered_multimap.OrderedMultimap<u64, u64> = ordered_multimap.OrderedMultimap.new()
+    for x in i.xs {
+        let s = step(i, x)
+        match s.op % 12 {
+            0 | 1 | 2 | 3 | 4 => o.flag(m.append(s.key, s.value))
+            5 => o.nums(m.insert(s.key, s.value).view_of())
+            6 => o.nums(m.remove(s.key).view_of())
+            7 => if m.pop_front() is .Some(x) { o.num(x.0); o.num(x.1) }
+            8 => if m.pop_back() is .Some(x) { o.num(x.0); o.num(x.1) }
+            9 => { o.seen(m.get_view(s.key)); o.num(m.count(s.key)); m.for_each_of(s.key) { v => o.num(v) } }
+            10 => {
+                if m.front() is .Some(x) { o.num(x.0); o.num(x.1) }
+                if m.back() is .Some(x) { o.num(x.0); o.num(x.1) }
+                m.edit(s.key) { mut v => v += 1 }
+            }
+            _ => if s.value % 4 == 0 { m.retain() { k, v => (k + v) % 3 != 0 } } else { m.for_each_key() { k => o.num(k) } }
+        }
+    }
+    o.num(m.len())
+    o.num(m.keys_len())
+    m.for_each() { k, v => o.num(k); o.num(v) }
+}
+
+priv fn Out.bag(mut o: Out, bag: hashbag.HashBag<u64>) {
+    let all: Vec<(u64, u64)> = []
+    bag.for_each() { x, n => all.push((x, n)) }
+    all.sort()
+    for x in all { o.num(x.0); o.num(x.1) }
+}
+
+priv fn hashbag_check(i: Input, mut o: Out) {
+    let a: hashbag.HashBag<u64> = hashbag.HashBag.new()
+    let b: hashbag.HashBag<u64> = hashbag.HashBag.new()
+    for x in i.xs {
+        let s = step(i, x)
+        match s.op % 9 {
+            0 | 1 => o.num(a.insert(s.key))
+            2 => o.num(b.insert_many(s.key, s.value % 5))
+            3 => o.num(a.remove(s.key))
+            4 => o.num(b.count(s.key) - std.num.min(b.remove_many(s.key, s.value % 4), s.value % 4))
+            5 => o.num(a.remove_all(s.key))
+            6 => a.retain() { x, n => (x + n) % 4 }
+            7 => { o.bag(a.difference(b)); o.bag(a.not_in(b)) }
+            _ => { o.num(a.len()); o.num(a.distinct()); o.flag(a == b) }
+        }
+    }
+    o.bag(a)
+    o.bag(b)
+}
+
+priv fn min_max_heap_check(i: Input, mut o: Out) {
+    let h: min_max_heap.MinMaxHeap<u64> = min_max_heap.MinMaxHeap.new()
+    for x in i.xs {
+        let s = step(i, x)
+        match s.op % 12 {
+            0 | 1 | 2 | 3 | 4 => h.push(s.value)
+            5 => o.maybe(h.pop_min())
+            6 => o.maybe(h.pop_max())
+            7 => o.maybe(h.replace_min(s.value))
+            8 => o.maybe(h.replace_max(s.value))
+            9 => o.num(h.push_pop_min(s.value))
+            10 => o.num(h.push_pop_max(s.value))
+            _ => { o.seen(h.min()); o.seen(h.max()); if s.value % 4 == 0 { h = min_max_heap.MinMaxHeap.from_vec(h.into_vec()) } }
+        }
+    }
+    o.nums(h.view_of())
+    o.nums(h.into_sorted().view_of())
+}
+
+priv fn interval_tree_check(i: Input, mut o: Out) {
+    let half = i.xs.len() / 2
+    let t: interval_tree.IntervalTree<u64, u64> = interval_tree.IntervalTree.from_vec([
+        interval_tree.Item { start: i.xs[k] % 1000, end: i.xs[k] % 1000 + (i.xs[k] >> 16) % 80, value: k } for k in 0..half
+    ])
+    for k in half..i.xs.len() {
+        let (x, n) = (i.xs[k] % 1000, (i.xs[k] >> 16) % 40)
+        let hits: Vec<u64> = []
+        let _ = t.query(x, x + n) { found => hits.push(found.value); true }
+        hits.sort()
+        o.nums(hits.view_of())
+        hits.clear()
+        let _ = t.query_closed(x, x + n) { found => hits.push(found.value); true }
+        hits.sort()
+        o.nums(hits.view_of())
+    }
+}
+
+priv fn grid_check(i: Input, mut o: Out) {
+    let width = 1 + i.n % 5
+    let data = Vec.from_fn(width * (i.n % 7)) { k => k }
+    let g = if i.n % 2 == 0 { grid.Grid.from_vec(move data, width) } else { grid.Grid.from_columns(move data, width) }
+    for x in i.xs {
+        let s = step(i, x)
+        let (rows, cols) = (g.rows(), g.cols())
+        // 空なら幅を決めて足す。大きくなり続けないように、足す手順は小さいときだけ行う。
+        let row = Vec.from_fn(if cols == 0 { width } else { cols }) { k => s.value + k }
+        let col = Vec.from_fn(if rows == 0 { width } else { rows }) { k => s.value + k }
+        match s.op % 20 {
+            0 => if rows < 12 { g.push_row(move row) }
+            1 => if cols < 12 { g.push_col(move col) }
+            2 => if rows < 12 { g.insert_row(s.key % (rows + 1), move row) }
+            3 => if cols < 12 { g.insert_col(s.key % (cols + 1), move col) }
+            4 => lane(g.pop_row(), mut o)
+            5 => lane(g.pop_col(), mut o)
+            6 => lane(g.remove_row(s.key % (rows + 1)), mut o)
+            7 => lane(g.remove_col(s.key % (cols + 1)), mut o)
+            8 => g.transpose()
+            9 => g.flip_rows()
+            10 => g.flip_cols()
+            11 => g.rotate_left()
+            12 => g.rotate_right()
+            13 => g.rotate_half()
+            14 => if rows < 12 { g.expand_rows(s.value % 3) }
+            15 => if cols < 12 { g.expand_cols(s.value % 3) }
+            16 => o.seen(g.get_view(s.key % (rows + 2), s.value % (cols + 2)))
+            17 => if rows * cols > 0 { g.set(s.key % rows, s.value % cols, s.value); g.swap((s.key % rows, 0), (0, s.value % cols)) }
+            18 => {
+                if rows * cols > 0 { g.for_each_in_row(s.key % rows) { x => o.num(x) }; g.for_each_in_col(s.key % cols) { x => o.num(x) } }
+                g.for_each() { r, c, x => o.num(r * 100 + c); o.num(x) }
+            }
+            _ => { let h = g.map() { x => x * 2 }; o.flag(h == g); h.transpose(); h.transpose(); let sum = 0u64; for x in h.view_of() { sum += x }; o.num(sum) }
+        }
+        o.num(g.rows()); o.num(g.cols())
+    }
+    o.nums(g.view_of())
+}
+
+priv fn lane(xs: Option<Vec<u64>>, mut o: Out) { match xs { .Some(v) => o.nums(v.view_of()), .None => o.text("-") } }
+
+priv fn ego_tree_check(i: Input, mut o: Out) {
+    let t: ego_tree.Tree<u64> = ego_tree.Tree.new(0)
+    let ids: Vec<ego_tree.NodeId> = [t.root()]
+    for x in i.xs {
+        let s = step(i, x)
+        let a = ids[s.key % ids.len()]
+        let b = ids[s.value % ids.len()]
+        // b の祖先を b の下へは動かせない。
+        let under = a == b
+        t.for_each_ancestor(b) { id => if id == a { under = true } }
+        let hung = t.parent(b) is .Some(_)
+        match s.op % 20 {
+            0 | 1 => ids.push(t.append(a, s.value))
+            2 => ids.push(t.prepend(a, s.value))
+            3 => if hung { ids.push(t.insert_before(b, s.value)) }
+            4 => if hung { ids.push(t.insert_after(b, s.value)) }
+            5 => ids.push(t.orphan(s.value))
+            6 | 7 => if !under { t.append_id(b, a) }
+            8 => if !under { t.prepend_id(b, a) }
+            9 => if !under && hung { t.insert_id_before(b, a) }
+            10 => if !under && hung { t.insert_id_after(b, a) }
+            11 => t.detach(a)
+            12 => if !under { t.reparent_append(b, a) }
+            13 => if !under { t.reparent_prepend(b, a) }
+            14 => {
+                let other = ego_tree.Tree.new(s.value)
+                let first = other.append(other.root(), s.key)
+                let _ = other.append(first, s.op)
+                let id = if s.value % 3 == 0 { t.append_subtree(a, move other) } else if s.value % 3 == 1 { t.prepend_subtree(a, move other) } else { t.extend_tree(move other) }
+                ids.push(id)
+            }
+            15 => t.sort_children(a) { x, y => (x % 16).cmp(y % 16) }
+            16 => t.edit(a) { mut v => v += 1 }
+            17 => t.for_each_descendant(a) { id => o.num(t.value(id)) }
+            18 => t.traverse(a) { edge => match edge { .Open(id) => o.num(t.value(id)), .Close(id) => { o.text(")"); o.num(t.value(id)) } } }
+            _ => {
+                for id in [t.parent(a), t.prev_sibling(a), t.next_sibling(a), t.first_child(a), t.last_child(a)] {
+                    match id { .Some(id) => o.num(t.value(id)), .None => o.text("-") }
+                }
+                o.flag(t.has_children(a)); o.flag(t.has_siblings(a))
+                t.for_each_child(a) { id => o.num(t.value(id)) }
+            }
+        }
+    }
+    o.num(t.len())
+    o.text("$t")
+    for id in ids { match t.parent(id) { .Some(p) => o.num(t.value(p)), .None => o.text("-") } }
+}

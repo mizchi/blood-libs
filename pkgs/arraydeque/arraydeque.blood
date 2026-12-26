@@ -1,0 +1,211 @@
+/// A queue with two ends and a fixed capacity. When it is full, a push either gives the element back or pushes one out at the other end.
+namespace arraydeque
+
+// 空いた枠にも値が要るので、T に Default を求める。枠は必要になるまで作らない。
+pub struct ArrayDeque<T> { priv slots: Vec<T>, priv cap: u64, priv head: u64, priv len: u64 }
+
+pub fn ArrayDeque.new<T: Default + Storable>(capacity: u64) -> ArrayDeque<T> requires capacity > 0 {
+    let slots: Vec<T> = Vec.with_capacity(capacity)
+    ArrayDeque { slots, cap: capacity, head: 0, len: 0 }
+}
+
+pub fn ArrayDeque.capacity<T: Default + Storable>(d: ArrayDeque<T>) -> u64 { d.cap }
+pub fn ArrayDeque.len<T: Default + Storable>(d: ArrayDeque<T>) -> u64 { d.len }
+pub fn ArrayDeque.is_empty<T: Default + Storable>(d: ArrayDeque<T>) -> bool { d.len == 0 }
+pub fn ArrayDeque.is_full<T: Default + Storable>(d: ArrayDeque<T>) -> bool { d.len == d.cap }
+
+// 先頭から i 番目の枠。i は容量以下。
+@inline
+@overflow(wrap)
+priv fn ArrayDeque.slot<T>(d: ArrayDeque<T>, i: u64) -> u64 {
+    let at = d.head + i
+    if at >= d.cap { at - d.cap } else { at }
+}
+
+@inline
+priv fn ArrayDeque.store<T: Default + Storable>(mut d: ArrayDeque<T>, at: u64, move x: T) {
+    while d.slots.len() < at { d.slots.push(Default.default<T>()) }
+    if d.slots.len() == at { d.slots.push(move x) } else { d.slots[at] = move x }
+}
+
+/// Adds at the back. Returns the element if there is no room.
+@inline
+pub fn ArrayDeque.push_back<T: Default + Storable>(mut d: ArrayDeque<T>, move x: T) -> Option<T> {
+    if d.is_full() { return .Some(x) }
+    d.store(d.slot(d.len), move x)
+    d.len += 1
+    .None
+}
+
+/// Adds at the front. Returns the element if there is no room.
+@inline
+pub fn ArrayDeque.push_front<T: Default + Storable>(mut d: ArrayDeque<T>, move x: T) -> Option<T> {
+    if d.is_full() { return .Some(x) }
+    let at = if d.head == 0 { d.cap - 1 } else { d.head - 1 }
+    d.store(at, move x)
+    d.head = at
+    d.len += 1
+    .None
+}
+
+/// Adds at the back. When there is no room, the front element makes some and is returned.
+@inline
+pub fn ArrayDeque.force_back<T: Default + Storable>(mut d: ArrayDeque<T>, move x: T) -> Option<T> {
+    if !d.is_full() { return d.push_back(move x) }
+    // 満ちていれば、押し出す枠がそのまま入る枠になる。
+    let old = std.mem.replace(mut d.slots[d.head], move x)
+    d.head = d.slot(1)
+    .Some(old)
+}
+
+/// Adds at the front. When there is no room, the back element makes some and is returned.
+@inline
+pub fn ArrayDeque.force_front<T: Default + Storable>(mut d: ArrayDeque<T>, move x: T) -> Option<T> {
+    if !d.is_full() { return d.push_front(move x) }
+    d.head = d.slot(d.cap - 1)
+    .Some(std.mem.replace(mut d.slots[d.head], move x))
+}
+
+@inline
+pub fn ArrayDeque.pop_front<T: Default + Storable>(mut d: ArrayDeque<T>) -> Option<T> {
+    if d.len == 0 { return .None }
+    let gone = std.mem.take(mut d.slots[d.head])
+    d.head = d.slot(1)
+    d.len -= 1
+    .Some(gone)
+}
+
+@inline
+pub fn ArrayDeque.pop_back<T: Default + Storable>(mut d: ArrayDeque<T>) -> Option<T> {
+    if d.len == 0 { return .None }
+    d.len -= 1
+    .Some(std.mem.take(mut d.slots[d.slot(d.len)]))
+}
+
+/// Element `i` from the front.
+@inline
+pub fn ArrayDeque.get_view<T: Default + Storable>(d: ArrayDeque<T>, i: u64) -> Option<view T> from { d } {
+    if i < d.len { .Some(d.slots[d.slot(i)]) } else { .None }
+}
+pub fn ArrayDeque.front<T: Default + Storable>(d: ArrayDeque<T>) -> Option<view T> from { d } { d.get_view(0) }
+pub fn ArrayDeque.back<T: Default + Storable>(d: ArrayDeque<T>) -> Option<view T> from { d } { if d.len == 0 { .None } else { d.get_view(d.len - 1) } }
+
+/// Lends element `i` for a change in place.
+pub fn ArrayDeque.edit<T: Default + Storable>(mut d: ArrayDeque<T>, i: u64, f: |mut T| -> ()) requires i < d.len { f(mut d.slots[d.slot(i)]) }
+
+/// The elements in order, in two parts: those up to the end of the storage, and those that wrapped around to its start.
+pub fn ArrayDeque.views<T: Default + Storable>(d: ArrayDeque<T>) -> ([T], [T]) from { d } {
+    let first = std.num.min(d.len, d.cap - d.head)
+    (d.slots.view_of()[d.head..d.head + first], d.slots.view_of()[0..d.len - first])
+}
+
+pub fn ArrayDeque.for_each<T: Default + Storable>(d: ArrayDeque<T>, f: |T| -> ()) {
+    for i in 0..d.len { f(d.slots[d.slot(i)]) }
+}
+
+pub fn ArrayDeque.contains<T: Default + Storable + Eq>(d: ArrayDeque<T>, x: T) -> bool {
+    let (a, b) = d.views()
+    for y in a { if y == x { return true } }
+    for y in b { if y == x { return true } }
+    false
+}
+
+pub fn ArrayDeque.swap<T: Default + Storable>(mut d: ArrayDeque<T>, i: u64, j: u64) requires i < d.len && j < d.len {
+    d.slots.swap(d.slot(i), d.slot(j))
+}
+
+/// Moves the elements to the start of the storage and returns them as one slice.
+pub fn ArrayDeque.linearize<T: Default + Storable>(mut d: ArrayDeque<T>) -> [T] from { d } {
+    if d.head != 0 {
+        while d.slots.len() < d.cap { d.slots.push(Default.default<T>()) }
+        std.slice.rotate(mut d.slots.view_of_mut(), 0, d.head, d.cap)
+        d.head = 0
+    }
+    d.slots.view_of()[0..d.len]
+}
+
+/// Inserts before element `i`, or at the end when `i` is the length. Returns the element if there is no room.
+pub fn ArrayDeque.insert<T: Default + Storable>(mut d: ArrayDeque<T>, i: u64, move x: T) -> Option<T> requires i <= d.len {
+    if d.is_full() { return .Some(x) }
+    // 端までが近い側だけをずらす。
+    if i < d.len - i {
+        let _ = d.push_front(move x)
+        for k in 0..i { d.swap(k, k + 1) }
+    } else {
+        let _ = d.push_back(move x)
+        let k = d.len - 1
+        while k > i { d.swap(k, k - 1); k -= 1 }
+    }
+    .None
+}
+
+pub fn ArrayDeque.remove<T: Default + Storable>(mut d: ArrayDeque<T>, i: u64) -> Option<T> {
+    if i >= d.len { return .None }
+    if i < d.len - 1 - i {
+        let k = i
+        while k > 0 { d.swap(k, k - 1); k -= 1 }
+        d.pop_front()
+    } else {
+        for k in i..d.len - 1 { d.swap(k, k + 1) }
+        d.pop_back()
+    }
+}
+
+/// Removes element `i` and puts the last one in its place.
+pub fn ArrayDeque.swap_remove_back<T: Default + Storable>(mut d: ArrayDeque<T>, i: u64) -> Option<T> {
+    if i >= d.len { return .None }
+    d.swap(i, d.len - 1)
+    d.pop_back()
+}
+
+/// Removes element `i` and puts the first one in its place.
+pub fn ArrayDeque.swap_remove_front<T: Default + Storable>(mut d: ArrayDeque<T>, i: u64) -> Option<T> {
+    if i >= d.len { return .None }
+    d.swap(i, 0)
+    d.pop_front()
+}
+
+pub fn ArrayDeque.truncate<T: Default + Storable>(mut d: ArrayDeque<T>, n: u64) { while d.len > n { let _ = d.pop_back() } }
+pub fn ArrayDeque.clear<T: Default + Storable>(mut d: ArrayDeque<T>) { d.slots.clear(); d.head = 0; d.len = 0 }
+
+/// Removes the elements from `from` to before `to` and returns them.
+pub fn ArrayDeque.drain<T: Default + Storable>(mut d: ArrayDeque<T>, from: u64, to: u64) -> Vec<T> requires from <= to && to <= d.len {
+    let out: Vec<T> = Vec.with_capacity(to - from)
+    for i in from..to { out.push(std.mem.take(mut d.slots[d.slot(i)])) }
+    let n = to - from
+    if n > 0 {
+        for i in to..d.len { d.swap(i - n, i) }
+        d.len -= n
+    }
+    out
+}
+
+/// Keeps the elements before `at` and returns the rest in a queue of the same capacity.
+pub fn ArrayDeque.split_off<T: Default + Storable>(mut d: ArrayDeque<T>, at: u64) -> ArrayDeque<T> requires at <= d.len {
+    ArrayDeque { len: d.len - at, cap: d.cap, head: 0, slots: d.drain(at, d.len) }
+}
+
+pub fn ArrayDeque.retain<T: Default + Storable>(mut d: ArrayDeque<T>, keep: |T| -> bool) {
+    let kept = 0u64
+    for i in 0..d.len {
+        if keep(d.slots[d.slot(i)]) {
+            if kept != i { d.swap(kept, i) }
+            kept += 1
+        }
+    }
+    d.truncate(kept)
+}
+
+pub fn ArrayDeque.into_vec<T: Default + Storable>(move d: ArrayDeque<T>) -> Vec<T> {
+    let all = move d
+    all.drain(0, all.len)
+}
+
+/// Equal when the elements are, wherever they start in the storage.
+impl<T: Default + Storable + Eq> Eq for ArrayDeque<T> {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.len != b.len { return false }
+        for i in 0..a.len { if a.slots[a.slot(i)] != b.slots[b.slot(i)] { return false } }
+        true
+    }
+}
