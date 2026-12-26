@@ -11,7 +11,7 @@ x86-64 では、初回の実行回数の記録が、最適化した版を作る�
 裏の作業が途中で止まっても、次の回に、記録に合わせた版ができることも確かめる。
 clang と wasm-tools を PATH に入れておく。
 """
-import argparse, os, pathlib, platform, random, resource, shlex, signal, struct, subprocess, sys, tempfile, time
+import argparse, os, pathlib, platform, random, resource, shlex, shutil, signal, struct, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CORE = """(module
@@ -262,6 +262,15 @@ exec clang "$@"
             env = {**os.environ, "BLOOD_WASM_CACHE": str(place), "BLOOD_WASM_TIER": tier}
             done = subprocess.run([str(tool), "run", *(str(x) for d in dirs for x in ("--dir", d)), str(wasm)], cwd=work, env=env, capture_output=True, text=True)
             expect(f"キャッシュの入った、{label}ディレクトリ {tier}", (done.returncode, done.stdout) == (2, "") and "contains the cache" in done.stderr)
+    # まだない置き場所やその上を渡しても断る。`run` が置き場所を作るので、起動するときには開けてしまう。
+    new, to_new = work / "new", work / "to-new"
+    to_new.symlink_to(new)
+    for label, given, place in (("そのもの", new, new), ("上の", new, new / "a" / "b"), ("リンクの先の", to_new, new)):
+        for tier in ("quick", "best", ""):
+            shutil.rmtree(new, ignore_errors=True)
+            env = {**os.environ, "BLOOD_WASM_CACHE": str(place), "BLOOD_WASM_TIER": tier}
+            done = subprocess.run([str(tool), "run", "--dir", str(given), str(wasm)], cwd=work, env=env, capture_output=True, text=True)
+            expect(f"まだないキャッシュの入った、{label}ディレクトリ {tier}", (done.returncode, done.stdout) == (2, "") and "contains the cache" in done.stderr)
     # 入っていなければ、名前が似ていても動く。
     check("キャッシュの隣のディレクトリ", [tool, "run", "--dir", side, "--dir", f"{side}::/data", wasm], want, tier="quick")
     done = subprocess.run([tool, "run", "--dir", work / "none", wasm], env={**os.environ, "BLOOD_WASM_CACHE": str(cache), "BLOOD_WASM_TIER": "quick"}, capture_output=True, text=True)
