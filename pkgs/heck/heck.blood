@@ -19,8 +19,51 @@ priv fn case_of(c: std.text.Char) -> Case {
     if down { if long { .None } else { .Upper } } else if long { .Lower } else { .None }
 }
 
+// ASCII のバイトの種類。0 は区切り、1 は数字、2 は小文字、3 は大文字。
+priv const KINDS: [u8; 256] = kinds()
+priv fn kinds() -> [u8; 256] {
+    let out = [0u8; 256]
+    for b in 0u64..128 { out[b] = if b >= 'a' && b <= 'z' { 2 } else if b >= 'A' && b <= 'Z' { 3 } else if b >= '0' && b <= '9' { 1 } else { 0 } }
+    out
+}
+
 /// The words of an identifier or a phrase, as views into `s`.
 pub fn words(s: view str) -> Vec<view str> {
+    if !std.bytes.is_ascii(s) { return words_of_any(s) }
+    let out: Vec<view str> = []
+    each_word(s) { from, to =>
+        let word: view str = s[from..to]
+        out.push(word)
+    }
+    out
+}
+
+// ASCII だけの文字列の、語の範囲を渡す。切り方は words_of_any と同じ。
+@inline(always)
+priv fn each_word(b: [u8], f: |u64, u64| -> ()) {
+    let start = 0u64
+    let mode = 0u8
+    let now = if b.is_empty() { 0 } else { KINDS[b[0]] }
+    for at in 0..b.len() {
+        let ahead = if at + 1 < b.len() { KINDS[b[at + 1]] } else { 0 }
+        if now == 0 {
+            start = at + 1
+            mode = 0
+        } else {
+            let kept = if now == 1 { mode } else { now }
+            let after = ahead == 0 || (kept == 2 && ahead == 3)
+            if after || (mode == 3 && now == 3 && ahead == 2) {
+                let stop = if after { at + 1 } else { at }
+                f(start, stop)
+                start = stop
+                mode = 0
+            } else { mode = kept }
+        }
+        now = ahead
+    }
+}
+
+priv fn words_of_any(s: view str) -> Vec<view str> {
     let out: Vec<view str> = []
     let start: u64 = 0
     let at: u64 = 0
@@ -117,7 +160,36 @@ priv fn push_word(mut out: str, word: str, style: Style) {
     }
 }
 
+// ASCII だけの文字列を out に書き、長さを返す。語は 1 文字以上なので、長さは元の 2 倍を超えない。
+@inline(always)
+priv fn cased_ascii(b: [u8], sep: str, first: Style, rest: Style, mut out: [u8]) -> u64 {
+    let size = 0u64
+    let style = first
+    each_word(b) { from, to =>
+        if size > 0 && sep.len() > 0 { out[size] = sep.byte(0); size += 1 }
+        for k in from..to {
+            let upper = match style { .Lower => false, .Upper => true, .Capital => k == from }
+            // 字の大小は 0x20 のビットだけの違い。
+            let letter = (KINDS[b[k]] & 2) << 4
+            out[size] = if upper { b[k] & ~letter } else { b[k] | letter }
+            size += 1
+        }
+        style = rest
+    }
+    size
+}
+
 priv fn cased(s: str, sep: str, first: Style, rest: Style) -> str {
+    if std.bytes.is_ascii(s) {
+        if s.len() <= 32 {
+            let out = [0u8; 64]
+            let size = cased_ascii(s, sep, first, rest, mut out)
+            return std.bytes.to_str_ascii(out[..size]) ?? ""
+        }
+        let out = Vec.filled(2 * s.len(), 0u8)
+        let size = cased_ascii(s, sep, first, rest, mut out)
+        return std.bytes.to_str_ascii(out[..size]) ?? ""
+    }
     let out = std.text.with_capacity(s.len() + s.len() / 4)
     let ws = words(s)
     for i in 0..ws.len() {
