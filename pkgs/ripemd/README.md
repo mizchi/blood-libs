@@ -19,7 +19,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `hash` | RIPEMD-160 of 64 KiB | `ripemd` 0.2.0 | 1.05 |
+| `hash` | RIPEMD-160 of 64 KiB | `ripemd` 0.2.0 | 1.32 |
 <!-- /speed -->
 
 ## Licence

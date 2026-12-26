@@ -1,0 +1,97 @@
+namespace aho_corasick
+
+// 語の先頭の、続いた 2 バイトの並びだけを見て、語が始まりえない場所を飛ばす。
+// table[2 バイト (先のほうが下の桁)] の下から i 番目のビットは、どの語でもその並びが i 番目に来ないとき 1。使わないときは、空の表で window が 0。
+struct Prefilter { table: Vec<u8>, window: u64 }
+
+const PAIRS: u64 = 65536
+const LONGEST: u64 = 9
+
+fn Prefilter.none() -> Prefilter { Prefilter { table: [], window: 0 } }
+
+fn Prefilter.new(keys: [[u8]]) -> Prefilter {
+    let shortest = if keys.is_empty() { 0 } else { 0xffff_ffff_ffff_ffff }
+    for key in keys { shortest = std.num.min(shortest, key.len()) }
+    if shortest < 2 { return Prefilter.none() }
+    let table: Vec<u8> = Vec.filled(PAIRS, 255)
+    let kept = [0u64; 8]
+    for key in keys {
+        for i in 0..std.num.min(key.len(), LONGEST) - 1 {
+            let pair = key[i].to_u64() | key[i + 1].to_u64() << 8
+            let bit = (1u32 << i.to_u32()).to_u8()
+            if table[pair] & bit != 0 { table[pair] = table[pair] ^ bit; kept[i] += 1 }
+        }
+    }
+    let window = std.num.min(shortest, LONGEST)
+    // でたらめな並びの 16 分の 1 より多くが残るなら、使っても速くならない。
+    let rate = 1.0
+    for i in 0..window - 1 { rate = rate * (kept[i].to_f64() / 65536.0) }
+    if rate <= 0.0625 { Prefilter { table, window } } else { Prefilter.none() }
+}
+
+// 語が始まりうる次の場所。なければ終わり。
+@overflow(wrap)
+fn Prefilter.next(p: Prefilter, text: [u8], at: u64) -> u64 {
+    let table = p.table.view_of()
+    if at >= text.len() || table.len() < PAIRS { return text.len() }
+    let hit = 1u64 << (p.window - 2 & 7)
+    let seen = 255u64
+    let i = at
+    // 6 組ずつ進み、どこかに当たりがあれば、下でその場所を 1 つずつ探す。
+    while text.len() >= 8 && i <= text.len() - 8 {
+        let w = std.bytes.load_u64_le(text, i)
+        let a = table[w & 0xffff].to_u64()
+        let b = a << 1 | table[w >> 8 & 0xffff].to_u64()
+        let c = b << 1 | table[w >> 16 & 0xffff].to_u64()
+        let d = table[w >> 24 & 0xffff].to_u64()
+        let e = d << 1 | table[w >> 32 & 0xffff].to_u64()
+        let f = e << 1 | table[w >> 40 & 0xffff].to_u64()
+        let half = seen << 3 | c
+        let all = (seen << 1 | a) & (seen << 2 | b) & half & (half << 1 | d) & (half << 2 | e) & (half << 3 | f)
+        if all & hit == 0 { break }
+        seen = half << 3 | f
+        i += 6
+    }
+    while i + 1 < text.len() {
+        seen = seen << 1 | table[text[i].to_u64() | text[i + 1].to_u64() << 8].to_u64()
+        i += 1
+        if seen & hit == 0 { return i + 1 - p.window }
+    }
+    text.len()
+}
+
+// あまり飛ばせないなら、途中でやめる。
+@derive(Copy)
+struct Gate { calls: u32, gain: u64, open: bool }
+fn Gate.new(open: bool) -> Gate { Gate { calls: 0, gain: 0, open } }
+@inline
+fn Gate.record(mut g: Gate, gain: u64) {
+    g.calls += 1
+    g.gain += gain
+    if g.calls == 64 {
+        if g.gain < 512 { g.open = false }
+        g.calls = 0
+        g.gain = 0
+    }
+}
+
+fn turned(pair: u64) -> u64 { pair >> 8 | (pair & 255) << 8 }
+fn put_prefilter(mut out: Vec<u8>, p: Prefilter) {
+    if p.window == 0 { out.push(0); return }
+    out.push(1)
+    out.push(p.window.to_u8())
+    for pair in 0..PAIRS { out.push(p.table[turned(pair)]) }
+}
+fn Reader.prefilter(mut r: Reader, b: [u8]) -> Prefilter fails { Broken } {
+    match r.byte(b)? {
+        0 => Prefilter.none()
+        1 => {
+            let window = r.byte(b)?.to_u64()
+            if window < 2 || window > LONGEST || b.len() - r.at < PAIRS { fail Broken {} }
+            r.at += PAIRS
+            let at = r.at - PAIRS
+            Prefilter { table: Vec.from_fn(PAIRS) { pair => b[at + turned(pair)] }, window }
+        }
+        _ => fail Broken {}
+    }
+}

@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `push_pop` | Push 5,000 items, raise each, pop them all | `priority-queue` 2.7.0 | 1.03 |
+| `push_pop` | Push 5,000 items, raise each, pop them all | `priority-queue` 2.7.0 | 1.10 |
 <!-- /speed -->
 
 ## Differences from the crate

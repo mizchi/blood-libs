@@ -1,0 +1,339 @@
+namespace aho_corasick
+
+@derive(Copy, Eq)
+priv struct CharState { base: u32, check: u32, fail: u32, output: u32 }
+
+/// Finds words character by character. It takes fewer steps than `Finder` in texts whose characters take two bytes or more, such as Japanese.
+pub struct CharFinder {
+    priv states: Vec<CharState>
+    // 文字の番号。よく使う文字ほど小さい。
+    priv codes: Vec<u32>
+    priv alphabet: u32
+    priv outputs: Vec<Output>
+    priv kind: Kind
+    priv count: u32
+    priv prefilter: Prefilter
+}
+
+const NO_CODE: u32 = 0xffff_ffff
+
+/// A word can be empty, and can come more than once.
+pub fn CharFinder.build(items: [(str, u32)], kind: Kind = .Standard) -> CharFinder requires items.len() < 0x8000_0000 {
+    let keys = Keys.new()
+    let views: Vec<[u8]> = Vec.with_capacity(items.len())
+    let lengths: Vec<u32> = Vec.with_capacity(items.len())
+    let counts: Vec<u32> = []
+    for item in items {
+        for c: u32 in item.0.chars() {
+            keys.text.push(c)
+            while counts.len() <= c.to_u64() { counts.push(0) }
+            counts[c.to_u64()] += 1
+        }
+        Keys.end(mut keys, item.1)
+        let word: [u8] = item.0
+        lengths.push(word.len().to_u32())
+        views.push(word)
+    }
+    let t = Trie.new(keys, kind)
+    // 多い順、同じなら文字の順。
+    let order: Vec<u64> = [(0xffff_ffff - counts[c]).to_u64() << 32 | c for c in 0..counts.len() if counts[c] > 0]
+    order.sort_unstable()
+    let codes: Vec<u32> = Vec.filled(counts.len(), NO_CODE)
+    for i in 0..order.len() { codes[order[i] & 0xffff_ffff] = i.to_u32() }
+    // 並びは文字の順のまま、置き場所だけを番号で決める。
+    let labels = t.labels.clone()
+    for i in 1..t.labels.len() { t.labels[i] = codes[labels[i].to_u64()] }
+    let l = Layout.new(t, block_of(order.len().to_u32()), false)
+    let states: Vec<CharState> = Vec.filled(l.len, CharState { base: 0, check: DEAD, fail: DEAD, output: 0 })
+    let n = labels.len()
+    for i in 0..n {
+        states[l.at[i].to_u64()].base = l.bases[i]
+        for child in t.first[i].to_u64()..(t.first[i] + t.count[i]).to_u64() { states[l.at[child].to_u64()].check = l.at[i] }
+    }
+    let leftmost = !(kind is .Standard)
+    let outputs: Vec<Output> = Vec.with_capacity(items.len())
+    states[0].fail = ROOT
+    for i in 0..n {
+        let at = l.at[i].to_u64()
+        let ends = t.to[i] > t.from[i]
+        if leftmost && ends && i > 0 { states[at].fail = DEAD }
+        let pos = if i == 0 || states[at].fail == DEAD { 0 } else { states[states[at].fail.to_u64()].output }
+        for k in 0..(t.to[i] - t.from[i]).to_u64() {
+            let word = t.sorted[t.to[i].to_u64() - 1 - k].to_u64()
+            outputs.push(Output { value: items[word].1, length: lengths[word], parent: pos })
+            pos = outputs.len().to_u32()
+        }
+        states[at].output = pos
+        let from = if leftmost && ends { DEAD } else { states[at].fail }
+        for child in t.first[i].to_u64()..(t.first[i] + t.count[i]).to_u64() {
+            states[l.at[child].to_u64()].fail = if i == 0 || from == DEAD { from } else { char_fail(states, from, t.labels[child], leftmost) }
+        }
+    }
+    CharFinder { states, codes, alphabet: order.len().to_u32(), outputs, kind, count: n.to_u32(), prefilter: Prefilter.new(views) }
+}
+
+/// Each word gets its place in the list as its value.
+pub fn CharFinder.of(words: [str], kind: Kind = .Standard) -> CharFinder requires words.len() < 0x8000_0000 {
+    CharFinder.build([(words[i].clone(), i.to_u32()) for i in 0..words.len()], kind)
+}
+
+// 文字の種類以上の 2 の累乗。
+priv fn block_of(alphabet: u32) -> u64 {
+    let n = 2u64
+    while n < alphabet.to_u64() { n *= 2 }
+    n
+}
+
+priv fn char_fail(states: [CharState], move at: u32, code: u32, leftmost: bool) -> u32 {
+    loop {
+        let s = states[at.to_u64()]
+        if s.base != 0 && states[(s.base ^ code).to_u64()].check == at { return s.base ^ code }
+        if leftmost && s.fail == DEAD { return DEAD }
+        if at == ROOT { return ROOT }
+        at = s.fail
+    }
+}
+
+pub fn CharFinder.kind(f: CharFinder) -> Kind { f.kind }
+/// How many different beginnings the words have, with the empty one.
+pub fn CharFinder.states_len(f: CharFinder) -> u64 { f.count.to_u64() }
+
+@inline(always)
+priv fn CharFinder.step(f: CharFinder, move at: u32, c: u32) -> u32 {
+    let (states, codes) = (f.states.view_of(), f.codes.view_of())
+    let code = if c.to_u64() < codes.len() { codes[c.to_u64()] } else { NO_CODE }
+    if code == NO_CODE { return ROOT }
+    loop {
+        let s = states[at.to_u64()]
+        if s.base != 0 {
+            let child = s.base ^ code
+            if states[child.to_u64()].check == at { return child }
+        }
+        if at == ROOT { return ROOT }
+        at = s.fail
+        if at == DEAD { return ROOT }
+    }
+}
+
+@inline(always)
+priv fn CharFinder.output(f: CharFinder, at: u32) -> u32 { f.states[at.to_u64()].output }
+
+// i から始まる文字と、そのバイト数。
+@inline(always)
+@overflow(wrap)
+priv fn char_at(text: [u8], i: u64) -> (u32, u64) {
+    let a = text[i].to_u32()
+    if a < 0x80 { return (a, 1) }
+    let rest = text[i..]
+    if a < 0xe0 && rest.len() >= 2 { return ((a & 31) << 6 | (rest[1] & 63).to_u32(), 2) }
+    if a < 0xf0 && rest.len() >= 3 { return ((a & 15) << 12 | (rest[1] & 63).to_u32() << 6 | (rest[2] & 63).to_u32(), 3) }
+    if rest.len() < 4 { return (0xfffd, rest.len()) }
+    ((a & 7) << 18 | (rest[1] & 63).to_u32() << 12 | (rest[2] & 63).to_u32() << 6 | (rest[3] & 63).to_u32(), 4)
+}
+
+// 語が始まりうる次の文字の先頭。
+priv fn CharFinder.next_start(f: CharFinder, text: [u8], move at: u64) -> u64 {
+    loop {
+        at = Prefilter.next(f.prefilter, text, at)
+        if at >= text.len() || text[at] & 0xc0 != 0x80 { return at }
+        at += 1
+    }
+}
+
+/// Starts `find` as a loop that can stop early.
+pub fn CharFinder.scan(f: CharFinder) -> Scan { Scan.new(if f.kind is .Standard { .Apart } else { .Leftmost }, f.output(ROOT), f.prefilter) }
+/// Starts `find_overlapping` as a loop that can stop early.
+pub fn CharFinder.scan_overlapping(f: CharFinder) -> Scan requires f.kind is .Standard { Scan.new(.All, f.output(ROOT), f.prefilter) }
+/// Starts `find_longest_ending` as a loop that can stop early.
+pub fn CharFinder.scan_longest_ending(f: CharFinder) -> Scan requires f.kind is .Standard { Scan.new(.Longest, f.output(ROOT), f.prefilter) }
+
+/// The next match in the text. The same text must be given each time.
+pub fn CharFinder.next(f: CharFinder, mut s: Scan, text: str) -> Option<Match> {
+    if s.mode is .Leftmost { return f.next_leftmost(mut s, text) }
+    if s.pending != 0 { return if s.mode is .Apart { s.take_empty(f.outputs, if s.at < text.len() { char_at(text, s.at).1 } else { 1 }, text.len()) } else { s.take(f.outputs) } }
+    let (state, i) = (s.state, s.at)
+    while i < text.len() {
+        if state == ROOT && s.gate.open {
+            let next = f.next_start(text, i)
+            Gate.record(mut s.gate, next - i)
+            i = next
+            if i >= text.len() { break }
+        }
+        let (c, size) = char_at(text, i)
+        state = f.step(state, c)
+        i += size
+        let pos = f.output(state)
+        if pos == 0 { continue }
+        s.at = i
+        s.state = state
+        s.pending = pos
+        return s.take(f.outputs)
+    }
+    s.state = state
+    s.at = i
+    .None
+}
+
+priv fn CharFinder.next_leftmost(f: CharFinder, mut s: Scan, text: str) -> Option<Match> {
+    let (state, last, i) = (ROOT, s.pending, s.at)
+    while i < text.len() {
+        if state == ROOT && last == 0 && s.gate.open {
+            let next = f.next_start(text, i)
+            Gate.record(mut s.gate, next - i)
+            i = next
+            if i >= text.len() { break }
+        }
+        let (c, size) = char_at(text, i)
+        state = f.step(state, c)
+        if state != ROOT {
+            i += size
+            let pos = f.output(state)
+            if pos != 0 { last = pos; s.at = i }
+            continue
+        }
+        i += size
+        if last == 0 { continue }
+        let end = s.at
+        if last == s.pending {
+            s.at += char_at(text, s.at).1
+            if s.skip { s.skip = false; i = s.at; continue }
+        } else { s.skip = true }
+        return .Some(output(f.outputs, last, end))
+    }
+    // 語の途中で文が終わった。空の語だけが見つかっているなら、次の場所から見直す。
+    let end = s.at
+    if last == 0 || end >= text.len() { return s.finish(f.outputs, last, text.len()) }
+    if last == s.pending {
+        s.at += char_at(text, s.at).1
+        if s.skip { s.skip = false; return f.next_leftmost(mut s, text) }
+    } else { s.skip = true }
+    .Some(output(f.outputs, last, end))
+}
+
+/// Calls `each` with every match that `kind` chooses, from left to right.
+@inline
+pub fn CharFinder.find(f: CharFinder, text: str, each: |Match| -> ()) {
+    let s = f.scan()
+    while f.next(mut s, text) is .Some(m) { each(m) }
+}
+
+/// Calls `each` with every match, also those inside others. Of those that end at the same place, the longest comes first.
+@inline
+pub fn CharFinder.find_overlapping(f: CharFinder, text: str, each: |Match| -> ()) requires f.kind is .Standard {
+    let s = f.scan_overlapping()
+    while f.next(mut s, text) is .Some(m) { each(m) }
+}
+
+/// Like `find_overlapping`, with only the longest of the matches that end at the same place.
+@inline
+pub fn CharFinder.find_longest_ending(f: CharFinder, text: str, each: |Match| -> ()) requires f.kind is .Standard {
+    let s = f.scan_longest_ending()
+    while f.next(mut s, text) is .Some(m) { each(m) }
+}
+
+/// The matches of `find`.
+pub fn CharFinder.matches(f: CharFinder, text: str) -> Vec<Match> {
+    let out: Vec<Match> = []
+    f.find(text) { m => out.push(m) }
+    out
+}
+
+/// Whether any of the words is in the text.
+pub fn CharFinder.is_match(f: CharFinder, text: str) -> bool { let s = f.scan(); f.next(mut s, text) is .Some(_) }
+
+/// Reads the next piece, and calls `each` with every match that ends in it, as `find_overlapping` does. The places count from the start of the first piece.
+@inline
+pub fn Stream.feed_chars(mut s: Stream, f: CharFinder, piece: str, each: |Match| -> ()) requires f.kind is .Standard {
+    let outputs = f.outputs.view_of()
+    let text: [u8] = piece
+    let i = 0u64
+    while i < text.len() {
+        let (c, size) = char_at(text, i)
+        i += size
+        s.state = f.step(s.state, c)
+        let p = f.output(s.state)
+        while p != 0 { each(output(outputs, p, s.at + i)); p = outputs[p.to_u64() - 1].parent }
+    }
+    s.at += i
+}
+
+/// The words with their values, in order. Words that can never be found are left out.
+pub fn CharFinder.items(f: CharFinder) -> Vec<(str, u32)> {
+    let chars: Vec<u32> = Vec.filled(f.alphabet.to_u64(), 0)
+    for c in 0..f.codes.len() { if f.codes[c] != NO_CODE { chars[f.codes[c].to_u64()] = c.to_u32() } }
+    // 親と文字の順に並べる。
+    let edges: Vec<(u64, u32)> = []
+    for i in 2..f.states.len() {
+        let parent = f.states[i].check.to_u64()
+        if parent == 1 || parent >= f.states.len() || f.states[parent].base == 0 { continue }
+        let code = f.states[parent].base.to_u64() ^ i
+        if code < chars.len() { edges.push((parent << 32 | chars[code].to_u64(), i.to_u32())) }
+    }
+    edges.sort_unstable()
+    let out: Vec<(str, u32)> = []
+    let word: Vec<u8> = []
+    let stack: Vec<(u64, u64)> = [(0, 0)]
+    // それぞれの文字を足す前の長さ。
+    let lengths: Vec<u64> = [0]
+    f.words_at(ROOT, word, mut out)
+    while stack.len() > 0 {
+        let (state, from) = stack[stack.len() - 1]
+        let k = std.slice.partition_point(edges) { e => e.0 < state << 32 | from }
+        if k >= edges.len() || edges[k].0 >> 32 != state {
+            stack.truncate(stack.len() - 1)
+            word.truncate(lengths[lengths.len() - 1])
+            lengths.truncate(lengths.len() - 1)
+            continue
+        }
+        let (c, child) = (edges[k].0 & 0xffff_ffff, edges[k].1)
+        stack[stack.len() - 1] = (state, c + 1)
+        lengths.push(word.len())
+        word.push_scalar(c.to_u32())
+        f.words_at(child, word, mut out)
+        stack.push((child.to_u64(), 0))
+    }
+    out
+}
+
+priv fn CharFinder.words_at(f: CharFinder, state: u32, word: [u8], mut out: Vec<(str, u32)>) {
+    let p = f.output(state)
+    while p != 0 && f.outputs[p.to_u64() - 1].length.to_u64() == word.len() {
+        out.push((std.text.from_utf8_lossy(word), f.outputs[p.to_u64() - 1].value))
+        p = f.outputs[p.to_u64() - 1].parent
+    }
+}
+
+/// The same bytes that the crate makes for values of `u32`.
+pub fn CharFinder.to_bytes(f: CharFinder) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(f.states.len().to_u32())
+    for s in f.states { out.push_u32_le(s.base); out.push_u32_le(s.check); out.push_u32_le(s.fail); out.push_u32_le(s.output) }
+    out.push_u32_le(f.codes.len().to_u32())
+    for c in f.codes { out.push_u32_le(c) }
+    out.push_u32_le(f.alphabet)
+    put_outputs(mut out, f.outputs)
+    out.push(kind_number(f.kind))
+    out.push_u32_le(f.count)
+    put_prefilter(mut out, f.prefilter)
+    out
+}
+
+pub fn CharFinder.from_bytes(b: [u8]) -> CharFinder fails { Broken } {
+    let r = Reader { at: 0 }
+    let words = Reader.words(mut r, b, 4)?
+    let codes = Reader.words(mut r, b, 1)?
+    let alphabet = Reader.word(mut r, b)?
+    let outputs = Reader.outputs(mut r, b)?
+    let kind = Reader.kind(mut r, b)?
+    let count = Reader.word(mut r, b)?
+    let prefilter = Reader.prefilter(mut r, b)?
+    let n = words.len() / 4
+    if r.at != b.len() || n == 0 || n % block_of(alphabet) != 0 { fail Broken {} }
+    // 文字の番号は、文字より多くはない。
+    if alphabet.to_u64() > codes.len() || codes.len() > 0x11_0000 { fail Broken {} }
+    for c in codes { if c != NO_CODE && c >= alphabet { fail Broken {} } }
+    let states: Vec<CharState> = Vec.from_fn(n) { i => CharState { base: words[4 * i], check: words[4 * i + 1], fail: words[4 * i + 2], output: words[4 * i + 3] } }
+    for s in states { if s.base.to_u64() >= n || s.output.to_u64() > outputs.len() { fail Broken {} } }
+    check_fails([s.fail for s in states])?
+    CharFinder { states, codes, alphabet, outputs, kind, count, prefilter }
+}

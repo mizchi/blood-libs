@@ -9,6 +9,7 @@ The copyright and licence are those of the original crate. Where a crate offers 
 | aes-kw | 0.3.1 | MIT OR Apache-2.0 | Copyright (c) 2021-2022 RustCrypto Developers |
 | annotate-snippets | 0.12.18 | MIT OR Apache-2.0 | Copyright Individual contributors<br>Copyright (c) Individual contributors |
 | approx | 0.5.1 | Apache-2.0 | Authors: Brendan Zabarauskas |
+| arraydeque | 0.5.1 | MIT/Apache-2.0 | Copyright (c) 2018 Andy Lok <andylokandy@hotmail.com> |
 | arrayvec | 0.7.9 | MIT OR Apache-2.0 | Copyright (c) Ulrik Sverdrup "bluss" 2015-2023 |
 | base62 | 2.3.0 | MIT | Copyright (c) 2015 François Bernier |
 | bcrypt | 0.19.3 | MIT | Copyright (c) 2020 Vincent Prouillet |
@@ -16,6 +17,8 @@ The copyright and licence are those of the original crate. Where a crate offers 
 | bimap | 0.6.3 | Apache-2.0/MIT | Authors: Billy Rieger |
 | bincode | 2.0.1 | MIT | Copyright (c) 2014 Ty Overby |
 | bip39 | 3.0.0 | CC0-1.0 | Authors: Steven Roose |
+| bit-vec | 0.8.0 | Apache-2.0 OR MIT | Copyright (c) 2023 The Rust Project Developers |
+| bitpacking | 0.9.3 | MIT | Copyright (c) 2016 Paul Masurel |
 | blowfish | 0.10.0 | MIT OR Apache-2.0 | Copyright (c) 2016-2024 The RustCrypto Project Developers |
 | bm25 | 2.3.2 | MIT | Copyright (c) 2024 Michael Barlow |
 | borsh | 1.9.0 | MIT OR Apache-2.0 | Copyright 2019 Near |
@@ -38,11 +41,13 @@ The copyright and licence are those of the original crate. Where a crate offers 
 | cssparser | 0.37.0 | MPL-2.0 | Authors: Simon Sapin |
 | ctr | 0.10.1 | MIT OR Apache-2.0 | Copyright (c) 2018-2022 RustCrypto Developers<br>Copyright (c) 2018 Artyom Pavlov |
 | cvss | 3.0.0 | Apache-2.0 OR MIT | Copyright (c) 2019-2021 The Rust Project Developers |
+| daachorse | 5.1.0 | MIT OR Apache-2.0 | Authors: Koichi Akabe, Shunsuke Kanda |
 | data-url | 0.3.2 | MIT OR Apache-2.0 | Copyright (c) 2013-2025 The rust-url developers |
 | deltae | 0.3.2 | MIT | Copyright 2019 Ryan O'Beirne |
 | des | 0.9.0 | MIT OR Apache-2.0 | Copyright 2017 Gulshan Singh<br>Copyright (c) 2017-2024 The RustCrypto Project Developers<br>Copyright (c) 2017 Gulshan Singh, Antoni Boucher, Artyom Pavlov |
 | deunicode | 1.6.2 | BSD-3-Clause | Copyright (c) 2015, Amit Chowdhury<br>Copyright (c) 2018-2021, Kornel Lesinski<br>Copyright (c) 2020-2021, Hunter WB |
 | ecb | 0.2.1 | MIT OR Apache-2.0 | Copyright (c) 2026 RustCrypto Developers |
+| ego-tree | 0.11.1 | ISC | Copyright © 2016, June McEnroe <june@causal.agency><br>Copyright © 2024-2025, rust-scraper Contributors |
 | email-encoding | 0.4.4 | MIT OR Apache-2.0 | Copyright (c) 2021-2026 Paolo Barbolini |
 | email_address | 0.2.10 | MIT OR Apache-2.0 | Copyright 2025 Simon Johnston |
 | ena | 0.14.4 | MIT OR Apache-2.0 | Copyright (c) 2010 The Rust Project Developers |
@@ -50,9 +55,12 @@ The copyright and licence are those of the original crate. Where a crate offers 
 | etagere | 0.3.1 | MIT OR Apache-2.0 | Copyright 2020 Nicolas Silva<br>Copyright (c) 2020 Nicolas Silva |
 | fax | 0.2.7 | MIT | Copyright © 2021 The pdf-rs contributers. |
 | float-cmp | 0.10.0 | MIT | Copyright (c) 2014-2022 Optimal Computing (NZ) Ltd<br>Copyright (c) 2022-2025 Michael Dilger |
+| fst | 0.4.7 | Unlicense/MIT | Copyright (c) 2015 Andrew Gallant |
 | graphql-parser | 0.4.1 | MIT/Apache-2.0 | Copyright (c) 2017 The graphql-parser Developers |
+| grid | 0.18.0 | MIT | Copyright (c) 2020 Armin Becher |
 | half | 2.7.1 | MIT OR Apache-2.0 | Authors: Kathryn Long |
 | handlebars | 6.4.4 | MIT | Copyright (c) 2014 Ning Sun |
+| hashbag | 0.1.13 | MIT OR Apache-2.0 | Copyright 2020 Jon Gjengset<br>Copyright (c) 2020 Jon Gjengset |
 | hdrhistogram | 7.6.0 | MIT/Apache-2.0 | Copyright (c) 2016 Jon Gjengset |
 | heck | 0.5.0 | MIT OR Apache-2.0 | Copyright (c) 2015 The Rust Project Developers |
 | html5ever | 0.39.0 | MIT OR Apache-2.0 | Copyright (c) 2014 The html5ever Project Developers |
@@ -72,9 +80,11 @@ The copyright and licence are those of the original crate. Where a crate offers 
 | jsonptr | 0.7.1 | MIT OR Apache-2.0 | Copyright 2024 Chance Dinkins<br>Copyright (c) 2022 Chance Dinkins |
 | jsonschema | 0.46.10 | MIT | Copyright (c) 2020-2026 Dmitry Dygalo |
 | linkify | 0.12.0 | MIT OR Apache-2.0 | Copyright (c) 2017 Robin Stocker |
+| litemap | 0.8.3 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
 | mailparse | 0.19.0 | 0BSD | Copyright (C) 2019 by Kartikaya Gupta |
 | markup5ever | 0.39.0 | MIT OR Apache-2.0 | Copyright (c) 2014 The html5ever Project Developers |
 | maxminddb | 0.34.1 | ISC | Copyright (c) 2015, Gregory J. Oschwald |
+| min-max-heap | 1.3.0 | MIT/Apache-2.0 | Copyright (c) 2016 Jesse A. Tov |
 | multer | 3.1.0 | MIT | Copyright (c) 2020 Rousan Ali |
 | multibase | 0.9.3 | MIT | Authors: Friedel Ziegelmayer |
 | multihash | 0.19.5 | MIT | Copyright (C) 2015-2016 Friedel Ziegelmayer |
@@ -86,7 +96,9 @@ The copyright and licence are those of the original crate. Where a crate offers 
 | num-complex | 0.4.6 | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
 | num-format | 0.4.4 | MIT/Apache-2.0 | Copyright 2018 Brian Myers<br>Copyright (c) 2018 Brian Myers |
 | ogg | 0.9.2 | BSD-3-Clause | Copyright (c) 2016-2017 est31 and contributors<br>Copyright (c) 2002-2015 Xiph.org Foundation |
+| ordered-multimap | 0.7.3 | MIT | Copyright (c) 2018 sgodwincs |
 | parity-scale-codec | 3.8.0 | Apache-2.0 | Authors: Parity Technologies |
+| permutation | 0.4.1 | Apache-2.0/MIT | Copyright (c) 2017-2022 Jeremy Salwen and contributors |
 | plist | 1.11.0 | MIT | Copyright (c) 2015 Edward Barnard |
 | postcard | 1.2.0 | MIT OR Apache-2.0 | Copyright (c) 2019 Anthony James Munns |
 | pretty | 0.12.5 | MIT | Copyright (c) 2014 Jonathan Sterling and Darin Morrison |
@@ -120,6 +132,7 @@ The copyright and licence are those of the original crate. Where a crate offers 
 | sfv | 0.17.0 | MIT OR Apache-2.0 | Copyright (c) 2020 Tania Batieva |
 | shellexpand | 3.1.2 | MIT/Apache-2.0 | Copyright (c) 2016 Vladimir Matveev |
 | shlex | 2.0.1 | MIT OR Apache-2.0 | Copyright 2015 Nicholas Allegra (comex).<br>Copyright (c) 2015 Nicholas Allegra (comex). |
+| sif-itree | 0.4.1 | MIT OR Apache-2.0 | Copyright (c) 2020 Adam Reichold |
 | sketches-ddsketch | 0.4.2 | Apache-2.0 | Authors: Mike Heffner |
 | slug | 0.1.6 | MIT/Apache-2.0 | Copyright (c) 2015 Steven Allen |
 | smallvec | 1.16.7 | MIT OR Apache-2.0 | Copyright (c) 2018 The Servo Project Developers |
@@ -157,6 +170,9 @@ The copyright and licence are those of the original crate. Where a crate offers 
 | weezl | 0.1.12 | MIT OR Apache-2.0 | Copyright (c) HeroicKatora 2020 |
 | wildmatch | 2.7.0 | MIT | Copyright (c) 2020 Armin Becher |
 | winnow | 1.0.5 | MIT | Authors: the winnow developers |
+| xorf | 0.13.0 | MIT | Copyright (c) 2019 hafiz |
 | y4m | 0.8.0 | MIT | Copyright (c) 2015-2019 PistonDevelopers<br>Copyright (c) 2019 image-rs contributors |
+| yada | 0.7.0 | MIT OR Apache-2.0 | Authors: Takuya Asano |
 | z85 | 3.0.7 | MIT/Apache-2.0 | Copyright (c) 2020 Mehmet Köse |
+| zerotrie | 0.2.5 | Unicode-3.0 | Copyright © 2020-2024 Unicode, Inc. |
 | zopfli | 0.8.4 | Apache-2.0 | Copyright 2011 Google Inc. |

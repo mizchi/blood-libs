@@ -19,7 +19,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `find` | 64 KiB of English text | `icu_segmenter` 2.4.0 | 1.89 |
+| `find` | 64 KiB of English text | `icu_segmenter` 2.4.0 | 1.81 |
 <!-- /speed -->
 
 ## Differences from the crate

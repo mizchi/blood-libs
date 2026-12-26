@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | 2,000 entries in 100 sections | `rust-ini` 0.21.3 | 2.08 |
+| `parse` | 2,000 entries in 100 sections | `rust-ini` 0.21.3 | 2.04 |
 <!-- /speed -->
 
 ## Differences from the crate

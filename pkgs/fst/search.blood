@@ -1,0 +1,345 @@
+namespace fst
+
+/// Something that reads a key byte by byte and says whether it matches. `S` is the place it is in.
+pub trait Automaton<S> {
+    fn start(a: Self) -> S from {}
+    fn step(a: Self, s: S, b: u8) -> S from {}
+    fn is_match(a: Self, s: S) -> bool
+    /// Whether any key that goes on from here can match. When in doubt, `true`.
+    fn can_match(a: Self, s: S) -> bool
+    /// Whether every key that goes on from here matches. When in doubt, `false`.
+    fn always_matches(a: Self, s: S) -> bool
+}
+
+/// One end of a range of keys.
+@derive(Eq, Show)
+pub enum Bound {
+    Unbounded
+    Included { key: Vec<u8> }
+    Excluded { key: Vec<u8> }
+}
+
+pub fn Bound.including(key: [u8]) -> Bound { .Included { key: key.to_vec() } }
+pub fn Bound.excluding(key: [u8]) -> Bound { .Excluded { key: key.to_vec() } }
+
+@derive(Copy)
+priv struct Place<S> { node: Node, next: u64, out: u64, state: S }
+
+/// Goes through the keys that match, in order. The same `Fst` must be given each time.
+pub struct Search<A, S> { priv automaton: A, priv key: Vec<u8>, priv value: u64, priv state: S, priv places: Vec<Place<S>>, priv max: Bound, priv empty: bool }
+
+pub fn Fst.stream(t: Fst) -> Search<Anything, bool> { t.search_range(Anything {}, .Unbounded, .Unbounded) }
+pub fn Fst.range(t: Fst, move min: Bound, move max: Bound) -> Search<Anything, bool> { t.search_range(Anything {}, min, max) }
+pub fn Fst.search<A: Automaton<S>, S: Copy>(t: Fst, move automaton: A) -> Search<A, S> { t.search_range(automaton, .Unbounded, .Unbounded) }
+
+@overflow(wrap)
+pub fn Fst.search_range<A: Automaton<S>, S: Copy>(t: Fst, move automaton: A, move min: Bound, move max: Bound) -> Search<A, S> {
+    let data = t.data.view_of()
+    let (n, state) = (node(data, t.root), automaton.start())
+    let key: Vec<u8> = []
+    let places: Vec<Place<S>> = []
+    let (from, included): (Vec<u8>, bool) = match min { .Unbounded => ([], true), .Included { key } => (key, true), .Excluded { key } => (key, false) }
+    let empty = from.is_empty() && included && n.is_final
+    let out = 0u64
+    let missed = false
+    for i in 0..from.len() {
+        let at = n.find(data, from[i])
+        if at == NOWHERE {
+            // from より大きい最初の遷移から始める。
+            at = 0
+            while at < n.count && n.byte_at(data, at) <= from[i] { at += 1 }
+            places.push(Place { node: n, next: at, out, state })
+            missed = true
+            break
+        }
+        // from そのものを含むなら、最後の遷移はたどり直す。
+        let last = included && i == from.len() - 1
+        places.push(Place { node: n, next: if last { at } else { at + 1 }, out, state })
+        if last { missed = true; break }
+        state = automaton.step(state, from[i])
+        key.push(from[i])
+        out += n.out(data, at)
+        n = node(data, n.target(data, at))
+    }
+    if !missed { places.push(Place { node: n, next: 0, out, state }) }
+    Search { automaton, key, value: 0, state, places, max, empty }
+}
+
+/// Goes to the next key that matches. `false` after the last one.
+@overflow(wrap)
+pub fn Search.next<A: Automaton<S>, S: Copy>(mut s: Search<A, S>, t: Fst) -> bool {
+    let data = t.data.view_of()
+    if s.empty {
+        s.empty = false
+        if s.max.is_exceeded_by(s.key) { s.places.clear(); return false }
+        if s.automaton.is_match(s.places[0].state) {
+            s.value = s.places[0].node.value
+            return true
+        }
+    }
+    while s.places.len() > 0 {
+        let top = s.places.len() - 1
+        let p = s.places[top].clone()
+        if p.next >= p.node.count || !s.automaton.can_match(p.state) {
+            s.places.truncate(top)
+            let _ = s.key.try_pop()
+            continue
+        }
+        s.places[top].next = p.next + 1
+        let b = p.node.byte_at(data, p.next)
+        let state = s.automaton.step(p.state, b)
+        let out = p.out + p.node.out(data, p.next)
+        let n = node(data, p.node.target(data, p.next))
+        s.key.push(b)
+        s.places.push(Place { node: n, next: 0, out, state })
+        if s.max.is_exceeded_by(s.key) { s.places.clear(); return false }
+        if n.is_final && s.automaton.is_match(state) {
+            s.value = out + n.value
+            s.state = state
+            return true
+        }
+    }
+    false
+}
+
+/// The key that `next` went to.
+pub fn Search.key_view<A, S>(s: Search<A, S>) -> [u8] from { s } { s.key.view_of() }
+pub fn Search.value<A, S>(s: Search<A, S>) -> u64 { s.value }
+/// Where the automaton is after the key.
+pub fn Search.state<A, S: Copy>(s: Search<A, S>) -> S { s.state }
+
+/// All the keys that are left, with their values.
+pub fn Search.items<A: Automaton<S>, S: Copy>(move s: Search<A, S>, t: Fst) -> Vec<(Vec<u8>, u64)> {
+    let out: Vec<(Vec<u8>, u64)> = []
+    while s.next(t) { out.push((s.key.clone(), s.value)) }
+    out
+}
+
+@inline
+priv fn Bound.is_exceeded_by(b: Bound, key: [u8]) -> bool {
+    match b { .Unbounded => false, .Included { key: max } => compared(key, max) is .Greater, .Excluded { key: max } => !(compared(key, max) is .Less) }
+}
+
+/// Matches every key.
+@derive(Copy)
+pub struct Anything {}
+impl Automaton<bool> for Anything {
+    fn start(_a: Anything) -> bool { true }
+    fn step(_a: Anything, s: bool, _b: u8) -> bool { s }
+    fn is_match(_a: Anything, _s: bool) -> bool { true }
+    fn can_match(_a: Anything, _s: bool) -> bool { true }
+    fn always_matches(_a: Anything, _s: bool) -> bool { true }
+}
+
+const DEAD: u64 = 0xffff_ffff_ffff_ffff
+
+/// Matches one key only. Most useful with `StartsWith`.
+pub struct Exact { priv text: Vec<u8> }
+pub fn Exact.new(text: [u8]) -> Exact { Exact { text: text.to_vec() } }
+impl Automaton<u64> for Exact {
+    fn start(_a: Exact) -> u64 { 0 }
+    fn step(a: Exact, s: u64, b: u8) -> u64 { if s < a.text.len() && a.text[s] == b { s + 1 } else { DEAD } }
+    fn is_match(a: Exact, s: u64) -> bool { s == a.text.len() }
+    fn can_match(_a: Exact, s: u64) -> bool { s != DEAD }
+    fn always_matches(_a: Exact, _s: u64) -> bool { false }
+}
+
+/// Matches keys that have all the bytes of a text in the same order, with anything in between.
+pub struct Subsequence { priv text: Vec<u8> }
+pub fn Subsequence.new(text: [u8]) -> Subsequence { Subsequence { text: text.to_vec() } }
+impl Automaton<u64> for Subsequence {
+    fn start(_a: Subsequence) -> u64 { 0 }
+    fn step(a: Subsequence, s: u64, b: u8) -> u64 { if s < a.text.len() && a.text[s] == b { s + 1 } else { s } }
+    fn is_match(a: Subsequence, s: u64) -> bool { s == a.text.len() }
+    fn can_match(_a: Subsequence, _s: u64) -> bool { true }
+    fn always_matches(a: Subsequence, s: u64) -> bool { s == a.text.len() }
+}
+
+/// Matches keys that begin with a match of `inner`.
+pub struct StartsWith<A> { inner: A }
+impl<A: Automaton<S>, S: Copy> Automaton<(bool, S)> for StartsWith<A> {
+    fn start(a: StartsWith<A>) -> (bool, S) { let s = a.inner.start(); (a.inner.is_match(s), s) }
+    fn step(a: StartsWith<A>, s: (bool, S), b: u8) -> (bool, S) {
+        let next = a.inner.step(s.1, b)
+        (s.0 || a.inner.is_match(next), next)
+    }
+    fn is_match(_a: StartsWith<A>, s: (bool, S)) -> bool { s.0 }
+    fn can_match(a: StartsWith<A>, s: (bool, S)) -> bool { s.0 || a.inner.can_match(s.1) }
+    fn always_matches(_a: StartsWith<A>, s: (bool, S)) -> bool { s.0 }
+}
+
+/// Matches what one of the two matches.
+pub struct Either<A, B> { a: A, b: B }
+impl<A: Automaton<S>, S: Copy, B: Automaton<T>, T: Copy> Automaton<(S, T)> for Either<A, B> {
+    fn start(e: Either<A, B>) -> (S, T) { (e.a.start(), e.b.start()) }
+    fn step(e: Either<A, B>, s: (S, T), b: u8) -> (S, T) { (e.a.step(s.0, b), e.b.step(s.1, b)) }
+    fn is_match(e: Either<A, B>, s: (S, T)) -> bool { e.a.is_match(s.0) || e.b.is_match(s.1) }
+    fn can_match(e: Either<A, B>, s: (S, T)) -> bool { e.a.can_match(s.0) || e.b.can_match(s.1) }
+    fn always_matches(e: Either<A, B>, s: (S, T)) -> bool { e.a.always_matches(s.0) || e.b.always_matches(s.1) }
+}
+
+/// Matches what both of the two match.
+pub struct Both<A, B> { a: A, b: B }
+impl<A: Automaton<S>, S: Copy, B: Automaton<T>, T: Copy> Automaton<(S, T)> for Both<A, B> {
+    fn start(e: Both<A, B>) -> (S, T) { (e.a.start(), e.b.start()) }
+    fn step(e: Both<A, B>, s: (S, T), b: u8) -> (S, T) { (e.a.step(s.0, b), e.b.step(s.1, b)) }
+    fn is_match(e: Both<A, B>, s: (S, T)) -> bool { e.a.is_match(s.0) && e.b.is_match(s.1) }
+    fn can_match(e: Both<A, B>, s: (S, T)) -> bool { e.a.can_match(s.0) && e.b.can_match(s.1) }
+    fn always_matches(e: Both<A, B>, s: (S, T)) -> bool { e.a.always_matches(s.0) && e.b.always_matches(s.1) }
+}
+
+/// Matches what `inner` does not.
+pub struct Not<A> { inner: A }
+impl<A: Automaton<S>, S: Copy> Automaton<S> for Not<A> {
+    fn start(a: Not<A>) -> S { a.inner.start() }
+    fn step(a: Not<A>, s: S, b: u8) -> S { a.inner.step(s, b) }
+    fn is_match(a: Not<A>, s: S) -> bool { !a.inner.is_match(s) }
+    fn can_match(a: Not<A>, s: S) -> bool { !a.inner.always_matches(s) }
+    fn always_matches(a: Not<A>, s: S) -> bool { !a.inner.can_match(s) }
+}
+
+/// Matches keys that a few characters added, left out or changed turn into the text.
+pub struct Levenshtein {
+    // 文字の種類。最後の 1 つは、どれでもない文字を表す。
+    priv chars: Vec<u32>
+    // ASCII の文字の種類の番号。
+    priv ascii: [u8; 128]
+    // 行ごとに、文字の種類の数だけの次の行。
+    priv rows: Vec<u32>
+    // 0 は合う行、1 はまだ合うかもしれない行。
+    priv matches: Vec<bool>
+}
+/// `row` is a row of the table of distances, and `bytes` the bytes of a character that has more to come.
+@derive(Copy, Eq, Show)
+pub struct Distance { priv row: u32, priv bytes: u32 }
+
+@derive(Eq, Show)
+pub struct TooManyStates { limit: u64 }
+
+const NO_ROW: u32 = 0xffff_ffff
+
+/// The table grows quickly with `distance`, so that 1 or 2 is usual. It fails when there are more than `limit` rows.
+pub fn Levenshtein.new(text: str, distance: u32, limit: u64 = 10_000) -> Levenshtein fails { TooManyStates } {
+    let query: Vec<u32> = []
+    let chars: Vec<u32> = []
+    for c: u32 in text.chars() {
+        query.push(c)
+        if !chars.contains(c) { chars.push(c) }
+    }
+    let width = query.len() + 1
+    // 距離の表の 1 行は、distance を超えた分を同じとみなすと、限られた種類しかない。
+    let far = distance + 1
+    let known: Map<Vec<u32>, u32> = Map.new()
+    let all: Vec<Vec<u32>> = []
+    let first = Vec.from_fn(width) { i => std.num.min(i.to_u32(), far) }
+    known.insert(first.clone(), 0)
+    all.push(first)
+    let rows: Vec<u32> = []
+    let matches: Vec<bool> = []
+    let at = 0u64
+    while at < all.len() {
+        let row = all[at].clone()
+        matches.push(row[width - 1] <= distance)
+        for k in 0..=chars.len() {
+            let next: Vec<u32> = Vec.with_capacity(width)
+            next.push(std.num.min(row[0] + 1, far))
+            let least = next[0]
+            for i in 0..query.len() {
+                let same = k < chars.len() && chars[k] == query[i]
+                let x = std.num.min(std.num.min(next[i], row[i + 1]) + 1, row[i] + (if same { 0 } else { 1 }))
+                x = std.num.min(x, far)
+                least = std.num.min(least, x)
+                next.push(x)
+            }
+            if least > distance { rows.push(NO_ROW); continue }
+            let id = known.get(next) ?? NO_ROW
+            if id == NO_ROW {
+                id = all.len().to_u32()
+                if all.len() == limit { fail TooManyStates { limit } }
+                known.insert(next.clone(), id)
+                all.push(next)
+            }
+            rows.push(id)
+        }
+        at += 1
+    }
+    let ascii: [u8; 128] = [std.num.min(chars.len(), 255).to_u8(); 128]
+    for k in 0..chars.len() { if chars[k] < 128 && k < 255 { ascii[chars[k].to_u64()] = k.to_u8() } }
+    Levenshtein { chars, ascii, rows, matches }
+}
+
+impl Automaton<Distance> for Levenshtein {
+    fn start(_a: Levenshtein) -> Distance { Distance { row: 0, bytes: 0 } }
+    @overflow(wrap)
+    fn step(a: Levenshtein, s: Distance, b: u8) -> Distance {
+        if s.row == NO_ROW { return s }
+        let bytes = s.bytes << 8 | b.to_u32()
+        let c = bytes
+        if bytes < 0x80 {
+            let k = a.ascii[bytes.to_u64() & 127].to_u64()
+            // 種類が 255 を超えるときだけは、下で並びから探す。
+            if k < 255 { return Distance { row: a.rows[s.row.to_u64() * (a.chars.len() + 1) + k], bytes: 0 } }
+        } else {
+            // 途中までなら続きを待ち、UTF-8 でない並びなら合わない。
+            let (low, lead) = (bytes & 0xc0 == 0x80, if bytes < 0x100 { bytes } else if bytes < 0x1_0000 { bytes >> 8 } else if bytes < 0x100_0000 { bytes >> 16 } else { bytes >> 24 })
+            if bytes < 0x100 {
+                if b < 0xc2 || b > 0xf4 { return Distance { row: NO_ROW, bytes: 0 } }
+                return Distance { row: s.row, bytes }
+            }
+            if !low { return Distance { row: NO_ROW, bytes: 0 } }
+            if bytes < 0x1_0000 && (lead == 0xe0 && b < 0xa0 || lead == 0xed && b >= 0xa0 || lead == 0xf0 && b < 0x90 || lead == 0xf4 && b >= 0x90) { return Distance { row: NO_ROW, bytes: 0 } }
+            let have = if bytes < 0x1_0000 { 2u32 } else if bytes < 0x100_0000 { 3 } else { 4 }
+            if have < (if lead < 0xe0 { 2u32 } else if lead < 0xf0 { 3 } else { 4 }) { return Distance { row: s.row, bytes } }
+            c = bytes & 0x3f | bytes >> 2 & 0xfc0 | bytes >> 4 & 0x3f000 | bytes >> 6 & 0xfc0000
+            c = c & (if have == 2 { 0x7ffu32 } else if have == 3 { 0xffff } else { 0x1f_ffff })
+        }
+        let k = 0u64
+        while k < a.chars.len() && a.chars[k] != c { k += 1 }
+        Distance { row: a.rows[s.row.to_u64() * (a.chars.len() + 1) + k], bytes: 0 }
+    }
+    fn is_match(a: Levenshtein, s: Distance) -> bool { s.row != NO_ROW && s.bytes == 0 && a.matches[s.row.to_u64()] }
+    fn can_match(_a: Levenshtein, s: Distance) -> bool { s.row != NO_ROW }
+    fn always_matches(_a: Levenshtein, _s: Distance) -> bool { false }
+}
+
+/// A set or map in which a key was found: its place in the list, and the value there.
+@derive(Copy, Eq, Show)
+pub struct Hit { index: u64, value: u64 }
+
+/// Calls `f` with every key that is in any of the maps, in order, with all the places where it is.
+pub fn union(all: [Fst], f: |[u8], [Hit]| -> ()) { merged(all) { key, hits => f(key, hits) } }
+
+/// Calls `f` with the keys that are in all of the maps.
+pub fn intersection(all: [Fst], f: |[u8], [Hit]| -> ()) { merged(all) { key, hits => if hits.len() == all.len() { f(key, hits) } } }
+
+/// Calls `f` with the keys that are in the first map and in none of the others.
+pub fn difference(all: [Fst], f: |[u8], u64| -> ()) { merged(all) { key, hits => if hits.len() == 1 && hits[0].index == 0 { f(key, hits[0].value) } } }
+
+/// Calls `f` with the keys that are in an odd number of the maps.
+pub fn symmetric_difference(all: [Fst], f: |[u8], [Hit]| -> ()) { merged(all) { key, hits => if hits.len() % 2 == 1 { f(key, hits) } } }
+
+priv fn merged(all: [Fst], f: |[u8], [Hit]| -> ()) {
+    let streams: Vec<Search<Anything, bool>> = [t.stream() for t in all]
+    // まだ続きのあるものの番号。
+    let live: Vec<u64> = []
+    for i in 0..all.len() { if streams[i].next(all[i]) { live.push(i) } }
+    let hits: Vec<Hit> = []
+    while live.len() > 0 {
+        let least = live[0]
+        hits.clear()
+        for i in live {
+            let order = compared(streams[i].key, streams[least].key)
+            if order is .Greater { continue }
+            if order is .Less { hits.clear(); least = i }
+            hits.push(Hit { index: i, value: streams[i].value })
+        }
+        f(streams[least].key.view_of(), hits.view_of())
+        let ended = false
+        for h in hits { if !streams[h.index].next(all[h.index]) { ended = true; streams[h.index].places.clear() } }
+        if ended {
+            let left: Vec<u64> = []
+            for i in live { if streams[i].places.len() > 0 { left.push(i) } }
+            live = left
+        }
+    }
+}

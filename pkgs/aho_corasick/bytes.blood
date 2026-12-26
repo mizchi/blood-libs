@@ -1,0 +1,350 @@
+namespace aho_corasick
+
+// output は、上の 24 ビットに語の番号、下の 8 ビットに親から来るときのバイトを持つ。
+@derive(Copy, Eq)
+priv struct State { base: u32, fail: u32, output: u32 }
+
+// 行き先と、そこで終わる語の番号。
+@derive(Copy)
+priv struct Step { state: u32, word: u32 }
+
+/// Finds words byte by byte. It is the faster one for texts that are mostly ASCII, and also takes bytes that are not text.
+pub struct Finder { priv states: Vec<State>, priv root: [Step; 256], priv outputs: Vec<Output>, priv kind: Kind, priv count: u32, priv prefilter: Prefilter }
+
+const BLOCK: u64 = 256
+
+/// A word can be empty, and can come more than once.
+pub fn Finder.build(items: [(str, u32)], kind: Kind = .Standard) -> Finder requires items.len() < 0x100_0000 {
+    let keys = Keys.new()
+    let views: Vec<[u8]> = Vec.with_capacity(items.len())
+    for item in items {
+        let word: [u8] = item.0
+        for b in word { keys.text.push(b.to_u32()) }
+        Keys.end(mut keys, item.1)
+        views.push(word)
+    }
+    built(keys, Prefilter.new(views), kind)
+}
+
+pub fn Finder.build_bytes(items: [(Vec<u8>, u32)], kind: Kind = .Standard) -> Finder requires items.len() < 0x100_0000 {
+    let keys = Keys.new()
+    let views: Vec<[u8]> = Vec.with_capacity(items.len())
+    for item in items {
+        for b in item.0 { keys.text.push(b.to_u32()) }
+        Keys.end(mut keys, item.1)
+        views.push(item.0.view_of())
+    }
+    built(keys, Prefilter.new(views), kind)
+}
+
+/// Each word gets its place in the list as its value.
+pub fn Finder.of(words: [str], kind: Kind = .Standard) -> Finder requires words.len() < 0x100_0000 {
+    Finder.build([(words[i].clone(), i.to_u32()) for i in 0..words.len()], kind)
+}
+
+priv fn built(keys: Keys, move prefilter: Prefilter, kind: Kind) -> Finder {
+    let t = Trie.new(keys, kind)
+    let l = Layout.new(t, BLOCK, true)
+    let states: Vec<State> = Vec.filled(l.len, State { base: 0, fail: ROOT, output: 0 })
+    let n = t.labels.len()
+    for i in 1..n { states[l.at[i].to_u64()].output = t.labels[i] }
+    for i in 0..n { states[l.at[i].to_u64()].base = l.bases[i] }
+    // 使っていない場所が、たまたま子に見えないようにする。どの節点のものでもない base の子にしておく。
+    for block in 0..l.len / BLOCK {
+        let base = block * BLOCK
+        while base < (block + 1) * BLOCK && l.used[base / 64] >> (base & 63) & 1 != 0 { base += 1 }
+        if base == (block + 1) * BLOCK { continue }
+        for c in 0..256u64 { let at = base ^ c; if at < 2 || Layout.is_free(l, at) { states[at].output = c.to_u32() } }
+    }
+    let leftmost = !(kind is .Standard)
+    let outputs: Vec<Output> = Vec.with_capacity(keys.values.len())
+    for i in 0..n {
+        let at = l.at[i].to_u64()
+        let ends = t.to[i] > t.from[i]
+        if leftmost && ends && i > 0 { states[at].fail = DEAD }
+        let pos = if i == 0 || states[at].fail == DEAD { 0 } else { states[states[at].fail.to_u64()].output >> 8 }
+        for k in 0..(t.to[i] - t.from[i]).to_u64() {
+            let word = t.sorted[t.to[i].to_u64() - 1 - k]
+            outputs.push(Output { value: keys.values[word.to_u64()], length: Keys.at(keys, word).len().to_u32(), parent: pos })
+            pos = outputs.len().to_u32()
+        }
+        states[at].output |= pos << 8
+        let from = if leftmost && ends { DEAD } else { states[at].fail }
+        for child in t.first[i].to_u64()..(t.first[i] + t.count[i]).to_u64() {
+            states[l.at[child].to_u64()].fail = if i == 0 || from == DEAD { from } else { fail_of(states, from, t.labels[child], leftmost) }
+        }
+    }
+    Finder { root: root_table(states), states, outputs, kind, count: n.to_u32(), prefilter }
+}
+
+priv fn child_of(states: [State], at: u32, c: u32) -> u32 {
+    let base = states[at.to_u64()].base
+    if base != 0 && states[(base ^ c).to_u64()].output & 255 == c { base ^ c } else { ROOT }
+}
+
+priv fn fail_of(states: [State], move at: u32, c: u32, leftmost: bool) -> u32 {
+    loop {
+        let child = child_of(states, at, c)
+        if child != ROOT { return child }
+        let next = states[at.to_u64()].fail
+        if leftmost && next == DEAD { return DEAD }
+        if at == ROOT { return ROOT }
+        at = next
+    }
+}
+
+// 根からの行き先は最もよく使うので、表にしておく。
+priv fn root_table(states: [State]) -> [Step; 256] {
+    let out: [Step; 256] = [Step { state: ROOT, word: 0 }; 256]
+    for c in 0..256u64 {
+        let state = child_of(states, ROOT, c.to_u32())
+        out[c] = Step { state, word: states[state.to_u64()].output >> 8 }
+    }
+    out
+}
+
+pub fn Finder.kind(f: Finder) -> Kind { f.kind }
+/// How many different beginnings the words have, with the empty one.
+pub fn Finder.states_len(f: Finder) -> u64 { f.count.to_u64() }
+
+// word には、行き先で終わる語の番号が入る。行き先とまとめて返すと 1 つの数に詰められ、次の読み込みがそれを待って遅くなる。
+@inline(always)
+priv fn Finder.step(f: Finder, move at: u32, c: u8, mut word: u32) -> u32 {
+    let states = f.states.view_of()
+    let label = c.to_u32()
+    loop {
+        if at <= DEAD {
+            if at == DEAD { word = 0; return ROOT }
+            word = f.root[c.to_u64()].word
+            return f.root[c.to_u64()].state
+        }
+        let s = states[at.to_u64()]
+        if s.base != 0 {
+            let child = s.base ^ label
+            let output = states[child.to_u64()].output
+            if output & 255 == label { word = output >> 8; return child }
+        }
+        at = s.fail
+    }
+}
+
+@inline(always)
+priv fn Finder.output(f: Finder, at: u32) -> u32 { f.states[at.to_u64()].output >> 8 }
+
+/// Starts `find` as a loop that can stop early.
+pub fn Finder.scan(f: Finder) -> Scan { Scan.new(if f.kind is .Standard { .Apart } else { .Leftmost }, f.output(ROOT), f.prefilter) }
+/// Starts `find_overlapping` as a loop that can stop early.
+pub fn Finder.scan_overlapping(f: Finder) -> Scan requires f.kind is .Standard { Scan.new(.All, f.output(ROOT), f.prefilter) }
+/// Starts `find_longest_ending` as a loop that can stop early.
+pub fn Finder.scan_longest_ending(f: Finder) -> Scan requires f.kind is .Standard { Scan.new(.Longest, f.output(ROOT), f.prefilter) }
+
+/// The next match in the text. The same text must be given each time.
+pub fn Finder.next(f: Finder, mut s: Scan, text: [u8]) -> Option<Match> {
+    if s.mode is .Leftmost { return f.next_leftmost(mut s, text) }
+    if s.pending != 0 { return if s.mode is .Apart { s.take_empty(f.outputs, 1, text.len()) } else { s.take(f.outputs) } }
+    s.pending = f.run(text, mut s.state, mut s.at, mut s.gate)
+    if s.pending == 0 { .None } else { s.take(f.outputs) }
+}
+
+// 語が終わるまで進み、その番号を返す。0 は、文が終わったこと。
+@inline
+priv fn Finder.run(f: Finder, text: [u8], mut state: u32, mut at: u64, mut gate: Gate) -> u32 {
+    let (now, i, word) = (state, at, 0u32)
+    while gate.open && i < text.len() && word == 0 {
+        if now == ROOT {
+            let next = Prefilter.next(f.prefilter, text, i)
+            Gate.record(mut gate, next - i)
+            i = next
+            if i >= text.len() { break }
+        }
+        now = f.step(now, text[i], mut word)
+        i += 1
+    }
+    while i < text.len() && word == 0 {
+        now = f.step(now, text[i], mut word)
+        i += 1
+    }
+    state = now
+    at = i
+    word
+}
+
+// next を繰り返すのと同じ。続けて呼ぶぶん、途中の状態を書き戻さずに済む。
+@inline
+priv fn Finder.walk(f: Finder, text: [u8], mode: Mode, each: |Match| -> ()) {
+    let outputs = f.outputs.view_of()
+    let (state, i, word) = (ROOT, 0u64, f.output(ROOT))
+    let gate = Gate.new(f.prefilter.window > 0)
+    loop {
+        if word == 0 { word = f.run(text, mut state, mut i, mut gate); if word == 0 { break } }
+        let o = outputs[word.to_u64() - 1]
+        each(Match { start: i - std.num.min(o.length.to_u64(), i), end: i, value: o.value })
+        word = if mode is .All { o.parent } else { 0 }
+        if mode is .Apart { state = ROOT }
+    }
+}
+
+priv fn Finder.next_leftmost(f: Finder, mut s: Scan, text: [u8]) -> Option<Match> {
+    let (state, last, i) = (ROOT, s.pending, s.at)
+    while i < text.len() {
+        if state == ROOT && last == 0 && s.gate.open {
+            let next = Prefilter.next(f.prefilter, text, i)
+            Gate.record(mut s.gate, next - i)
+            i = next
+            if i >= text.len() { break }
+        }
+        let word = 0u32
+        state = f.step(state, text[i], mut word)
+        if state != ROOT {
+            i += 1
+            if word != 0 { last = word; s.at = i }
+            continue
+        }
+        i += 1
+        if last == 0 { continue }
+        let end = s.at
+        if last == s.pending {
+            s.at += 1
+            if s.skip { s.skip = false; i = s.at; continue }
+        } else { s.skip = true }
+        return .Some(output(f.outputs, last, end))
+    }
+    // 語の途中で文が終わった。空の語だけが見つかっているなら、次の場所から見直す。
+    let end = s.at
+    if last == 0 || end >= text.len() { return s.finish(f.outputs, last, text.len()) }
+    if last == s.pending {
+        s.at += 1
+        if s.skip { s.skip = false; return f.next_leftmost(mut s, text) }
+    } else { s.skip = true }
+    .Some(output(f.outputs, last, end))
+}
+
+/// Calls `each` with every match that `kind` chooses, from left to right.
+@inline
+pub fn Finder.find(f: Finder, text: [u8], each: |Match| -> ()) {
+    let s = f.scan()
+    while f.next(mut s, text) is .Some(m) { each(m) }
+}
+
+/// Calls `each` with every match, also those inside others. Of those that end at the same place, the longest comes first.
+@inline
+pub fn Finder.find_overlapping(f: Finder, text: [u8], each: |Match| -> ()) requires f.kind is .Standard {
+    f.walk(text, .All) { m => each(m) }
+}
+
+/// Like `find_overlapping`, with only the longest of the matches that end at the same place.
+@inline
+pub fn Finder.find_longest_ending(f: Finder, text: [u8], each: |Match| -> ()) requires f.kind is .Standard {
+    f.walk(text, .Longest) { m => each(m) }
+}
+
+/// The matches of `find`.
+pub fn Finder.matches(f: Finder, text: [u8]) -> Vec<Match> {
+    let out: Vec<Match> = []
+    f.find(text) { m => out.push(m) }
+    out
+}
+
+/// Whether any of the words is in the text.
+pub fn Finder.is_match(f: Finder, text: [u8]) -> bool { let s = f.scan(); f.next(mut s, text) is .Some(_) }
+
+/// A place in a text that comes in pieces. Words are also found across the pieces.
+@derive(Copy, Eq)
+pub struct Stream { priv state: u32, priv at: u64 }
+pub fn Stream.new() -> Stream { Stream { state: ROOT, at: 0 } }
+/// How many bytes were read.
+pub fn Stream.len(s: Stream) -> u64 { s.at }
+
+/// Reads the next piece, and calls `each` with every match that ends in it, as `find_overlapping` does. The places count from the start of the first piece.
+@inline
+pub fn Stream.feed(mut s: Stream, f: Finder, piece: [u8], each: |Match| -> ()) requires f.kind is .Standard {
+    let outputs = f.outputs.view_of()
+    for b in piece {
+        let p = 0u32
+        s.state = f.step(s.state, b, mut p)
+        s.at += 1
+        while p != 0 { each(output(outputs, p, s.at)); p = outputs[p.to_u64() - 1].parent }
+    }
+}
+
+/// The words with their values, in order. Words that can never be found are left out.
+pub fn Finder.items(f: Finder) -> Vec<(Vec<u8>, u32)> {
+    // base とバイトの順に並べると、子が続いて並ぶ。
+    let edges: Vec<u64> = Vec.from_fn(f.states.len()) { i => let c = f.states[i].output.to_u64() & 255; (i ^ c) << 8 | c }
+    edges.sort_unstable()
+    let out: Vec<(Vec<u8>, u32)> = []
+    let word: Vec<u8> = []
+    let stack: Vec<(u32, u64)> = [(ROOT, 0)]
+    // 壊れた表でも終わるように、同じ場所には 2 度入らない。
+    let seen: Vec<bool> = Vec.filled(f.states.len(), false)
+    f.words_at(ROOT, word, mut out)
+    while stack.len() > 0 {
+        let (state, c) = stack[stack.len() - 1]
+        let base = f.states[state.to_u64()].base.to_u64()
+        let k = std.slice.partition_point(edges) { e => e < base << 8 | c }
+        if base == 0 || c > 255 || k >= edges.len() || edges[k] >> 8 != base {
+            stack.truncate(stack.len() - 1)
+            word.truncate(std.num.max(word.len(), 1) - 1)
+            continue
+        }
+        let b = edges[k] & 255
+        stack[stack.len() - 1] = (state, b + 1)
+        let child = (base ^ b).to_u32()
+        if seen[child.to_u64()] || child <= DEAD { continue }
+        seen[child.to_u64()] = true
+        word.push(b.to_u8())
+        f.words_at(child, word, mut out)
+        stack.push((child, 0))
+    }
+    out
+}
+
+priv fn Finder.words_at(f: Finder, state: u32, word: Vec<u8>, mut out: Vec<(Vec<u8>, u32)>) {
+    let p = f.output(state)
+    while p != 0 && f.outputs[p.to_u64() - 1].length.to_u64() == word.len() {
+        out.push((word.clone(), f.outputs[p.to_u64() - 1].value))
+        p = f.outputs[p.to_u64() - 1].parent
+    }
+}
+
+/// The same bytes that the crate makes for values of `u32`.
+pub fn Finder.to_bytes(f: Finder) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = f.states.len().to_u32()
+    if f.kind is .Standard {
+        out.push_u32_le(n)
+        for s in f.states { out.push_u32_le(s.base); out.push_u32_le(s.fail); out.push_u32_le(s.output) }
+        out.push_u64_le(0)
+    } else {
+        out.push_u32_le(0)
+        out.push_u32_le(n)
+        for s in f.states { out.push_u32_le(s.base); out.push_u32_le(s.output) }
+        out.push_u32_le(n)
+        for s in f.states { out.push_u32_le(s.fail) }
+    }
+    put_outputs(mut out, f.outputs)
+    out.push(kind_number(f.kind))
+    out.push_u32_le(f.count)
+    put_prefilter(mut out, f.prefilter)
+    out
+}
+
+pub fn Finder.from_bytes(b: [u8]) -> Finder fails { Broken } {
+    let r = Reader { at: 0 }
+    let whole = Reader.words(mut r, b, 3)?
+    let split = Reader.words(mut r, b, 2)?
+    let fails = Reader.words(mut r, b, 1)?
+    let outputs = Reader.outputs(mut r, b)?
+    let kind = Reader.kind(mut r, b)?
+    let count = Reader.word(mut r, b)?
+    let prefilter = Reader.prefilter(mut r, b)?
+    if r.at != b.len() { fail Broken {} }
+    let standard = kind is .Standard
+    if standard && (split.len() > 0 || fails.len() > 0) || !standard && (whole.len() > 0 || split.len() != 2 * fails.len()) { fail Broken {} }
+    let n = if standard { whole.len() / 3 } else { fails.len() }
+    if n == 0 || n % BLOCK != 0 { fail Broken {} }
+    let states: Vec<State> = Vec.from_fn(n) { i => if standard { State { base: whole[3 * i], fail: whole[3 * i + 1], output: whole[3 * i + 2] } } else { State { base: split[2 * i], fail: fails[i], output: split[2 * i + 1] } } }
+    for s in states { if s.base.to_u64() >= n || (s.output >> 8).to_u64() > outputs.len() { fail Broken {} } }
+    check_fails([s.fail for s in states])?
+    Finder { root: root_table(states), states, outputs, kind, count, prefilter }
+}

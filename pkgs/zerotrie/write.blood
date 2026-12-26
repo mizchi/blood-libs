@@ -1,0 +1,222 @@
+namespace zerotrie
+
+// すべてのキーを 1 続きに置いたもの。i 番目は text[starts[i]..starts[i + 1]]。
+priv struct Keys { text: Vec<u8>, starts: Vec<u64>, values: Vec<u64> }
+
+fn Keys.new(n: u64) -> Keys {
+    let keys = Keys { text: [], starts: Vec.with_capacity(n + 1), values: Vec.with_capacity(n) }
+    keys.starts.push(0)
+    keys
+}
+fn Keys.push(mut keys: Keys, key: [u8], value: u64) {
+    keys.text.push_bytes(key)
+    keys.starts.push(keys.text.len())
+    keys.values.push(value)
+}
+@inline
+fn Keys.at(keys: Keys, i: u32) -> [u8] from { keys } { keys.text.view_of()[keys.starts[i.to_u64()]..keys.starts[i.to_u64() + 1]] }
+
+// これからすること。後ろから前へ書くので、積んだ順と逆に、右の枝から行う。
+priv enum Task {
+    // order[from..to] のキーの、先頭の depth バイトより後を書く。
+    Node { from: u64, to: u64, depth: u64 }
+    // キー key の from..to のバイト。
+    Text { key: u32, from: u64, to: u64 }
+    Value { value: u64 }
+    // ここまでの長さを marks に覚える。
+    Mark
+    // 分かれ道の見出し。table は探すための表。
+    Branch { table: Vec<u8>, n: u64 }
+}
+
+priv fn written(keys: Keys, kind: Kind) -> Vec<u8> fails { Error } {
+    let hashed = kind is .PerfectHash | .Extended
+    let any_case = kind is .IgnoreCase
+    if !hashed { for b in keys.text { if b >= 128 { fail .NotAscii } } }
+    let order = Vec.from_fn(keys.values.len()) { i => i.to_u32() }
+    order.sort_by() { a: u32, b: u32 => compared(keys.at(a), keys.at(b), any_case) }
+    for i in 1..order.len() {
+        if keys.at(order[i - 1]) == keys.at(order[i]) { fail .Duplicate { key: keys.at(order[i]).to_vec() } }
+    }
+    // 逆さに書き、最後に返す。
+    let out: Vec<u8> = Vec.with_capacity(keys.text.len())
+    let marks: Vec<u64> = []
+    let tables: Map<Vec<u8>, Vec<u8>> = Map.new()
+    let tasks: Vec<Task> = []
+    if order.len() > 0 { tasks.push(.Node { from: 0, to: order.len(), depth: 0 }) }
+    while tasks.try_pop() is .Some(task) {
+        match task {
+            .Node { from, to, depth } => plan(keys, order.view_of(), from, to, depth, hashed, any_case, mut tasks, mut tables)?
+            .Text { key, from, to } => {
+                let text = keys.at(key)
+                for k in 0..to - from { put_byte(mut out, text[to - 1 - k]) }
+            }
+            .Value { value } => put_number(mut out, value, 4, VALUE)
+            .Mark => marks.push(out.len())
+            .Branch { table, n } => {
+                // 枝の始まりを、書いた順に覚えてある。長さの和が次の枝までの距離になる。
+                let first = marks.len() - n
+                let end = out.len()
+                let planes = (63 - (end - marks[first]).leading_zeros()) / 8
+                if planes > 3 && !(kind is .Extended) { fail .TooLarge }
+                for plane in 0..=planes {
+                    // 2 本目からの始まりの場所。最後の枝が最初に書いた枝になる。
+                    for k in first..marks.len() - 1 { out.push((end - marks[k + 1] >> 8 * plane).to_u8()) }
+                }
+                marks.truncate(first)
+                for k in 0..table.len() { out.push(table[table.len() - 1 - k]) }
+                put_number(mut out, (planes << 8) + (n & 255), 5, BRANCH)
+            }
+        }
+    }
+    out.reverse()
+    out
+}
+
+priv fn plan(keys: Keys, order: [u32], move from: u64, to: u64, depth: u64, hashed: bool, any_case: bool, mut tasks: Vec<Task>, mut tables: Map<Vec<u8>, Vec<u8>>) fails { Error } {
+    if keys.at(order[from]).len() == depth {
+        tasks.push(.Value { value: keys.values[order[from].to_u64()] })
+        from += 1
+        if from == to { return }
+    }
+    // 並んでいるので、最初と最後の共通の部分が、間のすべてに共通する。
+    let (first, last) = (keys.at(order[from]), keys.at(order[to - 1]))
+    let common = depth
+    while common < first.len() && common < last.len() && same(first[common], last[common], any_case) { common += 1 }
+    if any_case && from + 1 < to {
+        for i in from + 1..to { if keys.at(order[i])[depth..common] != first[depth..common] { fail .MixedCase } }
+    }
+    if common > depth { tasks.push(.Text { key: order[from], from: depth, to: common }) }
+    if common == first.len() { tasks.push(.Node { from, to, depth: common }); return }
+    // 次のバイトごとに分ける。
+    let bytes: Vec<u8> = []
+    let starts: Vec<u64> = []
+    for i in from..to {
+        let b = keys.at(order[i])[common]
+        if bytes.is_empty() || !same(bytes[bytes.len() - 1], b, any_case) { bytes.push(b); starts.push(i) } else if bytes[bytes.len() - 1] != b { fail .MixedCase }
+    }
+    starts.push(to)
+    let n = bytes.len()
+    if hashed && n >= 16 {
+        let table: Vec<u8> = []
+        if tables.get_view(bytes) is .Some(known) { table = known.to_owned() }
+        if table.is_empty() {
+            table = hash_table(bytes.view_of())?
+            tables.insert(bytes.clone(), table.clone())
+        }
+        // 枝は表のキーの順に並べる。
+        let place: [u64; 256] = [0; 256]
+        for i in 0..n { place[bytes[i].to_u64()] = i }
+        let sorted = [place[b.to_u64()] for b in table[n + 1..]]
+        tasks.push(.Branch { table: move table, n })
+        for i in sorted { tasks.push(.Node { from: starts[i], to: starts[i + 1], depth: common + 1 }); tasks.push(.Mark) }
+    } else {
+        tasks.push(.Branch { table: move bytes, n })
+        for i in 0..n { tasks.push(.Node { from: starts[i], to: starts[i + 1], depth: common + 1 }); tasks.push(.Mark) }
+    }
+}
+
+@inline
+priv fn same(a: u8, b: u8, any_case: bool) -> bool { a == b || any_case && lower(a) == lower(b) }
+
+priv fn compared(a: [u8], b: [u8], any_case: bool) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let (x, y) = if any_case { (lower(a[i]), lower(b[i])) } else { (a[i], b[i]) }
+        if x != y { return x.cmp(y) }
+    }
+    a.len().cmp(b.len())
+}
+
+// out は逆さなので、最後の要素が先頭にあたる。
+priv fn put_byte(mut out: Vec<u8>, b: u8) {
+    if b < 128 { out.push(b); return }
+    // すぐ後が続いた文字なら、その見出しを直して先頭に加える。
+    let n = 0u64
+    if out.len() > 0 && out[out.len() - 1] & 0b1110_0000 == SPAN {
+        let header = out[out.len() - 1]
+        let _ = out.try_pop()
+        n = (header & 15).to_u64()
+        let more = header & 16 != 0
+        while more {
+            let next = out.try_pop() ?? 0
+            n = (n << 7) + (next & 127).to_u64() + 16
+            more = next >= 128
+        }
+    }
+    out.push(b)
+    put_number(mut out, n + 1, 4, SPAN)
+}
+
+@overflow(wrap)
+priv fn put_number(mut out: Vec<u8>, move x: u64, bits: u64, mark: u8) {
+    let low = 1u64 << bits
+    if x < low { out.push(x.to_u8() | mark); return }
+    x -= low
+    out.push((x & 127).to_u8())
+    x = x >> 7
+    while x >= low {
+        x -= low
+        out.push((x & 127).to_u8() | 128)
+        x = x >> 7
+    }
+    out.push((x | low).to_u8() | mark)
+}
+
+const P_MAX: u8 = 95
+const Q_MAX: u8 = 127
+const MISSES_MAX: u64 = 24
+
+// 16 から 256 個の異なるバイトに、重ならない番号を付ける表を探す。
+priv fn hash_table(bytes: [u8]) -> Vec<u8> fails { Error } {
+    let n = bytes.len()
+    let table: Vec<u8> = Vec.filled(2 * n + 1, 0)
+    if n < 256 { search(bytes, mut table)? }
+    for b in bytes {
+        let q = table[1 + hash1(b, table[0], n)]
+        table[1 + n + hash2(b, q, n)] = b
+    }
+    table
+}
+
+priv fn search(bytes: [u8], mut table: Vec<u8>) fails { Error } {
+    let q_max = Q_FAST
+    let p = 0u8
+    loop {
+        if solved(bytes, p, q_max, mut table) { table[0] = p; return }
+        if p < P_MAX { p += 1 } else if q_max == Q_FAST { q_max = Q_MAX; p = 0 } else { fail .NoPerfectHash }
+    }
+}
+
+priv fn solved(bytes: [u8], p: u8, q_max: u8, mut table: Vec<u8>) -> bool {
+    let n = bytes.len()
+    // 1 つ目の番号が同じバイトを集め、多い組から順に、空いた番号だけに当たる q を探す。
+    let groups: Vec<(u64, Vec<u8>)> = Vec.from_fn(n) { i => (i, []) }
+    for b in bytes { groups[hash1(b, p, n)].1.push(b) }
+    groups.sort_by() { (a: (u64, Vec<u8>), b: (u64, Vec<u8>)) -> Ordering => b.1.len().cmp(a.1.len()) }
+    let q: Vec<u8> = Vec.filled(n, 0)
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let (i, misses) = (0u64, 0u64)
+    while i < n {
+        let count = groups[i].1.len()
+        let j = 0u64
+        while j < count {
+            let place = hash2(groups[i].1[j], q[i], n)
+            if seen[place] { break }
+            seen[place] = true
+            j += 1
+        }
+        if j == count { i += 1; continue }
+        for k in 0..j { seen[hash2(groups[i].1[k], q[i], n)] = false }
+        // この組の q がもうなければ、前の組に戻って選び直す。
+        while q[i] == q_max {
+            misses += 1
+            q[i] = 0
+            if i == 0 || misses > MISSES_MAX { return false }
+            i -= 1
+            for b in groups[i].1 { seen[hash2(b, q[i], n)] = false }
+        }
+        q[i] += 1
+    }
+    for i in 0..n { table[1 + groups[i].0] = q[i] }
+    true
+}

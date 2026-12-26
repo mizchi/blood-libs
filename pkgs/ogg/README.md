@@ -24,8 +24,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `read` | 200 packets, 120 KiB | `ogg` 0.9.2 | 2.81 |
-| `write` | 200 packets, 120 KiB | `ogg` 0.9.2 | 3.10 |
+| `read` | 200 packets, 120 KiB | `ogg` 0.9.2 | 3.24 |
+| `write` | 200 packets, 120 KiB | `ogg` 0.9.2 | 3.28 |
 <!-- /speed -->
 
 ## Differences from the crate

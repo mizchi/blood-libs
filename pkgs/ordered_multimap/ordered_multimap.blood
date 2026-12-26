@@ -1,0 +1,259 @@
+/// A map with several values per key that remembers the order in which the values came.
+namespace ordered_multimap
+
+pub struct OrderedMultimap<K, V> {
+    priv chains: Map<K, Chain>,
+    // chains と同じ番号に同じキーを置く。chains を書き換えながらキーを渡すために持つ。
+    priv keys: Vec<K>,
+    // 値を来た順に並べる。消した値は穴として残し、増えたら詰める。
+    priv slots: Vec<Slot<V>>,
+    priv len: u64,
+    // slots で最初に生きている値。
+    priv front: u64,
+    // キーが入った順の番号を作る。
+    priv born: u64,
+}
+
+// 同じキーの値をつなぐ。head と tail は slots での番号。
+@derive(Copy)
+priv struct Chain { head: u64, tail: u64, len: u64, born: u64 }
+
+// key は chains での番号、prev と next は同じキーの前後の値。
+priv struct Slot<V> { value: Option<V>, key: u64, prev: u64, next: u64 }
+
+const NONE: u64 = 0xffff_ffff_ffff_ffff
+
+pub fn OrderedMultimap.new<K, V>() -> OrderedMultimap<K, V> { OrderedMultimap { chains: Map.new(), keys: [], slots: [], len: 0, front: 0, born: 0 } }
+
+/// The number of values.
+pub fn OrderedMultimap.len<K, V>(m: OrderedMultimap<K, V>) -> u64 { m.len }
+pub fn OrderedMultimap.keys_len<K, V>(m: OrderedMultimap<K, V>) -> u64 { m.chains.len() }
+pub fn OrderedMultimap.is_empty<K, V>(m: OrderedMultimap<K, V>) -> bool { m.len == 0 }
+
+pub fn OrderedMultimap.clear<K, V>(mut m: OrderedMultimap<K, V>) {
+    m.chains.clear()
+    m.keys.clear()
+    m.slots.clear()
+    m.len = 0
+    m.front = 0
+}
+
+pub fn OrderedMultimap.contains<K: Eq + Hash, V>(m: OrderedMultimap<K, V>, key: K) -> bool { m.chains.contains(key) }
+
+/// The number of values under the key.
+pub fn OrderedMultimap.count<K: Eq + Hash, V>(m: OrderedMultimap<K, V>, key: K) -> u64 {
+    match m.chains.get_view(key) { .Some(chain) => chain.len, .None => 0 }
+}
+
+/// The first value under the key.
+pub fn OrderedMultimap.get_view<K: Eq + Hash, V>(m: OrderedMultimap<K, V>, key: K) -> Option<view V> from { m } {
+    let .Some(chain) = m.chains.get_view(key) else { return .None }
+    if m.slots[chain.head].value is .Some(v) { .Some(v) } else { .None }
+}
+
+/// Calls `f` with every value under the key, in order.
+pub fn OrderedMultimap.for_each_of<K: Eq + Hash, V>(m: OrderedMultimap<K, V>, key: K, f: |V| -> ()) {
+    let .Some(chain) = m.chains.get_cloned(key) else { return }
+    let at = chain.head
+    while at != NONE {
+        if m.slots[at].value is .Some(v) { f(v) }
+        at = m.slots[at].next
+    }
+}
+
+/// Lends every value under the key for a change in place.
+pub fn OrderedMultimap.edit<K: Eq + Hash, V: Storable>(mut m: OrderedMultimap<K, V>, key: K, f: |mut V| -> ()) {
+    let .Some(chain) = m.chains.get_cloned(key) else { return }
+    let at = chain.head
+    while at != NONE {
+        if std.mem.take(mut m.slots[at].value) is .Some(v) { f(mut v); m.slots[at].value = .Some(v) }
+        at = m.slots[at].next
+    }
+}
+
+/// Adds the value after all others. Tells whether the key had values already.
+pub fn OrderedMultimap.append<K: Eq + Hash + Clone, V>(mut m: OrderedMultimap<K, V>, move key: K, move value: V) -> bool {
+    let n = m.slots.len()
+    let fresh = Chain { head: n, tail: n, len: 0, born: m.born }
+    let i = m.chains.ensure(key.clone(), fresh)
+    let old = m.chains.values_view()[i]
+    m.set_chain(i, Chain { tail: n, len: old.len + 1, ..old })
+    m.len += 1
+    if old.len == 0 {
+        m.born += 1
+        m.keys.push(move key)
+        m.slots.push(Slot { value: .Some(value), key: i, prev: NONE, next: NONE })
+        return false
+    }
+    m.slots[old.tail].next = n
+    m.slots.push(Slot { value: .Some(value), key: i, prev: old.tail, next: NONE })
+    true
+}
+
+/// Puts the value, after all others, in place of those under the key, and returns those.
+pub fn OrderedMultimap.insert<K: Eq + Hash + Clone, V: Storable>(mut m: OrderedMultimap<K, V>, move key: K, move value: V) -> Vec<V> {
+    let .Some(i) = m.chains.index_of_opt(key) else { let _ = m.append(move key, move value); return [] }
+    let old = m.take_chain(m.chains.values_view()[i])
+    let n = m.slots.len()
+    m.slots.push(Slot { value: .Some(value), key: i, prev: NONE, next: NONE })
+    m.len += 1
+    m.set_chain(i, Chain { head: n, tail: n, len: 1, ..m.chains.values_view()[i] })
+    m.tidy()
+    old
+}
+
+/// Removes the key and returns its values.
+pub fn OrderedMultimap.remove<K: Eq + Hash, V: Storable>(mut m: OrderedMultimap<K, V>, key: K) -> Vec<V> {
+    let .Some(i) = m.chains.index_of_opt(key) else { return [] }
+    let old = m.take_chain(m.chains.values_view()[i])
+    m.drop_key(i)
+    m.tidy()
+    old
+}
+
+/// Takes the first of all values.
+pub fn OrderedMultimap.pop_front<K: Eq + Hash + Clone + Storable, V: Storable>(mut m: OrderedMultimap<K, V>) -> Option<(K, V)> {
+    if m.len == 0 { return .None }
+    m.take_at(m.front)
+}
+
+/// Takes the last of all values.
+pub fn OrderedMultimap.pop_back<K: Eq + Hash + Clone + Storable, V: Storable>(mut m: OrderedMultimap<K, V>) -> Option<(K, V)> {
+    if m.len == 0 { return .None }
+    // tidy が末尾の穴を消すので、最後はいつも生きている。
+    m.take_at(m.slots.len() - 1)
+}
+
+pub fn OrderedMultimap.front<K, V>(m: OrderedMultimap<K, V>) -> Option<(view K, view V)> from { m } { m.at(m.front) }
+pub fn OrderedMultimap.back<K, V>(m: OrderedMultimap<K, V>) -> Option<(view K, view V)> from { m } { if m.len == 0 { .None } else { m.at(m.slots.len() - 1) } }
+
+priv fn OrderedMultimap.at<K, V>(m: OrderedMultimap<K, V>, at: u64) -> Option<(view K, view V)> from { m } {
+    if at >= m.slots.len() { return .None }
+    if m.slots[at].value is .Some(v) { .Some((m.key_of(at), v)) } else { .None }
+}
+
+priv fn OrderedMultimap.key_of<K, V>(m: OrderedMultimap<K, V>, at: u64) -> view K from { m } { m.keys[m.slots[at].key] }
+
+/// Calls `f` with every value and its key, in order.
+pub fn OrderedMultimap.for_each<K, V>(m: OrderedMultimap<K, V>, f: |K, V| -> ()) {
+    for i in m.front..m.slots.len() {
+        if m.slots[i].value is .Some(v) { f(m.keys[m.slots[i].key], v) }
+    }
+}
+
+/// Calls `f` with every key, in the order in which they were first added.
+pub fn OrderedMultimap.for_each_key<K, V>(m: OrderedMultimap<K, V>, f: |K| -> ()) {
+    let chains = m.chains.values_view()
+    let order: Vec<(u64, u64)> = [(chains[i].born, i) for i in 0..chains.len()]
+    order.sort_unstable()
+    for x in order { f(m.keys[x.1]) }
+}
+
+/// Keeps the values for which `keep` answers yes.
+pub fn OrderedMultimap.retain<K: Eq + Hash + Clone + Storable, V: Storable>(mut m: OrderedMultimap<K, V>, keep: |K, V| -> bool) {
+    for i in m.front..m.slots.len() {
+        let stays = if m.slots[i].value is .Some(v) { keep(m.keys[m.slots[i].key], v) } else { true }
+        if !stays { let _ = m.unlink(i) }
+    }
+    m.tidy()
+}
+
+/// Equal when the same pairs are in the same order.
+impl<K: Eq, V: Eq> Eq for OrderedMultimap<K, V> {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.len != b.len || a.chains.len() != b.chains.len() { return false }
+        let (i, k) = (a.front, b.front)
+        for _ in 0..a.len {
+            while a.slots[i].value is .None { i += 1 }
+            while b.slots[k].value is .None { k += 1 }
+            if a.slots[i].value != b.slots[k].value { return false }
+            if a.keys[a.slots[i].key] != b.keys[b.slots[k].key] { return false }
+            i += 1
+            k += 1
+        }
+        true
+    }
+}
+
+priv fn OrderedMultimap.take_at<K: Eq + Hash + Clone + Storable, V: Storable>(mut m: OrderedMultimap<K, V>, at: u64) -> Option<(K, V)> {
+    let key = m.keys[m.slots[at].key].clone()
+    let gone = m.unlink(at)
+    m.tidy()
+    match gone { .Some(v) => .Some((key, v)), .None => .None }
+}
+
+// 値を 1 つ抜く。同じキーの前後をつなぎ、最後の 1 つならキーも消す。
+priv fn OrderedMultimap.unlink<K: Eq + Hash + Clone + Storable, V: Storable>(mut m: OrderedMultimap<K, V>, at: u64) -> Option<V> {
+    let Slot { key: i, prev, next, .. } = m.slots[at]
+    let gone = std.mem.take(mut m.slots[at].value)
+    m.len -= 1
+    let chain = m.chains.values_view()[i]
+    if chain.len == 1 {
+        m.drop_key(i)
+        return gone
+    }
+    if prev != NONE { m.slots[prev].next = next } else { chain.head = next }
+    if next != NONE { m.slots[next].prev = prev } else { chain.tail = prev }
+    chain.len -= 1
+    m.set_chain(i, chain)
+    gone
+}
+
+@inline
+priv fn OrderedMultimap.set_chain<K, V>(mut m: OrderedMultimap<K, V>, i: u64, chain: Chain) {
+    let chains = m.chains.values_view_mut()
+    chains[i] = chain
+}
+
+priv fn OrderedMultimap.take_chain<K, V: Storable>(mut m: OrderedMultimap<K, V>, chain: Chain) -> Vec<V> {
+    let out: Vec<V> = Vec.with_capacity(chain.len)
+    let at = chain.head
+    while at != NONE {
+        if std.mem.take(mut m.slots[at].value) is .Some(v) { out.push(v) }
+        at = m.slots[at].next
+    }
+    m.len -= chain.len
+    out
+}
+
+// Map は最後のキーを空いた番号へ移す。keys も同じにし、移ったキーの値が持つ番号も直す。
+priv fn OrderedMultimap.drop_key<K: Eq + Hash, V>(mut m: OrderedMultimap<K, V>, i: u64) {
+    let _ = m.chains.remove(m.keys[i])
+    let _ = try m.keys.swap_remove(i)
+    if i >= m.chains.len() { return }
+    let at = m.chains.values_view()[i].head
+    while at != NONE {
+        m.slots[at].key = i
+        at = m.slots[at].next
+    }
+}
+
+// 両端の穴を外し、中の穴が半分を超えたら詰める。
+priv fn OrderedMultimap.tidy<K, V>(mut m: OrderedMultimap<K, V>) {
+    if m.len == 0 { m.slots.clear(); m.front = 0; return }
+    while m.slots[m.front].value is .None { m.front += 1 }
+    let end = m.slots.len()
+    while m.slots[end - 1].value is .None { end -= 1 }
+    m.slots.truncate(end)
+    if end < 2 * m.len + 16 { return }
+    let moved: Vec<u64> = Vec.with_capacity(end)
+    let kept = 0u64
+    for i in 0..end {
+        moved.push(kept)
+        if m.slots[i].value is .Some(_) {
+            if i != kept { m.slots.swap(kept, i) }
+            kept += 1
+        }
+    }
+    m.slots.truncate(kept)
+    for slot in mut m.slots {
+        if slot.prev != NONE { slot.prev = moved[slot.prev] }
+        if slot.next != NONE { slot.next = moved[slot.next] }
+    }
+    let chains = m.chains.values_view_mut()
+    for i in 0..chains.len() {
+        chains[i].head = moved[chains[i].head]
+        chains[i].tail = moved[chains[i].tail]
+    }
+    m.front = 0
+}

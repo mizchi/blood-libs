@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `outline` | Outlines of 200 characters | `ttf-parser` 0.25.1 | 1.03 |
+| `outline` | Outlines of 200 characters | `ttf-parser` 0.25.1 | 1.01 |
 <!-- /speed -->
 
 ## Differences from the crate

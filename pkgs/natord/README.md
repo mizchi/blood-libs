@@ -21,7 +21,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `sort` | Sort 1,000 file names | `natord` 1.0.9 | 1.65 |
+| `sort` | Sort 1,000 file names | `natord` 1.0.9 | 1.79 |
 <!-- /speed -->
 
 ## Differences from the crate

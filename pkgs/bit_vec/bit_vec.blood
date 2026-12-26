@@ -1,0 +1,268 @@
+/// A vector of single bits, eight to the byte, that grows, shrinks and combines a word at a time.
+namespace bit_vec
+
+// bit i は words[i / 64] の下から i % 64 番目。len から先のビットはいつも 0 にしておく。
+@derive(Eq)
+pub struct BitVec { priv words: Vec<u64>, priv len: u64 }
+
+pub fn BitVec.new() -> BitVec { BitVec { words: [], len: 0 } }
+pub fn BitVec.with_capacity(bits: u64) -> BitVec { BitVec { words: Vec.with_capacity(words_for(bits)), len: 0 } }
+
+/// `n` bits that are all `bit`.
+pub fn BitVec.filled(n: u64, bit: bool) -> BitVec {
+    let v = BitVec { words: Vec.filled(words_for(n), if bit { ALL } else { 0 }), len: n }
+    v.trim()
+    v
+}
+
+pub fn BitVec.from_fn(n: u64, f: |u64| -> bool) -> BitVec {
+    let v = BitVec.with_capacity(n)
+    let (word, k) = (0u64, 0u64)
+    for i in 0..n {
+        if f(i) { word |= 1 << k }
+        k += 1
+        if k == 64 { v.words.push(word); word = 0; k = 0 }
+    }
+    if k > 0 { v.words.push(word) }
+    v.len = n
+    v
+}
+
+pub fn BitVec.from_bools(bits: [bool]) -> BitVec { BitVec.from_fn(bits.len()) { i => bits[i] } }
+
+/// Eight bits from each byte, the highest first.
+pub fn BitVec.from_bytes(bytes: [u8]) -> BitVec {
+    let v = BitVec.with_capacity(bytes.len() * 8)
+    let at = 0u64
+    while at + 8 <= bytes.len() { v.words.push(flipped(std.bytes.load_u64_le(bytes, at))); at += 8 }
+    if at < bytes.len() {
+        let word = 0u64
+        for i in at..bytes.len() { word |= bytes[i].to_u64() << (i - at) * 8 }
+        v.words.push(flipped(word))
+    }
+    v.len = bytes.len() * 8
+    v
+}
+
+/// The reverse of `from_bytes`. The last byte is filled up with zeros.
+pub fn BitVec.to_bytes(v: BitVec) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(v.words.len() * 8)
+    for word in v.words { out.push_u64_le(flipped(word)) }
+    out.truncate((v.len + 7) / 8)
+    out
+}
+
+/// The bits, 64 to a word, the first one lowest. Those after the last are 0.
+pub fn BitVec.words(v: BitVec) -> [u64] from { v } { v.words.view_of() }
+
+pub fn BitVec.len(v: BitVec) -> u64 { v.len }
+pub fn BitVec.is_empty(v: BitVec) -> bool { v.len == 0 }
+pub fn BitVec.clear(mut v: BitVec) { v.words.clear(); v.len = 0 }
+
+@inline
+pub fn BitVec.get(v: BitVec, i: u64) -> bool requires i < v.len { v.words[i / 64] >> i % 64 & 1 == 1 }
+
+@inline
+pub fn BitVec.set(mut v: BitVec, i: u64, bit: bool) requires i < v.len {
+    let flag = 1u64 << i % 64
+    if bit { v.words[i / 64] |= flag } else { v.words[i / 64] &= ~flag }
+}
+
+/// Makes every bit `bit`.
+pub fn BitVec.fill(mut v: BitVec, bit: bool) {
+    for word in mut v.words { word = if bit { ALL } else { 0 } }
+    v.trim()
+}
+
+@inline
+pub fn BitVec.push(mut v: BitVec, bit: bool) {
+    let k = v.len % 64
+    if k == 0 { v.words.push(if bit { 1 } else { 0 }) } else if bit { v.words[v.len / 64] |= 1 << k }
+    v.len += 1
+}
+
+pub fn BitVec.pop(mut v: BitVec) -> Option<bool> {
+    if v.len == 0 { return .None }
+    let bit = v.get(v.len - 1)
+    v.truncate(v.len - 1)
+    .Some(bit)
+}
+
+/// Inserts before bit `i`, or at the end when `i` is the length.
+pub fn BitVec.insert(mut v: BitVec, i: u64, bit: bool) requires i <= v.len {
+    if v.len % 64 == 0 { v.words.push(0) }
+    v.len += 1
+    let at = i / 64
+    let low = (1u64 << i % 64) - 1
+    let word = v.words[at]
+    let carry = word >> 63
+    v.words[at] = word & low | (word & ~low) << 1 | (if bit { 1u64 } else { 0 }) << i % 64
+    for k in at+1..v.words.len() {
+        let next = v.words[k]
+        v.words[k] = next << 1 | carry
+        carry = next >> 63
+    }
+}
+
+pub fn BitVec.truncate(mut v: BitVec, n: u64) {
+    if n >= v.len { return }
+    v.words.truncate(words_for(n))
+    v.len = n
+    v.trim()
+}
+
+/// Adds `n` times `bit`.
+pub fn BitVec.grow(mut v: BitVec, n: u64, bit: bool) {
+    let k = v.len % 64
+    if bit && k > 0 { v.words[v.len / 64] |= ALL << k }
+    v.len += n
+    while v.words.len() < words_for(v.len) { v.words.push(if bit { ALL } else { 0 }) }
+    v.trim()
+}
+
+/// Adds all bits of `more`.
+pub fn BitVec.append(mut v: BitVec, more: BitVec) {
+    let k = v.len % 64
+    v.words.reserve(more.words.len())
+    if k == 0 { v.words.append_copy(more.words) } else {
+        for word in more.words {
+            let last = v.words.len() - 1
+            v.words[last] |= word << k
+            v.words.push(word >> 64 - k)
+        }
+    }
+    v.len += more.len
+    v.words.truncate(words_for(v.len))
+}
+
+/// Keeps the bits before `at` and returns the rest.
+pub fn BitVec.split_off(mut v: BitVec, at: u64) -> BitVec requires at <= v.len {
+    let out = BitVec.with_capacity(v.len - at)
+    out.len = v.len - at
+    let (from, k) = (at / 64, at % 64)
+    for i in from..from + words_for(out.len) {
+        let word = v.words[i] >> k
+        if k > 0 && i + 1 < v.words.len() { word |= v.words[i + 1] << 64 - k }
+        out.words.push(word)
+    }
+    v.truncate(at)
+    out
+}
+
+/// Turns every bit over.
+pub fn BitVec.negate(mut v: BitVec) {
+    for word in mut v.words { word = ~word }
+    v.trim()
+}
+
+/// Combines with a vector of the same length, bit by bit. Like the ones below, it tells whether any bit changed.
+pub fn BitVec.or(mut v: BitVec, other: BitVec) -> bool requires v.len == other.len { v.join(other) { a, b => a | b } }
+pub fn BitVec.and(mut v: BitVec, other: BitVec) -> bool requires v.len == other.len { v.join(other) { a, b => a & b } }
+pub fn BitVec.xor(mut v: BitVec, other: BitVec) -> bool requires v.len == other.len { v.join(other) { a, b => a ^ b } }
+/// Clears the bits that are set in `other`.
+pub fn BitVec.difference(mut v: BitVec, other: BitVec) -> bool requires v.len == other.len { v.join(other) { a, b => a & ~b } }
+pub fn BitVec.nor(mut v: BitVec, other: BitVec) -> bool requires v.len == other.len { v.join(other) { a, b => ~(a | b) } }
+pub fn BitVec.nand(mut v: BitVec, other: BitVec) -> bool requires v.len == other.len { v.join(other) { a, b => ~(a & b) } }
+pub fn BitVec.xnor(mut v: BitVec, other: BitVec) -> bool requires v.len == other.len { v.join(other) { a, b => ~(a ^ b) } }
+
+@inline
+priv fn BitVec.join(mut v: BitVec, other: BitVec, f: |u64, u64| -> u64) -> bool {
+    let n = v.words.len()
+    if n == 0 { return false }
+    let end = rest(v.len)
+    let words = v.words.view_of_mut()
+    let others = other.words.view_of()[..n]
+    // 違いは 1 語遅れて集め、最後の語だけは使わないビットを除く。
+    let (changed, last) = (0u64, 0u64)
+    for i in 0..n {
+        let next = f(words[i], others[i])
+        changed |= last
+        last = words[i] ^ next
+        words[i] = next
+    }
+    words[n - 1] &= end
+    changed | last & end != 0
+}
+
+pub fn BitVec.count_ones(v: BitVec) -> u64 {
+    let n = 0u64
+    for word in v.words { n += word.popcount() }
+    n
+}
+pub fn BitVec.count_zeros(v: BitVec) -> u64 { v.len - v.count_ones() }
+
+/// Whether every bit is set.
+pub fn BitVec.all(v: BitVec) -> bool {
+    if v.len == 0 { return true }
+    let last = v.words.len() - 1
+    for i in 0..last { if v.words[i] != ALL { return false } }
+    v.words[last] == rest(v.len)
+}
+pub fn BitVec.any(v: BitVec) -> bool {
+    for word in v.words { if word != 0 { return true } }
+    false
+}
+pub fn BitVec.none(v: BitVec) -> bool { !v.any() }
+
+/// Calls `f` with every bit, from the first.
+@inline
+pub fn BitVec.for_each(v: BitVec, f: |bool| -> ()) {
+    let word = 0u64
+    for i in 0..v.len {
+        word = if i % 64 == 0 { v.words[i / 64] } else { word >> 1 }
+        f(word & 1 == 1)
+    }
+}
+
+/// Calls `f` with the index of every bit that is set.
+pub fn BitVec.for_each_set(v: BitVec, f: |u64| -> ()) {
+    for at in 0..v.words.len() {
+        let word = v.words[at]
+        while word != 0 {
+            f(at * 64 + word.trailing_zeros())
+            word &= word - 1
+        }
+    }
+}
+
+/// Compares like two vectors of `bool`: the first bit that differs decides, then the length.
+impl Ord for BitVec {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let n = std.num.min(a.len, b.len)
+        for at in 0..words_for(n) {
+            let differs = a.words[at] ^ b.words[at]
+            if differs != 0 {
+                let k = differs.trailing_zeros()
+                if at * 64 + k < n { return if a.words[at] >> k & 1 == 1 { .Greater } else { .Less } }
+            }
+        }
+        a.len.cmp(b.len)
+    }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+/// `0` and `1`, from the first bit.
+impl Show for BitVec {
+    fn show(v: Self, mut s: str) { v.for_each() { bit => s.push_byte(if bit { '1' } else { '0' }) } }
+}
+
+const ALL: u64 = 0xffff_ffff_ffff_ffff
+
+@inline
+priv fn words_for(bits: u64) -> u64 { bits / 64 + (if bits % 64 == 0 { 0u64 } else { 1 }) }
+
+// 最後の語で使っているビット。
+@inline
+priv fn rest(bits: u64) -> u64 { ALL >> (64 - bits % 64) % 64 }
+
+priv fn BitVec.trim(mut v: BitVec) {
+    if v.len % 64 != 0 { let last = v.words.len() - 1; v.words[last] &= rest(v.len) }
+}
+
+// 各バイトのビットの並びを逆にする。
+@overflow(wrap)
+priv fn flipped(x: u64) -> u64 {
+    let x = x >> 1 & 0x5555_5555_5555_5555 | (x & 0x5555_5555_5555_5555) << 1
+    let x = x >> 2 & 0x3333_3333_3333_3333 | (x & 0x3333_3333_3333_3333) << 2
+    x >> 4 & 0x0f0f_0f0f_0f0f_0f0f | (x & 0x0f0f_0f0f_0f0f_0f0f) << 4
+}

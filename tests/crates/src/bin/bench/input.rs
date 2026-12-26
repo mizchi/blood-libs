@@ -18,6 +18,13 @@ impl Input {
     /// 大文字にしたものを添える。
     pub fn upper(self) -> Self { Self { ss: vec![self.s.to_uppercase()], ..self } }
     pub fn n(self, n: u64) -> Self { Self { n, ..self } }
+    /// 同じ数を除き、はじめの `count` 個だけを残す。
+    pub fn distinct(mut self, count: usize) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        self.xs.retain(|&x| seen.insert(x));
+        self.xs.truncate(count);
+        self
+    }
 }
 
 pub struct Dice(u64);

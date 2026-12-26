@@ -1,0 +1,107 @@
+/// A map from texts to numbers that also finds every key at the start of a text. Built once, then only read, with one step per byte whatever the number of keys.
+namespace double_array
+
+@derive(Eq, Show)
+pub enum Error {
+    Duplicate { key: Vec<u8> }
+    /// A key has a zero byte, which marks the end of keys inside.
+    ZeroByte { key: Vec<u8> }
+    /// Values have 31 bits.
+    ValueTooLarge { value: u32 }
+    /// The keys need more than 2^29 places.
+    TooLarge
+}
+
+// 1 語が 1 つの節点。下から、文字 8 ビット、値を持つ印、距離の尺度、子までの距離 21 ビット、値そのものである印。
+@derive(Eq)
+pub struct DoubleArray { priv units: Vec<u32> }
+
+/// A key at the start of a text: its number and its length.
+@derive(Copy, Eq, Show)
+pub struct Prefix { value: u32, len: u64 }
+
+/// Takes the keys in any order.
+pub fn DoubleArray.build(items: [(str, u32)]) -> DoubleArray fails { Error } {
+    let keys = Keys.new(items.len())
+    for item in items { Keys.push(mut keys, item.0, item.1) }
+    built(keys)?
+}
+
+/// Like `build`, for keys of any bytes but zero.
+pub fn DoubleArray.build_bytes(items: [(Vec<u8>, u32)]) -> DoubleArray fails { Error } {
+    let keys = Keys.new(items.len())
+    for item in items { Keys.push(mut keys, item.0.view_of(), item.1) }
+    built(keys)?
+}
+
+/// Reads what `to_bytes` or the crate wrote. Broken bytes give wrong answers, never a trap.
+pub fn DoubleArray.from_bytes(bytes: [u8]) -> DoubleArray {
+    let units: Vec<u32> = Vec.with_capacity(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 { units.push(std.bytes.load_u32_le(bytes, 4 * i)) }
+    DoubleArray { units }
+}
+
+pub fn DoubleArray.to_bytes(d: DoubleArray) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4 * d.units.len())
+    for x in d.units { out.push_u32_le(x) }
+    out
+}
+
+/// The size in bytes.
+pub fn DoubleArray.byte_len(d: DoubleArray) -> u64 { 4 * d.units.len() }
+
+pub fn DoubleArray.get(d: DoubleArray, key: [u8]) -> Option<u32> {
+    let units = d.units.view_of()
+    let at = 0u64
+    for c in key {
+        at = child(units, at, c)
+        if at == NOWHERE { return .None }
+    }
+    value(units, at)
+}
+
+/// Calls `f` with every key that `text` starts with, from the shortest.
+@inline
+pub fn DoubleArray.for_each_prefix(d: DoubleArray, text: [u8], f: |Prefix| -> ()) {
+    let units = d.units.view_of()
+    let at = 0u64
+    for i in 0..text.len() {
+        at = child(units, at, text[i])
+        if at == NOWHERE { return }
+        if value(units, at) is .Some(x) { f(Prefix { value: x, len: i + 1 }) }
+    }
+}
+
+pub fn DoubleArray.prefixes(d: DoubleArray, text: [u8]) -> Vec<Prefix> {
+    let out: Vec<Prefix> = []
+    d.for_each_prefix(text) { x => out.push(x) }
+    out
+}
+
+pub fn DoubleArray.longest_prefix(d: DoubleArray, text: [u8]) -> Option<Prefix> {
+    let found: Option<Prefix> = .None
+    d.for_each_prefix(text) { x => found = .Some(x) }
+    found
+}
+
+const NOWHERE: u64 = 0xffff_ffff_ffff
+const VALUE: u32 = 0x8000_0000
+const HAS_VALUE: u32 = 0x100
+const FAR: u32 = 0x200
+
+@inline(always)
+priv fn offset(unit: u32) -> u32 { unit >> 10 << ((unit & FAR) >> 6) }
+
+@inline(always)
+priv fn child(units: [u32], at: u64, c: u8) -> u64 {
+    if at >= units.len() { return NOWHERE }
+    let next = (offset(units[at]) ^ at.to_u32() ^ c.to_u32()).to_u64()
+    if next < units.len() && units[next] & (VALUE | 0xff) == c.to_u32() && c != 0 { next } else { NOWHERE }
+}
+
+@inline(always)
+priv fn value(units: [u32], at: u64) -> Option<u32> {
+    if at >= units.len() || units[at] & HAS_VALUE == 0 { return .None }
+    let leaf = (offset(units[at]) ^ at.to_u32()).to_u64()
+    if leaf < units.len() { .Some(units[leaf] & 0x7fff_ffff) } else { .None }
+}

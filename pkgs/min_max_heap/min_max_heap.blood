@@ -1,0 +1,153 @@
+/// A heap that gives the smallest and the largest element equally fast.
+namespace min_max_heap
+
+// 深さが偶数の段では子孫の最小、奇数の段では子孫の最大になっている。
+pub struct MinMaxHeap<T> { priv items: Vec<T> }
+
+pub fn MinMaxHeap.new<T>() -> MinMaxHeap<T> { MinMaxHeap { items: [] } }
+
+/// Takes over a vector in any order, in linear time.
+pub fn MinMaxHeap.from_vec<T: Ord>(move items: Vec<T>) -> MinMaxHeap<T> {
+    let h = MinMaxHeap { items: move items }
+    let n = h.items.len()
+    let at = n / 2
+    while at > 0 {
+        at -= 1
+        sink(mut h.items.view_of_mut(), at, is_min(at))
+    }
+    h
+}
+
+pub fn MinMaxHeap.len<T>(h: MinMaxHeap<T>) -> u64 { h.items.len() }
+pub fn MinMaxHeap.is_empty<T>(h: MinMaxHeap<T>) -> bool { h.items.is_empty() }
+pub fn MinMaxHeap.clear<T>(mut h: MinMaxHeap<T>) { h.items.clear() }
+/// The elements in no particular order.
+pub fn MinMaxHeap.view_of<T>(h: MinMaxHeap<T>) -> [T] from { h } { h.items.view_of() }
+pub fn MinMaxHeap.into_vec<T>(move h: MinMaxHeap<T>) -> Vec<T> { let MinMaxHeap { items } = move h; items }
+
+pub fn MinMaxHeap.min<T>(h: MinMaxHeap<T>) -> Option<view T> from { h } { h.items.get_view(0) }
+pub fn MinMaxHeap.max<T: Ord>(h: MinMaxHeap<T>) -> Option<view T> from { h } {
+    if h.items.is_empty() { .None } else { .Some(h.items[top(h.items.view_of())]) }
+}
+
+pub fn MinMaxHeap.push<T: Ord>(mut h: MinMaxHeap<T>, move x: T) {
+    h.items.push(move x)
+    rise(mut h.items.view_of_mut())
+}
+
+pub fn MinMaxHeap.pop_min<T: Ord>(mut h: MinMaxHeap<T>) -> Option<T> {
+    let .Ok(gone) = try h.items.swap_remove(0) else { return .None }
+    if h.items.len() > 1 { sink(mut h.items.view_of_mut(), 0, true) }
+    .Some(gone)
+}
+
+pub fn MinMaxHeap.pop_max<T: Ord>(mut h: MinMaxHeap<T>) -> Option<T> {
+    if h.items.is_empty() { return .None }
+    let at = top(h.items.view_of())
+    let .Ok(gone) = try h.items.swap_remove(at) else { return .None }
+    if at < h.items.len() { sink(mut h.items.view_of_mut(), at, false) }
+    .Some(gone)
+}
+
+/// Puts the element in place of the smallest one, which it returns. Faster than a `pop_min` and a `push`.
+pub fn MinMaxHeap.replace_min<T: Ord + Storable>(mut h: MinMaxHeap<T>, move x: T) -> Option<T> {
+    if h.items.is_empty() { h.items.push(move x); return .None }
+    std.mem.swap(mut h.items[0], mut x)
+    sink(mut h.items.view_of_mut(), 0, true)
+    .Some(x)
+}
+
+/// Puts the element in place of the largest one, which it returns.
+pub fn MinMaxHeap.replace_max<T: Ord + Storable>(mut h: MinMaxHeap<T>, move x: T) -> Option<T> {
+    if h.items.is_empty() { h.items.push(move x); return .None }
+    h.swap_max(mut x)
+    .Some(x)
+}
+
+/// Adds the element and takes the smallest one, which may be the same.
+pub fn MinMaxHeap.push_pop_min<T: Ord + Storable>(mut h: MinMaxHeap<T>, move x: T) -> T {
+    if h.items.is_empty() || x < h.items[0] { return x }
+    std.mem.swap(mut h.items[0], mut x)
+    sink(mut h.items.view_of_mut(), 0, true)
+    x
+}
+
+/// Adds the element and takes the largest one, which may be the same.
+pub fn MinMaxHeap.push_pop_max<T: Ord + Storable>(mut h: MinMaxHeap<T>, move x: T) -> T {
+    if h.items.is_empty() || x > h.items[top(h.items.view_of())] { return x }
+    h.swap_max(mut x)
+    x
+}
+
+priv fn MinMaxHeap.swap_max<T: Ord + Storable>(mut h: MinMaxHeap<T>, mut x: T) {
+    let at = top(h.items.view_of())
+    std.mem.swap(mut h.items[at], mut x)
+    // 根より小さくなったら、根と入れ替える。
+    if h.items[at] < h.items[0] { h.items.swap(0, at) }
+    sink(mut h.items.view_of_mut(), at, false)
+}
+
+/// The elements from the smallest to the largest.
+pub fn MinMaxHeap.into_sorted<T: Ord>(move h: MinMaxHeap<T>) -> Vec<T> {
+    let items = h.into_vec()
+    items.sort_unstable()
+    items
+}
+
+@inline
+priv fn is_min(at: u64) -> bool { (at + 1).leading_zeros() % 2 == 1 }
+
+// 最大の要素の場所。
+@inline
+priv fn top<T: Ord>(items: [T]) -> u64 { if items.len() < 3 { items.len() - 1 } else if items[1] > items[2] { 1 } else { 2 } }
+
+@inline
+priv fn before<T: Ord>(a: T, b: T, min: bool) -> bool { if min { a < b } else { a > b } }
+
+priv fn rise<T: Ord>(mut items: [T]) {
+    let at = items.len() - 1
+    if at == 0 { return }
+    let min = is_min(at)
+    let up = (at - 1) / 2
+    if before(items[up], items[at], min) {
+        items.swap(at, up)
+        at = up
+        min = !min
+    }
+    while at > 2 {
+        let up = (at - 3) / 4
+        if !before(items[at], items[up], min) { break }
+        items.swap(at, up)
+        at = up
+    }
+}
+
+priv fn sink<T: Ord>(mut items: [T], from: u64, min: bool) { if min { sink_as(mut items, from, true) } else { sink_as(mut items, from, false) } }
+
+@inline(always)
+@overflow(wrap)
+priv fn sink_as<T: Ord>(mut items: [T], from: u64, min: bool) {
+    let n = items.len()
+    let at = from
+    loop {
+        let grandchild = 4 * at + 3
+        let best = at
+        if grandchild + 4 <= n {
+            // 孫が 4 つあれば、最も端のものは孫の中にある。勝ち抜きで選ぶ。
+            let a = grandchild + (if before(items[grandchild + 1], items[grandchild], min) { 1u64 } else { 0 })
+            let b = grandchild + 2 + (if before(items[grandchild + 3], items[grandchild + 2], min) { 1u64 } else { 0 })
+            best = if before(items[b], items[a], min) { b } else { a }
+            if !before(items[best], items[at], min) { return }
+        } else {
+            let child = 2 * at + 1
+            for k in child..std.num.min(child + 2, n) { if before(items[k], items[best], min) { best = k } }
+            for k in grandchild..std.num.min(grandchild + 4, n) { if before(items[k], items[best], min) { best = k } }
+            if best == at { return }
+        }
+        items.swap(at, best)
+        if best < grandchild { return }
+        let up = (best - 1) / 2
+        if before(items[up], items[best], min) { items.swap(up, best) }
+        at = best
+    }
+}
