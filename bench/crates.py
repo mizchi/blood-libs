@@ -153,7 +153,7 @@ def listed(text, packages):
         rows = packages.get(match[2], [])
         speed = ratio(statistics.median(r["speedup"] for r in rows)) if rows else "–"
         return f"{match[1]} {speed} |"
-    return re.sub(r"^(\| \d+ \| \[[^]]*\]\(pkgs/(\w+)\) \| `\w+` \|) [\d.–]+ \|", row, text, flags=re.M)
+    return re.sub(r"^(\| \d+\+? \| \[[^]]*\]\(pkgs/(\w+)\) \| `\w+` \|) [\d.–]+ \|", row, text, flags=re.M)
 
 
 def write(rows):
