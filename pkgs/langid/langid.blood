@@ -118,11 +118,42 @@ priv fn after(table: view str, width: u64, key: u64, size: u64) -> Option<view s
     .Some(table[width * low + size..width * (low + 1)])
 }
 
+// BY_LANGUAGE の、最初の 2 文字が同じ行の集まり。letters の下から k 番目のビットは、3 文字目が k 番目の字の行があるか。0 番目は空白。
+@derive(Copy)
+priv struct Shelf { from: u32, letters: u32 }
+
+priv const SHELVES: [Shelf; 676] = shelves()
+priv fn shelves() -> [Shelf; 676] {
+    let out = [Shelf { from: 0, letters: 0 }; 676]
+    let b: [u8] = BY_LANGUAGE
+    for row in 0..b.len() / 5 {
+        let k = 26 * (b[5 * row] - 'a').to_u64() + (b[5 * row + 1] - 'a').to_u64()
+        let bit: u32 = 1 << letter(b[5 * row + 2])
+        // 元の表では en の行だけが 2 つある。棚の最初の行なので、後の方から数えればよい。
+        if out[k].letters | bit == bit { out[k].from = row.to_u32() }
+        out[k].letters |= bit
+    }
+    out
+}
+
+@inline
+priv fn letter(c: u8) -> u32 { if c == ' ' { 0 } else { (c - 'a').to_u32() + 1 } }
+
+// 2 文字か 3 文字の言語の、BY_LANGUAGE での行にある番号。
+priv fn index_of(language: [u8]) -> Option<u64> {
+    for c in language { if c < 'a' || c > 'z' { return .None } }
+    let shelf = SHELVES[26 * (language[0] - 'a').to_u64() + (language[1] - 'a').to_u64()]
+    let bit: u32 = 1 << (if language.len() > 2 { letter(language[2]) } else { 0 })
+    if shelf.letters & bit == 0 { return .None }
+    let row = (shelf.from + (shelf.letters & bit - 1).popcount()).to_u64()
+    let b: [u8] = BY_LANGUAGE
+    .Some(26 * (b[5 * row + 3] - 'a').to_u64() + (b[5 * row + 4] - 'a').to_u64())
+}
+
 // 行の最初の size 文字。
 @inline
 priv fn head(b: [u8], width: u64, row: u64, size: u64) -> u64 {
-    let first = if width < 8 { std.bytes.load_u32_be(b, width * row).to_u64() << 32 } else { std.bytes.load_u64_be(b, width * row) }
-    first >> 64 - 8 * size
+    std.bytes.load_u64_be(b, width * row) >> 64 - 8 * size
 }
 
 priv fn trimmed(s: view str) -> view str { if s.byte(2) == ' ' { s[..2] } else { s } }
@@ -142,8 +173,8 @@ priv fn likely(t: LanguageTag) -> Option<LanguageTag> {
         if script != "" {
             if after(BY_LANGUAGE_SCRIPT, 10, joined(key, script, 4), 7) is .Some(found) { return .Some(t.filled(language, script, trimmed(found))) }
         }
-        let .Some(index) = after(BY_LANGUAGE, 5, key, 3) else { return .None }
-        let at = 7 * (26 * (index.byte(0) - 'a').to_u64() + (index.byte(1) - 'a').to_u64())
+        let .Some(index) = index_of(language) else { return .None }
+        let at = 7 * index
         let place: view str = PLACES[at..at + 7]
         return .Some(t.filled(language, if script == "" { place[..4] } else { script }, if territory == "" { trimmed(place[4..]) } else { territory }))
     }
