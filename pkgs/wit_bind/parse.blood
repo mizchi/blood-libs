@@ -1,0 +1,639 @@
+namespace wit_bind
+
+priv const KEYWORDS: [str; 44] = [
+    "use", "type", "func", "u8", "u16", "u32", "u64", "s8", "s16", "s32", "s64", "f32", "f64", "char", "resource", "own", "borrow",
+    "record", "flags", "variant", "enum", "bool", "string", "option", "result", "future", "stream", "error-context", "list", "map",
+    "as", "from", "static", "interface", "tuple", "world", "import", "export", "package", "constructor", "include", "with", "async", "_"
+]
+
+/// How deep types may stand inside each other.
+priv const DEEPEST: u32 = 100
+
+@derive(Copy, Eq)
+priv enum Token { Word, Number, Text, Mark, Arrow, End }
+
+@derive(Copy)
+priv struct Lexeme { token: Token, from: u64, to: u64 }
+
+/// Reads one source from the start to the end.
+priv struct Cursor {
+    source: u64
+    text: str
+    at: u64 = 0
+    /// The `///` comments since the last token.
+    notes: Vec<str> = []
+}
+
+priv fn is_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '%' || b >= 0x80 }
+
+priv fn Cursor.bad(c: Cursor, at: u64, reason: str) -> Bad { Bad { source: c.source, at, reason: reason.clone() } }
+
+/// Moves past spaces and comments, and keeps the comments that document something.
+priv fn Cursor.skip(mut c: Cursor) fails { Bad } {
+    while c.at < c.text.len() {
+        let rest = c.text[c.at..]
+        let b = c.text.byte(c.at)
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' {
+            c.at += 1
+        } else if rest.starts_with("//") {
+            let len = rest.find("\n") ?? rest.len()
+            if rest.starts_with("///") { c.notes.push(rest[3..len].trim_end()) }
+            c.at += len
+        } else if rest.starts_with("/*") {
+            let from = c.at
+            let depth: u32 = 0
+            loop {
+                let here = c.text[c.at..]
+                if here.starts_with("/*") {
+                    depth += 1
+                    c.at += 2
+                } else if here.starts_with("*/") {
+                    depth -= 1
+                    c.at += 2
+                    if depth == 0 { break }
+                } else if here.is_empty() { fail c.bad(from, "this comment has no end") } else { c.at += 1 }
+            }
+            if rest.starts_with("/**") && c.at - from > 4 {
+                let inside = c.text[from + 3..c.at - 2].clone()
+                for line in std.text.split_views(inside, "\n") { c.notes.push(line.trim_end()) }
+            }
+        } else { return }
+    }
+}
+
+/// The documentation before the next token, without the spaces that all its lines begin with.
+priv fn Cursor.docs(mut c: Cursor) -> str fails { Bad } {
+    c.notes.clear()
+    c.skip()?
+    let least = std.u64.MAX
+    for line in c.notes { if !line.is_empty() { least = std.num.min(least, line.len() - line.trim_start().len()) } }
+    let lines = [if line.len() > least { line[least..].clone() } else { line.clone() } for line in c.notes]
+    std.text.join(lines, "\n").trim_matches("\n")
+}
+
+priv fn Cursor.peek(mut c: Cursor) -> Lexeme fails { Bad } {
+    c.skip()?
+    let from = c.at
+    if from == c.text.len() { return Lexeme { token: .End, from, to: from } }
+    let b = c.text.byte(from)
+    let to = from + 1
+    if std.text.is_ascii_digit(b) {
+        while to < c.text.len() && std.text.is_ascii_digit(c.text.byte(to)) { to += 1 }
+        return Lexeme { token: .Number, from, to }
+    }
+    if c.text[from..].starts_with("->") { return Lexeme { token: .Arrow, from, to: from + 2 } }
+    if is_word_byte(b) && b != '-' {
+        while to < c.text.len() && is_word_byte(c.text.byte(to)) { to += 1 }
+        return Lexeme { token: .Word, from, to }
+    }
+    if b == '"' {
+        while to < c.text.len() && c.text.byte(to) != '"' && c.text.byte(to) != '\n' { to += if c.text.byte(to) == '\\' && to + 1 < c.text.len() { 2 } else { 1 } }
+        if to >= c.text.len() || c.text.byte(to) != '"' { fail c.bad(from, "this text has no end") }
+        return Lexeme { token: .Text, from, to: to + 1 }
+    }
+    if !"=,:;(){}<>*/.@-+".contains(c.text[from..to]) { fail c.bad(from, "`${c.text[from..to]}` means nothing here") }
+    Lexeme { token: .Mark, from, to }
+}
+
+/// What the next token is, for an error.
+priv fn Cursor.found(mut c: Cursor) -> str fails { Bad } {
+    let t = c.peek()?
+    if t.token == .End { "the end of the file" } else { "`${c.text[t.from..t.to]}`" }
+}
+
+priv fn Cursor.expected(mut c: Cursor, what: str) -> Bad fails { Bad } {
+    let found = c.found()?
+    c.bad(c.at, "expected $what, found $found")
+}
+
+/// Whether the next token is `text`, which it moves past then.
+priv fn Cursor.eat(mut c: Cursor, text: str) -> bool fails { Bad } {
+    let t = c.peek()?
+    if t.token == .Text || c.text[t.from..t.to] != text { return false }
+    c.at = t.to
+    true
+}
+
+priv fn Cursor.expect(mut c: Cursor, text: str) fails { Bad } { if !c.eat(text)? { fail c.expected("`$text`")? } }
+
+/// Whether the next token is `text`.
+priv fn Cursor.sees(mut c: Cursor, text: str) -> bool fails { Bad } {
+    let t = c.peek()?
+    t.token != .Text && c.text[t.from..t.to] == text
+}
+
+/// The bytes of a name: words of one case with `-` between them, of which only the first can't begin with a digit.
+priv fn is_label(text: str) -> bool {
+    let first = true
+    for part in std.text.split_views(text, "-") {
+        if part.is_empty() || (first && !std.text.is_ascii_alpha(part.byte(0))) { return false }
+        first = false
+        let upper = false
+        let lower = false
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if b >= 'A' && b <= 'Z' { upper = true } else if b >= 'a' && b <= 'z' { lower = true } else if !std.text.is_ascii_digit(b) { return false }
+        }
+        if upper && lower { return false }
+    }
+    true
+}
+
+priv fn Cursor.name(mut c: Cursor) -> Word fails { Bad } {
+    let t = c.peek()?
+    let text = c.text[t.from..t.to]
+    if t.token != .Word { fail c.expected("a name")? }
+    let bare = if text.starts_with("%") { text[1..] } else {
+        for k in KEYWORDS { if k == text { fail c.bad(t.from, "`$text` is a keyword: write `%$text` to use it as a name") } }
+        text
+    }
+    if !is_label(bare) { fail c.bad(t.from, "`$bare` isn't a name: names are words in one case, joined by `-`") }
+    let word = Word { text: bare.clone(), at: t.from }
+    c.at = t.to
+    word
+}
+
+/// `name`, when it is a word that means something only here.
+priv fn Cursor.expect_word(mut c: Cursor, name: str) fails { Bad } { if !c.eat(name)? { fail c.expected("`$name`")? } }
+
+priv fn number_text(n: str) -> bool { !n.is_empty() && (n == "0" || !n.starts_with("0")) }
+
+/// A version such as `1.0.0-rc.1`.
+priv fn Cursor.version(mut c: Cursor) -> str fails { Bad } {
+    let first = c.peek()?
+    let from = first.from
+    if first.token != .Number { fail c.expected("a version")? }
+    for i in 0..3 {
+        if i > 0 { c.expect(".")? }
+        let t = c.peek()?
+        if t.token != .Number { fail c.expected("a number")? }
+        if !number_text(c.text[t.from..t.to]) { fail c.bad(t.from, "a number of a version can't begin with 0") }
+        c.at = t.to
+    }
+    let marks: [u8; 2] = ['-', '+']
+    for mark in marks {
+        if c.at >= c.text.len() || c.text.byte(c.at) != mark { continue }
+        c.at += 1
+        let part = c.at
+        while c.at < c.text.len() {
+            let b = c.text.byte(c.at)
+            let next = if c.at + 1 < c.text.len() { c.text.byte(c.at + 1) } else { ' ' }
+            let more = std.text.is_ascii_alnum(b) || b == '-' || (b == '.' && (std.text.is_ascii_alnum(next) || next == '-'))
+            if !more { break }
+            c.at += 1
+        }
+        if c.at == part { fail c.expected("the rest of the version")? }
+        if mark == '-' {
+            let rest = c.text[part..c.at].clone()
+            for p in std.text.split_views(rest, ".") {
+                if all_digits(p) && !number_text(p) { fail c.bad(part, "a number of a version can't begin with 0") }
+            }
+        }
+    }
+    c.text[from..c.at].clone()
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+priv fn Cursor.opt_version(mut c: Cursor) -> str fails { Bad } { if c.eat("@")? { c.version()? } else { "" } }
+
+priv fn Cursor.package_name(mut c: Cursor) -> PackageName fails { Bad } {
+    let space = c.name()?.text
+    c.expect(":")?
+    let name = c.name()?.text
+    PackageName { space, name, version: c.opt_version()? }
+}
+
+priv fn Cursor.path(mut c: Cursor) -> Path fails { Bad } {
+    let first = c.name()?
+    if !c.eat(":")? { return Path { package: .None, name: first.text, at: first.at } }
+    let package = c.name()?.text
+    c.expect("/")?
+    let name = c.name()?.text
+    Path { package: .Some(PackageName { space: first.text, name: package, version: c.opt_version()? }), name, at: first.at }
+}
+
+/// What stands before an item: the documentation and the lines with `@`.
+priv fn Cursor.head(mut c: Cursor) -> Head fails { Bad } {
+    let docs = c.docs()?
+    let h = Head { source: c.source, at: c.at, docs }
+    while c.eat("@")? {
+        let what = c.name()?
+        c.expect("(")?
+        match what.text {
+            "since" => {
+                c.expect_word("version")?
+                c.expect("=")?
+                if !h.gate.since.is_empty() || !h.gate.unstable.is_empty() { fail c.bad(what.at, "an item has one `@since` or `@unstable`") }
+                h.gate.since = c.version()?
+            }
+            "unstable" => {
+                c.expect_word("feature")?
+                c.expect("=")?
+                if !h.gate.since.is_empty() || !h.gate.unstable.is_empty() { fail c.bad(what.at, "an item has one `@since` or `@unstable`") }
+                h.gate.unstable = c.name()?.text
+            }
+            "deprecated" => {
+                c.expect_word("version")?
+                c.expect("=")?
+                if !h.gate.deprecated.is_empty() { fail c.bad(what.at, "an item has one `@deprecated`") }
+                h.gate.deprecated = c.version()?
+            }
+            "external-id" => {
+                let t = c.peek()?
+                if t.token != .Text { fail c.expected("a text")? }
+                if !h.external.is_empty() { fail c.bad(what.at, "an item has one `@external-id`") }
+                h.external = c.text[t.from + 1..t.to - 1].clone()
+                c.at = t.to
+            }
+            other => fail c.bad(what.at, "there is no `@$other`"),
+        }
+        c.expect(")")?
+    }
+    if !h.gate.deprecated.is_empty() && h.gate.since.is_empty() && h.gate.unstable.is_empty() { fail c.bad(h.at, "`@deprecated` needs `@since` or `@unstable`") }
+    h.at = c.at
+    h
+}
+
+priv fn Cursor.no_external(c: Cursor, h: Head, what: str) fails { Bad } { if !h.external.is_empty() { fail c.bad(h.at, "`@external-id` can't stand before $what") } }
+
+priv fn plain(name: str) -> Option<Type> {
+    .Some(match name {
+        "bool" => .Bool,
+        "u8" => .U8,
+        "u16" => .U16,
+        "u32" => .U32,
+        "u64" => .U64,
+        "s8" => .S8,
+        "s16" => .S16,
+        "s32" => .S32,
+        "s64" => .S64,
+        "f32" => .F32,
+        "f64" => .F64,
+        "char" => .Char,
+        "string" => .Text,
+        "error-context" => .ErrorContext,
+        _ => return .None,
+    })
+}
+
+priv fn Cursor.optional(mut c: Cursor, depth: u32) -> Option<Written> fails { Bad } {
+    if !c.eat("<")? { return .None }
+    let ty = c.ty(depth)?
+    c.expect(">")?
+    .Some(ty)
+}
+
+priv fn Cursor.ty(mut c: Cursor, depth: u32) -> Written fails { Bad } {
+    if depth > DEEPEST { fail c.bad(c.at, "this type is too deep") }
+    let t = c.peek()?
+    let word = c.text[t.from..t.to].clone()
+    if t.token != .Word { fail c.expected("a type")? }
+    if plain(word) is .Some(p) {
+        c.at = t.to
+        return .Plain(p)
+    }
+    let inner = depth + 1
+    let shapes: Vec<str> = ["list", "option", "result", "tuple", "map", "stream", "future", "own", "borrow"]
+    if !shapes.contains(word) { return .Name(c.name()?) }
+    c.at = t.to
+    match word {
+        "list" => {
+            c.expect("<")?
+            let of = c.ty(inner)?
+            let out: Written = if c.eat(",")? {
+                let n = c.peek()?
+                if n.token != .Number { fail c.expected("a number")? }
+                let len = c.text[n.from..n.to].parse_u64() ?? 0
+                if len == 0 || len > std.u32.MAX.to_u64() { fail c.bad(n.from, "a list can't have `${c.text[n.from..n.to]}` elements") }
+                c.at = n.to
+                .Array { of, len: len.to_u32() }
+            } else { .List(of) }
+            c.expect(">")?
+            out
+        }
+        "option" => {
+            c.expect("<")?
+            let of = c.ty(inner)?
+            c.expect(">")?
+            .Option(of)
+        }
+        "result" => {
+            if !c.eat("<")? { return .Result { ok: .None, err: .None } }
+            if c.eat("_")? {
+                c.expect(",")?
+                let err = c.ty(inner)?
+                c.expect(">")?
+                return .Result { ok: .None, err: .Some(err) }
+            }
+            let ok = c.ty(inner)?
+            let err: Option<Written> = if c.eat(",")? { .Some(c.ty(inner)?) } else { .None }
+            c.expect(">")?
+            .Result { ok: .Some(ok), err }
+        }
+        "tuple" => {
+            c.expect("<")?
+            let parts: Vec<Written> = []
+            if c.sees(">")? { fail c.bad(c.at, "a tuple has at least one part") }
+            while !c.eat(">")? {
+                parts.push(c.ty(inner)?)
+                if !c.eat(",")? {
+                    c.expect(">")?
+                    break
+                }
+            }
+            .Tuple(parts)
+        }
+        "map" => {
+            c.expect("<")?
+            let key = c.ty(inner)?
+            c.expect(",")?
+            let value = c.ty(inner)?
+            c.expect(">")?
+            .Map { key, value }
+        }
+        "stream" => .Stream(c.optional(inner)?),
+        "future" => .Future(c.optional(inner)?),
+        _ => {
+            c.expect("<")?
+            let name = c.name()?
+            c.expect(">")?
+            if word == "own" { .Own(name) } else { .Borrow(name) }
+        }
+    }
+}
+
+/// `get` and `set` are names elsewhere, and only mean a property before `(`.
+priv fn Cursor.accessor(mut c: Cursor) -> Accessor fails { Bad } {
+    let before = c.at
+    for (word, what) in [("get", Accessor.Get), ("set", Accessor.Set)] {
+        if !c.eat(word)? { continue }
+        if c.sees("(")? { return what }
+        c.at = before
+    }
+    .No
+}
+
+priv fn Cursor.params(mut c: Cursor) -> Vec<(Word, Written)> fails { Bad } {
+    c.expect("(")?
+    let params: Vec<(Word, Written)> = []
+    while !c.eat(")")? {
+        let name = c.name()?
+        c.expect(":")?
+        params.push((name, c.ty(0)?))
+        if !c.eat(",")? {
+            c.expect(")")?
+            break
+        }
+    }
+    params
+}
+
+/// A function from after its `name:` to its `;`.
+priv fn Cursor.function(mut c: Cursor, head: Head, name: Word, move kind: WrittenKind) -> WrittenFunction fails { Bad } {
+    let is_async = c.eat("async")?
+    let accessor: Accessor = if is_async { .No } else { c.accessor()? }
+    if accessor == .No { c.expect("func")? }
+    let params = c.params()?
+    let result: Option<Written> = if c.eat("->")? { .Some(c.ty(0)?) } else { .None }
+    c.expect(";")?
+    WrittenFunction { head: head.clone(), name: name.clone(), kind, accessor, is_async, params, result }
+}
+
+/// Whether a function comes next, after `name:`.
+priv fn Cursor.sees_function(mut c: Cursor) -> bool fails { Bad } {
+    let before = c.at
+    let found = c.sees("func")? || c.sees("async")? || c.accessor()? != .No
+    c.at = before
+    found
+}
+
+/// The fields, cases or names between `{` and `}`.
+priv fn Cursor.cases(mut c: Cursor, fields: bool, payloads: bool) -> Vec<WrittenCase> fails { Bad } {
+    c.expect("{")?
+    let out: Vec<WrittenCase> = []
+    loop {
+        let docs = c.docs()?
+        if c.eat("}")? { break }
+        let name = c.name()?
+        let ty: Option<Written> = .None
+        if fields {
+            c.expect(":")?
+            ty = .Some(c.ty(0)?)
+        } else if payloads && c.eat("(")? {
+            ty = .Some(c.ty(0)?)
+            c.expect(")")?
+        }
+        out.push(WrittenCase { name, docs, ty })
+        if !c.eat(",")? {
+            c.expect("}")?
+            break
+        }
+    }
+    out
+}
+
+priv fn Cursor.resource(mut c: Cursor) -> Vec<WrittenFunction> fails { Bad } {
+    let out: Vec<WrittenFunction> = []
+    if c.eat(";")? { return out }
+    c.expect("{")?
+    loop {
+        let head = c.head()?
+        if c.eat("}")? { return out }
+        if c.sees("constructor")? {
+            let name = Word { text: "constructor", at: c.at }
+            c.expect("constructor")?
+            let params = c.params()?
+            let result: Option<Written> = if c.eat("->")? { .Some(c.ty(0)?) } else { .None }
+            c.expect(";")?
+            out.push(WrittenFunction { head, name, kind: .Constructor, accessor: .No, is_async: false, params, result })
+            continue
+        }
+        let name = c.name()?
+        c.expect(":")?
+        let kind: WrittenKind = if c.eat("static")? { .Static } else { .Method }
+        out.push(c.function(head, name, move kind)?)
+    }
+}
+
+/// A type, when one is declared here.
+priv fn Cursor.type_def(mut c: Cursor, head: Head) -> Option<WrittenType> fails { Bad } {
+    let words: Vec<str> = ["type", "record", "flags", "variant", "enum", "resource"]
+    let t = c.peek()?
+    let word = c.text[t.from..t.to].clone()
+    if !words.contains(word) { return .None }
+    c.at = t.to
+    let name = c.name()?
+    let body: WrittenBody = match word {
+        "type" => {
+            c.expect("=")?
+            let ty = c.ty(0)?
+            c.expect(";")?
+            .Alias(ty)
+        }
+        "record" => .Record(c.cases(true, false)?),
+        "flags" => .Flags(c.cases(false, false)?),
+        "variant" => .Variant(c.cases(false, true)?),
+        "enum" => .Enum(c.cases(false, false)?),
+        _ => .Resource(c.resource()?),
+    }
+    .Some(WrittenType { head: head.clone(), name, body })
+}
+
+priv fn Cursor.use_names(mut c: Cursor, close: str, renames: bool) -> Vec<(Word, Word)> fails { Bad } {
+    let names: Vec<(Word, Word)> = []
+    while !c.eat(close)? {
+        let name = c.name()?
+        let other = name.clone()
+        if renames { c.expect("as")? }
+        if renames || c.eat("as")? { other = c.name()? }
+        names.push((name, other))
+        if !c.eat(",")? {
+            c.expect(close)?
+            break
+        }
+    }
+    names
+}
+
+/// A `use` inside an interface or a world, from after that word.
+priv fn Cursor.use_item(mut c: Cursor, head: Head) -> Member fails { Bad } {
+    c.no_external(head, "`use`")?
+    let path = c.path()?
+    c.expect(".")?
+    c.expect("{")?
+    let names = c.use_names("}", false)?
+    c.expect(";")?
+    .Use(Use { head: head.clone(), path, names })
+}
+
+priv fn Cursor.interface_members(mut c: Cursor) -> Vec<Member> fails { Bad } {
+    c.expect("{")?
+    let out: Vec<Member> = []
+    loop {
+        let head = c.head()?
+        if c.eat("}")? { return out }
+        if c.eat("use")? {
+            out.push(c.use_item(head)?)
+        } else if c.type_def(head)? is .Some(t) {
+            out.push(.Type(t))
+        } else {
+            let name = c.name()?
+            c.expect(":")?
+            out.push(.Function(c.function(head, name, .Free)?))
+        }
+    }
+}
+
+/// An import or export of a world, from after that word.
+priv fn Cursor.port(mut c: Cursor, head: Head) -> Port fails { Bad } {
+    let before = c.at
+    let name = c.name()?
+    if c.eat(":")? {
+        if c.sees_function()? {
+            let f = c.function(head, name, .Free)?
+            return Port { head: head.clone(), name: .Some(name), what: .Function(f) }
+        }
+        if c.eat("interface")? { return Port { head: head.clone(), name: .Some(name), what: .Inline(c.interface_members()?) } }
+        // `a:b/c` は、名前 `a` の付いた `b` ではなく、パッケージ a:b のインターフェース c。
+        let after = c.at
+        let _ = c.name()?
+        let whole = c.sees("/")?
+        c.at = after
+        if !whole {
+            let path = c.path()?
+            c.expect(";")?
+            return Port { head: head.clone(), name: .Some(name), what: .Interface(path) }
+        }
+    }
+    c.at = before
+    let path = c.path()?
+    c.expect(";")?
+    Port { head: head.clone(), name: .None, what: .Interface(path) }
+}
+
+priv fn Cursor.world_members(mut c: Cursor) -> Vec<Member> fails { Bad } {
+    c.expect("{")?
+    let out: Vec<Member> = []
+    loop {
+        let head = c.head()?
+        if c.eat("}")? { return out }
+        if c.eat("use")? {
+            out.push(c.use_item(head)?)
+        } else if c.eat("import")? {
+            out.push(.Import(c.port(head)?))
+        } else if c.eat("export")? {
+            out.push(.Export(c.port(head)?))
+        } else if c.eat("include")? {
+            c.no_external(head, "`include`")?
+            let path = c.path()?
+            let names: Vec<(Word, Word)> = []
+            if c.eat("with")? {
+                c.expect("{")?
+                names = c.use_names("}", true)?
+                let _ = c.eat(";")?
+            } else { c.expect(";")? }
+            out.push(.Include { head, path, names })
+        } else if c.type_def(head)? is .Some(t) {
+            out.push(.Type(t))
+        } else { fail c.expected("`import`, `export`, `include`, `use` or a type")? }
+    }
+}
+
+/// The interfaces and worlds up to `close`, or to the end of the file, into `p`, and packages in `{ }` into `nested`.
+priv fn Cursor.items(mut c: Cursor, close: str, mut p: WrittenPackage, mut nested: Vec<WrittenPackage>) fails { Bad } {
+    loop {
+        let head = c.head()?
+        if c.peek()?.token == .End && close.is_empty() { return }
+        if !close.is_empty() && c.eat(close)? { return }
+        if c.eat("interface")? {
+            c.no_external(head, "an interface")?
+            let name = c.name()?
+            p.interfaces.push(Block { head, name, members: c.interface_members()? })
+        } else if c.eat("world")? {
+            c.no_external(head, "a world")?
+            let name = c.name()?
+            p.worlds.push(Block { head, name, members: c.world_members()? })
+        } else if c.eat("use")? {
+            let path = c.path()?
+            let name = if c.eat("as")? { c.name()? } else { Word { text: path.name.clone(), at: path.at } }
+            c.expect(";")?
+            p.uses.push(TopUse { path, name, source: c.source })
+        } else if c.eat("package")? {
+            let at = c.at
+            if !close.is_empty() { fail c.bad(at, "a package can't stand inside another") }
+            let name = c.package_name()?
+            c.expect("{")?
+            let inner = WrittenPackage { source: c.source, at, name: .Some(name), docs: head.docs.clone() }
+            c.items("}", mut inner, mut nested)?
+            nested.push(move inner)
+        } else { fail c.expected("`world`, `interface` or `use`")? }
+    }
+}
+
+/// Reads one file into `p`, the package of its folder, and the packages in `{ }` into `nested`.
+fn read_file(text: str, source: u64, mut p: WrittenPackage, mut nested: Vec<WrittenPackage>) fails { Bad } {
+    let c = Cursor { source, text: text.clone() }
+    let docs = c.docs()?
+    let before = c.at
+    if c.eat("package")? {
+        let at = c.at
+        let name = c.package_name()?
+        if c.eat(";")? {
+            if p.name is .Some(known) && known != name { fail c.bad(at, "this file is of `${name.text()}`, and another one beside it of `${known.text()}`") }
+            if !docs.is_empty() && !p.docs.is_empty() { fail c.bad(at, "the package is documented in another file as well") }
+            if !docs.is_empty() { p.docs = docs }
+            p.name = .Some(name)
+            p.source = source
+            p.at = at
+        } else { c.at = before }
+    }
+    if c.at == before {
+        // 先頭の注釈は、最初の項目のもの。
+        c.at = 0
+    }
+    c.items("", mut p, mut nested)?
+}

@@ -1,0 +1,314 @@
+namespace wit_bind
+
+/// The world `i` of the written package `n`, which is read now if it wasn't yet.
+fn Reader.world(mut r: Reader, n: u64, i: u64) -> Option<u64> fails { Bad } {
+    let slot = r.worlds[n][i]
+    match slot.state { .Done => return .Some(slot.id), .Gone => return .None, _ => {} }
+    let b = r.written[n].worlds[i].clone()
+    if slot.state == .Open { fail bad(b.head.source, b.name.at, "`${b.name.text}` includes itself") }
+    if !r.wants(n, b.head)? {
+        r.worlds[n][i].state = .Gone
+        return .None
+    }
+    r.worlds[n][i].state = .Open
+    let id = r.wit.worlds.len()
+    let home = r.packages[n].id
+    r.wit.worlds.push(World { name: b.name.text.clone(), package: home, docs: b.head.docs.clone(), gate: b.head.gate.clone(), imports: [], exports: [] })
+    r.read_world(n, id, b)?
+    r.wit.packages[home].worlds.push((b.name.text.clone(), id))
+    r.worlds[n][i] = Slot { state: .Done, id }
+    .Some(id)
+}
+
+/// The imports and exports of a world while it is read, with where they stand.
+priv struct Sides { source: u64, imports: Vec<(Entry, u64)> = [], exports: Vec<(Entry, u64)> = [] }
+
+priv fn Reader.read_world(mut r: Reader, n: u64, id: u64, b: Block) fails { Bad } {
+    let source = b.head.source
+    let scope = Scope { owner: .World(id), package: n, source }
+    r.declare(mut scope, b.members)?
+    let sides = Sides { source }
+    for (name, slot) in scope.names { sides.imports.push((Entry { key: .Name(name.clone()), item: .Type(slot.id), docs: "", gate: Gate {}, external: "" }, 0)) }
+    for (f, at) in r.functions(mut scope, b.members)? { sides.imports.push((function_entry(f), at)) }
+    for m in b.members {
+        match m {
+            .Import(p) => if r.wants(n, p.head)? { sides.imports.push(r.port(mut scope, p)?) },
+            .Export(p) => if r.wants(n, p.head)? { sides.exports.push(r.port(mut scope, p)?) },
+            _ => {}
+        }
+    }
+    check_entries(sides.imports, "import", source)?
+    check_entries(sides.exports, "export", source)?
+    for m in b.members {
+        let .Include { head, path, names } = m else { continue }
+        if !r.wants(n, head)? { continue }
+        let other = match r.find(n, source, path, true)? {
+            .Some(.World(w)) => w,
+            .Some(.Interface(_)) => fail bad(source, path.at, "`${path.name}` is an interface, not a world"),
+            .None => fail bad(source, path.at, "`${path.name}` is left out: its `@unstable` feature isn't asked for"),
+        }
+        r.include(id, other, names, path.at, mut sides)?
+    }
+    let imports = pairs_together(sides.imports)
+    let exports = pairs_together(sides.exports)
+    check_entries(imports, "import", source)?
+    check_entries(exports, "export", source)?
+    for (entries, what) in [(imports.view_of(), "import"), (exports.view_of(), "export")] {
+        for (e, at) in entries {
+            let .Function(f) = e.item else { continue }
+            if f.accessor == .Set && !entries.any({ g => is_pair(g.0, f, .Get) }) {
+                fail bad(source, at, "the $what `${f.name}` needs a `get` of the same name and kind")
+            }
+        }
+    }
+    r.elaborate(id, imports, exports, b.name.at, source)?
+}
+
+priv fn function_entry(f: Function) -> Entry { Entry { key: .Name(f.name.clone()), item: .Function(f.clone()), docs: f.docs.clone(), gate: f.gate.clone(), external: f.external.clone() } }
+
+/// Reads what a world imports or exports.
+priv fn Reader.port(mut r: Reader, mut scope: Scope, p: Port) -> (Entry, u64) fails { Bad } {
+    let entry = Entry { key: .Name(""), item: .Interface(0), docs: p.head.docs.clone(), gate: p.head.gate.clone(), external: p.head.external.clone() }
+    let at = p.head.at
+    if p.name is .Some(w) {
+        at = w.at
+        entry.key = .Name(w.text.clone())
+    }
+    match p.what {
+        .Interface(path) => {
+            let id = r.find_interface(scope.package, scope.source, path)?
+            if p.name is .None { entry.key = .Interface(id) }
+            entry.item = .Interface(id)
+        }
+        .Inline(members) => entry.item = .Interface(r.read_interface(scope.package, "", p.head, members)?),
+        .Function(f) => return (function_entry(r.function(mut scope, f, .None)?), at),
+    }
+    (entry, at)
+}
+
+priv fn check_entries(entries: [(Entry, u64)], what: str, source: u64) fails { Bad } {
+    let functions: Vec<(Function, u64)> = []
+    let taken: Vec<str> = []
+    let ids: Vec<u64> = []
+    for (e, at) in entries {
+        match e.item {
+            .Function(f) => functions.push((f.clone(), at)),
+            _ => {
+                match e.key {
+                    .Interface(id) => {
+                        if ids.contains(id) { fail bad(source, at, "this is a second $what of the same interface") }
+                        ids.push(id)
+                    }
+                    .Name(name) => {
+                        let low = bare(name)
+                        if taken.contains(low) { fail bad(source, at, "there are two of the $what `$name`") }
+                        taken.push(low)
+                    }
+                }
+            }
+        }
+    }
+    let seen: Vec<str> = taken
+    let known: Vec<(str, Accessor)> = []
+    for (f, at) in functions {
+        let name = bare(f.name)
+        let twice = seen.contains(name) || known.any({ k => k.0 == name && (k.1 == f.accessor || k.1 == .No || f.accessor == .No) })
+        if twice { fail bad(source, at, "there are two of the $what `${f.name}`, or its name is too much like another") }
+        known.push((name, f.accessor))
+    }
+}
+
+/// Whether `e` is the `a` of the same property as `f`.
+priv fn is_pair(e: Entry, f: Function, a: Accessor) -> bool { e.item is .Function(h) && h.accessor == a && pair_name(h.name) == pair_name(f.name) }
+
+/// The entries in their order, but the `set` of a property right after its `get`.
+priv fn pairs_together(entries: [(Entry, u64)]) -> Vec<(Entry, u64)> {
+    let out: Vec<(Entry, u64)> = []
+    for (e, at) in entries {
+        let .Function(f) = e.item else {
+            out.push((e.clone(), at))
+            continue
+        }
+        if f.accessor == .Set && entries.any({ g => is_pair(g.0, f, .Get) }) { continue }
+        out.push((e.clone(), at))
+        if f.accessor == .Get { for g in entries { if is_pair(g.0, f, .Set) { out.push(g.clone()) } } }
+    }
+    out
+}
+
+/// `name` as an `include` with these new names has it.
+priv fn renamed(name: str, names: [(Word, Word)]) -> Option<(str, u64)> {
+    let rest = after_marks(name)
+    let from = name.len() - rest.len()
+    let end = rest.find(".") ?? rest.len()
+    for i in 0..names.len() {
+        let (old, new) = names[i]
+        if rest[..end] == old.text { return .Some(("${name[..from]}${new.text}${rest[end..]}", i)) } }
+    .None
+}
+
+/// Adds what the world `other` has to the world `id`.
+priv fn Reader.include(mut r: Reader, id: u64, other: u64, names: [(Word, Word)], at: u64, mut sides: Sides) fails { Bad } {
+    let from = r.wit.worlds[other].clone()
+    let used: Vec<bool> = Vec.filled(names.len(), false)
+    // 取り込む先の型は、この world の型として写す。
+    let types: Map<u64, u64> = Map.new()
+    for (entries, into_imports) in [(from.imports.view_of(), true), (from.exports.view_of(), false)] {
+        for e in entries {
+            let made = e.clone()
+            if e.key is .Name(name) {
+                let new = name.clone()
+                if renamed(name, names) is .Some((text, i)) {
+                    used[i] = true
+                    new = text
+                }
+                match e.item {
+                    .Type(t) => {
+                        let copy = r.wit.types[t].clone()
+                        copy.owner = .World(id)
+                        copy.name = new.clone()
+                        copy.body = remap_body(copy.body, types)
+                        let _ = types.insert(t, r.wit.types.len())
+                        made.item = .Type(r.wit.types.len())
+                        r.wit.types.push(copy)
+                    }
+                    .Function(f) => {
+                        let copy = remap_function(f, types)
+                        copy.name = new.clone()
+                        made.item = .Function(copy)
+                    }
+                    .Interface(_) => {}
+                }
+                made.key = .Name(new)
+            }
+            let there = if into_imports { sides.imports.any({ g => g.0.key == made.key }) } else { sides.exports.any({ g => g.0.key == made.key }) }
+            if there {
+                if made.key is .Interface(_) { continue }
+                fail bad(sides.source, at, "`${r.wit.key_name(made.key)}` is there already: `with { ${r.wit.key_name(made.key)} as … }` gives it another name")
+            }
+            if into_imports { sides.imports.push((made, at)) } else { sides.exports.push((made, at)) }
+        }
+    }
+    for i in 0..names.len() { if !used[i] { fail bad(sides.source, names[i].0.at, "the world has no `${names[i].0.text}` that could have another name") } }
+}
+
+priv fn remap_opt(ty: Option<Type>, types: Map<u64, u64>) -> Option<Type> { match ty { .Some(t) => .Some(remap(t, types)), .None => .None } }
+
+/// The type with other numbers for the types in `types`.
+priv fn remap(ty: Type, types: Map<u64, u64>) -> Type {
+    match ty {
+        .List(t) => .List(remap(t, types)),
+        .Array { of, len } => .Array { of: remap(of, types), len },
+        .Option(t) => .Option(remap(t, types)),
+        .Result { ok, err } => .Result { ok: remap_opt(ok, types), err: remap_opt(err, types) },
+        .Tuple(ts) => .Tuple([remap(t, types) for t in ts]),
+        .Map { key, value } => .Map { key: remap(key, types), value: remap(value, types) },
+        .Stream(t) => .Stream(remap_opt(t, types)),
+        .Future(t) => .Future(remap_opt(t, types)),
+        .Own(n) => .Own(types.get(n) ?? n),
+        .Borrow(n) => .Borrow(types.get(n) ?? n),
+        .Named(n) => .Named(types.get(n) ?? n),
+        _ => ty.clone(),
+    }
+}
+
+/// The function with other numbers for the types in `types`.
+fn remap_function(f: Function, types: Map<u64, u64>) -> Function {
+    let copy = f.clone()
+    copy.params = [Param { name: p.name.clone(), ty: remap(p.ty, types) } for p in f.params]
+    copy.result = remap_opt(f.result, types)
+    copy.kind = match f.kind { .Free => .Free, .Method(t) => .Method(types.get(t) ?? t), .Static(t) => .Static(types.get(t) ?? t), .Constructor(t) => .Constructor(types.get(t) ?? t) }
+    copy
+}
+
+fn remap_body(body: Body, types: Map<u64, u64>) -> Body {
+    match body {
+        .Alias(t) => .Alias(remap(t, types)),
+        .Record(fs) => .Record([Field { name: f.name.clone(), docs: f.docs.clone(), ty: remap(f.ty, types) } for f in fs]),
+        .Variant(cs) => .Variant([Case { name: c.name.clone(), docs: c.docs.clone(), ty: remap_opt(c.ty, types) } for c in cs]),
+        _ => body.clone(),
+    }
+}
+
+/// The interface that a type comes from with `use`.
+fn Wit.used_from(w: Wit, n: u64) -> Option<u64> {
+    let t = w.types[n]
+    let .Alias(.Named(m)) = t.body else { return .None }
+    match w.types[m].owner { .Interface(i) => if t.owner == .Interface(i) { .None } else { .Some(i) }, .World(_) => .None }
+}
+
+/// The interfaces whose types an interface uses.
+fn Wit.uses(w: Wit, interface: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for (_, n) in w.interfaces[interface].types { if w.used_from(n) is .Some(i) && !out.contains(i) { out.push(i) } }
+    out
+}
+
+/// Interfaces first, then types from them, other types, functions, and those of resources.
+priv fn Reader.class(r: Reader, e: Entry) -> u8 {
+    match e.item {
+        .Interface(_) => 0,
+        .Type(n) => match r.wit.types[n].body { .Alias(.Named(m)) => if r.wit.types[m].owner == r.wit.types[n].owner { 2 } else { 1 }, _ => 2 },
+        .Function(f) => if f.kind is .Free { 3 } else { 4 },
+    }
+}
+
+priv fn Reader.by_class(r: Reader, entries: [Entry]) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for class in 0..5 { for e in entries { if r.class(e).to_u64() == class { out.push(e.clone()) } } }
+    out
+}
+
+/// Adds the interfaces that the imports and exports need, each before what needs it.
+priv fn Reader.elaborate(mut r: Reader, id: u64, imports: [(Entry, u64)], exports: [(Entry, u64)], at: u64, source: u64) fails { Bad } {
+    let into: Vec<Entry> = []
+    for e in r.by_class([e.clone() for (e, _) in imports]) {
+        match e.item {
+            .Interface(i) => r.add_import(mut into, e, i),
+            .Type(n) => {
+                if r.wit.used_from(n) is .Some(i) { r.add_import(mut into, dependency(i, e.gate), i) }
+                into.push(e.clone())
+            }
+            .Function(_) => into.push(e.clone()),
+        }
+    }
+    let wanted: Vec<Entry> = [e.clone() for (e, _) in exports if e.item is .Interface(_)]
+    let out: Vec<Entry> = [e.clone() for (e, _) in exports if e.item is .Function(_)]
+    let required: Vec<u64> = []
+    for e in wanted {
+        if !r.add_export(mut into, mut out, wanted, mut required, e, true) {
+            fail bad(source, at, "`${r.wit.key_name(e.key)}` needs an interface both as an import and as an export: export what stands between them as well")
+        }
+    }
+    r.wit.worlds[id].imports = r.by_class(into)
+    r.wit.worlds[id].exports = out
+}
+
+priv fn dependency(i: u64, gate: Gate) -> Entry { Entry { key: .Interface(i), item: .Interface(i), docs: "", gate: gate.clone(), external: "" } }
+
+priv fn Reader.add_import(r: Reader, mut into: Vec<Entry>, e: Entry, i: u64) {
+    if into.any({ x => x.key == e.key }) { return }
+    for dep in r.wit.uses(i) { r.add_import(mut into, dependency(dep, e.gate), dep) }
+    into.push(e.clone())
+}
+
+/// Adds an export and what it needs, which comes from the exports where it can and from the imports elsewhere. `false`
+/// when it would need the same interface from both.
+priv fn Reader.add_export(r: Reader, mut into: Vec<Entry>, mut out: Vec<Entry>, wanted: [Entry], mut required: Vec<u64>, e: Entry, as_export: bool) -> bool {
+    if out.any({ x => x.key == e.key }) { return as_export }
+    let .Interface(i) = e.item else { return true }
+    if !as_export && required.contains(i) { return true }
+    for dep in r.wit.uses(i) {
+        let d = dependency(dep, e.gate)
+        let exported = as_export && wanted.any({ x => x.key == d.key })
+        if !r.add_export(mut into, mut out, wanted, mut required, d, exported) { return false }
+    }
+    if as_export {
+        if required.contains(i) { return false }
+        out.push(e.clone())
+    } else {
+        required.push(i)
+        if !into.any({ x => x.key == e.key }) { into.push(e.clone()) }
+    }
+    true
+}

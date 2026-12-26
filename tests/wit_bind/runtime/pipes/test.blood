@@ -1,0 +1,111 @@
+namespace guest.i
+
+pub struct Counter { n: u32 }
+pub fn Counter.new(start: u32) -> guest.i.Counter { guest.i.Counter { n: start } }
+pub fn Counter.drop(move this: guest.i.Counter) {}
+
+pub fn Counter.add(mut this: guest.i.Counter, n: u32) -> u32 needs { guest_wit.Async } {
+    guest_wit.Async.yield_now()
+    this.n += n
+    this.n
+}
+
+pub fn Counter.sum(a: guest.i.Counter, move b: guest.i.Counter) -> u32 needs { guest_wit.Async } {
+    guest_wit.Async.yield_now()
+    a.n + b.n
+}
+
+pub fn pass(move s: guest_wit.StreamThing, reply: (move guest_wit.StreamThing) -> ()) needs { guest_wit.Things, guest_wit.Async } {
+    let (tx, rx) = guest_wit.StreamThing.new()
+    reply(move rx)
+    while s.read(2) is .Some(part) {
+        let n = part.len()
+        if tx.write(move part) < n { break }
+    }
+    s.drop()
+    tx.drop()
+}
+
+pub fn take(move s: guest_wit.StreamThing, n: u32) -> Vec<str> needs { guest_wit.Things, guest_wit.Async } {
+    let names: Vec<str> = []
+    while names.len() < n.to_u64() {
+        let .Some(part) = s.read(n.to_u64() - names.len()) else { break }
+        Vec.drain_with(move part) { move x =>
+            names.push(x.name())
+            x.drop()
+        }
+    }
+    s.drop()
+    names
+}
+
+pub fn later(move f: guest_wit.FutureThing) -> str needs { guest_wit.Things, guest_wit.Async } {
+    let x = f.read()
+    let name = x.name()
+    x.drop()
+    name
+}
+
+pub fn drop_later(move f: guest_wit.FutureThing) needs { guest_wit.Async } { f.drop() }
+
+pub fn soon(name: str, reply: (move guest_wit.FutureThing) -> ()) needs { guest_wit.Things, guest_wit.Async } {
+    let (tx, rx) = guest_wit.FutureThing.new()
+    reply(move rx)
+    let _ = tx.write(guest_wit.things.Thing.new(name))
+}
+
+pub fn items(move s: guest_wit.StreamItem) -> Vec<str> needs { guest_wit.Things, guest_wit.Async } {
+    let out: Vec<str> = []
+    let all = s.read_all()
+    s.drop()
+    Vec.drain_with(move all) { move item =>
+        match move item {
+            .Empty => out.push("empty"),
+            .One(x) => {
+                out.push(x.name())
+                x.drop()
+            }
+            .Many(xs) => Vec.drain_with(move xs) { move x =>
+                out.push(x.name())
+                x.drop()
+            },
+            .Bytes(b) => {
+                out.push("${b.read_all().len()} bytes")
+                b.drop()
+            }
+        }
+    }
+    out
+}
+
+pub fn notes(notes: [guest_wit.i.Note], reply: (move guest_wit.StreamNote) -> ()) needs { guest_wit.Async } {
+    let (tx, rx) = guest_wit.StreamNote.new()
+    reply(move rx)
+    let _ = tx.write(notes)
+    tx.drop()
+}
+
+pub fn nested(move s: guest_wit.StreamStreamU8, reply: (move guest_wit.FutureListU8) -> ()) needs { guest_wit.Async } {
+    let (tx, rx) = guest_wit.FutureListU8.new()
+    reply(move rx)
+    let out: Vec<u8> = []
+    let all = s.read_all()
+    s.drop()
+    Vec.drain_with(move all) { move x =>
+        for b in x.read_all() { out.push(b) }
+        x.drop()
+    }
+    assert tx.write(out)
+}
+
+pub fn give(move x: guest_wit.things.Thing, move wait: guest_wit.Future) -> guest_wit.things.Thing needs { guest_wit.Async } {
+    wait.read()
+    move x
+}
+
+pub fn lend(x: guest_wit.things.Thing, move wait: guest_wit.Future) -> str needs { guest_wit.Things, guest_wit.Async } {
+    wait.read()
+    x.name()
+}
+
+pub fn hold(on: bool) needs { guest_wit.Async } { if on { guest_wit.Async.backpressure_inc() } else { guest_wit.Async.backpressure_dec() } }

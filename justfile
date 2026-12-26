@@ -255,6 +255,24 @@ wasm-bind-test:
 wasm-bind-bench *args:
     python3 bench/wasm_bind/run.py "$@"
 
+# WIT から Blood の型と接着コードを作り、WebAssembly のコンポーネントにする（pkgs/wit_bind/README.md）。
+wit-bind *args:
+    blood run --release blood_libs.wit_bind.main -- "$@"
+
+wit-bind-test *wasi:
+    blood test -k wit_bind
+    blood build blood_libs.wit_bind.main --release -o dist/wit-bind
+    python3 tests/wit_bind/readme.py dist/wit-bind dist/wit-bind-readme "$@"
+
+# wit-bindgen と wasm-tools のソースにある試験を通す。用意するものは tests/wit_bind/official.sh を見る。
+wit-bind-test-official wit_bindgen wasm_tools:
+    blood build blood_libs.wit_bind.main --release -o dist/wit-bind
+    tests/wit_bind/official.sh "$1" "$2" dist/wit-bind-official
+
+wit-bind-bench *args:
+    blood build blood_libs.wit_bind.main --release -o dist/wit-bind
+    python3 bench/wit_bind/run.py "$@"
+
 # 公開用のタグ。引数なしでは前の公開からの変化を示すだけで、--bump で版を上げ、--push でタグを付ける。
 tags *args:
     python3 tools/tags.py "$@"

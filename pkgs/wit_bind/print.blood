@@ -1,0 +1,88 @@
+namespace wit_bind
+
+/// The type as WIT writes it.
+pub fn Wit.type_text(w: Wit, ty: Type) -> str {
+    match ty {
+        .Bool => "bool",
+        .U8 => "u8",
+        .U16 => "u16",
+        .U32 => "u32",
+        .U64 => "u64",
+        .S8 => "s8",
+        .S16 => "s16",
+        .S32 => "s32",
+        .S64 => "s64",
+        .F32 => "f32",
+        .F64 => "f64",
+        .Char => "char",
+        .Text => "string",
+        .ErrorContext => "error-context",
+        .List(t) => "list<${w.type_text(t)}>",
+        .Array { of, len } => "list<${w.type_text(of)}, $len>",
+        .Option(t) => "option<${w.type_text(t)}>",
+        .Result { ok, err } => match (ok, err) {
+            (.None, .None) => "result",
+            (.Some(t), .None) => "result<${w.type_text(t)}>",
+            (.None, .Some(e)) => "result<_, ${w.type_text(e)}>",
+            (.Some(t), .Some(e)) => "result<${w.type_text(t)}, ${w.type_text(e)}>",
+        },
+        .Tuple(ts) => "tuple<${std.text.join([w.type_text(t) for t in ts], ", ")}>",
+        .Map { key, value } => "map<${w.type_text(key)}, ${w.type_text(value)}>",
+        .Stream(t) => if t is .Some(x) { "stream<${w.type_text(x)}>" } else { "stream" },
+        .Future(t) => if t is .Some(x) { "future<${w.type_text(x)}>" } else { "future" },
+        .Own(n) => "own<${w.types[n].name}>",
+        .Borrow(n) => "borrow<${w.types[n].name}>",
+        .Named(n) => w.types[n].name.clone(),
+    }
+}
+
+priv fn Wit.print_type(w: Wit, mut out: str, n: u64, indent: str) {
+    let t = w.types[n]
+    let name = t.name
+    match t.body {
+        .Alias(ty) => out.push("$indent$name = ${if w.used_from(n) is .Some(i) { "${w.interface_name(i)}." } else { "" }}${w.type_text(ty)}\n"),
+        .Record(fs) => out.push("${indent}record $name { ${std.text.join(["${f.name}: ${w.type_text(f.ty)}" for f in fs], ", ")} }\n"),
+        .Flags(fs) => out.push("${indent}flags $name { ${std.text.join([f.name.clone() for f in fs], ", ")} }\n"),
+        .Enum(cs) => out.push("${indent}enum $name { ${std.text.join([c.name.clone() for c in cs], ", ")} }\n"),
+        .Variant(cs) => out.push("${indent}variant $name { ${std.text.join([if c.ty is .Some(ty) { "${c.name}(${w.type_text(ty)})" } else { c.name.clone() } for c in cs], ", ")} }\n"),
+        .Resource => out.push("${indent}resource $name\n"),
+    }
+}
+
+priv fn Wit.function_text(w: Wit, f: Function) -> str {
+    let params = std.text.join(["${p.name}: ${w.type_text(p.ty)}" for p in f.params], ", ")
+    "${if f.is_async { "async " } else { "" }}${f.name}($params)${if f.result is .Some(t) { " -> ${w.type_text(t)}" } else { "" }}"
+}
+
+priv fn Wit.print_interface(w: Wit, mut out: str, n: u64, indent: str) {
+    for (_, t) in w.interfaces[n].types { w.print_type(mut out, t, indent) }
+    for f in w.interfaces[n].functions { out.push("${indent}func ${w.function_text(f)}\n") }
+}
+
+/// All that the packages declare, with every name looked up and with what each world imports without saying so.
+pub fn Wit.text(w: Wit) -> str {
+    let out = ""
+    for p in w.packages {
+        out.push("package ${p.name.text()}\n")
+        for (_, n) in p.interfaces {
+            out.push("interface ${w.interface_name(n)}\n")
+            w.print_interface(mut out, n, "  ")
+        }
+        for (name, n) in p.worlds {
+            out.push("world ${p.name.space}:${p.name.name}/$name\n")
+            for (entries, what) in [(w.worlds[n].imports.view_of(), "import"), (w.worlds[n].exports.view_of(), "export")] {
+                for e in entries {
+                    match e.item {
+                        .Function(f) => out.push("  $what func ${w.function_text(f)}\n"),
+                        .Type(t) => w.print_type(mut out, t, "  $what type "),
+                        .Interface(i) => {
+                            out.push("  $what interface ${w.key_name(e.key)}${if e.key is .Name(_) && !w.interfaces[i].name.is_empty() { " as ${w.interface_name(i)}" } else { "" }}\n")
+                            if w.interfaces[i].name.is_empty() { w.print_interface(mut out, i, "    ") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}

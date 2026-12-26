@@ -1,0 +1,466 @@
+namespace wit_bind
+
+priv const RESERVED: [str; 70] = [
+    "namespace", "priv", "fn", "struct", "enum", "const", "test", "requires", "ensures", "view", "mut", "move", "let", "if", "else", "match",
+    "loop", "for", "recur", "continue", "while", "return", "break", "region", "self", "Self", "true", "false", "assert", "fail", "try",
+    "provide", "scope", "fork", "all", "race", "quote", "race_ok", "with_timeout", "dyn", "buf", "simd", "String", "Substring", "is", "as",
+    "in", "where", "from", "needs", "fails", "catch", "extern", "service", "layer", "bundle", "default", "trait", "impl", "type", "linear",
+    "defer", "copy", "errdefer", "shareable", "pub", "prop", "str", "never", "union"
+]
+
+/// Names that mean something in the generated code when nothing stands before them.
+priv const TYPE_NAMES: [str; 11] = ["Self", "String", "Substring", "Option", "Result", "Vec", "Map", "Set", "Box", "Eq", "Show"]
+
+/// `get-count` as `get_count`, and `r#type` for a word of the language.
+fn snake(name: str) -> str {
+    let s = std.text.replace(std.text.ascii_lower_str(name), "-", "_")
+    for k in RESERVED { if k == s { return "r#$s" } }
+    s
+}
+
+/// `get-count` as `GetCount`.
+fn pascal(name: str) -> str {
+    let out = ""
+    let first = true
+    for c in name.chars() {
+        if c == '-' {
+            first = true
+            continue
+        }
+        let s = ""
+        s.push_char(c)
+        out.push(if first { std.text.ascii_upper_str(s) } else { std.text.ascii_lower_str(s) })
+        first = false
+    }
+    for k in TYPE_NAMES { if k == out { return "${out}_" } }
+    out
+}
+
+/// Which side of the world something is on.
+@derive(Copy, Eq, Show)
+enum Side { Import, Export }
+
+/// Functions that come or go together: an interface, or what stands in the world itself.
+struct Unit {
+    key: Key
+    interface: Option<u64>
+    side: Side
+    /// Where its types are, after the name of the package: `clocks.wall_clock`, or empty.
+    path: str
+    functions: Vec<Function>
+    /// The `@external-id` of its import or export.
+    external: str = ""
+}
+
+/// A world with what it is called in Blood.
+struct Plan {
+    wit: Wit
+    world: u64
+    /// The package with the types and services, `app_wit`.
+    root: str
+    /// The package that implements the exports, `app`.
+    user: str
+    /// The package that joins the two to the Component Model, `app_glue`.
+    glue: str
+    /// The struct of `user` that every export gets, `app.State`.
+    state: str = ""
+    units: Vec<Unit> = []
+    /// Where the types of each interface are, on either side.
+    places: Vec<(u64, str)> = []
+    /// The interfaces that the world exports.
+    exported: Vec<u64> = []
+    /// Those that it imports.
+    imported: Vec<u64> = []
+    /// The streams and futures that cross.
+    pipes: Vec<Pipe> = []
+    /// Functions that answer through `reply`, as the options name them.
+    replies: Vec<str> = []
+}
+
+fn dotted(a: str, b: str) -> str { if a.is_empty() || b.is_empty() { "$a$b" } else { "$a.$b" } }
+
+/// Where an interface is: `streams` for one beside the world, `io.streams` for one of another package.
+priv fn Plan.place_of(p: Plan, i: u64) -> str {
+    let face = p.wit.interfaces[i]
+    let home = p.wit.worlds[p.world].package
+    let name = snake(face.name)
+    if face.package == home { return name }
+    let own = p.wit.packages[face.package].name
+    let alike: u64 = 0
+    let same_space = true
+    for q in p.packages() {
+        if q == face.package { continue }
+        let other = p.wit.packages[q].name
+        if other.name == own.name {
+            alike += 1
+            if other.space == own.space { same_space = same_space && true } else { same_space = false }
+        }
+    }
+    // 同じ名前のパッケージが並ぶときだけ、作者名や版まで書く。
+    let package = if alike == 0 { snake(own.name) } else if !same_space && p.only_one(face.package) { snake("${own.space}-${own.name}") } else {
+        let version = std.text.replace(std.text.replace(std.text.replace(own.version, ".", "_"), "-", "_"), "+", "_")
+        "${snake("${own.space}-${own.name}")}_$version"
+    }
+    "$package.$name"
+}
+
+/// Whether no other package has the same space and name, in another version.
+priv fn Plan.only_one(p: Plan, package: u64) -> bool {
+    let own = p.wit.packages[package].name
+    for q in p.packages() {
+        let other = p.wit.packages[q].name
+        if q != package && other.space == own.space && other.name == own.name { return false }
+    }
+    true
+}
+
+/// The packages that the world takes interfaces from.
+priv fn Plan.packages(p: Plan) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let w = p.wit.worlds[p.world]
+    for entries in [w.imports.view_of(), w.exports.view_of()] {
+        for e in entries { if e.item is .Interface(i) && !out.contains(p.wit.interfaces[i].package) { out.push(p.wit.interfaces[i].package) } }
+    }
+    out
+}
+
+/// A copy of an interface with types of its own, for an import or export under another name.
+priv fn Plan.copy_interface(mut p: Plan, i: u64) -> u64 {
+    let copy = p.wit.interfaces[i].clone()
+    let id = p.wit.interfaces.len()
+    let types: Map<u64, u64> = Map.new()
+    let first = p.wit.types.len()
+    for (_, n) in copy.types {
+        let t = p.wit.types[n].clone()
+        t.owner = .Interface(id)
+        t.body = remap_body(t.body, types)
+        let _ = types.insert(n, p.wit.types.len())
+        p.wit.types.push(t)
+    }
+    for k in 0..copy.types.len() { copy.types[k].1 = first + k }
+    for f in mut copy.functions { f = remap_function(f, types) }
+    p.wit.interfaces.push(copy)
+    id
+}
+
+/// Gives every interface of the world its place.
+fn plan(wit: Wit, world: u64, name: str, user: str) -> Plan {
+    let p = Plan { wit: wit.clone(), world, root: "${name}_wit", user: user.clone(), glue: "${name}_glue" }
+    let w = wit.worlds[world].clone()
+    let own_imports = Unit { key: .Name(""), interface: .None, side: .Import, path: "", functions: [] }
+    let own_exports = Unit { key: .Name(""), interface: .None, side: .Export, path: "", functions: [] }
+    for (entries, side) in [(w.imports.view_of(), Side.Import), (w.exports.view_of(), Side.Export)] {
+        for e in entries {
+            match e.item {
+                .Function(f) => if side == .Import { own_imports.functions.push(f.clone()) } else { own_exports.functions.push(f.clone()) },
+                .Type(_) => {},
+                .Interface(i) => {
+                    let id = i
+                    let path = match e.key {
+                        .Interface(_) => p.place_of(i),
+                        .Name(given) => {
+                            if !wit.interfaces[i].name.is_empty() { id = p.copy_interface(i) }
+                            snake(given)
+                        }
+                    }
+                    if !p.places.any({ x => x.0 == id }) { p.places.push((id, path.clone())) }
+                    if side == .Import { p.imported.push(id) } else { p.exported.push(id) }
+                    p.units.push(Unit { key: e.key.clone(), interface: .Some(id), side, path, functions: p.wit.interfaces[id].functions.clone(), external: e.external.clone() })
+                }
+            }
+        }
+    }
+    p.units.push(own_imports)
+    p.units.push(own_exports)
+    p.find_pipes()
+    p
+}
+
+/// Whether the types of an interface are the ones of the side that is asked about.
+fn Plan.is_exported(p: Plan, owner: Owner, side: Side) -> bool { side == .Export && owner is .Interface(i) && p.exported.contains(i) }
+
+/// Where the types of `owner` are, after the name of the package.
+fn Plan.place(p: Plan, owner: Owner) -> str {
+    let .Interface(i) = owner else { return "" }
+    for (n, path) in p.places { if n == i { return path.clone() } }
+    // 使うだけの型の持ち主で、world には現れないもの。
+    p.place_of(i)
+}
+
+/// The resources that the user's package implements, in the order they first appear in the type.
+fn Plan.own_resources(p: Plan, ty: Type, side: Side) -> Vec<u64> {
+    let out: Vec<u64> = []
+    p.collect_resources(ty, side, mut out)
+    out
+}
+
+priv fn Plan.collect_resources(p: Plan, ty: Type, side: Side, mut out: Vec<u64>) {
+    match ty {
+        .List(t) | .Option(t) => p.collect_resources(t, side, mut out),
+        .Array { of, .. } => p.collect_resources(of, side, mut out),
+        .Result { ok, err } => {
+            if ok is .Some(t) { p.collect_resources(t, side, mut out) }
+            if err is .Some(t) { p.collect_resources(t, side, mut out) }
+        }
+        .Tuple(ts) => for t in ts { p.collect_resources(t, side, mut out) },
+        .Map { key: _, value } => p.collect_resources(value, side, mut out),
+        .Stream(t) | .Future(t) => if t is .Some(x) { p.collect_resources(x, side, mut out) },
+        .Own(n) | .Borrow(n) => {
+            let o = p.wit.origin(n)
+            if p.is_exported(p.wit.types[o].owner, side) && !out.contains(o) { out.push(o) }
+        }
+        .Named(n) => match p.wit.types[n].body {
+            .Alias(t) => p.collect_resources(t, side, mut out),
+            .Record(fs) => for f in fs { p.collect_resources(f.ty, side, mut out) },
+            .Variant(cs) => for c in cs { if c.ty is .Some(t) { p.collect_resources(t, side, mut out) } },
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+/// The name of a struct or enum in Blood, with its package and without its type arguments.
+fn Plan.type_name(p: Plan, n: u64, side: Side) -> str {
+    let t = p.wit.types[n]
+    let place = p.place(t.owner)
+    // 書き出す側のリソースを含む型は総称型になるので、取り込む側の同じ型とは別に置く。
+    let apart = side == .Export && t.owner is .Interface(i) && p.imported.contains(i) && !p.own_resources(.Named(n), side).is_empty()
+    "${dotted(dotted(p.root, if apart { "exports" } else { "" }), place)}.${pascal(t.name)}"
+}
+
+/// The name of a resource in Blood: of a type that the user's package has, or of a handle.
+fn Plan.resource_name(p: Plan, n: u64, side: Side) -> str {
+    let o = p.wit.origin(n)
+    let t = p.wit.types[o]
+    if p.is_exported(t.owner, side) { "${dotted(p.user, p.place(t.owner))}.${pascal(t.name)}" } else { p.type_name(o, side) }
+}
+
+/// The side that the types of its functions are on. What a world itself exports has the types that the world imports.
+fn Unit.types_from(u: Unit) -> Side { if u.interface is .Some(_) { u.side } else { .Import } }
+
+/// How a type is written down.
+@derive(Copy, Eq)
+enum How {
+    /// It belongs to whoever has it.
+    Owned
+    /// A parameter that is only read.
+    Param
+    /// Inside something that is only read.
+    Lent
+}
+
+/// The word as a part of a longer name, where nothing is taken.
+priv fn part(name: str) -> str {
+    let word = pascal(name)
+    if word.ends_with("_") { word[..word.len() - 1].clone() } else { word }
+}
+
+/// The name of a type, with its package before it when `detail` is 1, and its interface as well when it's 2.
+priv fn Plan.type_words(p: Plan, n: u64, detail: u64) -> str {
+    let t = p.wit.types[n]
+    let name = part(t.name)
+    if t.owner is .Interface(i) {
+        let of = p.wit.interfaces[i]
+        if detail > 1 { name = "${part(of.name)}$name" }
+        if detail > 0 { name = "${part(p.wit.packages[of.package].name.name)}$name" }
+    }
+    name
+}
+
+/// `stream<list<u8>>` as `StreamListU8`.
+fn Plan.pipe_words(p: Plan, ty: Type, detail: u64) -> str {
+    match ty {
+        .List(t) => "List${p.pipe_words(t, detail)}",
+        .Array { of, len } => "List${p.pipe_words(of, detail)}By$len",
+        .Option(t) => "Option${p.pipe_words(t, detail)}",
+        .Result { ok, err } => "Result${if ok is .Some(t) { p.pipe_words(t, detail) } else { "" }}${if err is .Some(t) { "Or${p.pipe_words(t, detail)}" } else { "" }}",
+        .Tuple(ts) => "Tuple${std.text.join([p.pipe_words(t, detail) for t in ts], "")}",
+        .Map { key, value } => "Map${p.pipe_words(key, detail)}${p.pipe_words(value, detail)}",
+        .Stream(t) => "Stream${if t is .Some(x) { p.pipe_words(x, detail) } else { "" }}",
+        .Future(t) => "Future${if t is .Some(x) { p.pipe_words(x, detail) } else { "" }}",
+        .Named(n) => match p.wit.types[n].body { .Alias(t) => p.pipe_words(t, detail), _ => p.type_words(n, detail) },
+        .Own(n) | .Borrow(n) => p.type_words(p.wit.origin(n), detail),
+        _ => part(p.wit.type_text(ty)),
+    }
+}
+
+/// The type in Blood. The resources in `open` are written as the type parameters that they are in a definition.
+fn Plan.blood_type(p: Plan, ty: Type, side: Side, how: How, open: bool = false) -> str {
+    let inner: How = if how == .Owned { .Owned } else { .Lent }
+    match ty {
+        .Bool => "bool",
+        .U8 => "u8",
+        .U16 => "u16",
+        .U32 => "u32",
+        .U64 => "u64",
+        .S8 => "i8",
+        .S16 => "i16",
+        .S32 => "i32",
+        .S64 => "i64",
+        .F32 => "f32",
+        .F64 => "f64",
+        .Char => "std.text.Char",
+        .Text => "str",
+        .ErrorContext => "${p.root}.ErrorContext",
+        .List(t) => {
+            let of = p.blood_type(t, side, inner, open)
+            if how == .Param { "[$of]" } else { "Vec<$of>" }
+        }
+        .Array { of, len } => if p.wit.owns(of) { "Vec<${p.blood_type(of, side, inner, open)}>" } else { "[${p.blood_type(of, side, inner, open)}; $len]" },
+        .Option(t) => "Option<${p.blood_type(t, side, inner, open)}>",
+        .Result { ok, err } => "Result<${p.opt_type(ok, side, inner, open)}, ${p.opt_type(err, side, inner, open)}>",
+        .Tuple(ts) => {
+            let parts = [p.blood_type(t, side, inner, open) for t in ts]
+            if parts.len() == 1 { "(${parts[0]},)" } else { "(${std.text.join(parts, ", ")})" }
+        }
+        .Map { key, value } => {
+            let k = p.blood_type(key, side, inner, open)
+            let v = p.blood_type(value, side, inner, open)
+            if p.wit.is_map(key, value) { "Map<$k, $v>" } else if how == .Param { "[($k, $v)]" } else { "Vec<($k, $v)>" }
+        }
+        .Stream(_) | .Future(_) => "${p.root}.${p.pipes[p.pipe_number(ty)].name}",
+        .Own(n) | .Borrow(n) => {
+            let o = p.wit.origin(n)
+            let name = if open && p.is_exported(p.wit.types[o].owner, side) { pascal(p.wit.types[o].name) } else { p.resource_name(o, side) }
+            if ty is .Borrow(_) && how != .Param { "view $name" } else { name }
+        }
+        .Named(n) => match p.wit.types[n].body {
+            .Alias(t) => p.blood_type(t, side, how, open),
+            _ => {
+                let own = p.own_resources(ty, side)
+                let args = [if open { pascal(p.wit.types[r].name) } else { p.resource_name(r, side) } for r in own]
+                if args.is_empty() { p.type_name(n, side) } else { "${p.type_name(n, side)}<${std.text.join(args, ", ")}>" }
+            }
+        },
+    }
+}
+
+fn Plan.opt_type(p: Plan, ty: Option<Type>, side: Side, how: How, open: bool = false) -> str { match ty { .Some(t) => p.blood_type(t, side, how, open), .None => "()" } }
+
+/// Whether `result<_, E>` becomes `fails { E }`: only a struct or enum that owns nothing which has to be given up can be
+/// raised.
+fn Plan.fails_with(p: Plan, result: Option<Type>, side: Side) -> Option<(Option<Type>, u64)> {
+    let .Some(ty) = result else { return .None }
+    let .Result { ok, err } = p.wit.behind(ty) else { return .None }
+    let .Some(e) = err else { return .None }
+    let .Named(n) = p.wit.behind(e) else { return .None }
+    if p.wit.owns(e) || !p.own_resources(e, side).is_empty() { return .None }
+    .Some((ok.clone(), n))
+}
+
+/// `name`, or that with `_` behind it when it is taken.
+fn unique(mut taken: Set<str>, name: str) -> str {
+    let out = name.clone()
+    while !taken.insert(out.clone()) {
+        if out.starts_with("r#") { out = out[2..].clone() }
+        out.push("_")
+    }
+    out
+}
+
+/// The resource that a function belongs to.
+fn Function.resource(f: Function) -> Option<u64> { match f.kind { .Free => .None, .Method(n) | .Static(n) | .Constructor(n) => .Some(n) } }
+
+/// What stands behind the last dot, or everything.
+fn after_dot(name: str) -> str {
+    let at = try name.rfind(".")
+    if at is .Ok(n) { name[n + 1..].clone() } else { name.clone() }
+}
+
+/// What stands before the last dot, or nothing.
+fn before_dot(name: str) -> str { name[..name.rfind(".") ?? 0].clone() }
+
+/// What a function is called in its interface or on its resource, in WIT but with `set-` for a setter.
+fn Function.plain_name(f: Function) -> str {
+    if f.kind is .Constructor(_) { return "new" }
+    let name = after_marks(f.name).to_owned()
+    let own = after_dot(name)
+    if f.accessor == .Set { "set-$own" } else { own }
+}
+
+/// What each function of the unit is called in Blood: on its resource, or beside the types.
+fn Plan.names(p: Plan, u: Unit) -> Vec<str> {
+    let taken: Map<u64, Set<str>> = Map.new()
+    let free: Set<str> = []
+    let out: Vec<str> = []
+    for f in u.functions {
+        let name = snake(f.plain_name())
+        let .Some(r) = f.resource() else {
+            out.push(unique(mut free, name))
+            continue
+        }
+        let names: Set<str> = ["drop", "clone", "copy", "to_owned"]
+        if u.side == .Import { for k in ["handle", "from_handle", "into_handle"] { let _ = names.insert(k.clone()) } }
+        if (try taken.get(r)) is .Ok(t) { names = t.clone() }
+        out.push(unique(mut names, name))
+        let _ = taken.insert(r, names)
+    }
+    out
+}
+
+/// What each function of the unit is called in the service, and the ones that give up a resource after them.
+fn Plan.operations(p: Plan, u: Unit) -> Vec<str> {
+    let taken: Set<str> = []
+    let out: Vec<str> = []
+    for f in u.functions { if f.kind is .Free { let _ = taken.insert(snake(f.plain_name())) } }
+    let own: Set<str> = []
+    for f in u.functions {
+        let name = snake(f.plain_name())
+        out.push(match f.resource() { .Some(r) => unique(mut taken, bare_words("${snake(p.wit.types[r].name)}_$name")), .None => unique(mut own, name) })
+    }
+    for r in p.resources(u) { out.push(unique(mut taken, bare_words("${snake(p.wit.types[r].name)}_drop"))) }
+    out
+}
+
+/// A name that was put together, without the marks of its parts.
+fn bare_words(name: str) -> str { std.text.replace(name, "r#", "") }
+
+/// The resources that are declared where the functions of the unit are.
+fn Plan.resources(p: Plan, u: Unit) -> Vec<u64> {
+    let types: Vec<u64> = []
+    if u.interface is .Some(i) { types = [t.1 for t in p.wit.interfaces[i].types] } else if u.side == .Import {
+        for e in p.wit.worlds[p.world].imports { if e.item is .Type(n) { types.push(n) } }
+    }
+    [n for n in types if p.wit.types[n].body is .Resource]
+}
+
+/// The service with the functions of an import.
+fn Plan.service(p: Plan, u: Unit) -> str {
+    let name = dotted(p.root, before_dot(u.path))
+    let last = if u.interface is .Some(_) { pascal(std.text.replace(bare_words(after_dot(u.path)), "_", "-")) } else { "Imports" }
+    // world そのものに置かれた型と同じ名前になることがある。
+    for t in p.wit.types { if t.owner == .World(p.world) && pascal(t.name) == last { return "$name.${last}_" } }
+    "$name.$last"
+}
+
+/// The error type and the rest of the result when the function raises its failure, or the whole result.
+struct Outcome { value: Option<Type>, error: Option<Type> }
+
+fn Plan.outcome(p: Plan, f: Function, side: Side) -> Outcome {
+    match p.fails_with(f.result, side) {
+        .Some((ok, n)) => Outcome { value: ok.clone(), error: .Some(.Named(n)) },
+        .None => Outcome { value: f.result.clone(), error: .None },
+    }
+}
+
+/// What follows the parameters in a declaration, with `needs` where it belongs.
+fn Plan.returns(p: Plan, f: Function, side: Side, needs: str) -> str {
+    let o = p.outcome(f, side)
+    let out = if o.value is .Some(t) { " -> ${p.blood_type(t, side, .Owned)}" } else { "" }
+    if !needs.is_empty() { out.push(" needs { $needs }") }
+    if o.error is .Some(e) { out.push(" fails { ${p.blood_type(e, side, .Owned)} }") }
+    out
+}
+
+/// A parameter with its type. One that owns something that has to be given up is taken over.
+fn Plan.param(p: Plan, name: str, ty: Type, side: Side) -> str {
+    if p.wit.owns(ty) { "move $name: ${p.blood_type(ty, side, .Owned)}" } else { "$name: ${p.blood_type(ty, side, .Param)}" }
+}
+
+/// What the parameters are called, with `this` for the resource of a method.
+fn param_names(f: Function) -> Vec<str> {
+    let taken: Set<str> = []
+    let out: Vec<str> = []
+    for i in 0..f.params.len() { out.push(unique(mut taken, if i == 0 && f.kind is .Method(_) { "this" } else { snake(f.params[i].name) })) }
+    out
+}

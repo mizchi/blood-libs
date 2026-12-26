@@ -1,0 +1,962 @@
+namespace wit_bind
+
+/// The sections of a component. Those of one kind that follow each other become one.
+priv struct Sections { out: std.bytes.Bytes, id: u8 = 255, count: u64 = 0, items: std.bytes.Bytes }
+
+priv fn Sections.new() -> Sections {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\0asm\x0d\0\x01\0")
+    Sections { out, items: std.bytes.Bytes.new() }
+}
+
+priv fn Sections.flush(mut s: Sections) {
+    if s.count == 0 { return }
+    let body = std.bytes.Bytes.new()
+    push_number(mut body, s.count)
+    body.push_bytes(s.items.view_of())
+    push_section(mut s.out, s.id, body.view_of())
+    s.count = 0
+    s.items = std.bytes.Bytes.new()
+}
+
+priv fn Sections.add(mut s: Sections, id: u8, item: [u8]) {
+    if s.id != id { s.flush() }
+    s.id = id
+    s.count += 1
+    s.items.push_bytes(item)
+}
+
+/// A module or a component, which has a section of its own.
+priv fn Sections.whole(mut s: Sections, id: u8, body: [u8]) {
+    s.flush()
+    push_section(mut s.out, id, body)
+}
+
+/// What types are written for.
+@derive(Copy, Eq)
+priv enum Level {
+    /// The component itself.
+    Root
+    /// The type of an instance that is imported.
+    Face
+    /// The component inside this one that gives an exported interface the names of its types.
+    Inner
+}
+
+/// A place where types have numbers of their own.
+priv struct Space {
+    place: Level
+    sections: Sections
+    /// The parts of an instance type.
+    parts: std.bytes.Bytes
+    count: u64 = 0
+    types: u64 = 0
+    /// Types with a name. In the component itself, `2 * n + 1` is the type `n` of an exported interface.
+    known: Map<u64, u64> = Map.new()
+    others: Map<str, u64> = Map.new()
+    /// The interface that is written here.
+    own: Option<u64> = .None
+    /// Whether a type with a name is made known under it.
+    named: bool = true
+    /// In `Inner`, whether that is by an export. What is imported is kept in `asked`.
+    exports: bool = false
+    asked: Vec<(str, u64)> = []
+}
+
+priv fn Space.new(place: Level, own: Option<u64>) -> Space { Space { place, sections: Sections.new(), parts: std.bytes.Bytes.new(), own } }
+
+priv struct Encoder {
+    plan: Plan
+    made: Made
+    spaces: Vec<Space>
+    /// The instance of each interface, for either side.
+    imported: Map<u64, u64> = Map.new()
+    exported: Map<u64, u64> = Map.new()
+    /// The functions that stand in the world itself.
+    functions: Map<str, u64> = Map.new()
+    /// Whether types are looked for on the side of the exports.
+    side: Side = .Import
+    func: u64 = 0
+    instance: u64 = 0
+    component: u64 = 0
+    core_func: u64 = 0
+    core_instance: u64 = 0
+    core_module: u64 = 0
+}
+
+fn bytes(b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b)
+    out
+}
+
+/// `head` and a number after it.
+fn with_number(head: [u8], n: u64) -> std.bytes.Bytes {
+    let out = bytes(head)
+    push_number(mut out, n)
+    out
+}
+
+/// A name as an import or export has it.
+priv fn push_extern(mut w: std.bytes.Bytes, name: str, implements: str = "", external: str = "") {
+    if implements.is_empty() && external.is_empty() {
+        w.push_byte(0)
+        push_name(mut w, name)
+        return
+    }
+    w.push_byte(2)
+    push_name(mut w, name)
+    push_number(mut w, if implements.is_empty() || external.is_empty() { 1 } else { 2 })
+    if !implements.is_empty() {
+        w.push_byte(0)
+        push_name(mut w, implements)
+    }
+    if !external.is_empty() {
+        w.push_byte(2)
+        push_name(mut w, external)
+    }
+}
+
+// ---- Types
+
+/// Adds a type to the space and gives its number.
+priv fn Encoder.define(mut e: Encoder, s: u64, ty: [u8]) -> u64 {
+    if e.spaces[s].place == .Face {
+        e.spaces[s].parts.push_byte(1)
+        e.spaces[s].parts.push_bytes(ty)
+        e.spaces[s].count += 1
+    } else { e.spaces[s].sections.add(7, ty) }
+    e.spaces[s].types += 1
+    e.spaces[s].types - 1
+}
+
+/// The number of a type of an instance that the component has.
+priv fn Encoder.alias_type(mut e: Encoder, instance: u64, name: str) -> u64 {
+    let a = with_number([3, 0], instance)
+    push_name(mut a, name)
+    e.spaces[0].sections.add(6, a.view_of())
+    e.spaces[0].types += 1
+    e.spaces[0].types - 1
+}
+
+/// The number of the type `n` in the component itself.
+priv fn Encoder.root_type(mut e: Encoder, n: u64) -> u64 { e.named_type(0, n) }
+
+/// Whether the type belongs to an interface that is exported, as seen from the current side.
+priv fn Encoder.is_own(e: Encoder, n: u64) -> bool { e.plan.is_exported(e.plan.wit.types[n].owner, e.side) }
+
+priv fn Encoder.named_type(mut e: Encoder, s: u64, n: u64) -> u64 {
+    let t = e.plan.wit.types[n].clone()
+    let place = e.spaces[s].place
+    let key = if place == .Root && e.is_own(n) { 2 * n + 1 } else { 2 * n }
+    if (try e.spaces[s].known.get(key)) is .Ok(i) { return i }
+    if t.owner is .Interface(i) && e.spaces[s].own != .Some(i) && place != .Inner {
+        let found = if e.is_own(n) { try e.exported.get(i) } else { try e.imported.get(i) }
+        if found is .Ok(instance) {
+            let index = if place == .Root { e.alias_type(instance, t.name) } else { e.root_type(n) }
+            if place == .Face {
+                // 一つ外側の番号の型を、この中でも使えるようにする。
+                e.spaces[s].parts.push_bytes([2, 3, 2, 1])
+                push_number(mut e.spaces[s].parts, index)
+                e.spaces[s].count += 1
+                e.spaces[s].types += 1
+                index = e.spaces[s].types - 1
+            }
+            let _ = e.spaces[s].known.insert(key, index)
+            return index
+        }
+    }
+    let index: u64 = 0
+    if t.body is .Resource { index = e.expose(s, t.name, .None) } else {
+        let whole = e.body_type(s, n)
+        index = if e.spaces[s].named { e.expose(s, t.name, .Some(whole)) } else { whole }
+    }
+    let _ = e.spaces[s].known.insert(key, index)
+    index
+}
+
+/// Makes a type known under its name, or a new resource when there is no type.
+priv fn Encoder.expose(mut e: Encoder, s: u64, name: str, index: Option<u64>) -> u64 {
+    let bound = match index { .Some(i) => with_number([3, 0], i), .None => bytes([3, 1]) }
+    let item = std.bytes.Bytes.new()
+    match e.spaces[s].place {
+        .Face => {
+            e.spaces[s].parts.push_byte(4)
+            push_extern(mut e.spaces[s].parts, name)
+            e.spaces[s].parts.push_bytes(bound.view_of())
+            e.spaces[s].count += 1
+        }
+        .Root => {
+            push_extern(mut item, name)
+            item.push_bytes(bound.view_of())
+            e.spaces[s].sections.add(10, item.view_of())
+        }
+        .Inner => if e.spaces[s].exports {
+            push_extern(mut item, name)
+            item.push_byte(3)
+            push_number(mut item, index ?? 0)
+            item.push_byte(0)
+            e.spaces[s].sections.add(11, item.view_of())
+        } else {
+            let unique = "import-type-$name"
+            let n: u64 = 0
+            while e.spaces[s].asked.any({ x => x.0 == unique }) {
+                unique = "import-type-$name$n"
+                n += 1
+            }
+            push_extern(mut item, unique)
+            item.push_bytes(bound.view_of())
+            e.spaces[s].sections.add(10, item.view_of())
+            e.spaces[s].asked.push((unique, e.spaces[s].types))
+        }
+    }
+    e.spaces[s].types += 1
+    e.spaces[s].types - 1
+}
+
+/// Adds what a type with a name stands for.
+priv fn Encoder.body_type(mut e: Encoder, s: u64, n: u64) -> u64 {
+    let w = std.bytes.Bytes.new()
+    match e.plan.wit.types[n].body.clone() {
+        .Alias(t) => {
+            let v = e.value_type(s, t)
+            // 数や文字列の別名も、番号のある型にする。
+            if is_simple(e.plan.wit, t) { return e.define(s, v.view_of()) }
+            return e.type_number(s, t)
+        }
+        .Record(fs) => {
+            w.push_byte(0x72)
+            push_number(mut w, fs.len())
+            for f in fs {
+                push_name(mut w, f.name)
+                w.push_bytes(e.value_type(s, f.ty).view_of())
+            }
+        }
+        .Variant(cs) => {
+            w.push_byte(0x71)
+            push_number(mut w, cs.len())
+            for c in cs {
+                push_name(mut w, c.name)
+                e.push_opt(s, mut w, c.ty)
+                w.push_byte(0)
+            }
+        }
+        .Flags(fs) => {
+            w.push_byte(0x6e)
+            push_number(mut w, fs.len())
+            for f in fs { push_name(mut w, f.name) }
+        }
+        .Enum(cs) => {
+            w.push_byte(0x6d)
+            push_number(mut w, cs.len())
+            for c in cs { push_name(mut w, c.name) }
+        }
+        .Resource => {}
+    }
+    e.define(s, w.view_of())
+}
+
+priv fn is_simple(w: Wit, ty: Type) -> bool { simple_code(ty) is .Some(_) }
+
+priv fn simple_code(ty: Type) -> Option<u8> {
+    match ty {
+        .Bool => .Some(0x7f),
+        .S8 => .Some(0x7e),
+        .U8 => .Some(0x7d),
+        .S16 => .Some(0x7c),
+        .U16 => .Some(0x7b),
+        .S32 => .Some(0x7a),
+        .U32 => .Some(0x79),
+        .S64 => .Some(0x78),
+        .U64 => .Some(0x77),
+        .F32 => .Some(0x76),
+        .F64 => .Some(0x75),
+        .Char => .Some(0x74),
+        .Text => .Some(0x73),
+        .ErrorContext => .Some(0x64),
+        _ => .None,
+    }
+}
+
+priv fn Encoder.push_opt(mut e: Encoder, s: u64, mut w: std.bytes.Bytes, ty: Option<Type>) {
+    match ty {
+        .Some(t) => {
+            w.push_byte(1)
+            w.push_bytes(e.value_type(s, t).view_of())
+        }
+        .None => w.push_byte(0),
+    }
+}
+
+/// A type where a value is: one of the simple ones, or a number.
+priv fn Encoder.value_type(mut e: Encoder, s: u64, ty: Type) -> std.bytes.Bytes {
+    if simple_code(ty) is .Some(b) { return bytes([b]) }
+    let n = e.type_number(s, ty)
+    let out = std.bytes.Bytes.new()
+    push_constant(mut out, n)
+    out
+}
+
+/// The number of a type that isn't a simple one.
+priv fn Encoder.type_number(mut e: Encoder, s: u64, ty: Type) -> u64 {
+    if ty is .Named(n) { return e.named_type(s, n) }
+    let key = "${e.side} $ty"
+    if (try e.spaces[s].others.get(key)) is .Ok(i) { return i }
+    let w = std.bytes.Bytes.new()
+    match ty {
+        .List(t) => {
+            w.push_byte(0x70)
+            w.push_bytes(e.value_type(s, t).view_of())
+        }
+        .Array { of, len } => {
+            w.push_byte(0x67)
+            w.push_bytes(e.value_type(s, of).view_of())
+            push_number(mut w, len.to_u64())
+        }
+        .Option(t) => {
+            w.push_byte(0x6b)
+            w.push_bytes(e.value_type(s, t).view_of())
+        }
+        .Result { ok, err } => {
+            w.push_byte(0x6a)
+            e.push_opt(s, mut w, ok)
+            e.push_opt(s, mut w, err)
+        }
+        .Tuple(ts) => {
+            w.push_byte(0x6f)
+            push_number(mut w, ts.len())
+            for t in ts { w.push_bytes(e.value_type(s, t).view_of()) }
+        }
+        .Map { key: k, value } => {
+            w.push_byte(0x63)
+            w.push_bytes(e.value_type(s, k).view_of())
+            w.push_bytes(e.value_type(s, value).view_of())
+        }
+        .Stream(t) => {
+            w.push_byte(0x66)
+            e.push_opt(s, mut w, t)
+        }
+        .Future(t) => {
+            w.push_byte(0x65)
+            e.push_opt(s, mut w, t)
+        }
+        .Own(n) => {
+            w.push_byte(0x69)
+            push_number(mut w, e.named_type(s, n))
+        }
+        .Borrow(n) => {
+            w.push_byte(0x68)
+            push_number(mut w, e.named_type(s, n))
+        }
+        _ => {}
+    }
+    let index = e.define(s, w.view_of())
+    let _ = e.spaces[s].others.insert(key, index)
+    index
+}
+
+priv fn Encoder.function_type(mut e: Encoder, s: u64, f: Function) -> u64 {
+    let w = bytes([if f.is_async { 0x43u8 } else { 0x40 }])
+    push_number(mut w, f.params.len())
+    for p in f.params {
+        push_name(mut w, p.name)
+        w.push_bytes(e.value_type(s, p.ty).view_of())
+    }
+    match f.result {
+        .Some(t) => {
+            w.push_byte(0)
+            w.push_bytes(e.value_type(s, t).view_of())
+        }
+        .None => w.push_bytes([1, 0]),
+    }
+    let key = std.enc.hex_str(w.view_of())
+    if (try e.spaces[s].others.get(key)) is .Ok(i) { return i }
+    let index = e.define(s, w.view_of())
+    let _ = e.spaces[s].others.insert(key, index)
+    index
+}
+
+// ---- What the program uses
+
+priv fn Plan.reach(p: Plan, ty: Type, mut live: Set<u64>) {
+    match ty {
+        .Named(n) | .Own(n) | .Borrow(n) => {
+            if !live.insert(n) { return }
+            match p.wit.types[n].body {
+                .Alias(t) => p.reach(t, mut live),
+                .Record(fs) => for f in fs { p.reach(f.ty, mut live) },
+                .Variant(cs) => for c in cs { if c.ty is .Some(t) { p.reach(t, mut live) } },
+                _ => {}
+            }
+        }
+        .List(t) | .Option(t) => p.reach(t, mut live),
+        .Array { of, .. } => p.reach(of, mut live),
+        .Tuple(ts) => for t in ts { p.reach(t, mut live) },
+        .Map { key, value } => {
+            p.reach(key, mut live)
+            p.reach(value, mut live)
+        }
+        .Result { ok, err } => {
+            if ok is .Some(t) { p.reach(t, mut live) }
+            if err is .Some(t) { p.reach(t, mut live) }
+        }
+        .Stream(t) | .Future(t) => if t is .Some(x) { p.reach(x, mut live) },
+        _ => {}
+    }
+}
+
+priv fn Plan.reach_function(p: Plan, f: Function, mut live: Set<u64>) {
+    for q in f.params { p.reach(q.ty, mut live) }
+    if f.result is .Some(t) { p.reach(t, mut live) }
+}
+
+// ---- Core functions
+
+/// Adds a definition that makes a core function.
+priv fn Encoder.canon(mut e: Encoder, item: [u8]) -> u64 {
+    e.spaces[0].sections.add(8, item)
+    e.core_func += 1
+    e.core_func - 1
+}
+
+/// The number of something that a core instance exports.
+priv fn Encoder.core_alias(mut e: Encoder, sort: u8, instance: u64, name: str) -> u64 {
+    let a = with_number([0, sort, 1], instance)
+    push_name(mut a, name)
+    e.spaces[0].sections.add(6, a.view_of())
+    if sort != 0 { return 0 }
+    e.core_func += 1
+    e.core_func - 1
+}
+
+priv fn Encoder.core_module(mut e: Encoder, module: [u8]) -> u64 {
+    e.spaces[0].sections.whole(1, module)
+    e.core_module += 1
+    e.core_module - 1
+}
+
+/// An instance of a core module, which is given instances under names.
+priv fn Encoder.instantiate(mut e: Encoder, module: u64, args: [(str, u64)]) -> u64 {
+    let w = with_number([0], module)
+    push_number(mut w, args.len())
+    for (name, i) in args {
+        push_name(mut w, name)
+        w.push_byte(0x12)
+        push_number(mut w, i)
+    }
+    e.spaces[0].sections.add(2, w.view_of())
+    e.core_instance += 1
+    e.core_instance - 1
+}
+
+/// An instance made of functions, and of a table when there is one.
+priv fn Encoder.bundle(mut e: Encoder, items: [(str, u8, u64)]) -> u64 {
+    let w = with_number([1], items.len())
+    for (name, sort, i) in items {
+        push_name(mut w, name)
+        w.push_byte(sort)
+        push_number(mut w, i)
+    }
+    e.spaces[0].sections.add(2, w.view_of())
+    e.core_instance += 1
+    e.core_instance - 1
+}
+
+/// A function that has to exist before the module does, though it needs the module's memory or is in it. It goes through
+/// a table that is filled afterwards.
+priv struct Late { params: Vec<Core>, results: Vec<Core>, what: LateWhat }
+@derive(Copy)
+priv enum LateWhat { Link(u64), Drop(u64) }
+
+priv fn core_code(c: Core) -> u8 { match c { .I32 => 0x7f, .I64 => 0x7e, .F32 => 0x7d, .F64 => 0x7c } }
+
+priv fn push_signature(mut w: std.bytes.Bytes, l: Late) {
+    w.push_byte(0x60)
+    push_number(mut w, l.params.len())
+    for c in l.params { w.push_byte(core_code(c)) }
+    push_number(mut w, l.results.len())
+    for c in l.results { w.push_byte(core_code(c)) }
+}
+
+/// The module with a function for each, which calls what the table has at its place.
+priv fn table_module(late: [Late]) -> std.bytes.Bytes {
+    let types = with_number([], late.len())
+    let list = with_number([], late.len())
+    let exports = with_number([], late.len() + 1)
+    let code = with_number([], late.len())
+    for i in 0..late.len() {
+        push_signature(mut types, late[i])
+        push_number(mut list, i)
+        push_name(mut exports, "$i")
+        exports.push_byte(0)
+        push_number(mut exports, i)
+        let c = bytes([0])
+        for k in 0..late[i].params.len() {
+            c.push_byte(0x20)
+            push_number(mut c, k)
+        }
+        c.push_byte(0x41)
+        push_constant(mut c, i)
+        c.push_byte(0x11)
+        push_number(mut c, i)
+        c.push_bytes([0, 0x0b])
+        push_number(mut code, c.len())
+        code.push_bytes(c.view_of())
+    }
+    push_name(mut exports, "t")
+    exports.push_bytes([1, 0])
+    let table = bytes([1, 0x70, 1])
+    push_number(mut table, late.len())
+    push_number(mut table, late.len())
+    let out = bytes(b"\0asm\x01\0\0\0")
+    push_section(mut out, 1, types.view_of())
+    push_section(mut out, 3, list.view_of())
+    push_section(mut out, 4, table.view_of())
+    push_section(mut out, 7, exports.view_of())
+    push_section(mut out, 10, code.view_of())
+    out
+}
+
+/// The module that fills the table when it's instantiated.
+priv fn filling_module(late: [Late]) -> std.bytes.Bytes {
+    let types = with_number([], late.len())
+    let imports = with_number([], late.len() + 1)
+    let elements = bytes([1, 0, 0x41, 0, 0x0b])
+    push_number(mut elements, late.len())
+    for i in 0..late.len() {
+        push_signature(mut types, late[i])
+        push_name(mut imports, "")
+        push_name(mut imports, "$i")
+        imports.push_byte(0)
+        push_number(mut imports, i)
+        push_number(mut elements, i)
+    }
+    push_name(mut imports, "")
+    push_name(mut imports, "t")
+    imports.push_bytes([1, 0x70, 1])
+    push_number(mut imports, late.len())
+    push_number(mut imports, late.len())
+    let out = bytes(b"\0asm\x01\0\0\0")
+    push_section(mut out, 1, types.view_of())
+    push_section(mut out, 2, imports.view_of())
+    push_section(mut out, 9, elements.view_of())
+    out
+}
+
+// ---- The component
+
+priv fn push_options(mut w: std.bytes.Bytes, memory: bool, realloc: Option<u64>, post: Option<u64>, parallel: bool = false, callback: Option<u64> = .None) {
+    let count: u64 = 0
+    for here in [memory || realloc is .Some(_), realloc is .Some(_), post is .Some(_), parallel, callback is .Some(_)] { if here { count += 1 } }
+    push_number(mut w, count)
+    if memory || realloc is .Some(_) { w.push_bytes([3, 0]) }
+    if realloc is .Some(f) {
+        w.push_byte(4)
+        push_number(mut w, f)
+    }
+    if post is .Some(f) {
+        w.push_byte(5)
+        push_number(mut w, f)
+    }
+    if parallel { w.push_byte(6) }
+    if callback is .Some(f) {
+        w.push_byte(7)
+        push_number(mut w, f)
+    }
+}
+
+/// The parameters and results of the core function for a link that needs the module's memory, and whether it needs some for
+/// what it gives.
+priv fn Encoder.needs_memory(e: Encoder, link: Link) -> Option<(Vec<Core>, Vec<Core>, bool)> {
+    match link {
+        .Call { unit, function } => {
+            let f = e.plan.units[unit].functions[function]
+            let (memory, back) = e.plan.memory_use(f)
+            let shape = e.plan.wit.shape(f, false)
+            if memory { .Some((shape.params, shape.results, back)) } else { .None }
+        }
+        .Answer { unit, function } => .Some((e.plan.wit.answer_shape(e.plan.units[unit].functions[function]).params, [], false)),
+        .Pipe { what: .Read, pipe } => .Some((if e.plan.pipes[pipe].future { [Core.I32, .I32] } else { [Core.I32, .I32, .I32] }, [.I32], e.plan.pipes[pipe].of is .Some(t) && e.plan.wit.points(t))),
+        .Pipe { what: .Write, pipe } => .Some((if e.plan.pipes[pipe].future { [Core.I32, .I32] } else { [Core.I32, .I32, .I32] }, [.I32], false)),
+        .Task(.Wait) | .Task(.NewError) => .Some(([.I32, .I32], [.I32], false)),
+        .Task(.ErrorText) => .Some(([.I32, .I32], [], true)),
+        _ => .None,
+    }
+}
+
+/// The number of the type of a stream or a future, for the functions that deal with it.
+priv fn Encoder.pipe_type(mut e: Encoder, pipe: u64) -> u64 {
+    let ty = e.plan.pipes[pipe].ty.clone()
+    let live: Set<u64> = []
+    e.plan.reach(ty, mut live)
+    // 型の持ち主を取り込んでいなければ、書き出す側の型を、名前を付けずに書く。
+    for n in live.items_view() { if e.plan.wit.types[n].owner is .Interface(i) && (try e.imported.get(i)) is .Err(_) { e.side = .Export } }
+    let index = e.unnamed(ty, .None)
+    e.side = .Import
+    index
+}
+
+/// The number of a type that isn't made known under a name.
+priv fn Encoder.unnamed(mut e: Encoder, ty: Type, own: Option<u64>) -> u64 {
+    let named = e.spaces[0].named
+    e.spaces[0].named = named && e.side == .Import
+    e.spaces[0].own = own
+    let index = e.type_number(0, ty)
+    e.spaces[0].named = named
+    e.spaces[0].own = .None
+    index
+}
+
+/// Whether a function gives memory to its caller, and whether it's given some: for the options of an import.
+priv fn Plan.memory_use(p: Plan, f: Function) -> (bool, bool) {
+    let shape = p.wit.shape(f, false)
+    let back = f.result is .Some(t) && p.wit.points(t)
+    (shape.params_in_memory || shape.result_in_memory || back || f.params.any({ q => p.wit.points(q.ty) }), back)
+}
+
+/// Whether what the link gives can come at any time.
+priv fn waits(e: Encoder, link: Link) -> bool {
+    match link {
+        .Call { unit, function } => e.plan.units[unit].functions[function].is_async,
+        .Pipe { .. } => true,
+        _ => false,
+    }
+}
+
+/// Writes the imports that the module or the exports use.
+priv fn Encoder.imports(mut e: Encoder, wants: [u64]) {
+    let used: Set<(u64, u64)> = []
+    let live: Set<u64> = []
+    for k in wants {
+        match e.made.links[k] {
+            .Call { unit, function } => {
+                let _ = used.insert((unit, function))
+                e.plan.reach_function(e.plan.units[unit].functions[function], mut live)
+            }
+            .Drop { resource, own: _ } => { let _ = live.insert(resource) },
+            .Pipe { what: _, pipe } => e.plan.reach(e.plan.pipes[pipe].ty, mut live),
+            _ => {}
+        }
+    }
+    for u in e.plan.units {
+        if u.side == .Import { continue }
+        for f in u.functions { e.plan.reach_function(f, mut live) }
+        if u.interface is .Some(i) { for (_, n) in e.plan.wit.interfaces[i].types { e.plan.reach(.Named(n), mut live) } }
+    }
+    for k in 0..e.plan.units.len() {
+        let u = e.plan.units[k].clone()
+        let .Some(i) = u.interface else { continue }
+        if u.side == .Export { continue }
+        let face = e.plan.wit.interfaces[i].clone()
+        e.spaces.push(Space.new(.Face, .Some(i)))
+        for (_, n) in face.types { if live.contains(n) { let _ = e.named_type(1, n) } }
+        for j in 0..u.functions.len() {
+            if !used.contains((k, j)) { continue }
+            let f = u.functions[j].clone()
+            let ty = e.function_type(1, f)
+            e.spaces[1].parts.push_byte(4)
+            push_extern(mut e.spaces[1].parts, f.name, "", f.external)
+            e.spaces[1].parts.push_byte(1)
+            push_number(mut e.spaces[1].parts, ty)
+            e.spaces[1].count += 1
+        }
+        let .Ok(space) = (try e.spaces.pop()) else { continue }
+        if space.count == 0 { continue }
+        let ty = with_number([0x42], space.count)
+        ty.push_bytes(space.parts.view_of())
+        let index = e.define(0, ty.view_of())
+        let item = std.bytes.Bytes.new()
+        push_extern(mut item, e.plan.wit.key_name(u.key), if u.key is .Name(_) { e.plan.wit.interface_name(i) } else { "" }, u.external)
+        item.push_byte(5)
+        push_number(mut item, index)
+        e.spaces[0].sections.add(10, item.view_of())
+        let _ = e.imported.insert(i, e.instance)
+        e.instance += 1
+    }
+    for entry in e.plan.wit.worlds[e.plan.world].imports.clone() { if entry.item is .Type(n) && live.contains(n) { let _ = e.root_type(n) } }
+    for k in 0..e.plan.units.len() {
+        let u = e.plan.units[k].clone()
+        if u.interface is .Some(_) || u.side == .Export { continue }
+        for j in 0..u.functions.len() {
+            if !used.contains((k, j)) { continue }
+            let f = u.functions[j].clone()
+            let ty = e.function_type(0, f)
+            let item = std.bytes.Bytes.new()
+            push_extern(mut item, f.name, "", f.external)
+            item.push_byte(1)
+            push_number(mut item, ty)
+            e.spaces[0].sections.add(10, item.view_of())
+            let _ = e.functions.insert(f.name, e.func)
+            e.func += 1
+        }
+    }
+}
+
+/// The core function for `link`, with the module's memory when it's there.
+priv fn Encoder.lower(mut e: Encoder, link: Link, realloc: Option<u64>) -> u64 {
+    match link {
+        .Call { unit, function } => {
+            let u = e.plan.units[unit].clone()
+            let f = u.functions[function].clone()
+            let index: u64 = 0
+            if u.interface is .Some(i) {
+                let a = with_number([1, 0], e.imported.get(i) ?? 0)
+                push_name(mut a, f.name)
+                e.spaces[0].sections.add(6, a.view_of())
+                index = e.func
+                e.func += 1
+            } else { index = e.functions.get(f.name) ?? 0 }
+            let (memory, back) = e.plan.memory_use(f)
+            let w = with_number([1, 0], index)
+            push_options(mut w, memory, if back { realloc } else { .None }, .None, f.is_async)
+            e.canon(w.view_of())
+        }
+        .Answer { unit, function } => {
+            let u = e.plan.units[unit].clone()
+            let w = bytes([9])
+            if u.functions[function].result is .Some(t) {
+                w.push_byte(0)
+                e.side = u.types_from()
+                if simple_code(t) is .Some(b) { w.push_byte(b) } else { push_constant(mut w, e.unnamed(t, u.interface)) }
+                e.side = .Import
+            } else { w.push_bytes([1, 0]) }
+            push_options(mut w, true, .None, .None)
+            e.canon(w.view_of())
+        }
+        .Pipe { what, pipe } => {
+            let future = e.plan.pipes[pipe].future
+            let first: u8 = match what { .New => 0x0e, .Read => 0x0f, .Write => 0x10, .CancelRead => 0x11, .CancelWrite => 0x12, .DropReader => 0x13, .DropWriter => 0x14 }
+            let w = with_number([if future { first + 7 } else { first }], e.pipe_type(pipe))
+            match what {
+                .Read => push_options(mut w, true, if e.needs_memory(link) is .Some((_, _, true)) { realloc } else { .None }, .None, true),
+                .Write => push_options(mut w, true, .None, .None, true),
+                .CancelRead | .CancelWrite => w.push_byte(0),
+                _ => {}
+            }
+            e.canon(w.view_of())
+        }
+        .Task(what) => {
+            let w = std.bytes.Bytes.new()
+            match what {
+                .NewSet => w.push_byte(0x1f),
+                .Wait => w.push_bytes([0x20, 0, 0]),
+                .Join => w.push_byte(0x23),
+                .CancelCall => w.push_bytes([6, 0]),
+                .DropCall => w.push_byte(0x0d),
+                .Yield => w.push_bytes([0x0c, 0]),
+                .Hold => w.push_byte(0x24),
+                .Release => w.push_byte(0x25),
+                .DropError => w.push_byte(0x1e),
+                .NewError => {
+                    w.push_byte(0x1c)
+                    push_options(mut w, true, .None, .None)
+                }
+                .ErrorText => {
+                    w.push_byte(0x1d)
+                    push_options(mut w, true, realloc, .None)
+                }
+            }
+            e.canon(w.view_of())
+        }
+        .Drop { resource, own } => {
+            e.side = if own { .Export } else { .Import }
+            let n = e.root_type(resource)
+            e.side = .Import
+            e.canon(with_number([3], n).view_of())
+        }
+        .New(r) => {
+            e.side = .Export
+            let n = e.root_type(r)
+            e.side = .Import
+            e.canon(with_number([2], n).view_of())
+        }
+        .Rep(r) => {
+            e.side = .Export
+            let n = e.root_type(r)
+            e.side = .Import
+            e.canon(with_number([4], n).view_of())
+        }
+    }
+}
+
+/// The component's function for the module's `e_N`, whose type has the number `ty`.
+priv fn Encoder.lift(mut e: Encoder, n: u64, f: Function, ty: u64, main: u64, realloc: Option<u64>, post: Option<u64>) -> u64 {
+    let core = e.core_alias(0, main, "e_$n")
+    let shape = e.plan.wit.shape(f, true)
+    let given = shape.params_in_memory || f.params.any({ q => e.plan.wit.points(q.ty) })
+    let w = with_number([0, 0], core)
+    // 結果を渡す関数と、メモリーの指定をそろえる。
+    let callback: Option<u64> = if f.is_async { .Some(e.core_alias(0, main, "e_callback")) } else { .None }
+    push_options(mut w, given || shape.result_in_memory || f.is_async, if given { realloc } else { .None }, if e.made.posts[n] { post } else { .None }, f.is_async, callback)
+    push_number(mut w, ty)
+    e.spaces[0].sections.add(8, w.view_of())
+    e.func += 1
+    e.func - 1
+}
+
+priv fn Encoder.export(mut e: Encoder, name: str, implements: str, external: str, sort: u8, index: u64) {
+    let item = std.bytes.Bytes.new()
+    push_extern(mut item, name, implements, external)
+    item.push_byte(sort)
+    push_number(mut item, index)
+    item.push_byte(0)
+    e.spaces[0].sections.add(11, item.view_of())
+}
+
+/// Exports an interface. Its functions are lifted without the names of their types, and a component inside this one puts
+/// functions and types together under the right names.
+priv fn Encoder.export_interface(mut e: Encoder, k: u64, i: u64, main: u64, realloc: Option<u64>, post: Option<u64>) {
+    let u = e.plan.units[k].clone()
+    let face = e.plan.wit.interfaces[i].clone()
+    e.side = .Export
+    e.spaces[0].own = .Some(i)
+    e.spaces[0].named = false
+    let args: Vec<(str, u8, u64)> = []
+    for j in 0..u.functions.len() {
+        let ty = e.function_type(0, u.functions[j])
+        for n in 0..e.made.exports.len() { if e.made.exports[n] == (k, j) { args.push((import_name(u.functions[j].name), 1, e.lift(n, u.functions[j], ty, main, realloc, post))) } }
+    }
+    let live: Set<u64> = []
+    for f in u.functions { e.plan.reach_function(f, mut live) }
+    for (_, n) in face.types { e.plan.reach(.Named(n), mut live) }
+    e.spaces.push(Space.new(.Inner, .Some(i)))
+    // 中の部品が型を取り込むたびに、外での番号を引数に加える。
+    for q in 0..e.plan.wit.types.len() { if live.contains(q) && e.plan.wit.types[q].owner != .Interface(i) { let _ = e.named_type(1, q) } }
+    let foreign = e.spaces[1].known.clone()
+    let foreign_others = e.spaces[1].others.clone()
+    for (_, n) in face.types { if e.plan.wit.types[n].body is .Resource { let _ = e.named_type(1, n) } }
+    let functions = u.functions.clone()
+    for f in functions {
+        let ty = e.function_type(1, f)
+        let item = std.bytes.Bytes.new()
+        push_extern(mut item, import_name(f.name))
+        item.push_byte(1)
+        push_number(mut item, ty)
+        e.spaces[1].sections.add(10, item.view_of())
+    }
+    let resources: Vec<(u64, u64)> = []
+    for (_, n) in face.types { if e.plan.wit.types[n].body is .Resource { resources.push((n, e.spaces[1].known.get(2 * n) ?? 0)) } }
+    let asked: Vec<(u64, u64)> = e.spaces[1].known.entries()
+    e.spaces[1].known = move foreign
+    e.spaces[1].others = move foreign_others
+    e.spaces[1].exports = true
+    for (_, n) in face.types {
+        let found: Option<u64> = .None
+        for (r, index) in resources { if r == n { found = .Some(index) } }
+        if found is .Some(index) {
+            let new = e.expose(1, e.plan.wit.types[n].name, .Some(index))
+            let _ = e.spaces[1].known.insert(2 * n, new)
+        } else { let _ = e.named_type(1, n) }
+    }
+    for j in 0..functions.len() {
+        let ty = e.function_type(1, functions[j])
+        let item = std.bytes.Bytes.new()
+        push_extern(mut item, functions[j].name, "", functions[j].external)
+        item.push_byte(1)
+        push_number(mut item, j)
+        item.push_bytes([1, 1])
+        push_number(mut item, ty)
+        e.spaces[1].sections.add(11, item.view_of())
+    }
+    let .Ok(inner) = (try e.spaces.pop()) else { return }
+    for (name, number) in inner.asked { for (key, index) in asked { if index == number { args.push((name.clone(), 3, e.root_type(key / 2))) } } }
+    inner.sections.flush()
+    e.spaces[0].sections.whole(4, inner.sections.out.view_of())
+    let w = with_number([0], e.component)
+    e.component += 1
+    push_number(mut w, args.len())
+    for (name, sort, index) in args {
+        push_name(mut w, name)
+        w.push_byte(sort)
+        push_number(mut w, index)
+    }
+    e.spaces[0].sections.add(5, w.view_of())
+    e.instance += 1
+    e.export(e.plan.wit.key_name(u.key), if u.key is .Name(_) { e.plan.wit.interface_name(i) } else { "" }, u.external, 5, e.instance - 1)
+    let _ = e.exported.insert(i, e.instance)
+    e.instance += 1
+    // これからは、書き出した方の型を使う。
+    for (_, n) in face.types { let _ = e.spaces[0].known.remove(2 * n + 1) }
+    e.spaces[0].others = Map.new()
+    e.spaces[0].own = .None
+    e.spaces[0].named = true
+    e.side = .Import
+}
+
+/// `[method]file.read` as the inner component asks for it.
+priv fn import_name(name: str) -> str {
+    let rest = std.text.replace(std.text.replace(name, "[", ""), "]", "-")
+    "import-func-${std.text.replace(rest, ".", "-")}"
+}
+
+/// Makes a component from a module that was built from the glue for the same world.
+fn encode(plan: Plan, move made: Made, wasm: [u8]) -> std.bytes.Bytes fails { BadModule } {
+    let module = prepare(wasm)?
+    let e = Encoder { plan: plan.clone(), made: move made, spaces: [Space.new(.Root, .None)] }
+    for k in module.wants { if k >= e.made.links.len() { fail BadModule { reason: "it was built for another world" } } }
+    for n in 0..e.made.exports.len() { if !module.exports.contains("e_$n") { fail BadModule { reason: "it doesn't have `e_$n`: it was built for another world" } } }
+    e.imports(module.wants)
+    let main_module = e.core_module(module.bytes.view_of())
+    // メモリーを使う関数と後始末は、モジュールができてからでないと作れない。
+    let late: Vec<Late> = []
+    for i in 0..e.made.tables.len() { late.push(Late { params: [.I32], results: [], what: .Drop(i) }) }
+    for k in module.wants {
+        if e.needs_memory(e.made.links[k]) is .Some((params, results, _)) { late.push(Late { params: params.clone(), results: results.clone(), what: .Link(k) }) }
+    }
+    let ready: Vec<(str, u8, u64)> = []
+    let table_instance: u64 = 0
+    let slots: Map<u64, u64> = Map.new()
+    if !late.is_empty() {
+        let m = e.core_module(table_module(late).view_of())
+        table_instance = e.instantiate(m, [])
+        for i in 0..late.len() { if late[i].what is .Link(k) { let _ = slots.insert(k, i) } }
+    }
+    for i in 0..e.made.tables.len() {
+        let drop = e.core_alias(0, table_instance, "$i")
+        let index = e.define(0, with_number([0x3f, 0x7f, 1], drop).view_of())
+        let _ = e.spaces[0].known.insert(2 * e.made.tables[i] + 1, index)
+    }
+    for k in module.wants {
+        let f = if (try slots.get(k)) is .Ok(i) { e.core_alias(0, table_instance, "$i") } else { e.lower(e.made.links[k], .None) }
+        ready.push(("c_$k", 0, f))
+    }
+    let args: Vec<(str, u64)> = []
+    if !ready.is_empty() { args.push(("env", e.bundle(ready))) }
+    let main = e.instantiate(main_module, args)
+    let _ = e.core_alias(2, main, "memory")
+    let realloc = Option.Some(e.core_alias(0, main, "e_realloc"))
+    // 待っている間に届く結果は、呼び出しの引数とは別の場所に置く。
+    let later: Option<u64> = if e.plan.has_async() { .Some(e.core_alias(0, main, "e_later")) } else { realloc }
+    let post: Option<u64> = if e.made.posts.contains(true) { .Some(e.core_alias(0, main, "e_post")) } else { .None }
+    if !late.is_empty() {
+        let fill: Vec<(str, u8, u64)> = []
+        for i in 0..late.len() {
+            let f = match late[i].what { .Drop(r) => e.core_alias(0, main, "d_$r"), .Link(k) => e.lower(e.made.links[k], if waits(e, e.made.links[k]) { later } else { realloc }) }
+            fill.push(("$i", 0, f))
+        }
+        let _ = e.core_alias(1, table_instance, "t")
+        fill.push(("t", 1, 0))
+        let given = e.bundle(fill)
+        let m = e.core_module(filling_module(late).view_of())
+        let _ = e.instantiate(m, [("", given)])
+    }
+    for k in 0..e.plan.units.len() {
+        let u = e.plan.units[k].clone()
+        if u.side == .Import { continue }
+        if u.interface is .Some(i) {
+            e.export_interface(k, i, main, realloc, post)
+            continue
+        }
+        for j in 0..u.functions.len() {
+            let ty = e.function_type(0, u.functions[j])
+            for n in 0..e.made.exports.len() {
+                if e.made.exports[n] != (k, j) { continue }
+                let f = e.lift(n, u.functions[j], ty, main, realloc, post)
+                e.export(u.functions[j].name, "", u.functions[j].external, 1, f)
+                e.func += 1
+            }
+        }
+    }
+    e.spaces[0].sections.flush()
+    e.spaces[0].sections.out.clone()
+}

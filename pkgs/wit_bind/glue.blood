@@ -1,0 +1,755 @@
+namespace wit_bind
+
+/// A function that the component gives to the module, or the other way round.
+@derive(Copy, Eq, Show)
+enum Link {
+    /// The function `function` of the import `unit`.
+    Call { unit: u64, function: u64 }
+    /// Gives up a handle of the resource, which is this component's `own` or comes from outside.
+    Drop { resource: u64, own: bool }
+    /// Makes a handle for an object of this component.
+    New(u64)
+    /// The object that a handle of this component stands for.
+    Rep(u64)
+    /// Hands over the result of the async function `function` of the export `unit`.
+    Answer { unit: u64, function: u64 }
+    /// Something with a stream or a future, `Plan.pipes[pipe]`.
+    Pipe { what: PipeLink, pipe: u64 }
+    /// Something with calls and whatever else can be waited for.
+    Task(TaskLink)
+}
+
+@derive(Copy, Eq, Show)
+enum PipeLink { New, Read, Write, CancelRead, CancelWrite, DropReader, DropWriter }
+
+@derive(Copy, Eq, Show)
+enum TaskLink { NewSet, Wait, Join, CancelCall, DropCall, Yield, Hold, Release, NewError, ErrorText, DropError }
+
+/// The code between the user's package and the core of the Component Model, while it's being written.
+struct Glue {
+    plan: Plan
+    links: Vec<Link> = []
+    /// The declarations of the core functions.
+    raw: Vec<str> = []
+    /// Functions that were written for a type, by what they do and for which type.
+    made: Map<str, str> = Map.new()
+    names: Set<str> = []
+    helpers: Vec<str> = []
+    /// The types of lists that cross as they are.
+    plain: Vec<str> = []
+    /// The resources of this component. Each has a table for its objects.
+    tables: Vec<u64> = []
+    /// The resources from outside that this component is lent inside other types.
+    guests: Vec<u64> = []
+    /// Where the types of the export that is being written come from.
+    side: Side = .Export
+    /// How much memory the arguments and the result of a call need when they go through it.
+    area: u64 = 0
+    /// The function that is being written, line by line.
+    lines: Vec<str> = []
+    depth: u64 = 1
+    count: u64 = 0
+    /// Whether the function uses memory that has to be given up after the call.
+    borrows: bool = false
+    /// What isn't possible yet.
+    refused: Vec<str> = []
+}
+
+fn Glue.line(mut g: Glue, text: str) {
+    let out = ""
+    for _ in 0..g.depth { out.push("    ") }
+    out.push(text)
+    g.lines.push(out)
+}
+
+/// A name for a value, which no parameter has.
+fn Glue.fresh(mut g: Glue) -> str {
+    g.count += 1
+    "v${g.count - 1}"
+}
+
+/// Starts a function, and gives the lines of the one that was being written.
+fn Glue.enter(mut g: Glue) -> (Vec<str>, u64) {
+    let kept = (std.mem.replace(mut g.lines, []), g.depth)
+    g.depth = 1
+    kept
+}
+
+fn Glue.leave(mut g: Glue, move kept: (Vec<str>, u64)) -> str {
+    let (lines, depth) = move kept
+    g.depth = depth
+    std.text.join(std.mem.replace(mut g.lines, move lines), "\n")
+}
+
+fn core_name(c: Core) -> str { match c { .I32 => "u32", .I64 => "u64", .F32 => "f32", .F64 => "f64" } }
+
+/// The core function behind `link`, as an expression to call.
+fn Glue.link(mut g: Glue, link: Link, params: [Core], results: [Core]) -> str { g.link_with(link, [core_name(c).clone() for c in params], results) }
+
+/// The same with the types of Blood for the parameters. A slice stands for two core values.
+fn Glue.link_with(mut g: Glue, link: Link, params: [str], results: [Core]) -> str {
+    for i in 0..g.links.len() { if g.links[i] == link { return "Raw.c$i" } }
+    let n = g.links.len()
+    g.links.push(link)
+    let given = std.text.join(["a$i: ${params[i]}" for i in 0..params.len()], ", ")
+    g.raw.push("fn c$n($given)${if results.is_empty() { "" } else { " -> ${core_name(results[0])}" }} = \"c_$n\"")
+    "Raw.c$n"
+}
+
+/// The number of a resource of this component among those that have a table.
+fn Glue.table(mut g: Glue, resource: u64) -> u64 {
+    for i in 0..g.tables.len() { if g.tables[i] == resource { return i } }
+    g.tables.push(resource)
+    g.tables.len() - 1
+}
+
+/// The place `off` bytes behind `at`.
+fn plus(at: str, off: u64) -> str {
+    if off == 0 { return at.clone() }
+    let cut = after_plus(at)
+    if cut is .Some(n) { return "${at[..n.0]} + ${n.1 + off}" }
+    "$at + $off"
+}
+
+priv fn is_number(s: str) -> bool {
+    for c in s.chars() { if c < '0' || c > '9' { return false } }
+    true
+}
+
+/// Where ` + 4` starts at the end of an expression, and the 4.
+priv fn after_plus(at: str) -> Option<(u64, u64)> {
+    let cut = try at.rfind(" + ")
+    let .Ok(n) = cut else { return .None }
+    let digits = at[n + 3..].clone()
+    if !is_number(digits) { return .None }
+    let value: Option<u64> = try std.text.parse_u64(digits)
+    if value is .Some(v) { .Some((n, v)) } else { .None }
+}
+
+/// The types whose lists have the same form in Blood and in the Component Model.
+fn Glue.plain_type(mut g: Glue, ty: Type) -> Option<str> {
+    let name = match g.plan.wit.behind(ty) {
+        .U8 => "u8", .S8 => "i8", .U16 => "u16", .S16 => "i16", .U32 => "u32", .S32 => "i32", .U64 => "u64", .S64 => "i64", .F32 => "f32", .F64 => "f64"
+        _ => return .None
+    }
+    if !g.plain.contains(name) { g.plain.push(name.clone()) }
+    .Some(name)
+}
+
+/// The name of the helper `key`, and whether it still has to be written.
+priv fn Glue.helper(mut g: Glue, verb: str, ty: Type, side: Side) -> (str, bool) {
+    let key = "$verb ${side == .Export} ${g.plan.blood_type(ty, side, .Owned)}"
+    if (try g.made.get(key)) is .Ok(name) { return (name.clone(), false) }
+    let words = snake(std.text.replace(kebab(g.plan.pipe_words(ty, 0)), "_", "-"))
+    // 入れ子の深い型の名前は長くなりすぎる。
+    let start = "${verb}_${bare_words(words)}"
+    if start.len() > 48 { start = start[..start[..40].rfind("_") ?? 40].clone() }
+    let name = start.clone()
+    let n: u64 = 2
+    while !g.names.insert(name.clone()) {
+        name = "${start}_$n"
+        n += 1
+    }
+    let _ = g.made.insert(key, name.clone())
+    (name, true)
+}
+
+/// `ListU8` as `list-u8`.
+fn kebab(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        if c >= 'A' && c <= 'Z' && !out.is_empty() { out.push("-") }
+        out.push_char(c)
+    }
+    std.text.ascii_lower_str(out)
+}
+
+// ---- Memory to Blood
+
+/// The value of the type at the address `at`, as an expression.
+fn Glue.load(mut g: Glue, ty: Type, side: Side, at: str) -> str {
+    let t = g.plan.wit.behind(ty)
+    match t {
+        .Bool => "load_u8($at) != 0",
+        .U8 | .S8 | .U16 | .S16 | .U32 | .S32 | .U64 | .S64 | .F32 | .F64 => "load_${number_name(t)}($at)",
+        .Char => "std.text.Char(load_u32($at))",
+        .Text => "text_at(load_u32($at), load_u32(${plus(at, 4)}))",
+        .List(of) => g.load_list(of, side, "load_u32($at)", "load_u32(${plus(at, 4)})"),
+        .Map { .. } => "${g.map_loader(t, side)}(load_u32($at), load_u32(${plus(at, 4)}))",
+        .Own(n) => g.take(n, side, "load_u32($at)"),
+        .Borrow(n) => "$at ${g.plan.resource_name(n, side)}",
+        .ErrorContext => "${g.plan.root}.ErrorContext { handle: load_u32($at) }",
+        .Stream(_) | .Future(_) => "${g.plan.blood_type(t, side, .Owned)}.from_handle(load_u32($at))",
+        _ => {
+            let (name, new) = g.helper("load", t, side)
+            if new { g.write_loader(name, t, side) }
+            "$name($at)"
+        }
+    }
+}
+
+fn number_name(ty: Type) -> str {
+    match ty { .U8 => "u8", .S8 => "i8", .U16 => "u16", .S16 => "i16", .U32 => "u32", .S32 => "i32", .U64 => "u64", .S64 => "i64", .F32 => "f32", _ => "f64" }
+}
+
+/// The resource behind a handle that was given for good.
+fn Glue.take(mut g: Glue, n: u64, side: Side, handle: str) -> str {
+    let r = g.plan.wit.origin(n)
+    if !g.plan.is_exported(g.plan.wit.types[r].owner, side) { return "${g.plan.type_name(r, side)}.from_handle($handle)" }
+    let k = g.table(r)
+    let rep = g.link(.Rep(r), [.I32], [.I32])
+    let drop = g.link(.Drop { resource: r, own: true }, [.I32], [])
+    let name = "take_$k"
+    if g.names.insert(name.clone()) {
+        let ty = g.plan.resource_name(r, side)
+        g.helpers.push("priv fn $name(handle: u32) -> $ty needs { Raw, std.Unsafe } {\n    let x = take<$ty>(load_u64(box_at($k)), $rep(handle))\n    $drop(handle)\n    x\n}\n")
+    }
+    "$name($handle)"
+}
+
+/// A handle for an object of this component, or the one that a resource from outside is.
+fn Glue.give(mut g: Glue, n: u64, side: Side, v: str) -> str {
+    let r = g.plan.wit.origin(n)
+    if !g.plan.is_exported(g.plan.wit.types[r].owner, side) { return "$v.into_handle()" }
+    let k = g.table(r)
+    let new = g.link(.New(r), [.I32], [.I32])
+    let name = "give_$k"
+    if g.names.insert(name.clone()) {
+        let ty = g.plan.resource_name(r, side)
+        g.helpers.push("priv fn $name(move x: $ty) -> u32 needs { Raw, std.Unsafe } {\n    let word = load_u64(box_at($k))\n    let id = put(mut word, move x)\n    store_u64(box_at($k), word)\n    $new(id)\n}\n")
+    }
+    "$name(move $v)"
+}
+
+fn Glue.load_list(mut g: Glue, of: Type, side: Side, at: str, len: str) -> str {
+    if g.plain_type(of) is .Some(name) { return "list_$name($at, $len)" }
+    let (name, new) = g.helper("list", .List(of.clone()), side)
+    if new {
+        let kept = g.enter()
+        let ty = g.plan.blood_type(of, side, .Owned)
+        let linear = g.plan.wit.owns(of)
+        let size = g.plan.wit.size(of)
+        let value = g.load(of, side, "at")
+        let push = if linear { "push_linear" } else { "push" }
+        g.helpers.push("@overflow(wrap)\npriv fn $name(p: u32, n: u32) -> Vec<$ty> needs { Raw, std.Unsafe } {
+    let out: Vec<$ty> = Vec.with_capacity(n.to_u64())
+    for i in 0..n {
+        let at = p + i * $size
+        out.$push($value)
+    }
+    out\n}\n")
+        let _ = g.leave(move kept)
+    }
+    "$name($at, $len)"
+}
+
+fn Glue.map_loader(mut g: Glue, ty: Type, side: Side) -> str {
+    let .Map { key, value } = ty else { return "" }
+    let (name, new) = g.helper("map", ty, side)
+    if !new { return name }
+    let pair = Type.Tuple([key.clone(), value.clone()])
+    let size = g.plan.wit.size(pair)
+    let second = g.plan.wit.offsets([key.clone(), value.clone()])[1]
+    let k = g.load(key, side, "at")
+    let v = g.load(value, side, plus("at", second))
+    let ty_name = g.plan.blood_type(ty, side, .Owned)
+    let map = g.plan.wit.is_map(key, value)
+    let add = if map { "let _ = out.insert($k, $v)" } else { "out.push_linear(($k, $v))" }
+    let make = if map { "Map.new()" } else { "Vec.new_linear()" }
+    g.helpers.push("@overflow(wrap)\npriv fn $name(p: u32, n: u32) -> $ty_name needs { Raw, std.Unsafe } {
+    let out: $ty_name = $make
+    for i in 0..n {
+        let at = p + i * $size
+        $add
+    }
+    out\n}\n")
+    name
+}
+
+/// Writes `priv fn NAME(at: u32) -> T` for a type with parts.
+priv fn Glue.write_loader(mut g: Glue, name: str, t: Type, side: Side) {
+    let kept = g.enter()
+    g.build(t, side, false)
+    let body = g.leave(move kept)
+    g.helpers.push("@overflow(wrap)\npriv fn $name(at: u32) -> ${g.plan.blood_type(t, side, .Owned)} needs { Raw, std.Unsafe } {\n$body\n}\n")
+}
+
+/// The part of a value at `at`, for a value that is owned or lent.
+priv fn Glue.part(mut g: Glue, ty: Type, side: Side, lent: bool, at: str) -> str { if lent { g.view(ty, at) } else { g.load(ty, side, at) } }
+
+/// The lines that make a value with parts from what is at `at`.
+priv fn Glue.build(mut g: Glue, t: Type, side: Side, lent: bool) {
+    let w = g.plan.wit.clone()
+    let ty = g.plan.blood_type(t, side, if lent { .Lent } else { .Owned })
+    if t is .Array { of, len } && w.owns(of) { g.line(g.load_list(of, side, "at", "$len")) } else if t is .Array { of, len } && g.plain_type(of) is .Some(number) {
+        g.line("let out: $ty = [${if number.starts_with("f") { "0.0" } else { "0" }}; $len]")
+        g.line("Raw.fill_$number(mut out, at)")
+        g.line("out")
+    } else if w.parts(t) is .Some(ts) {
+        let offs = w.offsets(ts)
+        let parts: Vec<str> = []
+        for i in 0..ts.len() { parts.push(g.part(ts[i], side, lent, plus("at", offs[i]))) }
+        match t {
+            .Named(n) => {
+                let .Record(fs) = w.types[n].body else { return }
+                if fs.is_empty() { g.line("${g.plan.type_name(n, side)} {}") } else {
+                    g.line("${g.plan.type_name(n, side)} {")
+                    for i in 0..fs.len() { g.line("    ${snake(fs[i].name)}: ${parts[i]}") }
+                    g.line("}")
+                }
+            }
+            .Array { .. } => g.line("[${std.text.join(parts, ", ")}]"),
+            _ => g.line(if parts.len() == 1 { "(${parts[0]},)" } else { "(${std.text.join(parts, ", ")})" }),
+        }
+    } else if w.cases(t) is .Some(cs) {
+        let at = w.payload_at(cs)
+        g.line("match load_${tag_name(cs.len())}(at) {")
+        for i in 0..cs.len() {
+            let value: Option<str> = if cs[i] is .Some(p) { .Some(g.part(p, side, lent, plus("at", at))) } else { .None }
+            g.line("    ${if i + 1 == cs.len() { "_" } else { "$i" }} => ${case_text(w, t, i, value)},")
+        }
+        g.line("}")
+    } else if t is .Named(n) && w.types[n].body is .Flags(fs) {
+        if fs.is_empty() { g.line("${g.plan.type_name(n, side)} {}") } else {
+            g.line("let bits = load_${flags_name(fs.len())}(at)")
+            g.line("${g.plan.type_name(n, side)} {")
+            for i in 0..fs.len() { g.line("    ${snake(fs[i].name)}: bits & ${1u64 << i} != 0") }
+            g.line("}")
+        }
+    }
+}
+
+fn tag_name(cases: u64) -> str { if cases <= 256 { "u8" } else if cases <= 65536 { "u16" } else { "u32" } }
+
+priv fn flags_name(flags: u64) -> str { if flags <= 8 { "u8" } else if flags <= 16 { "u16" } else { "u32" } }
+
+/// The case `i` of a type, to make one or to match it: `.Some(x)`.
+priv fn case_text(w: Wit, t: Type, i: u64, value: Option<str>) -> str {
+    let name = match t {
+        .Option(_) => if i == 0 { "None" } else { "Some" },
+        .Result { .. } => return "${if i == 0 { ".Ok" } else { ".Err" }}(${value ?? "()"})",
+        .Named(n) => match w.types[n].body { .Enum(cs) => pascal(cs[i].name), .Variant(cs) => pascal(cs[i].name), _ => "" },
+        _ => "",
+    }
+    if value is .Some(v) { ".$name($v)" } else { ".$name" }
+}
+
+// ---- Memory to Blood, for what is only lent
+//
+// The objects of this component are looked up in the tables `t0`, `t1` and so on, which are open during the call. A
+// handle from outside becomes an object in one of the lists `h0`, `h1` first, and its number there takes its place in
+// memory. An object that is given away beside what is lent goes to one of the lists `o0`, `o1` in the same way, as it can't
+// be taken out of a table that is open.
+
+/// What a value is made from.
+@derive(Copy, Eq)
+enum Lender { Table, Guest, Given }
+
+fn Lender.letter(l: Lender) -> str { match l { .Table => "t", .Guest => "h", .Given => "o" } }
+
+/// The tables and lists that a value needs.
+fn Glue.lenders(mut g: Glue, ty: Type) -> Vec<(u64, Lender)> {
+    let found: Vec<(u64, bool)> = []
+    g.plan.wit.handles(ty, mut found)
+    let out: Vec<(u64, Lender)> = []
+    for (r, lent) in found {
+        if g.plan.is_exported(g.plan.wit.types[r].owner, g.side) {
+            out.push((g.table(r), if lent { Lender.Table } else { .Given }))
+            continue
+        }
+        if !lent { continue }
+        if !g.guests.contains(r) { g.guests.push(r) }
+        for i in 0..g.guests.len() { if g.guests[i] == r { out.push((i, .Guest)) } }
+    }
+    out
+}
+
+/// The resources in a type, with whether they are lent.
+priv fn Wit.handles(w: Wit, ty: Type, mut out: Vec<(u64, bool)>) {
+    let t = w.behind(ty)
+    match t {
+        .Borrow(n) | .Own(n) => {
+            let found = (w.origin(n), t is .Borrow(_))
+            if !out.contains(found) { out.push(found) }
+        }
+        .List(of) => w.handles(of, mut out),
+        .Array { of, .. } => w.handles(of, mut out),
+        .Map { key: _, value } => w.handles(value, mut out),
+        _ => {
+            if w.parts(t) is .Some(ts) { for p in ts { w.handles(p, mut out) } }
+            if w.cases(t) is .Some(cs) { for c in cs { if c is .Some(p) { w.handles(p, mut out) } } }
+        }
+    }
+}
+
+/// What a helper is given for them: all of them, or only the lists that it fills.
+fn Glue.lender_args(mut g: Glue, ty: Type, fill: bool) -> str {
+    let out = ""
+    for (n, l) in g.lenders(ty) { if !fill || l != .Table { out.push(", ${if fill || l == .Given { "mut " } else { "" }}${l.letter()}$n") } }
+    out
+}
+
+/// What the objects in a list are, which stands for `h0` or `o0`.
+fn Glue.listed(g: Glue, n: u64, l: Lender) -> str {
+    if l == .Guest { g.plan.type_name(g.guests[n], g.side) } else { "Option<${g.plan.resource_name(g.tables[n], .Export)}>" }
+}
+
+priv fn Glue.lender_params(mut g: Glue, ty: Type, fill: bool) -> str {
+    let out = ""
+    for (n, l) in g.lenders(ty) {
+        if l == .Table { if !fill { out.push(", t$n: Table<${g.plan.resource_name(g.tables[n], .Export)}>") } } else {
+            let name = g.listed(n, l)
+            out.push(if fill || l == .Given { ", mut ${l.letter()}$n: Vec<$name>" } else { ", h$n: [$name]" })
+        }
+    }
+    out
+}
+
+/// The value at `at` with views of what is lent in it.
+fn Glue.view(mut g: Glue, ty: Type, at: str) -> str {
+    let t = g.plan.wit.behind(ty)
+    let from = g.lenders(t)
+    if from.is_empty() { return g.load(t, g.side, at) }
+    if t is .Borrow(_) || t is .Own(_) {
+        let (n, l) = from[0]
+        return match l {
+            .Table => "t$n.items[t$n.at[load_u32($at).to_u64()].to_u64()]",
+            .Guest => "h$n[load_u32($at).to_u64()]",
+            .Given => "handed(mut o$n[load_u32($at).to_u64()])",
+        }
+    }
+    let (name, new) = g.helper("view", t, g.side)
+    if new { g.write_viewer(name, t) }
+    "$name($at${g.lender_args(t, false)})"
+}
+
+priv fn Glue.write_viewer(mut g: Glue, name: str, t: Type) {
+    let ty = g.plan.blood_type(t, g.side, .Lent)
+    let from: Vec<str> = []
+    for (n, l) in g.lenders(t) { if l != .Given { from.push("${l.letter()}$n") } }
+    let source = if from.is_empty() { "" } else { " from { ${std.text.join(from, ", ")} }" }
+    let head = "@overflow(wrap)\npriv fn $name(at: u32${g.lender_params(t, false)}) -> $ty$source needs { Raw, std.Unsafe } {\n"
+    let list: Option<Type> = match t { .List(of) => .Some(of.clone()), .Map { key, value } => .Some(.Tuple([key.clone(), value.clone()])), _ => .None }
+    let kept = g.enter()
+    if list is .Some(of) {
+        g.line("let p = load_u32(at)")
+        let owns = g.plan.wit.owns(of)
+        g.line("let out: $ty = ${if owns { "Vec.new_linear()" } else { "[]" }}")
+        g.line("for i in 0..load_u32(at + 4) {")
+        g.line("    let at = p + i * ${g.plan.wit.size(of)}")
+        g.line("    let x: ${g.plan.blood_type(of, g.side, .Lent)} = ${g.view(of, "at")}")
+        g.line("    ${if owns { "out.push_linear(move x)" } else { "out.push(x)" }}")
+        g.line("}")
+        g.line("out")
+    } else { g.build(t, g.side, true) }
+    let body = g.leave(move kept)
+    g.helpers.push("$head$body\n}\n")
+}
+
+/// The helper that puts the handles from outside in `ty` into their lists.
+fn Glue.noter(mut g: Glue, ty: Type) -> str {
+    let w = g.plan.wit.clone()
+    let t = w.behind(ty)
+    let (name, new) = g.helper("note", t, g.side)
+    if !new { return name }
+    let kept = g.enter()
+    g.note(t, "at")
+    let body = g.leave(move kept)
+    g.helpers.push("@overflow(wrap)\npriv fn $name(at: u32${g.lender_params(t, true)}) needs { Raw, std.Unsafe } {\n$body\n}\n")
+    name
+}
+
+priv fn Glue.note(mut g: Glue, ty: Type, at: str) {
+    let w = g.plan.wit.clone()
+    let t = w.behind(ty)
+    if !g.lenders(t).any({ x => x.1 != .Table }) { return }
+    if t is .Borrow(_) || t is .Own(_) {
+        let (n, l) = g.lenders(t)[0]
+        let list = "${l.letter()}$n"
+        let x = if t is .Own(r) { "Option.Some(${g.take(r, g.side, "load_u32($at)")})" } else { "${g.listed(n, l)}.from_handle(load_u32($at))" }
+        g.line("$list.push_linear($x)")
+        g.line("store_u32($at, $list.len().to_u32() - 1)")
+        return
+    }
+    let list: Option<Type> = match t { .List(of) => .Some(of.clone()), .Map { key, value } => .Some(.Tuple([key.clone(), value.clone()])), _ => .None }
+    if list is .Some(of) {
+        let p = g.fresh()
+        g.line("let $p = load_u32($at)")
+        g.line("for _ in 0..load_u32(${plus(at, 4)}) {")
+        g.depth += 1
+        g.note(of, p)
+        g.line("$p += ${w.size(of)}")
+        g.depth -= 1
+        g.line("}")
+    } else if w.parts(t) is .Some(ts) {
+        let offs = w.offsets(ts)
+        for i in 0..ts.len() { g.note(ts[i], plus(at, offs[i])) }
+    } else if w.cases(t) is .Some(cs) {
+        g.line("match load_${tag_name(cs.len())}($at) {")
+        g.depth += 1
+        for i in 0..cs.len() {
+            let .Some(p) = cs[i] else { continue }
+            g.line("$i => {")
+            g.depth += 1
+            g.note(p, plus(at, w.payload_at(cs)))
+            g.depth -= 1
+            g.line("}")
+        }
+        g.line("_ => {}")
+        g.depth -= 1
+        g.line("}")
+    }
+}
+
+// ---- Blood to memory
+
+/// How a value goes to memory.
+@derive(Copy, Eq)
+enum Way {
+    /// It stays where it is until the call is over, so that its texts and lists can be read there.
+    Lend
+    /// It will be gone, so everything is copied.
+    Copy
+}
+
+/// Writes a value to the address `at`. `v` is an expression for it, a name when something in it has to be given up.
+fn Glue.store(mut g: Glue, ty: Type, side: Side, way: Way, at: str, v: str) {
+    let t = g.plan.wit.behind(ty)
+    match t {
+        .Bool => g.line("store_u8($at, if $v { 1 } else { 0 })"),
+        .U8 | .S8 | .U16 | .S16 | .U32 | .S32 | .U64 | .S64 | .F32 | .F64 => g.line("store_${number_name(t)}($at, $v)"),
+        .Char => g.line("store_u32($at, $v)"),
+        .Text | .List(_) | .Map { .. } => {
+            let (p, n) = g.lay(t, side, way, v)
+            g.line("store_u32($at, $p)")
+            g.line("store_u32(${plus(at, 4)}, $n)")
+        }
+        .Own(n) => g.line("store_u32($at, ${g.give(n, side, v)})"),
+        .Borrow(_) => g.line("store_u32($at, $v.handle())"),
+        .ErrorContext => g.line("store_u32($at, $v.handle)"),
+        .Stream(_) | .Future(_) => g.line("store_u32($at, $v.into_handle())"),
+        _ => {
+            let owns = g.plan.wit.owns(t)
+            let (name, new) = g.helper(if way == .Lend && !owns { "store" } else { "move" }, t, side)
+            if new { g.write_storer(name, t, side, way) }
+            g.line("$name($at, ${if owns { "move " } else { "" }}$v)")
+        }
+    }
+}
+
+/// Where the contents of a text or list are, and how many there are, as expressions.
+fn Glue.lay(mut g: Glue, ty: Type, side: Side, way: Way, v: str) -> (str, str) {
+    let t = g.plan.wit.behind(ty)
+    g.borrows = true
+    // 文字列の中身のアドレスを知る方法はないので、いつも写しを渡す。
+    if t is .Text { return ("copy_text($v)", "$v.len().to_u32()") }
+    if t is .List(of) && g.plain_type(of) is .Some(name) {
+        return if way == .Lend { ("Raw.at_$name($v)", "$v.len().to_u32()") } else { ("copy_$name($v)", "$v.len().to_u32()") }
+    }
+    let owns = g.plan.wit.owns(t)
+    let (name, new) = g.helper(if way == .Lend && !owns { "lay" } else { "copy" }, t, side)
+    if new { g.write_layer(name, t, side, way) }
+    if !owns { return ("$name($v)", "$v.len().to_u32()") }
+    // 中身を渡すと、あとから長さを聞けない。
+    let n = g.fresh()
+    g.line("let $n = $v.len().to_u32()")
+    ("$name(move $v)", n)
+}
+
+/// Writes `priv fn NAME(v: [T]) -> u32`, which puts the elements of a list one after another and gives the address.
+priv fn Glue.write_layer(mut g: Glue, name: str, t: Type, side: Side, way: Way) {
+    let w = g.plan.wit.clone()
+    let owns = w.owns(t)
+    let of = match t { .List(x) => x.clone(), .Map { key, value } => Type.Tuple([key.clone(), value.clone()]), _ => Type.Bool }
+    let kept = g.enter()
+    g.line("let p = alloc(v.len().to_u32() * ${w.size(of)}, ${w.align(of)})")
+    g.line("let at = p")
+    if t is .Map { key, value } && w.is_map(key, value) {
+        let off = w.offsets([key.clone(), value.clone()])[1]
+        g.line("v.for_each { k, x =>")
+        g.depth += 1
+        g.store(key, side, way, "at", "k")
+        g.store(value, side, way, plus("at", off), "x")
+    } else {
+        g.line(if owns { "for x in move v {" } else { "for x in v {" })
+        g.depth += 1
+        g.store(of, side, way, "at", "x")
+    }
+    g.line("at += ${w.size(of)}")
+    g.depth -= 1
+    g.line("}")
+    g.line("p")
+    let body = g.leave(move kept)
+    let how: How = if owns { .Owned } else { .Param }
+    g.helpers.push("@overflow(wrap)\npriv fn $name(${if owns { "move " } else { "" }}v: ${g.plan.blood_type(t, side, how)}) -> u32 needs { Raw, std.Unsafe } {\n$body\n}\n")
+}
+
+/// Writes `priv fn NAME(at: u32, v: T)` for a type with parts.
+priv fn Glue.write_storer(mut g: Glue, name: str, t: Type, side: Side, way: Way) {
+    let w = g.plan.wit.clone()
+    let owns = w.owns(t)
+    let kept = g.enter()
+    if t is .Array { of, len } && owns {
+        g.line("let to = at")
+        g.line("for x in move v {")
+        g.depth += 1
+        g.store(of, side, way, "to", "x")
+        g.line("to += ${w.size(of)}")
+        g.depth -= 1
+        g.line("}")
+    } else if t is .Array { of, len } && g.plain_type(of) is .Some(number) { g.line("Raw.copy(at, Raw.at_$number(v), ${w.size(t)})") } else if w.parts(t) is .Some(ts) {
+        let offs = w.offsets(ts)
+        let names = [g.fresh() for _ in ts]
+        if owns {
+            let list = std.text.join(names, ", ")
+            match t {
+                .Named(n) => {
+                    let .Record(fs) = w.types[n].body else { return }
+                    g.line("let ${g.plan.type_name(n, side)} { ${std.text.join(["${snake(fs[i].name)}: ${names[i]}" for i in 0..fs.len()], ", ")} } = move v")
+                }
+                _ => g.line(if ts.len() == 1 { "let ($list,) = move v" } else { "let ($list) = move v" }),
+            }
+        }
+        for i in 0..ts.len() {
+            let part = if owns { names[i].clone() } else {
+                match t {
+                    .Named(n) => match w.types[n].body { .Record(fs) => "v.${snake(fs[i].name)}", _ => "" },
+                    .Array { .. } => "v[$i]",
+                    _ => "v.$i",
+                }
+            }
+            g.store(ts[i], side, way, plus("at", offs[i]), part)
+        }
+    } else if w.cases(t) is .Some(cs) {
+        let at = w.payload_at(cs)
+        g.line(if owns { "match move v {" } else { "match v {" })
+        g.depth += 1
+        for i in 0..cs.len() {
+            let tag = "store_${tag_name(cs.len())}(at, $i)"
+            if cs[i] is .Some(p) {
+                let x = g.fresh()
+                g.line("${case_text(w, t, i, .Some(x.clone()))} => {")
+                g.depth += 1
+                g.line(tag)
+                g.store(p, side, way, plus("at", at), x)
+                g.depth -= 1
+                g.line("}")
+            } else { g.line("${case_text(w, t, i, if t is .Result { .. } { .Some("_") } else { .None })} => $tag,") }
+        }
+        g.depth -= 1
+        g.line("}")
+    } else if t is .Named(n) && w.types[n].body is .Flags(fs) {
+        let number = flags_name(fs.len())
+        g.line("let bits: $number = 0")
+        for i in 0..fs.len() { g.line("if v.${snake(fs[i].name)} { bits = bits | ${1u64 << i} }") }
+        g.line("store_$number(at, bits)")
+    }
+    let body = g.leave(move kept)
+    g.helpers.push("@overflow(wrap)\npriv fn $name(at: u32, ${if owns { "move " } else { "" }}v: ${g.plan.blood_type(t, side, .Owned)}) needs { Raw, std.Unsafe } {\n$body\n}\n")
+}
+
+// ---- Memory to core values and back
+
+/// The core values of what stands at `at`, each as one of `want`.
+fn Glue.spread(mut g: Glue, ty: Type, at: str, want: [Core]) -> Vec<str> {
+    let w = g.plan.wit.clone()
+    let t = w.behind(ty)
+    if w.parts(t) is .Some(ts) {
+        let offs = w.offsets(ts)
+        let out: Vec<str> = []
+        for i in 0..ts.len() {
+            let n = w.flat(ts[i]).len()
+            for e in g.spread(ts[i], plus(at, offs[i]), want[out.len()..out.len() + n]) { out.push(e.clone()) }
+        }
+        return out
+    }
+    if w.cases(t) is .Some(cs) {
+        let tag = "load_${tag_name(cs.len())}($at)"
+        if want.len() == 1 { return [widen("$tag${if cs.len() > 65536 { "" } else { ".to_u32()" }}", .I32, want[0])] }
+        let names = [g.fresh() for _ in want]
+        g.line("let (${std.text.join(names, ", ")}): (${std.text.join([core_name(c) for c in want], ", ")}) = match $tag {")
+        g.depth += 1
+        for i in 0..cs.len() {
+            g.line("${if i + 1 == cs.len() { "_" } else { "$i" }} => {")
+            g.depth += 1
+            let parts: Vec<str> = [widen("$i", .I32, want[0])]
+            if cs[i] is .Some(p) { for e in g.spread(p, plus(at, w.payload_at(cs)), want[1..1 + w.flat(p).len()]) { parts.push(e.clone()) } }
+            for k in parts.len()..want.len() { parts.push(if want[k] == .F32 || want[k] == .F64 { "0.0" } else { "0" }) }
+            g.line("(${std.text.join(parts, ", ")})")
+            g.depth -= 1
+            g.line("}")
+        }
+        g.depth -= 1
+        g.line("}")
+        return names
+    }
+    match t {
+        .Text | .List(_) | .Map { .. } => [widen("load_u32($at)", .I32, want[0]), widen("load_u32(${plus(at, 4)})", .I32, want[1])],
+        .Bool | .U8 => [widen("load_u8($at).to_u32()", .I32, want[0])],
+        .U16 => [widen("load_u16($at).to_u32()", .I32, want[0])],
+        .S8 => [widen("load_i8($at).to_i32().to_u32()", .I32, want[0])],
+        .S16 => [widen("load_i16($at).to_i32().to_u32()", .I32, want[0])],
+        .U64 | .S64 => ["load_u64($at)"],
+        .F32 => [if want[0] == .F32 { "load_f32($at)" } else { widen("load_u32($at)", .I32, want[0]) }],
+        .F64 => [if want[0] == .F64 { "load_f64($at)" } else { "load_u64($at)" }],
+        .Named(n) if w.types[n].body is .Flags(_) => {
+            let .Flags(fs) = w.types[n].body else { return [] }
+            [widen("load_${flags_name(fs.len())}($at)${if fs.len() > 16 { "" } else { ".to_u32()" }}", .I32, want[0])]
+        }
+        _ => [widen("load_u32($at)", .I32, want[0])],
+    }
+}
+
+priv fn widen(v: str, have: Core, want: Core) -> str { if want == .I64 && have == .I32 { if is_number(v) { v.clone() } else { "$v.to_u64()" } } else { v.clone() } }
+
+/// Writes the core values `vars` to `at`, as the type has it.
+fn Glue.gather(mut g: Glue, ty: Type, at: str, vars: [str], have: [Core]) {
+    let w = g.plan.wit.clone()
+    let t = w.behind(ty)
+    if w.parts(t) is .Some(ts) {
+        let offs = w.offsets(ts)
+        let from: u64 = 0
+        for i in 0..ts.len() {
+            let n = w.flat(ts[i]).len()
+            g.gather(ts[i], plus(at, offs[i]), vars[from..from + n], have[from..from + n])
+            from += n
+        }
+        return
+    }
+    if w.cases(t) is .Some(cs) {
+        g.line("store_${tag_name(cs.len())}($at, ${vars[0]}.to_${tag_name(cs.len())}())")
+        if !cs.any({ c => c is .Some(_) }) { return }
+        g.line("match ${vars[0]} {")
+        g.depth += 1
+        for i in 0..cs.len() {
+            let .Some(p) = cs[i] else { continue }
+            let n = w.flat(p).len()
+            g.line("$i => {")
+            g.depth += 1
+            g.gather(p, plus(at, w.payload_at(cs)), vars[1..1 + n], have[1..1 + n])
+            g.depth -= 1
+            g.line("}")
+        }
+        g.line("_ => {}")
+        g.depth -= 1
+        g.line("}")
+        return
+    }
+    match t {
+        .Text | .List(_) | .Map { .. } => {
+            g.line("store_u32($at, ${vars[0]}${if have[0] == .I64 { ".to_u32()" } else { "" }})")
+            g.line("store_u32(${plus(at, 4)}, ${vars[1]}${if have[1] == .I64 { ".to_u32()" } else { "" }})")
+        }
+        .Bool | .U8 | .S8 => g.line("store_u8($at, ${vars[0]}.to_u8())"),
+        .U16 | .S16 => g.line("store_u16($at, ${vars[0]}.to_u16())"),
+        .U64 | .S64 => g.line("store_u64($at, ${vars[0]})"),
+        .F32 if have[0] == .F32 => g.line("store_f32($at, ${vars[0]})"),
+        .F64 if have[0] == .F64 => g.line("store_f64($at, ${vars[0]})"),
+        .F64 => g.line("store_u64($at, ${vars[0]})"),
+        .Named(n) if w.types[n].body is .Flags(_) => {
+            let .Flags(fs) = w.types[n].body else { return }
+            g.line("store_${flags_name(fs.len())}($at, ${vars[0]}${if fs.len() > 16 && have[0] == .I32 { "" } else { ".to_${flags_name(fs.len())}()" }})")
+        }
+        _ => g.line("store_u32($at, ${vars[0]}${if have[0] == .I64 { ".to_u32()" } else { "" }})"),
+    }
+}

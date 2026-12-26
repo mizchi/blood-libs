@@ -4,7 +4,7 @@ My personal collection of libraries for [Blood](https://blood-lang.org/) 0.0.23.
 
 | | [My picks](#my-picks) | [Ports of the top crates](#ports-of-the-top-crates) |
 |---|---|---|
-| What is in it | 13 packages | 156 crates from crates.io, as 132 packages |
+| What is in it | 14 packages | 156 crates from crates.io, as 132 packages |
 | How they were chosen | By hand: libraries I keep reaching for, and that seemed to suit Blood | By rank: from the most downloaded crates, those that Blood does not already cover |
 | How they were made | Ported from my MoonBit libraries, or written here | Ported mechanically, going down the ranking |
 
@@ -40,6 +40,7 @@ The libraries I reach for out of habit, as far as they seemed to suit Blood.
 | [`parquet_columns`](pkgs/parquet_columns) | Reads and writes the integer columns of Parquet files | My MoonBit library [mizchi/parquet](https://github.com/mizchi/parquet-mbt) |
 | [`wasm`](pkgs/wasm) | Turns WebAssembly modules and components into native executables, and runs them | Written here |
 | [`wasm_bind`](pkgs/wasm_bind) | Writes the JavaScript and TypeScript to call Blood from JavaScript and back | Written here, after [wasm-bindgen](https://crates.io/crates/wasm-bindgen) |
+| [`wit_bind`](pkgs/wit_bind) | Reads WIT and makes WebAssembly components from Blood, with async and streams | Written here, after [wit-bindgen](https://crates.io/crates/wit-bindgen) |
 | [`sqlite`](pkgs/sqlite) | Reads and writes SQLite databases | A rewrite of [SQLite](https://www.sqlite.org/) 3.55.0 |
 | [`rigid`](pkgs/rigid) | Rigid bodies in 2D and 3D, and breakable voxels | Written here |
 | [`sand`](pkgs/sand) | Falling particles in the style of Noita | Written here |
@@ -93,6 +94,18 @@ just wasm-rt-bench-async                    # compare async calls and streams wi
 just wasm-bind app.blood --build   # app.wasm, app.js and app.d.ts
 just wasm-bind-test                # run the generated modules in Node.js
 just wasm-bind-bench               # compare with wasm-bindgen
+```
+
+### WebAssembly components
+
+[`wit_bind`](pkgs/wit_bind) reads interfaces in WIT, the language of the Component Model. It writes Blood types and services for them, and makes the component. The component can be used from other languages, and can implement WASI 0.2 and 0.3, such as an HTTP service.
+
+```sh
+just wit-bind wit --stubs              # the functions that the world asks for
+just wit-bind wit --out . --build      # app.wasm
+just wit-bind-test                     # make and run the examples of its README
+just wit-bind-test-official SRC SRC    # the tests of wit-bindgen and wasm-tools, with Rust on the other side
+just wit-bind-bench                    # compare with wit-bindgen
 ```
 
 ### Physics engines
