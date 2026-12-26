@@ -277,14 +277,19 @@ pub fn View.fold_axis<T, U: std.Clone>(v: View<T>, axis: u64, start: U, f: (U, T
         }
         return Array { data: move data, sizes: rest.sizes, axes: rest.axes }
     }
-    // 内側の軸に要素が隣り合って並んでいるなら、それを続けて読む向きに、結果の全体を 1 段ずつ進める。
+    // 内側の軸に要素が隣り合って並んでいるなら、それを続けて読む向きに、結果の全体を進める。
+    // 4 段ずつまとめると、途中の結果を読み書きする回数が減る。
     let data: Vec<U> = [start.clone() for _ in 0..rest.len()]
-    for i in 0..if data.len() > 0 { v.sizes[axis] } else { 0 } {
+    let (i, levels) = (0u64, if data.len() > 0 { v.sizes[axis] } else { 0 })
+    while i < levels {
         let row = Row { start: v.start + i.to_i64() * v.steps[axis] }
+        let count: u64 = if levels - i < 4 { 1 } else { 4 }
         for to in 0..data.len() / n {
-            advance(mut data, to * n, v.data[row.start.to_u64()..row.start.to_u64() + n], f)
+            if count == 1 { advance(mut data, to * n, v.data[row.start.to_u64()..row.start.to_u64() + n], f) }
+            else { advance_four(mut data, to * n, v.data, row.start, v.steps[axis], n, f) }
             let _ = rest.next_row(mut row)
         }
+        i += count
     }
     Array { data: move data, sizes: rest.sizes, axes: rest.axes }
 }
@@ -404,4 +409,14 @@ priv fn tile(a: [f64], b: [f64], c: [f64], d: [f64], y: [[simd<f64, 4>; 2]]) -> 
 @inline(always)
 priv fn plus_product(sum: simd<f64, 4>, a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> {
     if std.os.target() is .Wasm { sum + a * b } else { std.simd.f64x4.fma(a, b, sum) }
+}
+
+priv fn advance_four<T, U>(mut data: Vec<U>, to: u64, from: [T], at: i64, step: i64, n: u64, f: (U, T) -> U from {}) {
+    let out = data.slice_mut(to, to + n)
+    let (p, q, r, s) = (at.to_u64(), (at + step).to_u64(), (at + 2 * step).to_u64(), (at + 3 * step).to_u64())
+    let a: [T] = from[p..p + n]
+    let b: [T] = from[q..q + n]
+    let c: [T] = from[r..r + n]
+    let d: [T] = from[s..s + n]
+    for k in 0..n { out[k] = f(f(f(f(out[k], a[k]), b[k]), c[k]), d[k]) }
 }
