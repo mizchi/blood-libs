@@ -379,6 +379,234 @@ fn ranked(c: &Case) -> String {
     out + &list(r.iter())
 }
 
+/// ほかの版がすべてそのまま残っていることも見るため、最後に全部の版を書き出す。
+fn persistent_maps(c: &Case) -> String {
+    let mut out = String::new();
+    let mut made = vec![rpds::HashTrieMap::<u64, u64>::new()];
+    for t in c.xs.chunks_exact(4) {
+        let v = made[t[3] as usize % made.len()].clone();
+        match t[0] {
+            0..=2 => made.push(v.insert(t[1], t[2])),
+            3 | 4 => made.push(v.remove(&t[1])),
+            5 => made.push((0..t[2] * 10).fold(v.clone(), |m, i| m.insert((t[1] + i * 7) % 70, i))),
+            _ => {}
+        }
+        let new = made.last().unwrap();
+        out += &row([new.size() as u64, seen(new.get(&t[1])), v.contains_key(&t[2]) as u64]);
+    }
+    for v in &made {
+        let mut all: Vec<_> = v.iter().collect();
+        all.sort();
+        for (k, x) in all { out += &format!("{k}-{x} ") }
+        out += ";";
+    }
+    out
+}
+
+fn persistent_sorted(c: &Case) -> String {
+    let mut out = String::new();
+    let mut made = vec![rpds::RedBlackTreeMap::<u64, u64>::new()];
+    for t in c.xs.chunks_exact(4) {
+        let v = made[t[3] as usize % made.len()].clone();
+        match t[0] {
+            0..=2 => made.push(v.insert(t[1], t[2])),
+            3 | 4 => made.push(v.remove(&t[1])),
+            5 => made.push((0..t[2] * 10).fold(v.clone(), |m, i| m.insert((t[1] + i * 7) % 70, i))),
+            _ => {}
+        }
+        let new = made.last().unwrap();
+        let at = new.iter().nth(t[2] as usize);
+        out += &row([new.size() as u64, seen(new.get(&t[1])), v.contains_key(&t[2]) as u64, new.range(..t[1]).count() as u64, seen(at.map(|e| e.0)), seen(at.map(|e| e.1))]);
+        for (k, x) in new.range(t[1]..).take(3) { out += &format!("{k}-{x} ") }
+    }
+    for v in &made {
+        for (k, x) in v { out += &format!("{k}-{x} ") }
+        out += ";";
+    }
+    out
+}
+
+fn persistent_vectors(c: &Case) -> String {
+    let mut out = String::new();
+    let mut made = vec![rpds::Vector::<u64>::new()];
+    let shorter = |v: &rpds::Vector<u64>| v.drop_last().unwrap_or_else(|| v.clone());
+    for t in c.xs.chunks_exact(3) {
+        let v = made[t[2] as usize % made.len()].clone();
+        match t[0] {
+            0 => made.push(v.push_back(t[1])),
+            1 => made.push(v.set(t[1] as usize, 5).unwrap_or(v)),
+            2 => made.push(shorter(&v)),
+            3 => made.push((0..t[1] % 40).fold(v, |w, _| shorter(&w)).push_back(7)),
+            4 => made.push(v.iter().skip(t[1] as usize % 40).copied().collect()),
+            5 => made.push((0..t[1]).fold(v, |w, i| w.push_back(i + t[2]))),
+            _ => {}
+        }
+        let new = made.last().unwrap();
+        out += &row([new.len() as u64, seen(new.get(t[1] as usize)), seen(new.first())]);
+    }
+    for v in &made { out += &list(v) }
+    out
+}
+
+fn suffixes(c: &Case) -> String {
+    let order: Vec<usize> = divsufsort::sort(&c.p).into_parts().1.iter().map(|i| *i as usize).collect();
+    let mut out = row(order.iter().map(|i| *i as u64));
+    let shared = if order.is_empty() { vec![] } else { [&[0][..], &ac_library::lcp_array_arbitrary(&c.p, &order)].concat() };
+    out += &row(shared.iter().map(|n| *n as u64));
+    out += &row((0..c.p.len()).filter(|i| c.p[*i..].starts_with(&c.q)).map(|i| i as u64));
+    // 終わりの印だけの行を先頭に置いた変換。
+    let last = c.p.last().map(|b| *b as u64);
+    out += &row(last.into_iter().chain(order.iter().filter(|i| **i > 0).map(|i| c.p[i - 1] as u64)));
+    out + "same"
+}
+
+fn double_arrays(c: &Case) -> String {
+    let words: Vec<(&str, u32)> = c.ss.iter().map(|w| w.as_str()).zip(c.xs.iter().map(|x| *x as u32)).collect();
+    let Ok(bytes) = yada::builder::DoubleArrayBuilder::build(&words) else { return "bad".into() };
+    let mut out = row(bytes.iter().map(|b| *b as u64));
+    let Ok(d) = yada::DoubleArray::new(bytes) else { return "unread".into() };
+    let prefixes = |out: &mut String, w: &str| for (x, len) in d.common_prefix_search(w) { *out += &format!("{len}-{x} ") };
+    for w in &c.ss {
+        prefixes(&mut out, w);
+        out += if d.exact_match_search(w).is_some() { "+" } else { "-" };
+    }
+    prefixes(&mut out, &c.a);
+    out + if d.exact_match_search(&c.a).is_some() { "yes" } else { "no" }
+}
+
+fn xor_filters(c: &Case) -> String {
+    use xorf::{BinaryFuse16, BinaryFuse8, DmaSerializable, Filter, Xor32, Xor8};
+    let (a, b) = (Xor8::from(&c.xs), Xor32::from(&c.xs));
+    let (d, e) = (BinaryFuse8::try_from(&c.xs).unwrap(), BinaryFuse16::try_from(&c.xs).unwrap());
+    let mut head = [0; 20];
+    d.dma_copy_descriptor_to(&mut head);
+    let mut out = row(a.fingerprints.iter().map(|x| *x as u64));
+    out += &row(b.fingerprints.iter().map(|x| *x as u64));
+    out += &row(head.iter().chain(d.fingerprints.iter()).map(|x| *x as u64));
+    out += &row(e.fingerprints.iter().map(|x| *x as u64));
+    for y in &c.ys { out += &row([a.contains(y), b.contains(y), d.contains(y), e.contains(y)].map(|x| x as u64)) }
+    out
+}
+
+fn place(x: Option<usize>) -> u64 { maybe(x.map(|i| i as u64)) }
+
+fn bits_of(c: &Case) -> String {
+    use sucds::bit_vectors::{prelude::*, BitVector, Rank9Sel};
+    let bits = || c.xs.iter().map(|x| *x == 1);
+    let (b, plain) = (Rank9Sel::from_bits(bits()).select1_hints().select0_hints(), BitVector::from_bits(bits()));
+    let mut out = String::new();
+    for y in &c.ys {
+        let y = *y as usize;
+        out += &row([b.rank1(y), b.rank0(y), b.select1(y), b.select0(y), plain.successor1(y), plain.successor0(y), plain.predecessor1(y), plain.predecessor0(y)].map(place));
+    }
+    out + &row([b.num_ones() as u64, b.num_zeros() as u64])
+}
+
+fn elias(c: &Case) -> String {
+    use sucds::{int_vectors::CompactVector, mii_sequences::EliasFanoBuilder};
+    let top = (c.xs.last().unwrap() + 1).max(c.ys.iter().max().unwrap() + 1);
+    let mut b = EliasFanoBuilder::new(top, c.xs.len()).unwrap();
+    b.extend(c.xs.iter().copied()).unwrap();
+    let e = b.build().enable_rank();
+    let mut out = row((0..e.len()).map(|i| maybe(e.select(i))));
+    for y in &c.ys { out += &row([place(e.rank(*y)), maybe(e.successor(*y)), maybe(e.predecessor(*y)), e.binsearch(*y).is_some() as u64, maybe(e.delta(*y as usize))]) }
+    for x in e.iter(c.ys[0] as usize % (e.len() + 1)).take(50) { out += &format!("{x} ") }
+    let p = CompactVector::from_slice(&c.xs);
+    // crate は、0 だけの列にも 1 ビットずつ使う。
+    out += &row([if c.xs.iter().all(|x| *x == 0) { 0 } else { p.width() as u64 }]);
+    out + &row(p.iter())
+}
+
+fn wavelets(c: &Case) -> String {
+    use sucds::{bit_vectors::Rank9Sel, char_sequences::WaveletMatrix, int_vectors::CompactVector};
+    let w = WaveletMatrix::new(CompactVector::from_slice(&c.xs), Rank9Sel::new).unwrap();
+    let mut out = row((0..w.len()).map(|i| maybe(w.access(i))));
+    let mut parts = vec![];
+    for y in c.ys.chunks_exact(4) {
+        let (range, x, k) = (y[0] as usize..y[1] as usize, y[2], y[3] as usize);
+        parts.push(range.clone());
+        out += &row([place(w.rank(range.end, x)), place(w.rank_range(range.clone(), x)), place(w.select(k, x)), maybe(w.quantile(range.clone(), k)), c.xs[range].iter().filter(|z| **z < x).count() as u64]);
+        out += &row(w.intersect(&parts, k).unwrap());
+    }
+    out
+}
+
+fn fsts(c: &Case) -> String {
+    use fst::{automaton::Str, Automaton, IntoStreamer, Streamer};
+    let m = fst::Map::from_iter(c.ss.iter().zip(c.xs.iter().copied())).unwrap();
+    let mut out = row(m.as_fst().as_bytes().iter().map(|b| *b as u64));
+    for w in &c.ss { out += &row([maybe(m.get(w))]) }
+    out += &row([maybe(m.get(&c.a)), m.len() as u64]);
+    let mut all = |mut s: fst::map::Stream| while let Some((w, x)) = s.next() { out += &format!("{}={x} ", String::from_utf8_lossy(w)) };
+    all(m.stream());
+    out += ";";
+    let mut all = |mut s: fst::map::Stream| while let Some((w, x)) = s.next() { out += &format!("{}={x} ", String::from_utf8_lossy(w)) };
+    all(m.range().ge(&c.a).lt(&c.b).into_stream());
+    out += ";";
+    let (mut s, mut n) = (m.search(Str::new(&c.a).starts_with()).into_stream(), 0);
+    while let Some((w, x)) = s.next() { out += &format!("{}={x} ", String::from_utf8_lossy(w)); n += 1 }
+    out + &n.to_string()
+}
+
+fn fst_sets(c: &Case) -> String {
+    use fst::{automaton::{Levenshtein, Subsequence}, Automaton, IntoStreamer, Streamer};
+    let m = fst::Set::from_iter(&c.ss).unwrap();
+    let mut out = row(m.as_fst().as_bytes().iter().map(|b| *b as u64));
+    fn all<A: Automaton>(m: &fst::Set<Vec<u8>>, a: A) -> String {
+        let (mut s, mut out) = (m.search(a).into_stream(), String::new());
+        while let Some(w) = s.next() { out += &format!("{} ", String::from_utf8_lossy(w)) }
+        out
+    }
+    let some = Subsequence::new(&c.b);
+    if !c.a.is_ascii() {
+        // crate の Levenshtein は、問い合わせの文字と先頭のバイトが同じ別の文字を受け付けない。1 語ずつ距離を求めて比べる。
+        let near = |w: &str| strsim::levenshtein(w, &c.a) <= c.n;
+        let some = |w: &str| c.b.bytes().try_fold(w.as_bytes(), |w, b| w.iter().position(|x| *x == b).map(|i| &w[i + 1..])).is_some();
+        let starts = |w: &str| w.char_indices().map(|(i, _)| i).chain([w.len()]).any(|i| near(&w[..i]));
+        let mut all = |f: &dyn Fn(&str) -> bool, end: &str| { for w in &c.ss { if f(w) { out += &format!("{w} ") } } out += end };
+        all(&near, ";");
+        all(&starts, ";");
+        all(&some, ";");
+        all(&|w| near(w) && some(w), ";");
+        all(&|w| !near(w) || some(w), "");
+        return out;
+    }
+    let near = Levenshtein::new(&c.a, c.n as u32).unwrap();
+    out += &all(&m, &near);
+    out = out + ";" + &all(&m, (&near).starts_with());
+    out = out + ";" + &all(&m, some.clone());
+    out = out + ";" + &all(&m, (&near).intersection(some.clone()));
+    out + ";" + &all(&m, (&near).complement().union(some))
+}
+
+fn fst_merges(c: &Case) -> String {
+    use fst::{map::OpBuilder, Streamer};
+    let maps: Vec<fst::Map<Vec<u8>>> = (0..4)
+        .map(|k| fst::Map::from_iter(c.ss.iter().enumerate().filter(|(i, _)| c.xs[*i] >> k & 1 == 1).map(|(i, w)| (w, i as u64 * (k + 1)))).unwrap())
+        .collect();
+    let op = || maps.iter().fold(OpBuilder::new(), |b, m| b.add(m));
+    let mut out = String::new();
+    macro_rules! all { ($s:expr) => {{
+        let mut s = $s;
+        while let Some((w, found)) = s.next() {
+            // 同じ語が見つかった map の順は、crate では値による。
+            let mut found: Vec<_> = found.iter().map(|x| (x.index, x.value)).collect();
+            found.sort();
+            out += &String::from_utf8_lossy(w);
+            for (i, x) in found { out += &format!("-{i}={x}") }
+            out += " ";
+        }
+        out += ";";
+    }} }
+    all!(op().union());
+    all!(op().intersection());
+    all!(op().symmetric_difference());
+    let mut s = op().difference();
+    while let Some((w, found)) = s.next() { out += &format!("{}={} ", String::from_utf8_lossy(w), found[0].value) }
+    let (a, b) = (maps[0].as_fst(), maps[1].as_fst());
+    out + &row([a.is_subset(b) as u64, a.is_disjoint(b) as u64])
+}
+
 pub fn run(c: &Case) -> Option<String> {
     Some(match c.op.as_str() {
         "litemap" => litemaps(c),
@@ -392,6 +620,18 @@ pub fn run(c: &Case) -> Option<String> {
         "interval_tree" => intervals(c),
         "segment_tree" => segments::segments(c),
         "ranked_set" => ranked(c),
+        "persistent_map" => persistent_maps(c),
+        "persistent_sorted" => persistent_sorted(c),
+        "persistent_vector" => persistent_vectors(c),
+        "suffix_array" => suffixes(c),
+        "double_array" => double_arrays(c),
+        "xor_filter" => xor_filters(c),
+        "rank_bits" => bits_of(c),
+        "elias_fano" => elias(c),
+        "wavelet" => wavelets(c),
+        "fst" => fsts(c),
+        "fst_set" => fst_sets(c),
+        "fst_merge" => fst_merges(c),
         _ => return None,
     })
 }

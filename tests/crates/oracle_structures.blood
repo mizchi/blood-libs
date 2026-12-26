@@ -278,6 +278,196 @@ priv fn ranks(c: Case, mut out: str) {
     put_row(mut out, all)
 }
 
+priv fn persistent_maps(c: Case, mut out: str) {
+    let s: persistent.Maps<u64, u64> = persistent.Maps.new()
+    let made: Vec<persistent.MapVersion> = [s.empty()]
+    each_step(c, 4) { t =>
+        let v = made[t[3] % made.len()]
+        match t[0] {
+            0 | 1 | 2 => made.push(s.insert(v, t[1], t[2]))
+            3 | 4 => made.push(s.remove(v, t[1]))
+            5 => made.push(s.insert_all(v, [((t[1] + i * 7) % 70, i) for i in 0..t[2] * 10]))
+            _ => { made = s.keep(made.view_of()); v = made[t[3] % made.len()] }
+        }
+        let new = made[made.len() - 1]
+        put_row(mut out, [s.len(new), seen(s.get(new, t[1])), flag(s.contains(v, t[2]))])
+    }
+    for v in made {
+        let all: Vec<(u64, u64)> = []
+        s.for_each(v) { k, x => all.push((k + 0, x + 0)) }
+        all.sort()
+        for e in all { out.push("${e.0}-${e.1} ") }
+        out.push(";")
+    }
+}
+
+priv fn persistent_sorted(c: Case, mut out: str) {
+    let s: persistent.SortedMaps<u64, u64> = persistent.SortedMaps.new()
+    let made: Vec<persistent.SortedVersion> = [s.empty()]
+    each_step(c, 4) { t =>
+        let v = made[t[3] % made.len()]
+        match t[0] {
+            0 | 1 | 2 => made.push(s.insert(v, t[1], t[2]))
+            3 | 4 => made.push(s.remove(v, t[1]))
+            5 => made.push(s.insert_all(v, [((t[1] + i * 7) % 70, i) for i in 0..t[2] * 10]))
+            _ => { made = s.keep(made.view_of()); v = made[t[3] % made.len()] }
+        }
+        let new = made[made.len() - 1]
+        put_row(mut out, [s.len(new), seen(s.get(new, t[1])), flag(s.contains(v, t[2])), s.rank(new, t[1]), seen(s.key_at(new, t[2])), seen(s.value_at(new, t[2]))])
+        s.for_range(new, s.rank(new, t[1]), 3) { k, x => out.push("$k-$x ") }
+    }
+    for v in made {
+        s.for_each(v) { k, x => out.push("$k-$x ") }
+        out.push(";")
+    }
+}
+
+priv fn persistent_vectors(c: Case, mut out: str) {
+    let s: persistent.Vectors<u64> = persistent.Vectors.new()
+    let made: Vec<persistent.VectorVersion> = [s.empty()]
+    each_step(c, 3) { t =>
+        let v = made[t[2] % made.len()]
+        match t[0] {
+            0 => made.push(s.push(v, t[1]))
+            1 => made.push(s.set(v, t[1], 5))
+            2 => made.push(s.drop_last(v))
+            3 => { let w = v; for _ in 0..t[1] % 40 { w = s.drop_last(w) }; made.push(s.push(w, 7)) }
+            4 => { let w = v; for _ in 0..t[1] % 40 { w = s.drop_first(w) }; made.push(w) }
+            5 => made.push(s.extend(v, [i + t[2] for i in 0..t[1]]))
+            _ => { made = s.keep(made.view_of()); v = made[t[2] % made.len()] }
+        }
+        let new = made[made.len() - 1]
+        put_row(mut out, [s.len(new), seen(s.get(new, t[1])), seen(s.get(new, 0))])
+    }
+    for v in made {
+        let all: Vec<u64> = []
+        s.for_each(v) { x => all.push(x + 0) }
+        put_row(mut out, all)
+    }
+}
+
+priv fn suffixes(c: Case, mut out: str) {
+    let s = suffix_array.SuffixArray.new(c.p.view_of())
+    put_row(mut out, [i.to_u64() for i in s.view_of()])
+    put_row(mut out, [i.to_u64() for i in s.shared()])
+    let at = s.find(c.q.view_of()).to_vec()
+    at.sort()
+    put_row(mut out, [i.to_u64() for i in at])
+    let (bytes, row) = suffix_array.wind(c.p.view_of())
+    put_row(mut out, [b.to_u64() for b in bytes])
+    out.push(if suffix_array.unwind(bytes, row) is .Some(back) && back == c.p { "same" } else { "different" })
+}
+
+priv fn double_arrays(c: Case, mut out: str) {
+    if (try double_array.DoubleArray.build([(c.ss[i].clone(), c.xs[i].to_u32()) for i in 0..c.ss.len()])) is .Ok(d) {
+        put_row(mut out, [b.to_u64() for b in d.to_bytes()])
+        for w in c.ss { d.for_prefixes(w) { len, x => out.push("$len-$x ") }; out.push(if d.get(w) is .Some(_) { "+" } else { "-" }) }
+        d.for_prefixes(c.a) { len, x => out.push("$len-$x ") }
+        out.push(if d.contains(c.a) { "yes" } else { "no" })
+        out.push(if (try double_array.DoubleArray.from_bytes(d.to_bytes())) is .Ok(_) { "" } else { "unread" })
+    } else { out.push("bad") }
+}
+
+priv fn xor_filters(c: Case, mut out: str) {
+    let keys: Vec<u64> = c.xs
+    let a: xor_filter.XorFilter<u8> = xor_filter.XorFilter.new(keys.view_of())
+    let b: xor_filter.XorFilter<u32> = xor_filter.XorFilter.new(keys.view_of())
+    let d: xor_filter.FuseFilter<u8> = xor_filter.FuseFilter.new(keys.view_of())
+    let e: xor_filter.FuseFilter<u16> = xor_filter.FuseFilter.new(keys.view_of())
+    put_row(mut out, [x.to_u64() for x in a.prints()])
+    put_row(mut out, [x.to_u64() for x in b.prints()])
+    put_row(mut out, [x.to_u64() for x in d.to_bytes()])
+    put_row(mut out, [x.to_u64() for x in e.prints()])
+    for y in c.ys { put_row(mut out, [flag(a.contains(y)), flag(b.contains(y)), flag(d.contains(y)), flag(e.contains(y))]) }
+}
+
+priv fn bits_of(c: Case, mut out: str) {
+    let b = succinct.RankBits.from_fn(c.xs.len()) { i => c.xs[i] == 1 }
+    let last = b.len()
+    for y in c.ys {
+        put_row(mut out, [if y <= last { b.rank1(y) } else { 99 }, if y <= last { b.rank0(y) } else { 99 }, maybe(b.select1(y)), maybe(b.select0(y)), maybe(b.next1(y)), maybe(b.next0(y)), maybe(b.prev1(y)), maybe(b.prev0(y))])
+    }
+    put_row(mut out, [b.ones(), b.zeros()])
+}
+
+priv fn elias(c: Case, mut out: str) {
+    if (try succinct.EliasFano.new(c.xs.view_of())) is .Ok(e) {
+        put_row(mut out, [maybe(e.get(i)) for i in 0..e.len()])
+        for y in c.ys { put_row(mut out, [e.rank(y), maybe(e.next(y)), maybe(e.prev(y)), flag(e.find(y).is_some()), maybe(e.gap(y))]) }
+        e.for_range(c.ys[0] % (e.len() + 1), 50) { x => out.push("$x ") }
+    }
+    let p = succinct.PackedNumbers.from_slice(c.xs.view_of())
+    put_row(mut out, [p.width()])
+    put_row(mut out, [p.get(i) for i in 0..p.len()])
+}
+
+priv fn wavelets(c: Case, mut out: str) {
+    let w = succinct.WaveletMatrix.new(c.xs.view_of())
+    put_row(mut out, [maybe(w.get(i)) for i in 0..w.len()])
+    let parts: Vec<(u64, u64)> = []
+    for i in 0..c.ys.len() / 4 {
+        let (from, to, x, k) = (c.ys[4 * i], c.ys[4 * i + 1], c.ys[4 * i + 2], c.ys[4 * i + 3])
+        parts.push((from, to))
+        put_row(mut out, [w.rank(to, x), w.count(from, to, x), maybe(w.select(k, x)), maybe(w.quantile(from, to, k)), w.count_below(from, to, x)])
+        put_row(mut out, w.common(parts.view_of(), k + 1))
+    }
+}
+
+priv fn words_of(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+priv fn fsts(c: Case, mut out: str) {
+    let Result.Ok(m) = try fst.Fst.build([(c.ss[i].clone(), c.xs[i]) for i in 0..c.ss.len()]) else { return }
+    put_row(mut out, [b.to_u64() for b in m.view_of()])
+    for w in c.ss { put_row(mut out, [maybe(m.get(w))]) }
+    put_row(mut out, [maybe(m.get(c.a)), m.len()])
+    let shown = 0u64
+    m.for_each { w, x => out.push("${words_of(w)}=$x ") }
+    out.push(";")
+    m.for_range(c.a, c.b) { w, x => out.push("${words_of(w)}=$x ") }
+    out.push(";")
+    m.for_prefix(c.a) { w, x => out.push("${words_of(w)}=$x "); shown += 1 }
+    out.push("$shown")
+}
+
+priv fn fst_sets(c: Case, mut out: str) {
+    let Result.Ok(m) = try fst.Fst.set_of(c.ss.view_of()) else { return }
+    put_row(mut out, [b.to_u64() for b in m.view_of()])
+    let Result.Ok(near) = try fst.Dfa.near(c.a, c.n) else { return }
+    m.search(near) { w, _x => out.push("${words_of(w)} ") }
+    out.push(";")
+    m.search(near.then_anything()) { w, _x => out.push("${words_of(w)} ") }
+    out.push(";")
+    let some = fst.Dfa.subsequence(c.b)
+    m.search(some) { w, _x => out.push("${words_of(w)} ") }
+    out.push(";")
+    if (try near.and(some)) is .Ok(both) { m.search(both) { w, _x => out.push("${words_of(w)} ") } }
+    out.push(";")
+    if (try near.not().or(some)) is .Ok(both) { m.search(both) { w, _x => out.push("${words_of(w)} ") } }
+}
+
+priv fn put_found(mut out: str, w: [u8], found: [(u64, u64)]) {
+    out.push(words_of(w))
+    for x in found { out.push("-${x.0}=${x.1}") }
+    out.push(" ")
+}
+
+priv fn fst_merges(c: Case, mut out: str) {
+    let maps: Vec<fst.Fst> = []
+    for k in 0u64..4 {
+        let b = fst.FstBuilder.new()
+        for i in 0..c.ss.len() { if c.xs[i] >> k & 1 == 1 { if (try b.insert(c.ss[i], i * (k + 1))) is .Err(_) { out.push("bad") } } }
+        maps.push((move b).finish())
+    }
+    fst.for_union(maps) { w, found => put_found(mut out, w, found) }
+    out.push(";")
+    fst.for_intersection(maps) { w, found => put_found(mut out, w, found) }
+    out.push(";")
+    fst.for_symmetric_difference(maps) { w, found => put_found(mut out, w, found) }
+    out.push(";")
+    fst.for_difference(maps) { w, x => out.push("${words_of(w)}=$x ") }
+    put_row(mut out, [flag(maps[0].is_subset(maps[1])), flag(maps[0].is_disjoint(maps[1]))])
+}
+
 priv fn structures(c: Case, mut out: str) -> bool {
     match c.op {
         "litemap" => litemaps(c, mut out)
@@ -291,6 +481,18 @@ priv fn structures(c: Case, mut out: str) -> bool {
         "interval_tree" => intervals(c, mut out)
         "segment_tree" => segments(c, mut out)
         "ranked_set" => ranks(c, mut out)
+        "persistent_map" => persistent_maps(c, mut out)
+        "persistent_sorted" => persistent_sorted(c, mut out)
+        "persistent_vector" => persistent_vectors(c, mut out)
+        "suffix_array" => suffixes(c, mut out)
+        "double_array" => double_arrays(c, mut out)
+        "xor_filter" => xor_filters(c, mut out)
+        "rank_bits" => bits_of(c, mut out)
+        "elias_fano" => elias(c, mut out)
+        "wavelet" => wavelets(c, mut out)
+        "fst" => fsts(c, mut out)
+        "fst_set" => fst_sets(c, mut out)
+        "fst_merge" => fst_merges(c, mut out)
         _ => return false
     }
     true

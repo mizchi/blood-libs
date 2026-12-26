@@ -1,0 +1,150 @@
+namespace xor_filter
+
+/// A newer kind of filter, called binary fuse. It is made faster and is smaller: for many keys, a key takes 1.13 prints.
+pub struct FuseFilter<P> { priv seed: u64, priv segment: u64, priv spread: u64, priv prints: Vec<P> }
+
+// 続いた 3 つの区切りの中に、1 つずつ場所がある。segment は 1 つの区切りの長さ、spread は最初の場所の範囲。
+@overflow(wrap) @inline(always)
+priv fn spots(hash: u64, segment: u64, spread: u64) -> (u64, u64, u64) {
+    let a = hash.mul_hi(spread)
+    (a, a + segment ^ hash >> 18 & segment - 1, a + 2 * segment ^ hash & segment - 1)
+}
+
+/// Makes a filter from keys. A key that comes twice counts once.
+@overflow(wrap)
+pub fn FuseFilter.new<P: Print + Copy>(keys: [u64]) -> FuseFilter<P> requires keys.len() < 0x4000_0000 {
+    let n = keys.len()
+    let size = n.to_f64()
+    let segment = if n == 0 { 4 } else { std.num.min(1u64 << (size.ln() / 3.33f64.ln() + 2.25).to_u64(), 262144) }
+    let capacity = if n < 2 { 0 } else { (size * std.num.max(1.125, 0.875 + 0.25 * 1000000.0f64.ln() / size.ln())).round().to_u64() }
+    let count = std.num.max((capacity + segment - 1) / segment, 3) - 2
+    let len = (count + 2) * segment
+    // その場所を使う鍵の数の 4 倍に、3 つのうちどの場所として使ったかを合わせたもの。
+    let (counts, sums): (Vec<u8>, Vec<u64>) = (Vec.filled(len, 0), Vec.filled(len, 0))
+    let (alone, which): (Vec<u32>, Vec<u8>) = (Vec.filled(len + 1, 0), Vec.filled(n, 0))
+    let hashes: Vec<u64> = Vec.filled(n + 1, 0)
+    hashes[n] = 1
+    // 大きさによっては区切りが長すぎて失敗しやすいので、4 回に 1 回は半分の長さで試す。
+    let halves = n > 4 && n < 1_000_000
+    let (state, turn) = (1u64, 0u64)
+    loop {
+        turn += 1
+        let seed = next_seed(mut state)
+        let half = halves && turn % 4 == 2
+        let (cut, parts) = if half { (segment / 2, 2 * count + 2) } else { (segment, count) }
+        let spread = cut * parts
+        order(keys, seed, parts, mut hashes)
+        let (wrong, twice) = (false, 0u64)
+        for i in 0..n {
+            let hash = hashes[i]
+            let (a, b, c) = spots(hash, cut, spread)
+            counts[a] += 4
+            sums[a] ^= hash
+            counts[b] = counts[b] + 4 ^ 1
+            sums[b] ^= hash
+            counts[c] = counts[c] + 4 ^ 2
+            sums[c] ^= hash
+            // 同じ鍵が続けて来たら、2 つ目は数えない。
+            if sums[a] & sums[b] & sums[c] == 0 && (sums[a] == 0 && counts[a] == 8 || sums[b] == 0 && counts[b] == 8 || sums[c] == 0 && counts[c] == 8) {
+                twice += 1
+                counts[a] -= 4
+                sums[a] ^= hash
+                counts[b] = counts[b] - 4 ^ 1
+                sums[b] ^= hash
+                counts[c] = counts[c] - 4 ^ 2
+                sums[c] ^= hash
+            }
+            wrong = counts[a] < 4 || counts[b] < 4 || counts[c] < 4
+        }
+        let done = 0u64
+        if !wrong {
+            let waiting = 0u64
+            for i in 0..len { alone[waiting] = i.to_u32(); if counts[i] >> 2 == 1 { waiting += 1 } }
+            while waiting > 0 {
+                waiting -= 1
+                let at = alone[waiting].to_u64()
+                if counts[at] >> 2 != 1 { continue }
+                let (hash, found) = (sums[at], counts[at] & 3)
+                which[done] = found
+                hashes[done] = hash
+                done += 1
+                let (a, b, c) = spots(hash, cut, spread)
+                // 残りの 2 つの場所から、この鍵を外す。
+                let (x, y, i, j) = if found == 0 { (b, c, 1u8, 2u8) } else if found == 1 { (c, a, 2u8, 0u8) } else { (a, b, 0u8, 1u8) }
+                alone[waiting] = x.to_u32()
+                if counts[x] >> 2 == 2 { waiting += 1 }
+                counts[x] = counts[x] - 4 ^ i
+                sums[x] ^= hash
+                alone[waiting] = y.to_u32()
+                if counts[y] >> 2 == 2 { waiting += 1 }
+                counts[y] = counts[y] - 4 ^ j
+                sums[y] ^= hash
+            }
+        }
+        if !wrong && done + twice == n {
+            let prints: Vec<P> = Vec.filled(len, Print.of_hash(0))
+            while done > 0 {
+                done -= 1
+                let (a, b, c) = spots(hashes[done], cut, spread)
+                let (to, x, y) = if which[done] == 0 { (a, b, c) } else if which[done] == 1 { (b, c, a) } else { (c, a, b) }
+                prints[to] = prints[x].xor(prints[y]).xor(Print.of_hash<P>(hashes[done]))
+            }
+            return FuseFilter { seed, segment: cut, spread, prints: move prints }
+        }
+        if without_doubles(keys) is .Some(fewer) { return FuseFilter.new(fewer.view_of()) }
+        for i in 0..n { hashes[i] = 0 }
+        for i in 0..len { counts[i] = 0; sums[i] = 0 }
+    }
+}
+
+// ハッシュを、最初の場所がある区切りの順におおよそ並べる。続けて使う場所が近くなり、組み立てが速くなる。
+@overflow(wrap)
+priv fn order(keys: [u64], seed: u64, parts: u64, mut hashes: Vec<u64>) {
+    let bits = 1u64
+    while 1u64 << bits < parts { bits += 1 }
+    let starts: Vec<u64> = Vec.with_capacity(1u64 << bits)
+    for i in 0..1u64 << bits { starts.push(i * keys.len() >> bits) }
+    for key in keys {
+        let hash = mixed(key, seed)
+        let i = hash >> 64 - bits
+        while hashes[starts[i]] != 0 { i = i + 1 & (1u64 << bits) - 1 }
+        hashes[starts[i]] = hash
+        starts[i] += 1
+    }
+}
+
+/// Whether `key` may be in the set. `false` is always right.
+@inline
+pub fn FuseFilter.contains<P: Print + Copy + Eq>(f: FuseFilter<P>, key: u64) -> bool {
+    let (hash, prints) = (mixed(key, f.seed), f.prints.view_of())
+    let (a, b, c) = spots(hash, f.segment, f.spread)
+    prints[a].xor(prints[b]).xor(prints[c]) == Print.of_hash(hash)
+}
+/// The number of prints that the filter keeps.
+pub fn FuseFilter.len<P>(f: FuseFilter<P>) -> u64 { f.prints.len() }
+pub fn FuseFilter.prints<P>(f: FuseFilter<P>) -> [P] from { f } { f.prints.view_of() }
+
+/// The bytes are not a filter with prints of one byte.
+@derive(Copy)
+pub struct Malformed {}
+
+/// The filter as bytes: 20 bytes that describe it, as the crate writes them, and then the prints.
+pub fn FuseFilter.to_bytes(f: FuseFilter<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(20 + f.prints.len())
+    out.push_u64_le(f.seed)
+    out.push_u32_le(f.segment.to_u32())
+    out.push_u32_le(f.segment.to_u32() - 1)
+    out.push_u32_le(f.spread.to_u32())
+    out.push_bytes(f.prints.view_of())
+    out
+}
+
+/// Reads what `to_bytes` wrote.
+pub fn FuseFilter.from_bytes(bytes: [u8]) -> FuseFilter<u8> fails { Malformed } {
+    if bytes.len() < 20 { fail Malformed {} }
+    let segment = std.bytes.load_u32_le(bytes, 8).to_u64()
+    let spread = std.bytes.load_u32_le(bytes, 16).to_u64()
+    if segment == 0 || segment & segment - 1 != 0 || std.bytes.load_u32_le(bytes, 12).to_u64() != segment - 1 { fail Malformed {} }
+    if spread == 0 || spread % segment != 0 || bytes.len() - 20 != spread + 2 * segment { fail Malformed {} }
+    FuseFilter { seed: std.bytes.load_u64_le(bytes, 0), segment, spread, prints: bytes[20..].to_vec() }
+}

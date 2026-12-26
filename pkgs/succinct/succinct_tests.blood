@@ -1,0 +1,48 @@
+namespace succinct
+
+priv fn noise(i: u64) -> u64 { std.hash.mix64(i + 1) }
+
+test "counting and finding bits" {
+    for len in [0u64, 1, 63, 64, 65, 511, 512, 513, 5000] {
+        for most in [0u64, 1, 8, 15, 16] {
+            let b = RankBits.from_fn(len) { i => noise(i) % 16 < most }
+            let (ones, zeros) = (0u64, 0u64)
+            for i in 0..len {
+                assert b.rank1(i) == ones && b.rank0(i) == zeros
+                if noise(i) % 16 < most { assert b.get(i) && b.select1(ones) == .Some(i) && b.next1(i) == .Some(i) && b.prev1(i) == .Some(i); ones += 1 } else { assert !b.get(i) && b.select0(zeros) == .Some(i); zeros += 1 }
+            }
+            assert b.rank1(len) == ones && b.ones() == ones && b.select1(ones) == .None && b.select0(zeros) == .None
+        }
+    }
+    let far = RankBits.from_ones([3, 100000, 100001], 200000)
+    assert far.next1(4) == .Some(100000) && far.prev1(99999) == .Some(3) && far.next1(100002) == .None && far.select0(150000) == .Some(150003) && far.prev0(100001) == .Some(99999) && far.next0(100000) == .Some(100002)
+}
+
+test "numbers of any width" {
+    for width in 1u64..65 {
+        let p = PackedNumbers.new(width)
+        for i in 0u64..100 { p.push(noise(i) & mask(width)) }
+        p.set(50, 1)
+        for i in 0u64..100 { assert p.get(i) == if i == 50 { 1 } else { noise(i) & mask(width) } }
+    }
+    assert PackedNumbers.from_slice([5, 0, 7]).width() == 3 && PackedNumbers.from_slice([0, 0]).get(1) == 0
+}
+
+test "sorted numbers" {
+    let e = EliasFano.new([1, 3, 3, 7, 1000, 1000000])?
+    assert e.get(4) == .Some(1000) && e.get(6) == .None && e.rank(3) == 1 && e.rank(4) == 3 && e.rank(2000000) == 6 && e.find(7) == .Some(3) && e.find(8) == .None
+    assert e.next(8) == .Some(1000) && e.prev(8) == .Some(7) && e.prev(0) == .None && e.next(1000001) == .None && e.gap(3) == .Some(4) && e.gap(0) == .Some(1)
+    let some: Vec<u64> = []
+    e.for_range(2, 10) { x => some.push(x) }
+    assert some == [3, 7, 1000, 1000000] && (try EliasFano.new([2, 1])) is .Err(_)
+    let empty = EliasFano.new([])?
+    assert empty.rank(5) == 0 && empty.next(0) == .None && EliasFano.new([0xffff_ffff_ffff_ffff])?.get(0) == .Some(0xffff_ffff_ffff_ffff)
+}
+
+test "questions about parts of a list" {
+    let w = WaveletMatrix.new([5, 1, 4, 1, 5, 9, 2, 6])
+    assert w.get(5) == .Some(9) && w.get(8) == .None && w.rank(5, 5) == 2 && w.count(1, 4, 1) == 2 && w.select(1, 1) == .Some(3) && w.select(2, 1) == .None && w.select(0, 100) == .None
+    assert w.quantile(0, 8, 0) == .Some(1) && w.quantile(2, 6, 2) == .Some(5) && w.quantile(2, 6, 4) == .None && w.count_below(0, 8, 5) == 4 && w.count_below(0, 8, 99) == 8
+    assert w.common([(0, 4), (3, 8)], 2) == [1, 5] && w.common([(0, 1), (0, 0)], 2) == []
+    assert WaveletMatrix.new([]).get(0) == .None && WaveletMatrix.new([0, 0]).rank(2, 0) == 2
+}

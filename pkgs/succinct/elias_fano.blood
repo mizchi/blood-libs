@@ -1,0 +1,76 @@
+namespace succinct
+
+/// Sorted numbers in little more than two bits each, and the bits that tell neighbours apart. The same number may come more than once.
+pub struct EliasFano {
+    // 上のほうのビットは、値ごとに区切りの 0 を置き、その間に個数だけ 1 を並べて表す。
+    priv high: RankBits
+    priv low: PackedNumbers
+}
+
+/// A number is smaller than the one before it.
+@derive(Copy)
+pub struct NotSorted {}
+
+pub fn EliasFano.new(numbers: [u64]) -> EliasFano fails { NotSorted } {
+    let n = numbers.len()
+    for i in 1..n { if numbers[i] < numbers[i - 1] { fail NotSorted {} } }
+    let last = if n == 0 { 0 } else { numbers[n - 1] }
+    let each = if n == 0 { 0 } else { last / n }
+    let width = std.num.min(63 - std.num.min(each.leading_zeros(), 63), 63)
+    let (words, low): (Vec<u64>, PackedNumbers) = (Vec.filled((n + (last >> width) + 1) / 64 + 1, 0), PackedNumbers.new(width))
+    for i in 0..n {
+        let at = (numbers[i] >> width) + i
+        words[at / 64] |= 1u64 << at % 64
+        low.push(numbers[i] & mask(width))
+    }
+    EliasFano { high: RankBits.from_words(move words, n + (last >> width) + 1), low: move low }
+}
+
+pub fn EliasFano.len(e: EliasFano) -> u64 { e.low.len() }
+/// Number `i`, counting from the smallest.
+pub fn EliasFano.get(e: EliasFano, i: u64) -> Option<u64> { if i < e.low.len() { .Some(e.at(i)) } else { .None } }
+@inline
+priv fn EliasFano.at(e: EliasFano, i: u64) -> u64 { place_of(e.high, i, true) - i << e.low.width() | e.low.get(i) }
+
+/// How much greater number `i` is than the one before it. For the first, the number itself.
+pub fn EliasFano.gap(e: EliasFano, i: u64) -> Option<u64> { if i >= e.len() { .None } else if i == 0 { .Some(e.at(0)) } else { .Some(e.at(i) - e.at(i - 1)) } }
+
+/// How many numbers are below `x`.
+pub fn EliasFano.rank(e: EliasFano, x: u64) -> u64 {
+    let (n, width) = (e.low.len(), e.low.width())
+    let top = x >> width
+    // 上のビットが top の数は、top 番目の区切りの前後の 0 に挟まれている。
+    if top >= e.high.zeros() { return n }
+    let from = if top == 0 { 0 } else { place_of(e.high, top - 1, false) + 1 - top }
+    let to = place_of(e.high, top, false) - top
+    let rest = x & mask(width)
+    while from < to {
+        let middle = (from + to) / 2
+        if e.low.get(middle) < rest { from = middle + 1 } else { to = middle }
+    }
+    from
+}
+/// The position of the first number that is `x`.
+pub fn EliasFano.find(e: EliasFano, x: u64) -> Option<u64> { let i = e.rank(x); if i < e.len() && e.at(i) == x { .Some(i) } else { .None } }
+/// The smallest number that is `x` or more.
+pub fn EliasFano.next(e: EliasFano, x: u64) -> Option<u64> { e.get(e.rank(x)) }
+/// The greatest number that is `x` or less.
+pub fn EliasFano.prev(e: EliasFano, x: u64) -> Option<u64> {
+    let i = if x == 0xffff_ffff_ffff_ffff { e.len() } else { e.rank(x + 1) }
+    if i == 0 { .None } else { .Some(e.at(i - 1)) }
+}
+
+/// Calls `f` for the numbers from position `from` on, up to `count` of them. This is quicker than `get` for each.
+@inline
+pub fn EliasFano.for_range(e: EliasFano, from: u64, count: u64, f: |u64| -> () fails E) fails E {
+    let (i, end) = (from, from + if from < e.len() { std.num.min(count, e.len() - from) } else { 0 })
+    let place = if i < end { e.high.select1(i) ?? 0 } else { 0 }
+    let word = place / 64
+    let bits = if i < end { e.high.words[word] & 0xffff_ffff_ffff_ffff << place % 64 } else { 0 }
+    while i < end {
+        while bits == 0 { word += 1; bits = e.high.words[word] }
+        f(64 * word + bits.trailing_zeros() - i << e.low.width() | e.low.get(i))?
+        bits &= bits - 1
+        i += 1
+    }
+}

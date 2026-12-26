@@ -1,0 +1,172 @@
+/// Data in hardly more bits than it needs, which can still be searched as it is: bits with counting, sorted numbers, and lists that answer questions about any part of them.
+namespace succinct
+
+/// Bits that never change. Counts the ones before any place, and finds the place of any one, in a time that does not depend on the length.
+pub struct RankBits {
+    priv words: Vec<u64>
+    priv len: u64
+    // 512 ビットごとに 2 語。前の語はそこまでの 1 の数、後の語は、中の 7 つの語の手前までの数を 9 ビットずつ並べたもの。
+    priv counts: Vec<u64>
+    priv ones: u64
+    // 1 と 0 のそれぞれについて、512 個ごとに、それがある 512 ビットの区画の番号。
+    priv hints1: Vec<u32>
+    priv hints0: Vec<u32>
+}
+
+/// Makes bits from words, with the lowest bit of the first word first. Bits past `len` are not used.
+@overflow(wrap)
+pub fn RankBits.from_words(move words: Vec<u64>, len: u64) -> RankBits requires len <= 64 * words.len() && len < 0x200_0000_0000 {
+    words.truncate((len + 63) / 64)
+    if len % 64 != 0 { words[len / 64] &= (1u64 << len % 64) - 1 }
+    let blocks = words.len() / 8 + 1
+    let (counts, hints1, hints0): (Vec<u64>, Vec<u32>, Vec<u32>) = (Vec.with_capacity(2 * blocks + 1), [], [])
+    let ones = 0u64
+    for block in 0..blocks {
+        let (inside, packed) = (0u64, 0u64)
+        for i in 0u64..8 {
+            if i > 0 { packed |= inside << 9 * (i - 1) }
+            let at = 8 * block + i
+            if at < words.len() { inside += words[at].popcount() }
+        }
+        counts.push(ones)
+        counts.push(packed)
+        while hints1.len() * 512 < ones + inside { hints1.push(block.to_u32()) }
+        while hints0.len() * 512 < 512 * (block + 1) - ones - inside { hints0.push(block.to_u32()) }
+        ones += inside
+    }
+    counts.push(ones)
+    hints1.push(blocks.to_u32() - 1)
+    hints0.push(blocks.to_u32() - 1)
+    RankBits { words: move words, len, counts: move counts, ones, hints1: move hints1, hints0: move hints0 }
+}
+
+/// Makes `len` bits, where bit `i` is `f(i)`.
+@inline
+pub fn RankBits.from_fn(len: u64, f: |u64| -> bool fails E) -> RankBits fails E {
+    let words: Vec<u64> = Vec.filled((len + 63) / 64, 0)
+    for i in 0..len { if f(i)? { words[i / 64] |= 1u64 << i % 64 } }
+    RankBits.from_words(move words, len)
+}
+
+/// Makes `len` bits that are one at these places and zero elsewhere.
+pub fn RankBits.from_ones(places: [u64], len: u64) -> RankBits {
+    let words: Vec<u64> = Vec.filled((len + 63) / 64, 0)
+    for i in places { words[i / 64] |= 1u64 << i % 64 }
+    RankBits.from_words(move words, len)
+}
+
+pub fn RankBits.len(b: RankBits) -> u64 { b.len }
+/// The number of ones.
+pub fn RankBits.ones(b: RankBits) -> u64 { b.ones }
+/// The number of zeros.
+pub fn RankBits.zeros(b: RankBits) -> u64 { b.len - b.ones }
+
+@inline
+pub fn RankBits.get(b: RankBits, i: u64) -> bool requires i < b.len { b.words[i / 64] >> i % 64 & 1 == 1 }
+
+/// The number of ones before place `i`. `i` may be the length.
+@inline @overflow(wrap)
+pub fn RankBits.rank1(b: RankBits, i: u64) -> u64 requires i <= b.len {
+    if i == b.len { return b.ones }
+    let word = i / 64
+    let at = i / 512 * 2
+    // 区画の先頭の語では、9 ビットの桁の外を読んで 0 になる。
+    b.counts[at] + (b.counts[at + 1] >> ((word & 7) + 7 & 7) * 9 & 511 & if word & 7 == 0 { 0 } else { 511 }) + (b.words[word] & (1u64 << i % 64) - 1).popcount()
+}
+/// The number of zeros before place `i`. `i` may be the length.
+@inline
+pub fn RankBits.rank0(b: RankBits, i: u64) -> u64 requires i <= b.len { i - b.rank1(i) }
+
+/// The place of the one that has `k` ones before it.
+pub fn RankBits.select1(b: RankBits, k: u64) -> Option<u64> { if k < b.ones { .Some(place_of(b, k, true)) } else { .None } }
+/// The place of the zero that has `k` zeros before it.
+pub fn RankBits.select0(b: RankBits, k: u64) -> Option<u64> { if k < b.len - b.ones { .Some(place_of(b, k, false)) } else { .None } }
+
+@inline(always) @overflow(wrap)
+priv fn place_of(b: RankBits, k: u64, one: bool) -> u64 {
+    let (low, high) = if one { (b.hints1[k / 512].to_u64(), b.hints1[k / 512 + 1].to_u64()) } else { (b.hints0[k / 512].to_u64(), b.hints0[k / 512 + 1].to_u64()) }
+    // k 番目がある区画は low から high まで。
+    while low < high {
+        let middle = (low + high + 1) / 2
+        let before = if one { b.counts[2 * middle] } else { 512 * middle - b.counts[2 * middle] }
+        if before <= k { low = middle } else { high = middle - 1 }
+    }
+    let left = k - if one { b.counts[2 * low] } else { 512 * low - b.counts[2 * low] }
+    let inside = b.counts[2 * low + 1]
+    // 区画の中の語を選ぶ。i 番目の桁には、i + 1 番目の語の手前までの数がある。
+    let (word, before) = (0u64, 0u64)
+    for i in 0u64..7 {
+        let n = inside >> 9 * i & 511
+        if !one { n = 64 * (i + 1) - n }
+        if n <= left { word = i + 1; before = n }
+    }
+    let at = 8 * low + word
+    64 * at + nth(if one { b.words[at] } else { ~b.words[at] }, left - before)
+}
+
+// 1 が k 個より多くある語の、k 番目の 1 の位置。
+@inline(always) @overflow(wrap)
+priv fn nth(x: u64, k: u64) -> u64 {
+    // バイトごとの 1 の数を、下から足し上げたもの。
+    let s = x - (x >> 1 & 0x5555_5555_5555_5555)
+    s = (s & 0x3333_3333_3333_3333) + (s >> 2 & 0x3333_3333_3333_3333)
+    s = (s + (s >> 4) & 0x0f0f_0f0f_0f0f_0f0f) * 0x0101_0101_0101_0101
+    // 足し上げた数が k 以下のバイトの数が、答えのあるバイトの番号になる。
+    let at = ((k * 0x0101_0101_0101_0101 | 0x8080_8080_8080_8080) - s & 0x8080_8080_8080_8080).popcount() * 8
+    let (left, byte) = (k - (s << 8 >> at & 255), x >> at & 255)
+    for _ in 0..left { byte &= byte - 1 }
+    at + byte.trailing_zeros()
+}
+
+/// The first one at or after place `i`.
+pub fn RankBits.next1(b: RankBits, i: u64) -> Option<u64> { if i >= b.len { .None } else { b.select1(b.rank1(i)) } }
+/// The first zero at or after place `i`.
+pub fn RankBits.next0(b: RankBits, i: u64) -> Option<u64> { if i >= b.len { .None } else { b.select0(b.rank0(i)) } }
+/// The last one at or before place `i`.
+pub fn RankBits.prev1(b: RankBits, i: u64) -> Option<u64> { let n = b.rank1(std.num.min(i + 1, b.len)); if n == 0 || i >= b.len { .None } else { b.select1(n - 1) } }
+/// The last zero at or before place `i`.
+pub fn RankBits.prev0(b: RankBits, i: u64) -> Option<u64> { let n = b.rank0(std.num.min(i + 1, b.len)); if n == 0 || i >= b.len { .None } else { b.select0(n - 1) } }
+
+/// A list of numbers that each take the same number of bits.
+pub struct PackedNumbers { priv words: Vec<u64>, priv width: u64, priv len: u64 }
+
+/// An empty list for numbers of `width` bits.
+pub fn PackedNumbers.new(width: u64) -> PackedNumbers requires width <= 64 { PackedNumbers { words: [], width, len: 0 } }
+/// A list of these numbers with as few bits as the greatest one needs.
+pub fn PackedNumbers.from_slice(numbers: [u64]) -> PackedNumbers {
+    let all = 0u64
+    for x in numbers { all |= x }
+    let out = PackedNumbers.new(64 - all.leading_zeros())
+    for x in numbers { out.push(x) }
+    out
+}
+pub fn PackedNumbers.len(p: PackedNumbers) -> u64 { p.len }
+/// The number of bits for each number.
+pub fn PackedNumbers.width(p: PackedNumbers) -> u64 { p.width }
+
+@inline(always)
+priv fn mask(width: u64) -> u64 { if width == 0 { 0 } else { 0xffff_ffff_ffff_ffff >> 64 - width } }
+
+@inline
+pub fn PackedNumbers.get(p: PackedNumbers, i: u64) -> u64 requires i < p.len {
+    if p.width == 0 { return 0 }
+    let at = i * p.width
+    let (word, shift) = (at / 64, at % 64)
+    let x = p.words[word] >> shift
+    if shift + p.width > 64 { x |= p.words[word + 1] << 64 - shift }
+    x & mask(p.width)
+}
+/// Changes number `i`. `x` must fit in the width.
+pub fn PackedNumbers.set(mut p: PackedNumbers, i: u64, x: u64) requires i < p.len && x & ~mask(p.width) == 0 {
+    if p.width == 0 { return }
+    let at = i * p.width
+    let (word, shift) = (at / 64, at % 64)
+    p.words[word] = p.words[word] & ~(mask(p.width) << shift) | x << shift
+    if shift + p.width > 64 { p.words[word + 1] = p.words[word + 1] & ~(mask(p.width) >> 64 - shift) | x >> 64 - shift }
+}
+/// Adds a number at the end. `x` must fit in the width.
+pub fn PackedNumbers.push(mut p: PackedNumbers, x: u64) requires x & ~mask(p.width) == 0 {
+    p.len += 1
+    while 64 * p.words.len() < p.len * p.width { p.words.push(0) }
+    p.set(p.len - 1, x)
+}

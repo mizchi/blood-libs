@@ -1,0 +1,238 @@
+namespace fst
+
+/// A set of words to look for, as a table of states. They can be put together with `and`, `or`, `not` and `then_anything`.
+pub struct Dfa {
+    // 同じ動きをする文字を、1 つの列にまとめる。
+    priv classes: Vec<u8>
+    priv width: u64
+    priv next: Vec<u32>
+    priv accept: Vec<bool>
+    priv live: Vec<bool>
+    priv first: u32
+}
+
+impl Automaton for Dfa {
+    @inline
+    fn start(a: Dfa) -> u32 { a.first }
+    @inline
+    fn step(a: Dfa, state: u32, byte: u8) -> u32 { a.next[state.to_u64() * a.width + a.classes[byte.to_u64()].to_u64()] }
+    @inline
+    fn accepts(a: Dfa, state: u32) -> bool { a.accept[state.to_u64()] }
+    @inline
+    fn alive(a: Dfa, state: u32) -> bool { a.live[state.to_u64()] }
+}
+
+/// The automaton would have too many states.
+@derive(Copy)
+pub struct TooLarge {}
+
+// 組み立て中の表。状態 0 は、もう何も受け入れない状態。
+priv struct Table { next: Vec<u32>, accept: Vec<bool> }
+priv fn Table.new() -> Table { let t = Table { next: [], accept: [] }; t.row(false); t }
+priv fn Table.row(mut t: Table, accept: bool) -> u32 {
+    for _ in 0u64..256 { t.next.push(0) }
+    t.accept.push(accept)
+    (t.accept.len() - 1).to_u32()
+}
+priv fn Table.link(mut t: Table, from: u32, byte: u8, to: u32) { t.next[from.to_u64() * 256 + byte.to_u64()] = to }
+priv fn Table.link_all(mut t: Table, from: u32, to: u32) { for b in 0u64..256 { t.next[from.to_u64() * 256 + b] = to } }
+
+/// Any automaton, as a table. Each state has 256 entries in `next`, one for each byte.
+pub fn Dfa.new(first: u32, move accept: Vec<bool>, next: [u32]) -> Dfa requires next.len() == 256 * accept.len() && first.to_u64() < accept.len() {
+    // 行を 1 つずつ見て、違う動きをする文字を別の組に分けていく。
+    let (classes, width): (Vec<u8>, u64) = (Vec.filled(256, 0), 1)
+    let seen: Map<(u8, u32), u8> = Map.new()
+    for s in 0..accept.len() {
+        seen.clear()
+        let count = 0u64
+        let split: [u8; 256] = [0; 256]
+        for b in 0u64..256 {
+            let key = (classes[b], next[256 * s + b])
+            split[b] = seen.get(key) ?? count.to_u8()
+            if split[b].to_u64() == count { seen.insert(key, count.to_u8()); count += 1; if count == 256 { break } }
+        }
+        if count > width { width = count; for b in 0u64..256 { classes[b] = split[b] } }
+        if width == 256 { for b in 0u64..256 { classes[b] = b.to_u8() }; break }
+    }
+    let rows: Vec<u32> = Vec.filled(accept.len() * width, 0)
+    for s in 0..accept.len() { for b in 0u64..256 { rows[s * width + classes[b].to_u64()] = next[256 * s + b] } }
+    let live = accept.clone()
+    finished(move classes, width, move rows, move accept, move live, first)
+}
+
+priv fn finished(move classes: Vec<u8>, width: u64, move next: Vec<u32>, move accept: Vec<bool>, move live: Vec<bool>, first: u32) -> Dfa {
+    // 受け入れる状態へ行ける状態を、変わらなくなるまで広げる。
+    let changed = true
+    while changed {
+        changed = false
+        for k in 0..accept.len() {
+            let s = accept.len() - 1 - k
+            if live[s] { continue }
+            for c in 0..width { if live[next[s * width + c].to_u64()] { live[s] = true; changed = true; break } }
+        }
+    }
+    Dfa { classes: move classes, width, next: move next, accept: move accept, live: move live, first }
+}
+priv fn Table.finish(move t: Table, first: u32) -> Dfa { let Table { next, accept } = move t; Dfa.new(first, move accept, next.view_of()) }
+
+/// Whether the automaton accepts a word.
+pub fn Dfa.matches(a: Dfa, word: [u8]) -> bool {
+    let state = a.first
+    for b in word { state = Automaton.step(a, state, b) }
+    a.accept[state.to_u64()]
+}
+
+/// Only this word.
+pub fn Dfa.exact(word: [u8]) -> Dfa {
+    let t = Table.new()
+    let at = t.row(word.is_empty())
+    for i in 0..word.len() { let to = t.row(i + 1 == word.len()); t.link(at, word[i], to); at = to }
+    (move t).finish(1)
+}
+/// All words that have the bytes of `letters` in this order, with anything between them.
+pub fn Dfa.subsequence(letters: [u8]) -> Dfa {
+    let t = Table.new()
+    for i in 0..letters.len() + 1 {
+        let at = t.row(i == letters.len())
+        t.link_all(at, at)
+        if i < letters.len() { t.link(at, letters[i], at + 1) }
+    }
+    (move t).finish(1)
+}
+/// All words that start with a word that this automaton accepts.
+pub fn Dfa.then_anything(a: Dfa) -> Dfa {
+    let next = a.next.clone()
+    for s in 0..a.accept.len() { if a.accept[s] { for c in 0..a.width { next[s * a.width + c] = s.to_u32() } } }
+    finished(a.classes.clone(), a.width, move next, a.accept.clone(), a.accept.clone(), a.first)
+}
+/// All words that this automaton does not accept.
+pub fn Dfa.not(a: Dfa) -> Dfa {
+    let accept = [!x for x in a.accept]
+    let live = accept.clone()
+    finished(a.classes.clone(), a.width, a.next.clone(), move accept, move live, a.first)
+}
+/// The words that both automata accept.
+pub fn Dfa.and(a: Dfa, b: Dfa) -> Dfa fails { TooLarge } { a.product(b, true)? }
+/// The words that at least one of the two accepts.
+pub fn Dfa.or(a: Dfa, b: Dfa) -> Dfa fails { TooLarge } { a.product(b, false)? }
+
+const MOST: u64 = 100_000
+
+priv fn Dfa.product(a: Dfa, b: Dfa, all: bool) -> Dfa fails { TooLarge } {
+    let (classes, pairs): (Vec<u8>, Vec<(u8, u8)>) = (Vec.with_capacity(256), [])
+    for i in 0u64..256 {
+        let pair = (a.classes[i], b.classes[i])
+        let k = 0u64
+        while k < pairs.len() && pairs[k] != pair { k += 1 }
+        if k == pairs.len() { pairs.push(pair) }
+        classes.push(k.to_u8())
+    }
+    let states: Map<(u32, u32), u32> = Map.new()
+    let (waiting, next, accept): (Vec<(u32, u32)>, Vec<u32>, Vec<bool>) = ([(a.first, b.first)], [], [])
+    states.insert((a.first, b.first), 0)
+    let i = 0u64
+    while i < waiting.len() {
+        if waiting.len() > MOST { fail TooLarge {} }
+        let (x, y) = waiting[i]
+        i += 1
+        accept.push(if all { a.accept[x.to_u64()] && b.accept[y.to_u64()] } else { a.accept[x.to_u64()] || b.accept[y.to_u64()] })
+        for p in pairs {
+            let to = (a.next[x.to_u64() * a.width + p.0.to_u64()], b.next[y.to_u64() * b.width + p.1.to_u64()])
+            let id = states.ensure(to, waiting.len().to_u32())
+            if id == waiting.len() { waiting.push(to) }
+            next.push(id.to_u32())
+        }
+    }
+    let live = accept.clone()
+    finished(move classes, pairs.len(), move next, move accept, move live, 0)
+}
+
+/// All words that turn into `word` with at most `distance` mistakes. A mistake is a character too many, one missing, or a wrong one.
+pub fn Dfa.near(word: str, distance: u64) -> Dfa fails { TooLarge } {
+    if distance > 250 { fail TooLarge {} }
+    // 違う文字を 1 度ずつ並べたものと、語の文字がその何番目か。
+    let (letters, order): (Vec<str>, Vec<u64>) = ([], [])
+    let bytes: [u8] = word
+    let i = 0u64
+    while i < bytes.len() {
+        let n = length_of(bytes[i])
+        let k = 0u64
+        while k < letters.len() && letters[k] != word[i..i + n] { k += 1 }
+        if k == letters.len() { letters.push(word[i..i + n].clone()) }
+        order.push(k)
+        i += n
+    }
+    let most = distance.to_u8() + 1
+    // 文字ごとに読むときの状態。語の先頭の i 文字までに要る間違いの数を並べたもの。
+    let first: Vec<u8> = [std.num.min(i, most.to_u64()).to_u8() for i in 0..order.len() + 1]
+    let names: Map<Vec<u8>, u32> = Map.new()
+    let (rows, jumps, t): (Vec<Vec<u8>>, Vec<u32>, Table) = ([first.clone()], [], Table.new())
+    names.insert(first.clone(), 1)
+    let at = 0u64
+    while at < rows.len() {
+        if rows.len() > MOST / 10 { fail TooLarge {} }
+        t.row(rows[at][order.len()] < most)
+        for c in 0..letters.len() + 1 {
+            let (row, alive): (Vec<u8>, bool) = ([std.num.min(rows[at][0] + 1, most)], rows[at][0] + 1 < most)
+            for i in 0..order.len() {
+                let x = std.num.min(std.num.min(row[i], rows[at][i + 1]) + 1, rows[at][i] + if order[i] == c { 0 } else { 1 })
+                row.push(std.num.min(x, most))
+                if x < most { alive = true }
+            }
+            if !alive { jumps.push(0); continue }
+            let id = names.get(row) ?? 0
+            if id == 0 { id = rows.len().to_u32() + 1; names.insert(row.clone(), id); rows.push(move row) }
+            jumps.push(id)
+        }
+        at += 1
+    }
+    // 文字をバイトに分ける。
+    let tails: Map<(u32, u8), u32> = Map.new()
+    let every: Vec<u64> = [i for i in 0..letters.len()]
+    let prefix: Vec<u8> = []
+    for r in 0..rows.len() {
+        let from = r * (letters.len() + 1)
+        t.spell(r.to_u32() + 1, letters, jumps.view_of()[from..from + letters.len() + 1], mut prefix, every, mut tails)
+        if t.accept.len() > MOST { fail TooLarge {} }
+    }
+    (move t).finish(1)
+}
+
+priv fn length_of(lead: u8) -> u64 { if lead < 0x80 { 1 } else if lead < 0xe0 { 2 } else if lead < 0xf0 { 3 } else { 4 } }
+// lead の次に来てよいバイトの範囲。
+priv fn second(lead: u8) -> (u8, u8) { match lead { 0xe0 => (0xa0, 0xbf), 0xed => (0x80, 0x9f), 0xf0 => (0x90, 0xbf), 0xf4 => (0x80, 0x8f), _ => (0x80, 0xbf) } }
+
+// 状態 at から 1 文字を読む道を作る。prefix は、その文字のここまでのバイト。some は、それに合う letters の番号。
+priv fn Table.spell(mut t: Table, at: u32, letters: Vec<str>, jumps: [u32], mut prefix: Vec<u8>, some: Vec<u64>, mut tails: Map<(u32, u8), u32>) {
+    let depth = prefix.len()
+    let other = jumps[letters.len()]
+    let (low, high) = if depth == 0 { (0u8, 0xf4u8) } else if depth == 1 { second(prefix[0]) } else { (0x80u8, 0xbfu8) }
+    for x in low.to_u64()..high.to_u64() + 1 {
+        let b = x.to_u8()
+        if depth == 0 && b >= 0x80 && b < 0xc2 { continue }
+        let left = length_of(if depth == 0 { b } else { prefix[0] }) - depth - 1
+        let fit: Vec<u64> = []
+        for k in some { if letters[k].byte(depth) == b { fit.push(k) } }
+        let to = if left == 0 { if fit.is_empty() { other } else { jumps[fit[0]] } } else if fit.is_empty() { t.tail(other, left, if depth == 0 { b } else { 0 }, mut tails) } else {
+            let new = t.row(false)
+            prefix.push(b)
+            t.spell(new, letters, jumps, mut prefix, fit, mut tails)
+            prefix.truncate(depth)
+            new
+        }
+        t.link(at, b, to)
+    }
+}
+
+// あと left バイトを読んで to へ行く状態。lead は、直前が先頭のバイトなら、そのバイト。
+priv fn Table.tail(mut t: Table, to: u32, left: u64, lead: u8, mut tails: Map<(u32, u8), u32>) -> u32 {
+    if to == 0 || left == 0 { return to }
+    let (low, high) = second(lead)
+    let kind = if low == 0x80 && high == 0xbf { left.to_u8() } else { lead }
+    if (try tails.get((to, kind))) is .Ok(id) { return id }
+    let id = t.row(false)
+    let next = t.tail(to, left - 1, 0, mut tails)
+    for b in low.to_u64()..high.to_u64() + 1 { t.link(id, b.to_u8(), next) }
+    tails.insert((to, kind), id)
+    id
+}

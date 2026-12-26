@@ -1,0 +1,235 @@
+namespace persistent
+
+/// Sorted maps that share what they have in common. Each change gives a new version and leaves the old ones as they were.
+pub struct SortedMaps<K, V> { priv entries: Vec<(K, V)>, priv nodes: Vec<TreeNode>, priv free: u32, priv mark: u32 }
+// 大きさで釣り合いを取る木の節。どちらの側も、もう一方の 3 倍までにする。
+@derive(Copy)
+priv struct TreeNode { entry: u32, left: u32, right: u32, size: u32 }
+
+/// A version of a sorted map. It belongs to the `SortedMaps` that gave it.
+@derive(Copy, Eq)
+pub struct SortedVersion { priv root: u32 }
+
+pub fn SortedMaps.new<K, V>() -> SortedMaps<K, V> { SortedMaps { entries: [], nodes: [], free: NONE, mark: 0 } }
+/// The map without entries.
+pub fn SortedMaps.empty<K, V>(_s: SortedMaps<K, V>) -> SortedVersion { SortedVersion { root: NONE } }
+pub fn SortedMaps.len<K, V>(s: SortedMaps<K, V>, v: SortedVersion) -> u64 { s.size(v.root).to_u64() }
+
+@inline(always)
+priv fn SortedMaps.size<K, V>(s: SortedMaps<K, V>, at: u32) -> u32 { if at == NONE { 0 } else { s.nodes[at.to_u64()].size } }
+
+pub fn SortedMaps.get<K: Ord, V>(s: SortedMaps<K, V>, v: SortedVersion, key: K) -> Option<view V> from { s } {
+    let at = s.seek(v.root, key)
+    if at == NONE { .None } else { .Some(s.entries[s.nodes[at.to_u64()].entry.to_u64()].1) }
+}
+pub fn SortedMaps.contains<K: Ord, V>(s: SortedMaps<K, V>, v: SortedVersion, key: K) -> bool { s.seek(v.root, key) != NONE }
+
+priv fn SortedMaps.seek<K: Ord, V>(s: SortedMaps<K, V>, root: u32, key: K) -> u32 {
+    let at = root
+    while at != NONE {
+        let n = s.nodes[at.to_u64()]
+        match key.cmp(s.entries[n.entry.to_u64()].0) { .Less => at = n.left, .Greater => at = n.right, .Equal => return at }
+    }
+    NONE
+}
+
+/// The number of keys below `key`, whether or not the map has it.
+pub fn SortedMaps.rank<K: Ord, V>(s: SortedMaps<K, V>, v: SortedVersion, key: K) -> u64 {
+    let (at, n) = (v.root, 0u64)
+    while at != NONE {
+        let t = s.nodes[at.to_u64()]
+        if s.entries[t.entry.to_u64()].0 < key { n += s.size(t.left).to_u64() + 1; at = t.right } else { at = t.left }
+    }
+    n
+}
+
+// 位置 i の節。
+priv fn SortedMaps.find<K, V>(s: SortedMaps<K, V>, v: SortedVersion, i: u64) -> u32 {
+    if i >= s.len(v) { return NONE }
+    let (at, rest) = (v.root, i.to_u32())
+    loop {
+        let t = s.nodes[at.to_u64()]
+        let left = s.size(t.left)
+        if rest < left { at = t.left } else if rest == left { return at } else { rest -= left + 1; at = t.right }
+    }
+}
+
+/// The key at position `i`, counting from the smallest.
+pub fn SortedMaps.key_at<K, V>(s: SortedMaps<K, V>, v: SortedVersion, i: u64) -> Option<view K> from { s } {
+    let at = s.find(v, i)
+    if at == NONE { .None } else { .Some(s.entries[s.nodes[at.to_u64()].entry.to_u64()].0) }
+}
+/// The value that belongs to the key at position `i`.
+pub fn SortedMaps.value_at<K, V>(s: SortedMaps<K, V>, v: SortedVersion, i: u64) -> Option<view V> from { s } {
+    let at = s.find(v, i)
+    if at == NONE { .None } else { .Some(s.entries[s.nodes[at.to_u64()].entry.to_u64()].1) }
+}
+
+priv fn SortedMaps.node<K, V>(mut s: SortedMaps<K, V>, entry: u32, left: u32, right: u32) -> u32 {
+    let n = TreeNode { entry, left, right, size: s.size(left) + s.size(right) + 1 }
+    if s.free == NONE { s.nodes.push(n); return (s.nodes.len() - 1).to_u32() }
+    let at = s.free
+    s.free = s.nodes[at.to_u64()].left
+    s.nodes[at.to_u64()] = n
+    at
+}
+priv fn SortedMaps.drop_node<K, V>(mut s: SortedMaps<K, V>, at: u32) { if at >= s.mark { s.nodes[at.to_u64()].left = s.free; s.free = at } }
+
+// 節を作る。片方が大きくなりすぎていたら、回して釣り合いを戻す。
+priv fn SortedMaps.balanced<K, V>(mut s: SortedMaps<K, V>, entry: u32, left: u32, right: u32) -> u32 {
+    let (a, b) = (s.size(left), s.size(right))
+    if a + b < 2 { return s.node(entry, left, right) }
+    if b > 3 * a {
+        let r = s.nodes[right.to_u64()]
+        s.drop_node(right)
+        if s.size(r.left) < 2 * s.size(r.right) { let l = s.node(entry, left, r.left); return s.node(r.entry, l, r.right) }
+        let m = s.nodes[r.left.to_u64()]
+        s.drop_node(r.left)
+        let (x, y) = (s.node(entry, left, m.left), s.node(r.entry, m.right, r.right))
+        return s.node(m.entry, x, y)
+    }
+    if a > 3 * b {
+        let l = s.nodes[left.to_u64()]
+        s.drop_node(left)
+        if s.size(l.right) < 2 * s.size(l.left) { let r = s.node(entry, l.right, right); return s.node(l.entry, l.left, r) }
+        let m = s.nodes[l.right.to_u64()]
+        s.drop_node(l.right)
+        let (x, y) = (s.node(l.entry, l.left, m.left), s.node(entry, m.right, right))
+        return s.node(m.entry, x, y)
+    }
+    s.node(entry, left, right)
+}
+
+/// The map with this entry added. If it had the key, the new value takes the place of the old one.
+pub fn SortedMaps.insert<K: Ord, V>(mut s: SortedMaps<K, V>, v: SortedVersion, move key: K, move value: V) -> SortedVersion {
+    s.mark = s.nodes.len().to_u32()
+    s.entries.push((move key, move value))
+    SortedVersion { root: s.put(v.root, (s.entries.len() - 1).to_u32()) }
+}
+
+/// The map with all these entries added in turn. This is much quicker than adding them one by one, because no version between is kept.
+pub fn SortedMaps.insert_all<K: Ord, V>(mut s: SortedMaps<K, V>, v: SortedVersion, move entries: Vec<(K, V)>) -> SortedVersion {
+    s.mark = s.nodes.len().to_u32()
+    let root = v.root
+    for entry in move entries { s.entries.push(move entry); root = s.put(root, (s.entries.len() - 1).to_u32()) }
+    SortedVersion { root }
+}
+
+priv fn SortedMaps.put<K: Ord, V>(mut s: SortedMaps<K, V>, at: u32, e: u32) -> u32 {
+    if at == NONE { return s.node(e, NONE, NONE) }
+    let t = s.nodes[at.to_u64()]
+    let order = s.entries[e.to_u64()].0.cmp(s.entries[t.entry.to_u64()].0)
+    if order == .Equal { s.drop_node(at); return s.node(e, t.left, t.right) }
+    let kid = s.put(if order == .Less { t.left } else { t.right }, e)
+    s.drop_node(at)
+    if order == .Less { s.balanced(t.entry, kid, t.right) } else { s.balanced(t.entry, t.left, kid) }
+}
+
+/// The map without this key. If it has no such key, the version stays the same.
+pub fn SortedMaps.remove<K: Ord, V>(mut s: SortedMaps<K, V>, v: SortedVersion, key: K) -> SortedVersion {
+    if !s.contains(v, key) { return v }
+    s.mark = s.nodes.len().to_u32()
+    SortedVersion { root: s.cut(v.root, key) }
+}
+
+priv fn SortedMaps.cut<K: Ord, V>(mut s: SortedMaps<K, V>, at: u32, key: K) -> u32 {
+    let t = s.nodes[at.to_u64()]
+    match key.cmp(s.entries[t.entry.to_u64()].0) {
+        .Less => { let kid = s.cut(t.left, key); s.balanced(t.entry, kid, t.right) }
+        .Greater => { let kid = s.cut(t.right, key); s.balanced(t.entry, t.left, kid) }
+        .Equal => {
+            if t.left == NONE { return t.right }
+            if t.right == NONE { return t.left }
+            // 右の側で最初の項目を、ここに置く。
+            let first = t.right
+            while s.nodes[first.to_u64()].left != NONE { first = s.nodes[first.to_u64()].left }
+            let entry = s.nodes[first.to_u64()].entry
+            let rest = s.cut_first(t.right)
+            s.balanced(entry, t.left, rest)
+        }
+    }
+}
+priv fn SortedMaps.cut_first<K, V>(mut s: SortedMaps<K, V>, at: u32) -> u32 {
+    let t = s.nodes[at.to_u64()]
+    if t.left == NONE { return t.right }
+    let kid = s.cut_first(t.left)
+    s.balanced(t.entry, kid, t.right)
+}
+
+// 順にたどる途中の、これから通る節。大きさで釣り合いを取る木の高さは、2^32 個でも 80 に満たない。
+priv struct Walk { stack: [u32; 80], depth: u64 }
+
+// 位置 from の節から始める。
+priv fn SortedMaps.walk<K, V>(s: SortedMaps<K, V>, v: SortedVersion, from: u64) -> Walk {
+    let w = Walk { stack: [0; 80], depth: 0 }
+    let (at, rest) = (v.root, from)
+    while at != NONE {
+        let t = s.nodes[at.to_u64()]
+        let below = s.size(t.left).to_u64()
+        if rest > below { rest -= below + 1; at = t.right; continue }
+        w.stack[w.depth] = at
+        w.depth += 1
+        if rest == below { break }
+        at = t.left
+    }
+    w
+}
+// 次の項目の番号。
+priv fn SortedMaps.step<K, V>(s: SortedMaps<K, V>, mut w: Walk) -> u64 {
+    w.depth -= 1
+    let t = s.nodes[w.stack[w.depth].to_u64()]
+    let at = t.right
+    while at != NONE { w.stack[w.depth] = at; w.depth += 1; at = s.nodes[at.to_u64()].left }
+    t.entry.to_u64()
+}
+
+/// Calls `f` for each entry of a version, in the order of the keys.
+@inline
+pub fn SortedMaps.for_each<K, V>(s: SortedMaps<K, V>, v: SortedVersion, f: |K, V| -> () fails E) fails E {
+    let w = s.walk(v, 0)
+    while w.depth > 0 { let e = s.step(mut w); f(s.entries[e].0, s.entries[e].1)? }
+}
+
+/// Calls `f` for up to `count` entries, starting at position `from`. With `rank`, this also goes through the keys between two others.
+@inline
+pub fn SortedMaps.for_range<K, V>(s: SortedMaps<K, V>, v: SortedVersion, from: u64, count: u64, f: |K, V| -> () fails E) fails E {
+    let (w, left) = (s.walk(v, from), count)
+    while left > 0 && w.depth > 0 { let e = s.step(mut w); left -= 1; f(s.entries[e].0, s.entries[e].1)? }
+}
+
+/// Keeps only these versions and gives back the memory that no one of them needs. Returns them in the same order under their new names; all versions from before stop being valid.
+pub fn SortedMaps.keep<K, V>(mut s: SortedMaps<K, V>, versions: [SortedVersion]) -> Vec<SortedVersion> {
+    let old = std.mem.replace(mut s.nodes, [])
+    s.free = NONE
+    let moved: Vec<u32> = Vec.filled(old.len(), NONE)
+    let used: Vec<u32> = Vec.filled(s.entries.len(), NONE)
+    let out: Vec<SortedVersion> = []
+    for v in versions { out.push(SortedVersion { root: s.carry(old, mut moved, mut used, v.root) }) }
+    pack(mut s.entries, mut used)
+    for n in mut s.nodes { n.entry = used[n.entry.to_u64()] }
+    out
+}
+
+priv fn SortedMaps.carry<K, V>(mut s: SortedMaps<K, V>, old: Vec<TreeNode>, mut moved: Vec<u32>, mut used: Vec<u32>, at: u32) -> u32 {
+    if at == NONE { return NONE }
+    let i = at.to_u64()
+    if moved[i] != NONE { return moved[i] }
+    let left = s.carry(old, mut moved, mut used, old[i].left)
+    let right = s.carry(old, mut moved, mut used, old[i].right)
+    used[old[i].entry.to_u64()] = 0
+    moved[i] = s.nodes.len().to_u32()
+    s.nodes.push(TreeNode { entry: old[i].entry, left, right, size: old[i].size })
+    moved[i]
+}
+
+// NONE でない印の付いた項目だけを前へ詰め、印をその新しい番号にする。
+priv fn pack<T>(mut items: Vec<T>, mut used: Vec<u32>) {
+    let n = 0u64
+    for i in 0..used.len() {
+        if used[i] == NONE { continue }
+        used[i] = n.to_u32()
+        if i != n { items.swap(i, n) }
+        n += 1
+    }
+    items.truncate(n)
+}

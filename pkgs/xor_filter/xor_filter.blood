@@ -1,0 +1,113 @@
+/// Small sets that never change and may be wrong now and then. A filter knows every key it was made from, and takes other keys for its own only rarely: with one byte per key, once in 256 times.
+namespace xor_filter
+
+/// What a filter keeps for a key: `u8`, `u16` or `u32`. Each byte more makes mistakes 256 times as rare.
+pub trait Print {
+    fn of_hash(hash: u64) -> Self
+    fn xor(a: Self, b: Self) -> Self
+}
+impl Print for u8 {
+    @inline(always)
+    fn of_hash(hash: u64) -> u8 { ((hash ^ hash >> 32) & 0xff).to_u8() }
+    @inline(always)
+    fn xor(a: u8, b: u8) -> u8 { a ^ b }
+}
+impl Print for u16 {
+    @inline(always)
+    fn of_hash(hash: u64) -> u16 { ((hash ^ hash >> 32) & 0xffff).to_u16() }
+    @inline(always)
+    fn xor(a: u16, b: u16) -> u16 { a ^ b }
+}
+impl Print for u32 {
+    @inline(always)
+    fn of_hash(hash: u64) -> u32 { ((hash ^ hash >> 32) & 0xffff_ffff).to_u32() }
+    @inline(always)
+    fn xor(a: u32, b: u32) -> u32 { a ^ b }
+}
+
+/// A number for any key that can be hashed, to give to a filter.
+pub fn key_of<T: Hash>(x: T) -> u64 { std.hash.mix64(Hash.hash(x)) }
+
+@overflow(wrap) @inline(always)
+priv fn mixed(key: u64, seed: u64) -> u64 { std.hash.mix64(key + seed) }
+
+// 種の列。失敗するたびに次の種を使う。
+@overflow(wrap)
+priv fn next_seed(mut state: u64) -> u64 {
+    state += 0x9e37_79b9_7f4a_7c15
+    let z = state
+    z = (z ^ z >> 30) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ z >> 27) * 0x94d0_49bb_1331_11eb
+    z ^ z >> 31
+}
+
+// 同じ鍵が 2 つあると、いつまでも組み立てられない。そのときだけ、重なりを除いた列を返す。
+priv fn without_doubles(keys: [u64]) -> Option<Vec<u64>> {
+    let out = keys.to_vec()
+    out.sort()
+    out.dedup()
+    if out.len() == keys.len() { .None } else { .Some(move out) }
+}
+
+/// The first kind of filter. A key takes 1.23 prints.
+pub struct XorFilter<P> { priv seed: u64, priv block: u64, priv prints: Vec<P> }
+
+// 鍵ごとに、3 つの区画の中に 1 つずつ場所がある。その 3 つを合わせると、鍵の印になる。
+@inline(always)
+priv fn spot(hash: u64, part: u64, block: u64) -> u64 { ((hash.rotate_left(21 * part) & 0xffff_ffff) * block >> 32) + part * block }
+
+/// Makes a filter from keys. A key that comes twice counts once.
+pub fn XorFilter.new<P: Print + Copy>(keys: [u64]) -> XorFilter<P> {
+    let block = ((1.23 * keys.len().to_f64()).to_u64() + 32) / 3
+    // その場所を使う鍵の数と、そのハッシュをすべて合わせたもの。
+    let (counts, sums): (Vec<u32>, Vec<u64>) = (Vec.filled(3 * block, 0), Vec.filled(3 * block, 0))
+    let queues: [Vec<(u64, u64)>; 3] = [[], [], []]
+    let done: Vec<(u64, u64)> = Vec.with_capacity(keys.len())
+    let state = 1u64
+    loop {
+        let seed = next_seed(mut state)
+        for key in keys {
+            let hash = mixed(key, seed)
+            for part in 0u64..3 { let at = spot(hash, part, block); counts[at] += 1; sums[at] ^= hash }
+        }
+        // 1 つの鍵だけが使う場所から、鍵を順に外していく。
+        for part in 0u64..3 { for at in part * block..(part + 1) * block { if counts[at] == 1 { queues[part].push((sums[at], at)) } } }
+        while queues[0].len() + queues[1].len() + queues[2].len() > 0 {
+            for part in 0u64..3 {
+                while (try queues[part].pop()) is .Ok(item) {
+                    let (hash, at) = item
+                    if counts[at] == 0 { continue }
+                    done.push((hash, at))
+                    for other in 0u64..3 {
+                        if other == part { continue }
+                        let to = spot(hash, other, block)
+                        sums[to] ^= hash
+                        counts[to] -= 1
+                        if counts[to] == 1 { queues[other].push((sums[to], to)) }
+                    }
+                }
+            }
+        }
+        if done.len() == keys.len() {
+            let prints: Vec<P> = Vec.filled(3 * block, Print.of_hash(0))
+            while (try done.pop()) is .Ok(item) {
+                let (hash, at) = item
+                prints[at] = prints[spot(hash, 0, block)].xor(prints[spot(hash, 1, block)]).xor(prints[spot(hash, 2, block)]).xor(Print.of_hash<P>(hash))
+            }
+            return XorFilter { seed, block, prints: move prints }
+        }
+        if without_doubles(keys) is .Some(fewer) { return XorFilter.new(fewer.view_of()) }
+        done.clear()
+        for at in 0..3 * block { counts[at] = 0; sums[at] = 0 }
+    }
+}
+
+/// Whether `key` may be in the set. `false` is always right.
+@inline
+pub fn XorFilter.contains<P: Print + Copy + Eq>(f: XorFilter<P>, key: u64) -> bool {
+    let (hash, prints) = (mixed(key, f.seed), f.prints.view_of())
+    prints[spot(hash, 0, f.block)].xor(prints[spot(hash, 1, f.block)]).xor(prints[spot(hash, 2, f.block)]) == Print.of_hash(hash)
+}
+/// The number of prints that the filter keeps.
+pub fn XorFilter.len<P>(f: XorFilter<P>) -> u64 { f.prints.len() }
+pub fn XorFilter.prints<P>(f: XorFilter<P>) -> [P] from { f } { f.prints.view_of() }

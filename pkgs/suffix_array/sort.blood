@@ -1,0 +1,177 @@
+namespace suffix_array
+
+// SA-IS 法を、sais-lite のやり方で行う。次の接尾辞より小さい接尾辞を S、大きいものを L と呼び、直前が L の S を境目と呼ぶ。
+// 境目で切った切れ端を並べて番号を付け、番号の列を同じ方法で並べると、境目の順が決まる。残りはそこから順に決まる。
+//
+// order の値は、次に調べる接尾辞の番号。もう調べなくてよいものは、ビットを反転して負の数にしておく。
+
+// 文字列の文字。元のバイト列と番号の列で、同じ手順を別々にコンパイルする。
+priv trait Letter {
+    fn code(x: Self) -> u64
+}
+impl Letter for u8 { fn code(x: u8) -> u64 { x.to_u64() } }
+impl Letter for u32 { fn code(x: u32) -> u64 { x.to_u64() } }
+
+@inline(always) @overflow(wrap)
+priv fn flip(x: i32) -> i32 { -1 - x }
+
+// 文字ごとの置き場の、始まりか終わり。
+priv fn places(sizes: Vec<i32>, mut out: Vec<i32>, end: bool) {
+    let sum = 0i32
+    for c in 0..sizes.len() {
+        let next = sum + sizes[c]
+        out[c] = if end { next } else { sum }
+        sum = next
+    }
+}
+
+// 境目の番号を、後ろから順に並べたもの。
+@overflow(wrap)
+priv fn borders_of<T: Letter>(text: [T]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let (i, small, last) = (text.len() - 1, false, Letter.code(text[text.len() - 1]))
+    while i > 0 {
+        i -= 1
+        let c = Letter.code(text[i])
+        if c < last { small = true } else if c > last { if small { out.push(i.to_u32() + 1) }; small = false }
+        last = c
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn sort_letters<T: Letter>(text: [T], mut order: [i32], letters: u64) {
+    let n = text.len()
+    if n == 1 { order[0] = 0; return }
+    let sizes: Vec<i32> = Vec.filled(letters, 0)
+    let place: Vec<i32> = Vec.filled(letters, 0)
+    for x in text { sizes[Letter.code(x)] += 1 }
+    let borders = borders_of(text)
+    let m = borders.len()
+    for i in 0..n { order[i] = 0 }
+    if m == 1 {
+        let c = Letter.code(text[borders[0].to_u64()])
+        places(sizes, mut place, true)
+        order[(place[c] - 1).to_u64()] = borders[0].to_i32()
+    } else if m > 1 {
+        places(sizes, mut place, true)
+        // いちばん前の境目より前には境目がないので、広げる必要がない。
+        for k in 0..m {
+            let c = Letter.code(text[borders[k].to_u64()])
+            place[c] -= 1
+            if k + 1 < m { order[place[c].to_u64()] = borders[k].to_i32() - 1 }
+        }
+        sort_pieces(text, mut order, sizes, mut place)
+        let names = name_pieces(text, mut order, borders)
+        if names.1 < m { sort_letters(names.0.view_of(), mut order[0..m], names.1); for k in 0..m { order[k] = borders[m - 1 - order[k].to_u64()].to_i32() } }
+        // 並んだ境目を、文字ごとの置き場の後ろへ移す。
+        places(sizes, mut place, true)
+        let (j, i) = (n, m)
+        while i > 0 {
+            let p = order[i - 1]
+            let c = Letter.code(text[p.to_u64()])
+            let end = place[c].to_u64()
+            while j > end { j -= 1; order[j] = 0 }
+            j -= 1
+            order[j] = p
+            place[c] = j.to_i32()
+            i -= 1
+        }
+        while j > 0 { j -= 1; order[j] = 0 }
+    }
+    induce(text, mut order, sizes, mut place)
+}
+
+// 境目から始まる切れ端を並べる。終わると、境目の番号だけが、ビットを反転して残る。
+@overflow(wrap)
+priv fn sort_pieces<T: Letter>(text: [T], mut order: [i32], sizes: Vec<i32>, mut place: Vec<i32>) {
+    let n = text.len()
+    places(sizes, mut place, false)
+    let c = Letter.code(text[n - 1])
+    let at = place[c].to_u64()
+    order[at] = if Letter.code(text[n - 2]) < c { flip((n - 2).to_i32()) } else { (n - 2).to_i32() }
+    at += 1
+    for i in 0..n {
+        let j = order[i]
+        if j > 0 {
+            let next = Letter.code(text[j.to_u64()])
+            if next != c { place[c] = at.to_i32(); c = next; at = place[c].to_u64() }
+            j -= 1
+            order[at] = if Letter.code(text[j.to_u64()]) < c { flip(j) } else { j }
+            at += 1
+            order[i] = 0
+        } else if j < 0 { order[i] = flip(j) }
+    }
+    places(sizes, mut place, true)
+    c = 0
+    at = place[0].to_u64()
+    for k in 0..n {
+        let i = n - 1 - k
+        let j = order[i]
+        if j <= 0 { continue }
+        let next = Letter.code(text[j.to_u64()])
+        if next != c { place[c] = at.to_i32(); c = next; at = place[c].to_u64() }
+        j -= 1
+        at -= 1
+        order[at] = if Letter.code(text[j.to_u64()]) > c { flip(j + 1) } else { j }
+        order[i] = 0
+    }
+}
+
+// 切れ端に、小さい順の番号を付ける。同じ切れ端は同じ番号になる。返すのは、文の順に並べた番号と、番号の種類の数。
+// order の前の m 個には、並んだ境目が入る。
+@overflow(wrap)
+priv fn name_pieces<T: Letter>(text: [T], mut order: [i32], borders: Vec<u32>) -> (Vec<u32>, u64) {
+    let (n, m, k) = (text.len(), borders.len(), 0u64)
+    for i in 0..n { let j = order[i]; if j < 0 { order[i] = 0; order[k] = flip(j); k += 1 } }
+    // 境目は 2 つ以上離れているので、半分の番号で、切れ端の長さを order の後ろの部分に置ける。
+    let end = n
+    for b in borders { order[m + b.to_u64() / 2] = (end - b.to_u64()).to_i32(); end = b.to_u64() }
+    let (names, last, size) = (0u64, n, 0u64)
+    for i in 0..m {
+        let p = order[i].to_u64()
+        let len = order[m + p / 2].to_u64()
+        // 切れ端は、次の境目の文字までを比べる。最後の切れ端は文の終わりで終わるので、どれとも違う。
+        let same = len == size && last + len < n && p + len < n
+        if same { let j = 0u64; while j <= len && Letter.code(text[p + j]) == Letter.code(text[last + j]) { j += 1 }; same = j > len }
+        if !same { names += 1; last = p; size = len }
+        order[m + p / 2] = names.to_i32()
+    }
+    let out: Vec<u32> = Vec.with_capacity(m)
+    for i in 0..m { out.push(order[m + borders[m - 1 - i].to_u64() / 2].to_u32() - 1) }
+    (move out, names)
+}
+
+// 並んだ境目から、すべての接尾辞の順を決める。
+@overflow(wrap)
+priv fn induce<T: Letter>(text: [T], mut order: [i32], sizes: Vec<i32>, mut place: Vec<i32>) {
+    let n = text.len()
+    places(sizes, mut place, false)
+    let c = Letter.code(text[n - 1])
+    let at = place[c].to_u64()
+    order[at] = if Letter.code(text[n - 2]) < c { flip((n - 1).to_i32()) } else { (n - 1).to_i32() }
+    at += 1
+    for i in 0..n {
+        let j = order[i]
+        order[i] = flip(j)
+        if j <= 0 { continue }
+        j -= 1
+        let next = Letter.code(text[j.to_u64()])
+        if next != c { place[c] = at.to_i32(); c = next; at = place[c].to_u64() }
+        order[at] = if j > 0 && Letter.code(text[j.to_u64() - 1]) < c { flip(j) } else { j }
+        at += 1
+    }
+    places(sizes, mut place, true)
+    c = 0
+    at = place[0].to_u64()
+    for k in 0..n {
+        let i = n - 1 - k
+        let j = order[i]
+        if j <= 0 { order[i] = flip(j); continue }
+        j -= 1
+        let next = Letter.code(text[j.to_u64()])
+        if next != c { place[c] = at.to_i32(); c = next; at = place[c].to_u64() }
+        at -= 1
+        order[at] = if j == 0 || Letter.code(text[j.to_u64() - 1]) > c { flip(j) } else { j }
+    }
+}
