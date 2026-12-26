@@ -3,7 +3,8 @@
     python3 bench/crates.py               全部
     python3 bench/crates.py heck css      選んだパッケージだけ
     python3 bench/crates.py css.parse     場面を 1 つだけ
-    python3 bench/crates.py --quick css   直しながら測る。つなぎ直しが速い代わりに、crate は少し遅くなることがある
+    python3 bench/crates.py --quick css   直しながら測る。つなぎ直しが速い代わりに、crate は遅くなる (場面によっては 5 倍)。比べるときは使わない
+    python3 bench/crates.py --check 500   測る代わりに、データ構造の移植を乱数の入力 500 個ずつで照合する
     python3 bench/crates.py --write       全部を測り、bench/CRATES.md と CRATES.md、各パッケージの README を書き直す
 
 出力が 1 つでも違えば失敗する。計測した値は dist/crates/bench.json に残す。
@@ -67,6 +68,24 @@ def measure(exe, samples, names):
     if run.returncode:
         sys.exit(f"計測のプログラムが途中で終わった: {run.returncode}")
     return [json.loads(line) for line in run.stdout.splitlines()]
+
+
+def check(exe, count, names):
+    """場面ごとに count 個の乱数の入力で照合する。食い違いは、縮めた入力といっしょに見せる。"""
+    run = subprocess.run([exe, "check", str(count), *names], stdout=subprocess.PIPE, text=True)
+    if run.returncode:
+        sys.exit(f"照合のプログラムが途中で終わった: {run.returncode}\n{run.stdout[-2000:]}")
+    rows = [json.loads(line) for line in run.stdout.splitlines()]
+    for row in rows:
+        if row["status"] == "matched":
+            print(f"{row['name']:28}{row['cases']:>6} 個一致 {row['bytes']:>12,} バイト")
+        else:
+            print(f"{row['name']}: {row['cases']} 個中 {row['wrong']} 個で出力が違う\n  入力       {row['input']}\n"
+                  f"  元の crate {row['rust']!r}\n  移植       {row['blood']!r}")
+    if not rows:
+        sys.exit("その名前の照合はない")
+    if any(row["status"] != "matched" for row in rows):
+        sys.exit(1)
 
 
 def quietest(rounds):
@@ -156,11 +175,14 @@ def main():
     parser.add_argument("--samples", type=int, default=10, help="1 周での計測の回数 (既定は 10)")
     parser.add_argument("--rounds", type=int, default=3, help="全体を測る周の数 (既定は 3)")
     parser.add_argument("--quick", action="store_true", help="つなぎ直しの速いビルドで測る")
+    parser.add_argument("--check", type=int, metavar="N", help="測る代わりに、場面ごとに N 個の乱数の入力で照合する")
     parser.add_argument("--write", action="store_true", help="bench/CRATES.md と CRATES.md、各パッケージの README を書き直す")
     args = parser.parse_args()
     if args.write and (args.names or args.quick):
         parser.error("--write は全部を、ふつうのビルドで測るときだけ使える")
-    exe = build("quick" if args.quick else "speed")
+    exe = build("quick" if args.quick or args.check else "speed")
+    if args.check:
+        return check(exe, args.check, args.names)
     rounds = [measure(exe, args.samples, args.names)]
     if not rounds[0]:
         parser.error("その名前の場面はない")

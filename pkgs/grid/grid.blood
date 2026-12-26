@@ -1,0 +1,206 @@
+/// A two-dimensional grid that grows and shrinks by whole rows and columns, and turns.
+namespace grid
+
+/// What is next to each other in memory: the elements of a row, or those of a column.
+@derive(Copy, Eq, Show)
+pub enum Order { Rows, Columns }
+
+// 続けて置いた並びを「帯」と呼ぶ。Rows なら行、Columns なら列。
+pub struct Grid<T> { priv data: Vec<T>, priv rows: u64, priv cols: u64, priv order: Order }
+
+/// Without rows and columns. The first row or column that is added decides the width or height.
+pub fn Grid.new<T>() -> Grid<T> { Grid { data: [], rows: 0, cols: 0, order: .Rows } }
+
+pub fn Grid.filled<T>(rows: u64, cols: u64, move x: T) -> Grid<T> {
+    if rows * cols == 0 { return Grid.new() }
+    Grid { data: Vec.filled(rows * cols, move x), rows, cols, order: .Rows }
+}
+
+/// Splits a vector into rows of `cols` elements.
+pub fn Grid.from_vec<T>(move data: Vec<T>, cols: u64) -> Grid<T> requires data.len() == 0 || cols > 0 && data.len() % cols == 0 {
+    Grid.with_order(move data, cols, .Rows)
+}
+
+/// Splits a vector into columns of `rows` elements, and keeps it that way in memory.
+pub fn Grid.from_columns<T>(move data: Vec<T>, rows: u64) -> Grid<T> requires data.len() == 0 || rows > 0 && data.len() % rows == 0 {
+    Grid.with_order(move data, rows, .Columns)
+}
+
+priv fn Grid.with_order<T>(move data: Vec<T>, width: u64, order: Order) -> Grid<T> {
+    let n = data.len()
+    if n == 0 { return Grid { data: move data, rows: 0, cols: 0, order } }
+    match order {
+        .Rows => Grid { data: move data, rows: n / width, cols: width, order }
+        .Columns => Grid { data: move data, rows: width, cols: n / width, order }
+    }
+}
+
+pub fn Grid.rows<T>(g: Grid<T>) -> u64 { g.rows }
+pub fn Grid.cols<T>(g: Grid<T>) -> u64 { g.cols }
+pub fn Grid.order<T>(g: Grid<T>) -> Order { g.order }
+pub fn Grid.is_empty<T>(g: Grid<T>) -> bool { g.data.is_empty() }
+pub fn Grid.clear<T>(mut g: Grid<T>) { g.data.clear(); g.rows = 0; g.cols = 0 }
+/// All elements as they are in memory, by row or by column.
+pub fn Grid.view_of<T>(g: Grid<T>) -> [T] from { g } { g.data.view_of() }
+pub fn Grid.into_vec<T>(move g: Grid<T>) -> Vec<T> { let Grid { data, .. } = move g; data }
+
+@inline
+priv fn Grid.place<T>(g: Grid<T>, row: u64, col: u64) -> u64 { if g.order is .Rows { row * g.cols + col } else { col * g.rows + row } }
+
+@inline
+pub fn Grid.get_view<T>(g: Grid<T>, row: u64, col: u64) -> Option<view T> from { g } {
+    if row < g.rows && col < g.cols { .Some(g.data[g.place(row, col)]) } else { .None }
+}
+
+@inline
+pub fn Grid.set<T>(mut g: Grid<T>, row: u64, col: u64, move x: T) requires row < g.rows && col < g.cols { g.data[g.place(row, col)] = move x }
+
+/// Lends an element for a change in place.
+pub fn Grid.edit<T>(mut g: Grid<T>, row: u64, col: u64, f: |mut T| -> ()) requires row < g.rows && col < g.cols { f(mut g.data[g.place(row, col)]) }
+
+pub fn Grid.swap<T>(mut g: Grid<T>, a: (u64, u64), b: (u64, u64)) requires a.0 < g.rows && a.1 < g.cols && b.0 < g.rows && b.1 < g.cols {
+    g.data.swap(g.place(a.0, a.1), g.place(b.0, b.1))
+}
+
+pub fn Grid.fill<T: Clone>(mut g: Grid<T>, x: T) { for at in 0..g.data.len() { g.data[at] = x.clone() } }
+
+/// Calls `f` with every element of a row, from the left.
+pub fn Grid.for_each_in_row<T>(g: Grid<T>, row: u64, f: |T| -> ()) requires row < g.rows { for col in 0..g.cols { f(g.data[g.place(row, col)]) } }
+/// Calls `f` with every element of a column, from the top.
+pub fn Grid.for_each_in_col<T>(g: Grid<T>, col: u64, f: |T| -> ()) requires col < g.cols { for row in 0..g.rows { f(g.data[g.place(row, col)]) } }
+
+/// Calls `f` with the row, the column and the element for all of them, in the order in memory.
+pub fn Grid.for_each<T>(g: Grid<T>, f: |u64, u64, T| -> ()) {
+    let (row, col) = (0u64, 0u64)
+    let width = g.width()
+    for x in g.data {
+        f(row, col, x)
+        if g.order is .Rows { col += 1; if col == width { col = 0; row += 1 } } else { row += 1; if row == width { row = 0; col += 1 } }
+    }
+}
+
+/// A grid of the same shape with what `f` makes of each element.
+pub fn Grid.map<T, U>(g: Grid<T>, f: |T| -> U from { f }) -> Grid<U> { Grid { data: g.data.map(f), rows: g.rows, cols: g.cols, order: g.order } }
+
+pub fn Grid.push_row<T: Storable>(mut g: Grid<T>, move row: Vec<T>) requires row.len() > 0 && (g.rows == 0 || row.len() == g.cols) { g.insert(true, g.rows, move row) }
+pub fn Grid.push_col<T: Storable>(mut g: Grid<T>, move col: Vec<T>) requires col.len() > 0 && (g.cols == 0 || col.len() == g.rows) { g.insert(false, g.cols, move col) }
+/// Inserts before row `at`, or below the last one.
+pub fn Grid.insert_row<T: Storable>(mut g: Grid<T>, at: u64, move row: Vec<T>) requires at <= g.rows && row.len() > 0 && (g.rows == 0 || row.len() == g.cols) {
+    g.insert(true, at, move row)
+}
+/// Inserts before column `at`, or right of the last one.
+pub fn Grid.insert_col<T: Storable>(mut g: Grid<T>, at: u64, move col: Vec<T>) requires at <= g.cols && col.len() > 0 && (g.cols == 0 || col.len() == g.rows) {
+    g.insert(false, at, move col)
+}
+
+pub fn Grid.pop_row<T: Storable>(mut g: Grid<T>) -> Option<Vec<T>> { if g.rows == 0 { .None } else { g.remove_row(g.rows - 1) } }
+pub fn Grid.pop_col<T: Storable>(mut g: Grid<T>) -> Option<Vec<T>> { if g.cols == 0 { .None } else { g.remove_col(g.cols - 1) } }
+pub fn Grid.remove_row<T: Storable>(mut g: Grid<T>, at: u64) -> Option<Vec<T>> { if at < g.rows { .Some(g.remove(true, at)) } else { .None } }
+pub fn Grid.remove_col<T: Storable>(mut g: Grid<T>, at: u64) -> Option<Vec<T>> { if at < g.cols { .Some(g.remove(false, at)) } else { .None } }
+
+/// Adds `n` rows of default values at the bottom. Does nothing without columns.
+pub fn Grid.expand_rows<T: Default + Storable>(mut g: Grid<T>, n: u64) { if g.cols > 0 { for _ in 0..n { g.push_row(Vec.from_fn(g.cols) { _ => Default.default<T>() }) } } }
+/// Adds `n` columns of default values on the right. Does nothing without rows.
+pub fn Grid.expand_cols<T: Default + Storable>(mut g: Grid<T>, n: u64) { if g.rows > 0 { for _ in 0..n { g.push_col(Vec.from_fn(g.rows) { _ => Default.default<T>() }) } } }
+
+/// Swaps rows and columns, without moving an element.
+pub fn Grid.transpose<T>(mut g: Grid<T>) {
+    g.order = if g.order is .Rows { .Columns } else { .Rows }
+    let rows = g.rows
+    g.rows = g.cols
+    g.cols = rows
+}
+
+/// Mirrors left and right.
+pub fn Grid.flip_cols<T>(mut g: Grid<T>) { g.flip(false) }
+/// Mirrors top and bottom.
+pub fn Grid.flip_rows<T>(mut g: Grid<T>) { g.flip(true) }
+/// A quarter turn against the clock.
+pub fn Grid.rotate_left<T>(mut g: Grid<T>) { g.transpose(); g.flip_rows() }
+/// A quarter turn with the clock.
+pub fn Grid.rotate_right<T>(mut g: Grid<T>) { g.transpose(); g.flip_cols() }
+pub fn Grid.rotate_half<T>(mut g: Grid<T>) { mirror(mut g.data.view_of_mut()) }
+
+/// Equal when the elements are, whatever their order in memory.
+impl<T: Eq> Eq for Grid<T> {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.rows != b.rows || a.cols != b.cols { return false }
+        if a.order == b.order { return a.data == b.data }
+        for row in 0..a.rows { for col in 0..a.cols { if a.data[a.place(row, col)] != b.data[b.place(row, col)] { return false } } }
+        true
+    }
+}
+
+// 帯の長さ。
+@inline
+priv fn Grid.width<T>(g: Grid<T>) -> u64 { if g.order is .Rows { g.cols } else { g.rows } }
+
+priv fn Grid.insert<T: Storable>(mut g: Grid<T>, by_row: bool, at: u64, move lane: Vec<T>) {
+    let n = lane.len()
+    if by_row { g.cols = n } else { g.rows = n }
+    if by_row == (g.order is .Rows) {
+        let end = g.data.len()
+        g.data.append_move(move lane)
+        std.slice.rotate(mut g.data.view_of_mut(), at * n, end, end + n)
+    } else {
+        // 帯の途中に 1 つずつ入る。前から順に新しい並びへ移す。
+        let width = if by_row { g.rows } else { g.cols }
+        let data: Vec<T> = Vec.with_capacity(g.data.len() + n)
+        let old = std.mem.take(mut g.data)
+        old.reverse()
+        lane.reverse()
+        for _ in 0..n {
+            for k in 0..=width {
+                let next = if k == at { lane.try_pop() } else { old.try_pop() }
+                if next is .Some(x) { data.push(x) }
+            }
+        }
+        g.data = move data
+    }
+    if by_row { g.rows += 1 } else { g.cols += 1 }
+}
+
+priv fn Grid.remove<T: Storable>(mut g: Grid<T>, by_row: bool, at: u64) -> Vec<T> {
+    let width = g.width()
+    let whole = by_row == (g.order is .Rows)
+    let out: Vec<T> = Vec.with_capacity(if by_row { g.cols } else { g.rows })
+    let data: Vec<T> = Vec.with_capacity(g.data.len())
+    let (lane, k) = (0u64, 0u64)
+    for x in move std.mem.take(mut g.data) {
+        if (if whole { lane } else { k }) == at { out.push(move x) } else { data.push(move x) }
+        k += 1
+        if k == width { k = 0; lane += 1 }
+    }
+    g.data = move data
+    if by_row { g.rows -= 1 } else { g.cols -= 1 }
+    if g.data.is_empty() { g.rows = 0; g.cols = 0 }
+    out
+}
+
+// 行の並びか、行の中の並びを逆にする。
+priv fn Grid.flip<T>(mut g: Grid<T>, by_row: bool) {
+    let n = g.data.len()
+    if n == 0 { return }
+    let width = g.width()
+    let data = g.data.view_of_mut()
+    if by_row == (g.order is .Rows) {
+        let lanes = n / width
+        for lane in 0..lanes / 2 { swap_lanes(mut data, lane * width, (lanes - 1 - lane) * width, width) }
+    } else {
+        for lane in 0..n / width { mirror(mut data[lane * width..(lane + 1) * width]) }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn swap_lanes<T>(mut xs: [T], a: u64, b: u64, width: u64) {
+    if a > b || b > xs.len() || width > xs.len() - b { return }
+    for k in 0..width { xs.swap(a + k, b + k) }
+}
+
+@inline
+priv fn mirror<T>(mut xs: [T]) {
+    // 1 から数えて相手を n - i と書くと、要素ごとの範囲の検査が消える。
+    let n = xs.len()
+    for i in 1..n / 2 + 1 { xs.swap(i - 1, n - i) }
+}

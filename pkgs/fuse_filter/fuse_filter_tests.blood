@@ -1,0 +1,31 @@
+namespace fuse_filter
+
+priv fn numbers(n: u64) -> Vec<u64> { [std.u64.wrapping_mul(i + 1, 0x9e37_79b9_7f4a_7c15) for i in 0..n] }
+
+test "never no to a number in the set" {
+    for n in [0u64, 1, 2, 3, 10, 1000, 20_000] {
+        let keys = numbers(n)
+        let f: FuseFilter<u8> = FuseFilter.build(keys)?
+        for key in keys { assert f.contains(key) }
+    }
+}
+
+test "seldom yes to another number" {
+    let f: FuseFilter<u8> = FuseFilter.build(numbers(10_000))?
+    let wrong = 0u64
+    for i in 0..100_000u64 { if f.contains(i) { wrong += 1 } }
+    assert wrong < 600
+    let g: FuseFilter<u16> = FuseFilter.build(numbers(10_000))?
+    let fewer = 0u64
+    for i in 0..100_000u64 { if g.contains(i) { fewer += 1 } }
+    assert fewer < 10
+}
+
+test "bytes go around" {
+    let f: FuseFilter<u32> = FuseFilter.build(numbers(500))?
+    let b = f.to_bytes()
+    let g: FuseFilter<u32> = FuseFilter.from_bytes(b)?
+    for key in numbers(500) { assert g.contains(key) }
+    assert b.len() == 20 + 4 * f.prints_len()
+    for cut in [0u64, 10, 20, b.len() - 1] { assert (try { FuseFilter.from_bytes<u32>(b.view_of()[..cut])? }) is .Err(_) }
+}

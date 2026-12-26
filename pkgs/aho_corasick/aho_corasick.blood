@@ -1,0 +1,122 @@
+/// Finds many words in a text in one pass, however many words there are. The words are kept in a compact table that can be written out and read back.
+namespace aho_corasick
+
+/// Which matches `find` reports. It never reports two that overlap.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// The match that ends first. Only this kind can also report all the matches that overlap.
+    Standard
+    /// The match that starts first, and of those the longest.
+    LeftmostLongest
+    /// The match that starts first, and of those the word that was given first.
+    LeftmostFirst
+}
+
+/// A word in the text, from the byte `start` up to `end`. `value` is what was given with the word.
+@derive(Copy, Eq, Show)
+pub struct Match { start: u64, end: u64, value: u32 }
+
+/// The bytes were not made by `to_bytes`.
+@derive(Eq, Show)
+pub struct Broken {}
+
+// 同じところで終わる語は parent でつながる。番号は 1 からで、0 は無いこと。
+@derive(Copy, Eq)
+struct Output { value: u32, length: u32, parent: u32 }
+
+const ROOT: u32 = 0
+// これより先に合う語はなく、そこまでの結果で決まることを表す。
+const DEAD: u32 = 1
+
+@inline(always)
+fn output(outputs: [Output], pos: u32, end: u64) -> Match {
+    let o = outputs[pos.to_u64() - 1]
+    let length = o.length.to_u64()
+    Match { start: end - std.num.min(length, end), end, value: o.value }
+}
+
+/// How far a search has come in a text.
+@derive(Copy)
+pub struct Scan { priv mode: Mode, priv at: u64, priv state: u32, priv pending: u32, priv skip: bool, priv gate: Gate }
+
+// Apart は重ならないもの、All はすべて、Longest は終わりごとに最も長いもの。
+@derive(Copy, Eq)
+enum Mode { Apart, All, Longest, Leftmost }
+
+// empty は空の語の番号。Leftmost では、pending にずっと持ち続ける。skip は、空でない語のすぐ後ろの空の語を飛ばすこと。
+fn Scan.new(mode: Mode, empty: u32, p: Prefilter) -> Scan { Scan { mode, at: 0, state: ROOT, pending: empty, skip: false, gate: Gate.new(p.window > 0) } }
+
+// at で終わる pending を返し、次に備える。
+fn Scan.take(mut s: Scan, outputs: [Output]) -> Option<Match> {
+    let m = output(outputs, s.pending, s.at)
+    s.pending = if s.mode is .All { outputs[s.pending.to_u64() - 1].parent } else { 0 }
+    if s.mode is .Apart { s.state = ROOT }
+    .Some(m)
+}
+
+// Apart で空の語があると、どの場所でもそれが見つかる。size は at にある文字の長さ。
+fn Scan.take_empty(mut s: Scan, outputs: [Output], size: u64, len: u64) -> Option<Match> {
+    if s.at > len { return .None }
+    s.at += size
+    .Some(output(outputs, s.pending, s.at - size))
+}
+
+fn Scan.finish(mut s: Scan, outputs: [Output], last: u32, len: u64) -> Option<Match> {
+    let end = s.at
+    if end == len { s.pending = 0 }
+    if last != 0 { return .Some(output(outputs, last, end)) }
+    s.at = len
+    .None
+}
+
+fn put_outputs(mut out: Vec<u8>, outputs: [Output]) {
+    out.push_u32_le(outputs.len().to_u32())
+    for o in outputs { out.push_u32_le(o.value); out.push_u32_le(o.length); out.push_u32_le(o.parent) }
+}
+
+// バイト列を前から読む。足りなければ Broken。
+struct Reader { at: u64 }
+fn Reader.byte(mut r: Reader, b: [u8]) -> u8 fails { Broken } {
+    if r.at >= b.len() { fail Broken {} }
+    r.at += 1
+    b[r.at - 1]
+}
+fn Reader.word(mut r: Reader, b: [u8]) -> u32 fails { Broken } {
+    if b.len() - r.at < 4 { fail Broken {} }
+    r.at += 4
+    std.bytes.load_u32_le(b, r.at - 4)
+}
+// 長さの後に、1 つ size 語のものが並ぶ。
+fn Reader.words(mut r: Reader, b: [u8], size: u64) -> Vec<u32> fails { Broken } {
+    let n = r.word(b)?.to_u64() * size
+    if (b.len() - r.at) / 4 < n { fail Broken {} }
+    let at = r.at
+    r.at += 4 * n
+    Vec.from_fn(n) { i => std.bytes.load_u32_le(b, at + 4 * i) }
+}
+fn Reader.outputs(mut r: Reader, b: [u8]) -> Vec<Output> fails { Broken } {
+    let words = r.words(b, 3)?
+    let out: Vec<Output> = Vec.with_capacity(words.len() / 3)
+    for i in 0..words.len() / 3 {
+        if words[3 * i + 2].to_u64() > i { fail Broken {} }
+        out.push(Output { value: words[3 * i], length: words[3 * i + 1], parent: words[3 * i + 2] })
+    }
+    out
+}
+fn Reader.kind(mut r: Reader, b: [u8]) -> Kind fails { Broken } {
+    match r.byte(b)? { 0 => .Standard, 1 => .LeftmostLongest, 2 => .LeftmostFirst, _ => fail Broken {} }
+}
+fn kind_number(kind: Kind) -> u8 { match kind { .Standard => 0, .LeftmostLongest => 1, .LeftmostFirst => 2 } }
+
+// 失敗したときの行き先をたどると、必ず根か DEAD に着くこと。
+fn check_fails(fails: [u32]) fails { Broken } {
+    // 0 はまだ見ていない、1 は今たどっている、2 は着くとわかっている。
+    let seen: Vec<u8> = Vec.filled(fails.len(), 0)
+    for i in 0..fails.len() {
+        let at = i
+        while at > 1 && seen[at] == 0 { seen[at] = 1; at = fails[at].to_u64(); if at >= fails.len() { fail Broken {} } }
+        if at > 1 && seen[at] == 1 { fail Broken {} }
+        at = i
+        while at > 1 && seen[at] == 1 { seen[at] = 2; at = fails[at].to_u64() }
+    }
+}

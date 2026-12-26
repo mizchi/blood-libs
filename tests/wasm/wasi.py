@@ -84,12 +84,11 @@ exec {clang} "$@"
     built = run([tool, "compile", source, binary, counts], env={**os.environ, **env, "BLOOD_CC": str(trace)})
     if built.returncode:
         return "compile: " + built.stderr.decode(errors="replace")[-300:]
-    if not pathlib.Path(f"{trace}.mixed").exists():
-        unmixed.append(binary.name)
+    (mixed if pathlib.Path(f"{trace}.mixed").exists() else unmixed).append(binary.name)
     return None
 
 
-unmixed = []
+mixed, unmixed = [], []
 
 
 def suite(path):
@@ -239,4 +238,7 @@ if not args.only:
     print("WASI 0.3 の量と同時実行: " + (problem or "passed"))
 if args.mixed:
     print(f"機械語を混ぜる関数がなかったもの: {len(unmixed)}")
+    if not mixed:
+        failed += 1
+        print("どれにも機械語が混ざっていない。混ぜる条件を満たさない環境か、混ぜる処理の誤り")
 sys.exit(bool(failed))

@@ -1,0 +1,106 @@
+/// A bag: a set that counts how often each of its elements was added.
+namespace hashbag
+
+pub struct HashBag<T> { priv counts: Map<T, u64>, priv len: u64 }
+
+pub fn HashBag.new<T>() -> HashBag<T> { HashBag { counts: Map.new(), len: 0 } }
+pub fn HashBag.from_vec<T: Eq + Hash>(move items: Vec<T>) -> HashBag<T> {
+    let bag: HashBag<T> = HashBag.new()
+    for x in move items { let _ = bag.insert(move x) }
+    bag
+}
+
+/// The number of elements, repeated ones included.
+pub fn HashBag.len<T>(bag: HashBag<T>) -> u64 { bag.len }
+/// The number of different elements.
+pub fn HashBag.distinct<T>(bag: HashBag<T>) -> u64 { bag.counts.len() }
+pub fn HashBag.is_empty<T>(bag: HashBag<T>) -> bool { bag.len == 0 }
+pub fn HashBag.clear<T>(mut bag: HashBag<T>) { bag.counts.clear(); bag.len = 0 }
+
+pub fn HashBag.count<T: Eq + Hash>(bag: HashBag<T>, x: T) -> u64 {
+    bag.counts.get_cloned(x) ?? 0
+}
+pub fn HashBag.contains<T: Eq + Hash>(bag: HashBag<T>, x: T) -> bool { bag.counts.contains(x) }
+
+/// Adds the element. Returns how often it was there before.
+pub fn HashBag.insert<T: Eq + Hash>(mut bag: HashBag<T>, move x: T) -> u64 { bag.insert_many(move x, 1) }
+
+pub fn HashBag.insert_many<T: Eq + Hash>(mut bag: HashBag<T>, move x: T, n: u64) -> u64 {
+    if n == 0 { return bag.count(x) }
+    let i = bag.counts.ensure(move x, 0)
+    let counts = bag.counts.values_view_mut()
+    let old = counts[i]
+    counts[i] = old + n
+    bag.len += n
+    old
+}
+
+/// Removes the element once. Returns how often it was there before.
+pub fn HashBag.remove<T: Eq + Hash>(mut bag: HashBag<T>, x: T) -> u64 { bag.remove_many(x, 1) }
+
+/// Removes the element up to `n` times. Returns how often it was there before.
+pub fn HashBag.remove_many<T: Eq + Hash>(mut bag: HashBag<T>, x: T, n: u64) -> u64 {
+    let .Some(i) = bag.counts.index_of_opt(x) else { return 0 }
+    let counts = bag.counts.values_view_mut()
+    let old = counts[i]
+    if old <= n {
+        let _ = bag.counts.remove(x)
+        bag.len -= old
+    } else {
+        counts[i] = old - n
+        bag.len -= n
+    }
+    old
+}
+
+/// Removes the element however often it is there. Returns how often that was.
+pub fn HashBag.remove_all<T: Eq + Hash>(mut bag: HashBag<T>, x: T) -> u64 {
+    let n = bag.counts.remove(x) ?? 0
+    bag.len -= n
+    n
+}
+
+/// Asks `keep` how often each element may stay. More than there are changes nothing.
+pub fn HashBag.retain<T: Eq + Hash + Storable>(mut bag: HashBag<T>, keep: |T, u64| -> u64) {
+    let old = std.mem.take(mut bag.counts)
+    bag.len = 0
+    for entry in move old.into_entries() {
+        let (x, n) = entry
+        let n = std.num.min(n, keep(x, n))
+        if n > 0 { bag.counts.insert(move x, n); bag.len += n }
+    }
+}
+
+/// Equal when both have the same elements equally often.
+impl<T: Eq + Hash> Eq for HashBag<T> {
+    fn eq(a: Self, b: Self) -> bool { a.len == b.len && a.counts == b.counts }
+}
+
+/// Calls `f` with each different element and how often it is there. The order is not specified.
+pub fn HashBag.for_each<T>(bag: HashBag<T>, f: |T, u64| -> ()) { bag.counts.for_each() { x, n => f(x, n) } }
+
+/// Calls `f` with each different element of either bag and how often it is in the first and in the second.
+pub fn HashBag.join<T: Eq + Hash>(a: HashBag<T>, b: HashBag<T>, f: |T, u64, u64| -> ()) {
+    a.for_each() { x, n => f(x, n, b.count(x)) }
+    b.for_each() { x, n => if !a.contains(x) { f(x, 0, n) } }
+}
+
+/// What remains of `a` when each element of `b` is taken away once.
+pub fn HashBag.difference<T: Eq + Hash + Clone>(a: HashBag<T>, b: HashBag<T>) -> HashBag<T> {
+    a.pick() { x, n => n - std.num.min(n, b.count(x)) }
+}
+
+/// The elements of `a` that are not in `b` at all.
+pub fn HashBag.not_in<T: Eq + Hash + Clone>(a: HashBag<T>, b: HashBag<T>) -> HashBag<T> {
+    a.pick() { x, n => if b.contains(x) { 0 } else { n } }
+}
+
+priv fn HashBag.pick<T: Eq + Hash + Clone>(a: HashBag<T>, f: |T, u64| -> u64) -> HashBag<T> {
+    let out: HashBag<T> = HashBag.new()
+    for entry in move a.counts.entries() {
+        let (x, n) = entry
+        let n = f(x, n)
+        let _ = out.insert_many(move x, n)
+    }
+    out
+}

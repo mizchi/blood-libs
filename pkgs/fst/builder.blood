@@ -1,0 +1,204 @@
+namespace fst
+
+/// Makes an `Fst` from keys in rising order, without keeping them all.
+pub struct Builder {
+    priv out: Vec<u8>
+    // 最後に入れたキーの上にある、まだ書けない節点。根から順に並ぶ。
+    priv open: Vec<Open>
+    // それらの、行き先の決まった遷移。深い節点のものほど後ろにある。
+    priv edges: Vec<Edge>
+    // 書いた節点の番地。同じ中身の節点を 2 度書かないために引く。2 つずつの組で、近ごろ使ったほうが前にある。
+    priv known: Vec<u64>
+    priv last: Vec<u8>
+    priv len: u64
+    priv written: u64
+    priv any: bool
+}
+@derive(Copy)
+priv struct Edge { input: u8, out: u64, target: u64 }
+// from は最初の遷移の位置。input と out は、行き先のまだ決まらない最後の遷移。
+@derive(Copy)
+priv struct Open { from: u64, is_final: bool, value: u64, waiting: bool, input: u8, out: u64 }
+
+const NONE: u64 = 1
+const BUCKETS: u64 = 10_000
+
+/// `tag` is any number to tell kinds of data apart. It is kept in the header.
+pub fn Builder.new(tag: u64 = 0) -> Builder {
+    let b = Builder { out: Vec.with_capacity(1 << 10), open: [], edges: [], known: Vec.filled(2 * BUCKETS, NONE), last: [], len: 0, written: NONE, any: false }
+    b.out.push_u64_le(VERSION)
+    b.out.push_u64_le(tag)
+    b.open.push(Open { from: 0, is_final: false, value: 0, waiting: false, input: 0, out: 0 })
+    b
+}
+
+/// The key must be greater than the one before.
+pub fn Builder.insert(mut b: Builder, key: [u8], value: u64) fails { Error } {
+    b.take_key(key, false)?
+    b.put(key, value)
+}
+
+/// Adds a key of a set. The same key can come again.
+pub fn Builder.add(mut b: Builder, key: [u8]) fails { Error } {
+    b.take_key(key, true)?
+    b.put(key, 0)
+}
+
+/// How many bytes are written so far. The rest is only a few nodes.
+pub fn Builder.written_len(b: Builder) -> u64 { b.out.len() }
+
+pub fn Builder.finish(move b: Builder) -> Fst {
+    b.close(0)
+    let root = b.write(b.open[0])
+    let len = b.len
+    let Builder { out, .. } = move b
+    out.push_u64_le(len)
+    out.push_u64_le(root)
+    let sum = checksum(out.view_of())
+    out.push_u32_le(sum)
+    Fst { data: move out, root, len }
+}
+
+priv fn Builder.take_key(mut b: Builder, key: [u8], again: bool) fails { Error } {
+    if b.any {
+        let order = compared(key, b.last)
+        if order is .Equal && !again { fail .Duplicate { key: key.to_vec() } }
+        if order is .Less { fail .OutOfOrder { previous: b.last.clone(), got: key.to_vec() } }
+    }
+    b.any = true
+    b.last.clear()
+    b.last.push_bytes(key)
+}
+
+// キーは前のもの以上でなければならない。
+fn Builder.put(mut b: Builder, key: [u8], move value: u64) {
+    if key.is_empty() {
+        b.len = 1
+        b.open[0].is_final = true
+        b.open[0].value = value
+        return
+    }
+    // 前のキーと同じ道をたどりながら、値の共通の分だけを根の近くに残し、残りは先へ送る。
+    let depth = 0u64
+    while depth < key.len() && b.open[depth].waiting && b.open[depth].input == key[depth] {
+        let common = std.num.min(b.open[depth].out, value)
+        let rest = b.open[depth].out - common
+        b.open[depth].out = common
+        value -= common
+        depth += 1
+        if rest > 0 { b.push_down(depth, rest) }
+    }
+    if depth == key.len() { return }
+    b.len += 1
+    b.close(depth)
+    let from = b.edges.len()
+    let top = b.open.len() - 1
+    b.open[top].waiting = true
+    b.open[top].input = key[depth]
+    b.open[top].out = value
+    for i in depth + 1..key.len() { b.open.push(Open { from, is_final: false, value: 0, waiting: true, input: key[i], out: 0 }) }
+    b.open.push(Open { from, is_final: true, value: 0, waiting: false, input: 0, out: 0 })
+}
+
+priv fn Builder.push_down(mut b: Builder, depth: u64, rest: u64) {
+    if b.open[depth].is_final { b.open[depth].value += rest }
+    let end = if depth + 1 < b.open.len() { b.open[depth + 1].from } else { b.edges.len() }
+    for i in b.open[depth].from..end { b.edges[i].out += rest }
+    if b.open[depth].waiting { b.open[depth].out += rest }
+}
+
+// depth より深い節点を、深いほうから書く。
+priv fn Builder.close(mut b: Builder, depth: u64) {
+    let target = NONE
+    while depth + 1 < b.open.len() {
+        let top = b.open[b.open.len() - 1]
+        b.open.truncate(b.open.len() - 1)
+        if top.waiting { b.edges.push(Edge { input: top.input, out: top.out, target }) }
+        target = b.write(top)
+        b.edges.truncate(top.from)
+    }
+    if b.open[depth].waiting {
+        b.edges.push(Edge { input: b.open[depth].input, out: b.open[depth].out, target })
+        b.open[depth].waiting = false
+    }
+}
+
+@overflow(wrap)
+priv fn Builder.write(mut b: Builder, n: Open) -> u64 {
+    let edges = b.edges.view_of()[n.from..]
+    if edges.is_empty() && n.is_final && n.value == 0 { return EMPTY }
+    let h = mixed(mixed(0xcbf2_9ce4_8422_2325, if n.is_final { 1 } else { 0 }), n.value)
+    for e in edges { h = mixed(mixed(mixed(h, e.input.to_u64()), e.out), e.target) }
+    let bucket = h % BUCKETS * 2
+    let (first, second) = (b.known[bucket], b.known[bucket + 1])
+    if first != NONE && same(b.out.view_of(), first, n, edges) { return first }
+    b.known[bucket + 1] = first
+    if second != NONE && same(b.out.view_of(), second, n, edges) { b.known[bucket] = second; return second }
+    if edges.len() == 1 && !n.is_final { put_single(mut b.out, edges[0], b.written) } else { put_node(mut b.out, n, edges) }
+    b.written = b.out.len() - 1
+    b.known[bucket] = b.written
+    b.written
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mixed(h: u64, x: u64) -> u64 { (h ^ x) * 1099511628211 }
+
+// すでに書いた節点の中身が、これから書くものと同じか。
+@overflow(wrap)
+priv fn same(data: [u8], at: u64, n: Open, edges: [Edge]) -> bool {
+    let old = node(data, at)
+    if old.count != edges.len() || old.is_final != n.is_final || old.value != n.value { return false }
+    for i in 0..edges.len() { if old.byte_at(data, i) != edges[i].input || old.target(data, i) != edges[i].target || old.out(data, i) != edges[i].out { return false } }
+    true
+}
+
+@overflow(wrap)
+priv fn size_of(x: u64) -> u64 { std.num.max((71 - x.leading_zeros()) / 8, 1) }
+@inline
+@overflow(wrap)
+priv fn put(mut out: Vec<u8>, move x: u64, size: u64) { for _ in 0..size { out.push(x.to_u8()); x = x >> 8 } }
+@inline(always)
+priv fn delta(at: u64, target: u64) -> u64 { if target == EMPTY { 0 } else { at - target } }
+
+@overflow(wrap)
+priv fn put_single(mut out: Vec<u8>, e: Edge, written: u64) {
+    let common = COMMON_INDEX[e.input.to_u64()]
+    if e.target == written && e.out == 0 {
+        if common == 0 { out.push(e.input) }
+        out.push(192 | common)
+        return
+    }
+    let distance = delta(out.len(), e.target)
+    let (out_size, delta_size) = (if e.out == 0 { 0 } else { size_of(e.out) }, size_of(distance))
+    put(mut out, e.out, out_size)
+    put(mut out, distance, delta_size)
+    out.push((delta_size << 4 | out_size).to_u8())
+    if common == 0 { out.push(e.input) }
+    out.push(128 | common)
+}
+
+@overflow(wrap)
+priv fn put_node(mut out: Vec<u8>, n: Open, edges: [Edge]) {
+    let at = out.len()
+    let count = edges.len()
+    let (longest, outs) = (0u64, n.value)
+    for e in edges { longest = std.num.max(longest, delta(at, e.target)); outs |= e.out }
+    let delta_size = if count == 0 { 0 } else { size_of(longest) }
+    let out_size = if outs == 0 { 0 } else { size_of(outs) }
+    if out_size > 0 {
+        if n.is_final { put(mut out, n.value, out_size) }
+        for i in 0..count { put(mut out, edges[count - 1 - i].out, out_size) }
+    }
+    for i in 0..count { put(mut out, delta(at, edges[count - 1 - i].target), delta_size) }
+    for i in 0..count { out.push(edges[count - 1 - i].input) }
+    if count > INDEXED {
+        let index: [u8; 256] = [255; 256]
+        for i in 0..count { index[edges[i].input.to_u64()] = i.to_u8() }
+        out.push_bytes(index)
+    }
+    out.push((delta_size << 4 | out_size).to_u8())
+    let small = count > 0 && count < 64
+    if !small { out.push(if count == 256 { 1 } else { count.to_u8() }) }
+    out.push((if n.is_final { 64u8 } else { 0 }) | (if small { count.to_u8() } else { 0 }))
+}

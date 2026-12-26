@@ -32,6 +32,7 @@ crates-test:
     BLOOD_NO_VERDICT_CACHE=1 blood test pkgs
     python3 tests/crates/examples.py
     python3 tests/crates/check.py
+    python3 bench/crates.py --check 1000
 
 crates-tables *args:
     cd tests/crates && cargo run --release --locked --bin tables -- "$@"
@@ -207,6 +208,7 @@ wasm-rt-test:
     python3 tests/wasm/arithmetic.py --quiet --tool "$tools/wast"
     python3 tests/wasm/loops.py --quiet --tool "$tools/wast"
     python3 tests/wasm/lanes.py --quiet --tool "$tools/wast"
+    python3 tests/wasm/bulk.py --wasm "$tools/wasm"
     python3 tests/wasm/tiers.py --wasm "$tools/wasm"
     python3 tests/wasm/wasi.py --wasm "$tools/wasm"
     case "$(uname -sm)" in

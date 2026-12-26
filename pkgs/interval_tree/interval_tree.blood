@@ -1,0 +1,84 @@
+/// Finds which of many intervals overlap a point or a range. Built once, then only read.
+namespace interval_tree
+
+/// The interval from `start` to before `end`, with its value.
+@derive(Eq, Show)
+pub struct Item<K, V> { start: K, end: K, value: V }
+
+// 始まりの順に並べ、真ん中を根とする二分木とみなす。
+pub struct IntervalTree<K, V> {
+    priv items: Vec<Item<K, V>>,
+    // その番号を根とする部分木での、終わりの最大。
+    priv last: Vec<K>,
+}
+
+pub fn IntervalTree.from_vec<K: Ord + Clone, V>(move items: Vec<Item<K, V>>) -> IntervalTree<K, V> {
+    let n = items.len()
+    let order = permutation.sort_keys(n) { i => items[i].start.clone() }
+    order.apply_in_place(mut items.view_of_mut())
+    let last: Vec<K> = Vec.with_capacity(n)
+    for x in items { last.push(x.end.clone()) }
+    if n > 0 { raise(mut last, 0, n) }
+    IntervalTree { items: move items, last: move last }
+}
+
+// 部分木は items[from..to] で、根は真ん中。
+priv fn raise<K: Ord + Clone>(mut last: Vec<K>, from: u64, to: u64) {
+    let mid = from + (to - from) / 2
+    if from < mid {
+        raise(mut last, from, mid)
+        let child = from + (mid - from) / 2
+        if last[child] > last[mid] { last[mid] = last[child].clone() }
+    }
+    if mid + 1 < to {
+        raise(mut last, mid + 1, to)
+        let child = mid + 1 + (to - mid - 1) / 2
+        if last[child] > last[mid] { last[mid] = last[child].clone() }
+    }
+}
+
+pub fn IntervalTree.len<K, V>(t: IntervalTree<K, V>) -> u64 { t.items.len() }
+pub fn IntervalTree.is_empty<K, V>(t: IntervalTree<K, V>) -> bool { t.items.is_empty() }
+/// All intervals, by their start.
+pub fn IntervalTree.view_of<K, V>(t: IntervalTree<K, V>) -> [Item<K, V>] from { t } { t.items.view_of() }
+
+/// Calls `f` with every interval that overlaps the range from `start` to before `end`, until it answers no.
+/// The order is not specified. Tells whether `f` always answered yes.
+pub fn IntervalTree.query<K: Ord, V>(t: IntervalTree<K, V>, start: K, end: K, f: |Item<K, V>| -> bool) -> bool {
+    t.walk(start, end, false) { x => f(x) }
+}
+
+/// Like `query`, with the end of the range included. Equal ends ask for a single point.
+/// As in the crate, an interval also counts when it ends exactly at `start`.
+pub fn IntervalTree.query_closed<K: Ord, V>(t: IntervalTree<K, V>, start: K, end: K, f: |Item<K, V>| -> bool) -> bool {
+    t.walk(start, end, true) { x => f(x) }
+}
+
+@inline
+priv fn below<K: Ord>(a: K, b: K, closed: bool) -> bool { if closed { a <= b } else { a < b } }
+
+@inline(always)
+priv fn IntervalTree.walk<K: Ord, V>(t: IntervalTree<K, V>, start: K, end: K, closed: bool, f: |Item<K, V>| -> bool) -> bool {
+    // 後で見る右の部分木。深さは 64 を超えない。
+    let later: [(u64, u64); 64] = [(0, 0); 64]
+    let depth = 0u64
+    let (from, to) = (0u64, t.items.len())
+    loop {
+        if from < to {
+            let mid = from + (to - from) / 2
+            if below(start, t.last[mid], closed) {
+                let item = t.items[mid]
+                if below(item.start, end, closed) {
+                    if below(start, item.end, closed) && !f(item) { return false }
+                    if from < mid && mid + 1 < to { later[depth] = (mid + 1, to); depth += 1 } else if mid + 1 < to { from = mid + 1; continue }
+                }
+                to = mid
+                continue
+            }
+        }
+        if depth == 0 { return true }
+        depth -= 1
+        from = later[depth].0
+        to = later[depth].1
+    }
+}

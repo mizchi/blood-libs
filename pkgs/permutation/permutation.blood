@@ -1,0 +1,99 @@
+/// The order that sorts a list, kept apart from the list. It can be applied to other lists of the same length, undone and combined.
+namespace permutation
+
+// order[i] は、並べたあとの i 番目が、元の何番目から来るか。
+@derive(Eq, Show)
+pub struct Permutation { priv order: Vec<u32> }
+
+/// Leaves everything where it is.
+pub fn Permutation.identity(n: u64) -> Permutation requires n <= 0xffff_ffff { Permutation { order: Vec.from_fn(n) { i => i.to_u32() } } }
+
+/// `sources[i]` says where the element at `i` comes from. `.None` if an index is missing or is there twice.
+pub fn Permutation.from_sources(sources: [u64]) -> Option<Permutation> {
+    let n = sources.len()
+    if n > 0xffff_ffff { return .None }
+    let (seen, order): (Vec<bool>, Vec<u32>) = (Vec.filled(n, false), Vec.with_capacity(n))
+    for at in sources {
+        if at >= n || seen[at] { return .None }
+        seen[at] = true
+        order.push(at.to_u32())
+    }
+    .Some(Permutation { order: move order })
+}
+
+/// `places[i]` says where the element at `i` goes. `.None` if an index is missing or is there twice.
+pub fn Permutation.from_places(places: [u64]) -> Option<Permutation> {
+    let .Some(p) = Permutation.from_sources(places) else { return .None }
+    .Some(p.inverse())
+}
+
+/// The order that sorts `xs`. Equal elements stay in their order.
+pub fn sort<T: Ord + Clone>(xs: [T]) -> Permutation requires xs.len() <= 0xffff_ffff { sort_keys(xs.len()) { i => xs[i].clone() } }
+
+/// The order that sorts `xs` by a key of each element, which is asked for once.
+pub fn sort_by_key<T, K: Ord>(xs: [T], key: |T| -> K from { key }) -> Permutation requires xs.len() <= 0xffff_ffff { sort_keys(xs.len()) { i => key(xs[i]) } }
+
+/// The order that sorts `n` elements by the key of each index, for elements that are not in one slice.
+pub fn sort_keys<K: Ord>(n: u64, key: |u64| -> K from { key }) -> Permutation requires n <= 0xffff_ffff {
+    let p = Permutation.identity(n)
+    p.order.sort_by_key() { i => key(i.to_u64()) }
+    p
+}
+
+/// The order that sorts `xs` by a comparison. `sort_by_key` is faster.
+pub fn sort_by<T>(xs: [T], cmp: |T, T| -> Ordering) -> Permutation requires xs.len() <= 0xffff_ffff {
+    let p = Permutation.identity(xs.len())
+    p.order.sort_by() { a, b => cmp(xs[a.to_u64()], xs[b.to_u64()]) }
+    p
+}
+
+pub fn Permutation.len(p: Permutation) -> u64 { p.order.len() }
+pub fn Permutation.is_empty(p: Permutation) -> bool { p.order.is_empty() }
+
+/// Where the element at `i` comes from.
+pub fn Permutation.source(p: Permutation, i: u64) -> u64 { p.order[i].to_u64() }
+/// Where the element at `i` goes. This looks through everything: to ask often, ask the inverse for the source.
+pub fn Permutation.place(p: Permutation, i: u64) -> u64 requires i < p.len() {
+    let at = 0u64
+    while at + 1 < p.order.len() && p.order[at].to_u64() != i { at += 1 }
+    at
+}
+
+/// Undoes this one.
+pub fn Permutation.inverse(p: Permutation) -> Permutation {
+    let places: Vec<u32> = Vec.filled(p.order.len(), 0)
+    for i in 0..p.order.len() { places[p.order[i].to_u64()] = i.to_u32() }
+    Permutation { order: move places }
+}
+
+/// First this one, then `next`.
+pub fn Permutation.then(p: Permutation, next: Permutation) -> Permutation requires p.len() == next.len() { Permutation { order: next.apply(p.order) } }
+
+/// A copy of `xs` in the new order.
+pub fn Permutation.apply<T: Clone>(p: Permutation, xs: [T]) -> Vec<T> requires xs.len() == p.len() {
+    let out: Vec<T> = Vec.with_capacity(xs.len())
+    for at in p.order { out.push(xs[at.to_u64()].clone()) }
+    out
+}
+
+/// A copy of `xs` in the order it had before `apply`.
+pub fn Permutation.undo<T: Clone>(p: Permutation, xs: [T]) -> Vec<T> requires xs.len() == p.len() { p.inverse().apply(xs) }
+
+/// Moves the elements of `xs` to the new order.
+pub fn Permutation.apply_in_place<T>(p: Permutation, mut xs: [T]) requires xs.len() == p.len() {
+    let order = p.order.clone()
+    for first in 0..order.len() {
+        // 済んだ位置には、自分の番号を書いておく。
+        let (at, from) = (first, order[first].to_u64())
+        while from != first {
+            xs.swap(at, from)
+            order[at] = at.to_u32()
+            at = from
+            from = order[at].to_u64()
+        }
+        order[at] = at.to_u32()
+    }
+}
+
+/// Moves the elements of `xs` back to the order they had before `apply_in_place`.
+pub fn Permutation.undo_in_place<T>(p: Permutation, mut xs: [T]) requires xs.len() == p.len() { p.inverse().apply_in_place(mut xs) }

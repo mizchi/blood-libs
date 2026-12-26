@@ -1,0 +1,300 @@
+/// A map from texts to numbers in one small run of bytes. Reading needs no decoding and no allocation, so the bytes can come straight from a file or a constant.
+namespace zerotrie
+
+/// How the bytes are laid out. The same kind is needed to read them.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// Keys in ASCII, and binary search where the paths part. The only kinds with a cursor are this one and `.IgnoreCase`.
+    Ascii
+    /// Like `.Ascii`, but finds a key in any mix of upper and lower case.
+    IgnoreCase
+    /// Keys of any bytes, and a perfect hash where 16 or more paths part. The quickest to read.
+    PerfectHash
+    /// Like `.PerfectHash`, without the limit of 4 GiB.
+    Extended
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// `.Ascii` and `.IgnoreCase` take only bytes below 128.
+    NotAscii
+    Duplicate { key: Vec<u8> }
+    /// Two keys for `.IgnoreCase` have a letter in the same place, once in upper and once in lower case.
+    MixedCase
+    /// Only `.Extended` can go beyond 4 GiB.
+    TooLarge
+    /// No perfect hash was found for the bytes that follow one place.
+    NoPerfectHash
+}
+
+@derive(Eq)
+pub struct ZeroTrie { priv data: Vec<u8>, priv kind: Kind }
+
+/// Takes the keys in any order.
+pub fn ZeroTrie.build(items: [(str, u64)], kind: Kind = .PerfectHash) -> ZeroTrie fails { Error } {
+    let keys = Keys.new(items.len())
+    for item in items { Keys.push(mut keys, item.0, item.1) }
+    ZeroTrie { data: written(keys, kind)?, kind }
+}
+
+/// Like `build`, for keys of any bytes.
+pub fn ZeroTrie.build_bytes(items: [(Vec<u8>, u64)], kind: Kind = .PerfectHash) -> ZeroTrie fails { Error } {
+    let keys = Keys.new(items.len())
+    for item in items { Keys.push(mut keys, item.0.view_of(), item.1) }
+    ZeroTrie { data: written(keys, kind)?, kind }
+}
+
+/// Takes over bytes that `build` or the crate made. They are not checked: broken ones give wrong answers, never a trap.
+pub fn ZeroTrie.from_bytes(move data: Vec<u8>, kind: Kind) -> ZeroTrie { ZeroTrie { data: move data, kind } }
+pub fn ZeroTrie.view_of(t: ZeroTrie) -> [u8] from { t } { t.data.view_of() }
+pub fn ZeroTrie.into_bytes(move t: ZeroTrie) -> Vec<u8> { let ZeroTrie { data, .. } = move t; data }
+pub fn ZeroTrie.kind(t: ZeroTrie) -> Kind { t.kind }
+pub fn ZeroTrie.is_empty(t: ZeroTrie) -> bool { t.data.is_empty() }
+
+@inline
+pub fn ZeroTrie.get(t: ZeroTrie, key: [u8]) -> Option<u64> { get(t.data.view_of(), key, t.kind) }
+
+/// All keys with their numbers, in order. With 16 or more ways at one place, a perfect hash decides the order there.
+pub fn ZeroTrie.items(t: ZeroTrie) -> Vec<(Vec<u8>, u64)> { items(t.data.view_of(), t.kind) }
+
+// 節点の先頭の 3 ビットが種類を表す。0xx は 1 文字、100 は値、101 は続いた文字、11x は分かれ道。
+const VALUE: u8 = 0b1000_0000
+const SPAN: u8 = 0b1010_0000
+const BRANCH: u8 = 0b1100_0000
+
+/// Looks up a key in bytes that are not owned, such as a constant or part of a file.
+@overflow(wrap)
+pub fn get(trie: [u8], key: [u8], kind: Kind) -> Option<u64> {
+    let (at, end, k) = (0u64, trie.len(), 0u64)
+    let hashed = kind is .PerfectHash | .Extended
+    while at < end {
+        let b = trie[at]
+        at += 1
+        if b < 128 {
+            if k == key.len() { return .None }
+            if b != key[k] && !(kind is .IgnoreCase && lower(b) == lower(key[k])) { return .None }
+            k += 1
+            continue
+        }
+        if b < BRANCH {
+            let x = number(trie, mut at, end, b, 4)
+            if b < SPAN {
+                if k == key.len() { return .Some(x) }
+                continue
+            }
+            if !hashed || x > key.len() - k || at > end || x > end - at { return .None }
+            for i in 0..x { if trie[at + i] != key[k + i] { return .None } }
+            at += x
+            k += x
+            continue
+        }
+        if k == key.len() { return .None }
+        let x = number(trie, mut at, end, b, 5)
+        let n = if x & 255 == 0 { 256u64 } else { x & 255 }
+        let planes = x >> 8
+        let width = if hashed && n >= 16 { 2 * n + 1 } else { n }
+        if at > end || width > end - at { return .None }
+        let found = if hashed && n >= 16 { hashed_place(trie[at..at + width], key[k]) } else { searched_place(trie[at..at + width], key[k], kind is .IgnoreCase) }
+        if found == NOWHERE { return .None }
+        at += width
+        child(trie, mut at, mut end, found, n, planes)
+        k += 1
+    }
+    .None
+}
+
+const NOWHERE: u64 = 256
+
+@inline(always)
+priv fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b | 32 } else { b } }
+
+// 可変長の数。先頭のバイトの下の bits ビットから始まり、その 1 つ上のビットが立っていれば続きがある。
+@inline(always)
+@overflow(wrap)
+priv fn number(trie: [u8], mut at: u64, end: u64, first: u8, bits: u8) -> u64 {
+    let low = 1u8 << bits
+    let x = (first & (low - 1)).to_u64()
+    if first & low == 0 { return x }
+    while at < end {
+        let b = trie[at]
+        at += 1
+        x = (x << 7) + (b & 127).to_u64() + low.to_u64()
+        if b < 128 { break }
+    }
+    x
+}
+
+@inline
+@overflow(wrap)
+priv fn searched_place(keys: [u8], c: u8, any_case: bool) -> u64 {
+    let want = if any_case { lower(c) } else { c }
+    let (from, to) = (0u64, keys.len())
+    while from < to {
+        let mid = (from + to) / 2
+        let b = if any_case { lower(keys[mid]) } else { keys[mid] }
+        if b == want { return mid }
+        if b < want { from = mid + 1 } else { to = mid }
+    }
+    NOWHERE
+}
+
+// table は p、n 個の q、並べ替えた n 個のキー。
+@inline
+@overflow(wrap)
+priv fn hashed_place(table: [u8], c: u8) -> u64 {
+    let n = table.len() / 2
+    let first = hash1(c, table[0], n)
+    let second = hash2(c, table[1 + first], n)
+    if table[1 + n + second] == c { second } else { NOWHERE }
+}
+
+const Q_FAST: u8 = 95
+
+@inline(always)
+@overflow(wrap)
+priv fn hash1(b: u8, p: u8, n: u64) -> u64 { (if n == 256 || p == 0 { b } else { b ^ p ^ b >> (p & 7) }).to_u64() % n }
+
+@inline(always)
+@overflow(wrap)
+priv fn hash2(b: u8, q: u8, n: u64) -> u64 {
+    if n == 256 { return b.to_u64() }
+    let x = b ^ q
+    for _ in Q_FAST..q { x = x ^ x << 1 ^ x >> 1 }
+    x.to_u64() % n
+}
+
+// n 本のうち i 本目の範囲に at と end を狭める。はじめに、2 本目からの始まりの場所が、上の桁から planes + 1 段で並ぶ。
+@inline
+@overflow(wrap)
+priv fn child(trie: [u8], mut at: u64, mut end: u64, i: u64, n: u64, planes: u64) {
+    let (from, to) = (0u64, 0u64)
+    for _ in 0..=planes {
+        if n - 1 > end - at { at = end; return }
+        from = from << 8 | (if i == 0 { 0 } else { trie[at + i - 1].to_u64() })
+        to = to << 8 | (if i == n - 1 { 0 } else { trie[at + i].to_u64() })
+        at += n - 1
+    }
+    if i == n - 1 { to = end - at }
+    if from > to || to > end - at { at = end; return }
+    end = at + to
+    at += from
+}
+
+/// Like `ZeroTrie.items`, for bytes that are not owned.
+@overflow(wrap)
+pub fn items(trie: [u8], kind: Kind) -> Vec<(Vec<u8>, u64)> {
+    let out: Vec<(Vec<u8>, u64)> = []
+    let hashed = kind is .PerfectHash | .Extended
+    let key: Vec<u8> = []
+    // まだ見ていない枝。分かれ道の始まりと終わり、次に見る番号、そこまでのキーの長さ。
+    let later: Vec<(u64, u64, u64, u64)> = []
+    let (at, end, i) = (0u64, trie.len(), 0u64)
+    loop {
+        if at >= end {
+            let .Some(next) = later.try_pop() else { return out }
+            at = next.0
+            end = next.1
+            i = next.2
+            key.truncate(next.3)
+            continue
+        }
+        let start = at
+        let b = trie[at]
+        at += 1
+        if b < 128 { key.push(b); continue }
+        if b < BRANCH {
+            let x = number(trie, mut at, end, b, 4)
+            if b < SPAN { out.push((key.clone(), x)); continue }
+            if x > end - at { at = end; continue }
+            key.push_bytes(trie[at..at + x])
+            at += x
+            continue
+        }
+        let x = number(trie, mut at, end, b, 5)
+        let n = if x & 255 == 0 { 256u64 } else { x & 255 }
+        let width = if hashed && n >= 16 { 2 * n + 1 } else { n }
+        if i + 1 < n { later.push((start, end, i + 1, key.len())) }
+        if width > end - at { at = end; continue }
+        key.push(trie[at + width - n + i])
+        at += width
+        child(trie, mut at, mut end, i, n, x >> 8)
+        i = 0
+    }
+}
+
+/// Walks down a trie of the kind `.Ascii` or `.IgnoreCase` one byte at a time.
+@derive(Copy)
+pub struct Cursor { priv at: u64, priv end: u64 }
+
+/// A byte that can come next, and how many there are.
+@derive(Copy, Eq, Show)
+pub struct Probe { byte: u8, total: u64 }
+
+pub fn ZeroTrie.cursor(t: ZeroTrie) -> Cursor requires t.kind is .Ascii | .IgnoreCase { Cursor { at: 0, end: t.data.len() } }
+
+/// Whether no key goes on from here.
+pub fn Cursor.is_empty(c: Cursor) -> bool { c.at >= c.end }
+
+/// Goes on with one byte. Returns it as it stands in the trie, which can differ in case for `.IgnoreCase`.
+pub fn Cursor.step(mut c: Cursor, t: ZeroTrie, byte: u8) -> Option<u8> {
+    let trie = t.data.view_of()
+    let any_case = t.kind is .IgnoreCase
+    c.skip_values(trie)
+    if c.at >= c.end { return .None }
+    let b = trie[c.at]
+    c.at += 1
+    if b < 128 {
+        if b == byte || any_case && lower(b) == lower(byte) { return .Some(b) }
+        c.at = c.end
+        return .None
+    }
+    let x = number(trie, mut c.at, c.end, b, 5)
+    let n = if x & 255 == 0 { 256u64 } else { x & 255 }
+    if n > c.end - c.at { c.at = c.end; return .None }
+    let i = searched_place(trie[c.at..c.at + n], byte, any_case)
+    if i == NOWHERE { c.at = c.end; return .None }
+    let found = trie[c.at + i]
+    c.at += n
+    child(trie, mut c.at, mut c.end, i, n, x >> 8)
+    .Some(found)
+}
+
+/// The number of the key that ends here. Asking a second time gives nothing.
+pub fn Cursor.take_value(mut c: Cursor, t: ZeroTrie) -> Option<u64> {
+    let trie = t.data.view_of()
+    if c.at >= c.end || trie[c.at] & 0b1110_0000 != VALUE { return .None }
+    let b = trie[c.at]
+    c.at += 1
+    .Some(number(trie, mut c.at, c.end, b, 4))
+}
+
+/// Goes on with the `i`th of the bytes that can come next, and tells which one it is.
+pub fn Cursor.probe(mut c: Cursor, t: ZeroTrie, i: u64) -> Option<Probe> {
+    let trie = t.data.view_of()
+    c.skip_values(trie)
+    if c.at >= c.end { return .None }
+    let b = trie[c.at]
+    c.at += 1
+    if b < 128 {
+        if i == 0 { return .Some(.{ byte: b, total: 1 }) }
+        c.at = c.end
+        return .None
+    }
+    let x = number(trie, mut c.at, c.end, b, 5)
+    let n = if x & 255 == 0 { 256u64 } else { x & 255 }
+    if i >= n || n > c.end - c.at { c.at = c.end; return .None }
+    let found = trie[c.at + i]
+    c.at += n
+    child(trie, mut c.at, mut c.end, i, n, x >> 8)
+    .Some(.{ byte: found, total: n })
+}
+
+// 値を飛ばす。読めない印に当たったら終わりにする。
+priv fn Cursor.skip_values(mut c: Cursor, trie: [u8]) {
+    while c.at < c.end && trie[c.at] >= VALUE && trie[c.at] < BRANCH {
+        if trie[c.at] >= SPAN { c.at = c.end; return }
+        let b = trie[c.at]
+        c.at += 1
+        let _ = number(trie, mut c.at, c.end, b, 4)
+    }
+}

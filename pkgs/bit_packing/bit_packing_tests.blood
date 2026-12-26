@@ -1,0 +1,45 @@
+namespace bit_packing
+
+test "blocks come back for every width" {
+    let all_lanes: Vec<Lanes> = [.One, .Four, .Eight]
+    for lanes in all_lanes {
+        for bits in 0..=32u32 {
+            let xs = [std.u64.wrapping_mul(i + 1, 0x9e37_79b9_7f4a_7c15) >> 64 - bits.to_u64() - (if bits == 0 { 1 } else { 0 }) for i in 0..lanes.block_len()]
+            let xs: Vec<u32> = [if bits == 0 { 0 } else { x.to_u32() } for x in xs]
+            assert width(xs) <= bits
+            let bytes: Vec<u8> = []
+            pack(lanes, xs, bits, mut bytes)
+            assert bytes.len() == lanes.packed_len(bits)
+            let out: Vec<u32> = Vec.filled(xs.len(), 7)
+            unpack(lanes, bytes, bits, mut out)
+            assert out == xs
+        }
+    }
+}
+
+test "rising numbers are kept as steps" {
+    let all_lanes: Vec<Lanes> = [.One, .Four, .Eight]
+    for lanes in all_lanes {
+        let xs: Vec<u32> = [1_000_000 + 3 * i.to_u32() + (i % 3).to_u32() for i in 0..lanes.block_len()]
+        let bits = width_sorted(xs, 999_999)
+        assert bits == 3 && width(xs) == 20
+        let bytes: Vec<u8> = []
+        pack_sorted(lanes, xs, 999_999, bits, mut bytes)
+        let out: Vec<u32> = Vec.filled(xs.len(), 0)
+        unpack_sorted(lanes, bytes, 999_999, bits, mut out)
+        assert out == xs
+    }
+}
+
+test "numbers in a row take no room" {
+    let xs: Vec<u32> = [i.to_u32() for i in 0..128u64]
+    assert width_strictly_sorted(xs, .None) == 0
+    let bytes: Vec<u8> = []
+    pack_strictly_sorted(.Four, xs, .None, 0, mut bytes)
+    assert bytes.is_empty()
+    let out: Vec<u32> = Vec.filled(128, 9)
+    unpack_strictly_sorted(.Four, bytes, .None, 0, mut out)
+    assert out == xs
+    unpack_strictly_sorted(.Four, bytes, .Some(9), 0, mut out)
+    assert out[0] == 10 && out[127] == 137
+}

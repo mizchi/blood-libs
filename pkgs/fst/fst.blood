@@ -1,0 +1,232 @@
+/// Sets and maps with sorted keys that share both beginnings and endings, in one run of bytes. A dictionary often takes less room than its keys, and can be searched by range, by prefix or for near matches without unpacking it.
+namespace fst
+
+/// A set, or a map from keys to `u64`. A set is a map in which every value is 0.
+@derive(Eq)
+pub struct Fst { priv data: Vec<u8>, priv root: u64, priv len: u64 }
+
+@derive(Eq, Show)
+pub enum Error {
+    /// `Builder` takes keys in rising order.
+    OutOfOrder { previous: Vec<u8>, got: Vec<u8> }
+    Duplicate { key: Vec<u8> }
+    /// The bytes are not of version 3 of the format.
+    BadVersion { version: u64 }
+    BadBytes
+    /// The bytes were changed after they were written.
+    BadChecksum
+}
+
+/// Takes the keys in any order.
+pub fn Fst.map(items: [(str, u64)]) -> Fst fails { Error } {
+    let order = Vec.from_fn(items.len()) { i => i }
+    order.sort_by() { a: u64, b: u64 => compared(items[a].0, items[b].0) }
+    let b = Builder.new()
+    for i in order { b.insert(items[i].0, items[i].1)? }
+    b.finish()
+}
+
+/// Takes the keys in any order, and each of them once or more.
+pub fn Fst.set(keys: [str]) -> Fst {
+    let order = Vec.from_fn(keys.len()) { i => i }
+    order.sort_by() { a: u64, b: u64 => compared(keys[a], keys[b]) }
+    let b = Builder.new()
+    for i in order { Builder.put(mut b, keys[i], 0) }
+    b.finish()
+}
+
+fn compared(a: [u8], b: [u8]) -> Ordering { a.cmp(b) }
+
+/// Takes over bytes that `Builder` or the crate made. Only the outer frame is checked; see `verify`. Broken bytes give wrong answers, never a trap.
+pub fn Fst.from_bytes(move data: Vec<u8>) -> Fst fails { Error } {
+    let n = data.len()
+    if n < 36 { fail .BadBytes }
+    let version = std.bytes.load_u64_le(data, 0)
+    if version != VERSION { fail .BadVersion { version } }
+    let (len, root) = (std.bytes.load_u64_le(data, n - 20), std.bytes.load_u64_le(data, n - 12))
+    if root == EMPTY && n != 36 || root != EMPTY && root != n - 21 { fail .BadBytes }
+    Fst { data: move data, root, len }
+}
+
+pub fn Fst.view_of(t: Fst) -> [u8] from { t } { t.data.view_of() }
+pub fn Fst.into_bytes(move t: Fst) -> Vec<u8> { let Fst { data, .. } = move t; data }
+/// The number of keys.
+pub fn Fst.len(t: Fst) -> u64 { t.len }
+pub fn Fst.is_empty(t: Fst) -> bool { t.len == 0 }
+/// The number that was given to `Builder.new`.
+pub fn Fst.tag(t: Fst) -> u64 { std.bytes.load_u64_le(t.data, 8) }
+
+/// Checks that no byte was changed. This reads all of them.
+pub fn Fst.verify(t: Fst) fails { Error } {
+    let end = t.data.len() - 4
+    if std.bytes.load_u32_le(t.data, end) != checksum(t.data.view_of()[..end]) { fail .BadChecksum }
+}
+
+@overflow(wrap)
+fn checksum(b: [u8]) -> u32 { std.hash.crc32c(b).rotate_right(15) + 0xa282_ead8 }
+
+const VERSION: u64 = 3
+// 値のない終わりの節点は書かず、この番地で表す。
+const EMPTY: u64 = 0
+const NOWHERE: u64 = 256
+// よく使う文字は、節点の種類と同じバイトに入る。並びは番号の順。
+const COMMON: [u8; 63] = common()
+const COMMON_INDEX: [u8; 256] = common_index()
+priv fn common() -> [u8; 63] {
+    let s = "te/oasripcnw.hlm-du012g=:bf3y5&_4v9678k%?xCDASFIBEjPTzRNM+LOqHG"
+    let out: [u8; 63] = [0; 63]
+    for i in 0..63u64 { out[i] = s.byte(i) }
+    out
+}
+priv fn common_index() -> [u8; 256] {
+    let all = common()
+    let out: [u8; 256] = [0; 256]
+    for i in 0..63u64 { out[all[i].to_u64()] = (i + 1).to_u8() }
+    out
+}
+
+// 節点は後ろから読む。at は状態のバイトの番地、end は始まり。遷移の数だけ、文字、行き先までの距離、出力が、それぞれ後ろから並ぶ。
+// 遷移が 1 つだけの節点では、文字を input に置く。
+@derive(Copy)
+struct Node { end: u64, count: u64, deltas: u64, outs: u64, delta_size: u64, out_size: u64, value: u64, is_final: bool, input: u8, single: bool }
+
+// 壊れたバイト列でも落ちないよう、範囲の外は 0 として読む。
+@inline(always)
+fn byte(data: [u8], at: u64) -> u8 { if at < data.len() { data[at] } else { 0 } }
+
+@inline(always)
+@overflow(wrap)
+fn number(data: [u8], at: u64, size: u64) -> u64 {
+    if at < data.len() && data.len() - at >= 8 { return std.bytes.load_u64_le(data, at) & (0xffff_ffff_ffff_ffff >> (64 - 8 * size & 63)) & (if size == 0 { 0 } else { 0xffff_ffff_ffff_ffff }) }
+    let x = 0u64
+    for i in 0..size { x |= byte(data, at + i).to_u64() << (8 * i & 63) }
+    x
+}
+
+@inline
+@overflow(wrap)
+fn node(data: [u8], at: u64) -> Node {
+    if at == EMPTY || at >= data.len() { return Node { end: 0, count: 0, deltas: 0, outs: 0, delta_size: 0, out_size: 0, value: 0, is_final: at == EMPTY, input: 0, single: false } }
+    let state = data[at]
+    let low = state & 63
+    if state >= 128 {
+        let (input, below) = if low == 0 { (byte(data, at - 1), at - 1) } else { (COMMON[low.to_u64() - 1], at) }
+        // 行き先が 1 つ前に書いた節点なら、距離も出力もない。
+        if state >= 192 { return Node { end: below, count: 1, deltas: below, outs: below, delta_size: 0, out_size: 0, value: 0, is_final: false, input, single: true } }
+        let sizes = byte(data, below - 1).to_u64()
+        let (delta_size, out_size) = (sizes >> 4 & 7 | sizes >> 4 & 8, sizes & 15)
+        let outs = below - 1 - delta_size
+        return Node { end: outs - out_size, count: 1, deltas: below - 1, outs, delta_size, out_size, value: 0, is_final: false, input, single: true }
+    }
+    let (count, below) = if low == 0 { (byte(data, at - 1).to_u64(), at - 1) } else { (low.to_u64(), at) }
+    if low == 0 && count == 1 { count = 256 }
+    let sizes = byte(data, below - 1).to_u64()
+    let (delta_size, out_size) = (sizes >> 4, sizes & 15)
+    let deltas = below - 1 - count - (if count > INDEXED { 256 } else { 0 })
+    let outs = deltas - count * delta_size
+    let end = outs - count * out_size
+    let is_final = state >= 64
+    if !is_final { return Node { end, count, deltas, outs, delta_size, out_size, value: 0, is_final, input: 0, single: false } }
+    end -= out_size
+    Node { end, count, deltas, outs, delta_size, out_size, value: number(data, end, out_size), is_final, input: 0, single: false }
+}
+// 遷移がこれより多い節点には、文字から番号を引く 256 バイトの表がある。
+const INDEXED: u64 = 32
+
+@inline(always)
+@overflow(wrap)
+fn Node.target(n: Node, data: [u8], i: u64) -> u64 {
+    if n.delta_size == 0 { return n.end - 1 }
+    let delta = number(data, n.deltas - (i + 1) * n.delta_size, n.delta_size)
+    if delta == 0 || delta > n.end { EMPTY } else { n.end - delta }
+}
+
+@inline(always)
+@overflow(wrap)
+fn Node.out(n: Node, data: [u8], i: u64) -> u64 { if n.out_size == 0 { 0 } else { number(data, n.outs - (i + 1) * n.out_size, n.out_size) } }
+
+@inline(always)
+@overflow(wrap)
+fn Node.byte_at(n: Node, data: [u8], i: u64) -> u8 { if n.single { n.input } else { byte(data, n.deltas + n.count - 1 - i) } }
+
+@inline
+@overflow(wrap)
+fn Node.find(n: Node, data: [u8], b: u8) -> u64 {
+    if n.single { return if n.input == b { 0 } else { NOWHERE } }
+    if n.count > INDEXED {
+        let i = byte(data, n.deltas + n.count + b.to_u64()).to_u64()
+        return if i < n.count { i } else { NOWHERE }
+    }
+    for k in 0..n.count { if byte(data, n.deltas + k) == b { return n.count - 1 - k } }
+    NOWHERE
+}
+
+@overflow(wrap)
+pub fn Fst.get(t: Fst, key: [u8]) -> Option<u64> {
+    let data = t.data.view_of()
+    let n = node(data, t.root)
+    let out = 0u64
+    for b in key {
+        let i = n.find(data, b)
+        if i == NOWHERE { return .None }
+        out += n.out(data, i)
+        n = node(data, n.target(data, i))
+    }
+    if n.is_final { .Some(out + n.value) } else { .None }
+}
+
+pub fn Fst.contains(t: Fst, key: [u8]) -> bool {
+    let data = t.data.view_of()
+    let n = node(data, t.root)
+    for b in key {
+        let i = n.find(data, b)
+        if i == NOWHERE { return false }
+        n = node(data, n.target(data, i))
+    }
+    n.is_final
+}
+
+/// The key with this value. The values must rise with the keys, as they do when each key is given its number in the order.
+pub fn Fst.key_of(t: Fst, move value: u64) -> Option<Vec<u8>> {
+    let data = t.data.view_of()
+    let key: Vec<u8> = []
+    let n = node(data, t.root)
+    while value != 0 || !n.is_final {
+        // 出力が値を超えない最後の遷移。
+        let i = 0u64
+        while i < n.count && n.out(data, i) <= value { i += 1 }
+        if i == 0 { return .None }
+        value -= n.out(data, i - 1)
+        key.push(n.byte_at(data, i - 1))
+        n = node(data, n.target(data, i - 1))
+    }
+    .Some(key)
+}
+
+/// Calls `f` with every key and its value, in order.
+@inline
+pub fn Fst.for_each(t: Fst, f: |[u8], u64| -> ()) {
+    let s = t.stream()
+    while s.next(t) { f(s.key_view(), s.value()) }
+}
+
+pub fn Fst.items(t: Fst) -> Vec<(Vec<u8>, u64)> {
+    let out: Vec<(Vec<u8>, u64)> = []
+    t.for_each() { key, value => out.push((key.to_vec(), value)) }
+    out
+}
+
+/// Whether no key is in both.
+pub fn Fst.is_disjoint(a: Fst, b: Fst) -> bool {
+    let s = a.stream()
+    while s.next(a) { if b.contains(s.key_view()) { return false } }
+    true
+}
+
+/// Whether every key of `a` is in `b`.
+pub fn Fst.is_subset(a: Fst, b: Fst) -> bool {
+    if a.len > b.len { return false }
+    let s = a.stream()
+    while s.next(a) { if !b.contains(s.key_view()) { return false } }
+    true
+}

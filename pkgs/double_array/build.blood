@@ -1,0 +1,127 @@
+namespace double_array
+
+// すべてのキーを 1 続きに置いたもの。i 番目は text[starts[i]..starts[i + 1]]。
+priv struct Keys { text: Vec<u8>, starts: Vec<u64>, values: Vec<u32> }
+
+fn Keys.new(n: u64) -> Keys {
+    let keys = Keys { text: [], starts: Vec.with_capacity(n + 1), values: Vec.with_capacity(n) }
+    keys.starts.push(0)
+    keys
+}
+fn Keys.push(mut keys: Keys, key: [u8], value: u32) {
+    keys.text.push_bytes(key)
+    keys.starts.push(keys.text.len())
+    keys.values.push(value)
+}
+@inline
+fn Keys.at(keys: Keys, i: u32) -> [u8] from { keys } { keys.text.view_of()[keys.starts[i.to_u64()]..keys.starts[i.to_u64() + 1]] }
+
+// 256 個ずつの区画に分け、空いた場所を区画ごとの輪にして持つ。0 はどの輪でも終わりの印になる。
+const BLOCK: u64 = 256
+// 新しい区画からこれだけの数だけで、空きを探す。
+const RECENT: u64 = 16
+
+priv struct Builder { units: Vec<u32>, used: Vec<bool>, next: Vec<u8>, prev: Vec<u8>, heads: Vec<u8>, taken: Vec<bool> }
+
+priv fn Builder.grow(mut b: Builder) {
+    for i in 0..BLOCK {
+        b.units.push(0)
+        b.used.push(false)
+        b.taken.push(false)
+        b.next.push(if i == 255 { 0 } else { (i + 1).to_u8() })
+        b.prev.push(if i == 0 { 255 } else { (i - 1).to_u8() })
+    }
+    b.heads.push(0)
+}
+
+priv fn Builder.reserve(mut b: Builder, at: u64) {
+    b.used[at] = true
+    let block = at / BLOCK * BLOCK
+    let (prev, next) = (b.prev[at], b.next[at])
+    if prev != 255 { b.next[block + prev.to_u64()] = next }
+    if next != 0 { b.prev[block + next.to_u64()] = prev }
+    b.next[at] = 0
+    b.prev[at] = 255
+    if (at % BLOCK).to_u8() == b.heads[at / BLOCK] { b.heads[at / BLOCK] = next }
+}
+
+// 節点 unit の子 labels をすべて置ける場所。
+priv fn Builder.find(b: Builder, unit: u64, labels: [u8]) -> Option<u64> {
+    let blocks = b.heads.len()
+    for block in std.num.max(blocks, RECENT) - RECENT..blocks {
+        let base = block * BLOCK
+        let free = b.heads[block]
+        if b.used[base + free.to_u64()] { continue }
+        loop {
+            let at = base + (free ^ labels[0]).to_u64()
+            let far = unit ^ at
+            // 遠い子への距離は、下の 8 ビットが 0 でないと書けない。
+            if !(far & 0xff << 21 != 0 && far & 0xff != 0) && !b.taken[at] && b.fits(at, labels) { return .Some(at) }
+            free = b.next[base + free.to_u64()]
+            if free == 0 { break }
+        }
+    }
+    .None
+}
+
+@inline
+priv fn Builder.fits(b: Builder, at: u64, labels: [u8]) -> bool {
+    for i in 1..labels.len() { if b.used[at ^ labels[i].to_u64()] { return false } }
+    true
+}
+
+priv fn built(keys: Keys) -> DoubleArray fails { Error } {
+    let order = Vec.from_fn(keys.values.len()) { i => i.to_u32() }
+    let sorted = true
+    for i in 1..order.len() { if !less(keys.at(order[i - 1]), keys.at(order[i])) { sorted = false; break } }
+    if !sorted { order.sort_by() { a: u32, b: u32 => if less(keys.at(a), keys.at(b)) { .Less } else if less(keys.at(b), keys.at(a)) { .Greater } else { .Equal } } }
+    for i in 0..order.len() {
+        let key = keys.at(order[i])
+        if i > 0 && keys.at(order[i - 1]) == key { fail .Duplicate { key: key.to_vec() } }
+        for c in key { if c == 0 { fail .ZeroByte { key: key.to_vec() } } }
+        if keys.values[i] >= VALUE { fail .ValueTooLarge { value: keys.values[i] } }
+    }
+    let b = Builder { units: [], used: [], next: [], prev: [], heads: [], taken: [] }
+    b.grow()
+    b.reserve(0)
+    if order.len() == 0 { return DoubleArray { units: move b.units } }
+    // 節点と、そこを通るキーの範囲と、そこまでの長さ。
+    let later: Vec<(u64, u64, u64, u64)> = [(0, 0, order.len(), 0)]
+    let labels: Vec<u8> = []
+    let starts: Vec<u64> = []
+    while later.try_pop() is .Some(next) {
+        let (unit, from, to, depth) = next
+        labels.clear()
+        starts.clear()
+        // 値は、文字 0 の子として置く。
+        for i in from..to {
+            let key = keys.at(order[i])
+            let c = if key.len() == depth { 0u8 } else { key[depth] }
+            if labels.is_empty() || labels[labels.len() - 1] != c { labels.push(c); starts.push(i) }
+        }
+        starts.push(to)
+        let found = b.find(unit, labels.view_of())
+        while found is .None { b.grow(); found = b.find(unit, labels.view_of()) }
+        let at = found ?? 0
+        if at >= 1 << 29 { fail .TooLarge }
+        b.taken[at] = true
+        let distance = (at ^ unit).to_u32()
+        b.units[unit] = b.units[unit] & 0xff | (if labels[0] == 0 { HAS_VALUE } else { 0 }) | (if distance < 1 << 21 { distance << 10 } else { distance << 2 | FAR })
+        for i in 0..labels.len() {
+            let place = at ^ labels[i].to_u64()
+            b.reserve(place)
+            b.units[place] = if labels[i] == 0 { keys.values[order[starts[i]].to_u64()] | VALUE } else { labels[i].to_u32() }
+        }
+        let i = labels.len()
+        while i > 0 {
+            i -= 1
+            if labels[i] != 0 { later.push((at ^ labels[i].to_u64(), starts[i], starts[i + 1], depth + 1)) }
+        }
+    }
+    DoubleArray { units: move b.units }
+}
+
+priv fn less(a: [u8], b: [u8]) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i] < b[i] } }
+    a.len() < b.len()
+}

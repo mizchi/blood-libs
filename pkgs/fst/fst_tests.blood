@@ -1,0 +1,81 @@
+namespace fst
+
+priv fn months() -> Vec<(str, u64)> { [("jan", 31), ("feb", 28), ("mar", 31), ("apr", 30), ("may", 31), ("jun", 30), ("jul", 31)] }
+priv fn names(move s: Vec<(Vec<u8>, u64)>) -> str { std.text.join([std.text.from_utf8_lossy(x.0) for x in s], " ") }
+
+test "a map gives back its values" {
+    let t = Fst.map(months())?
+    assert t.len() == 7
+    for m in months() { assert t.get(m.0) == .Some(m.1) }
+    assert t.get("ju") == .None && t.get("junk") == .None && t.get("") == .None && !t.contains("x")
+    assert names(t.items()) == "apr feb jan jul jun mar may"
+    t.verify()?
+    assert (try { Fst.map([("a", 1), ("a", 2)])? }) is .Err(.Duplicate { .. })
+}
+
+test "keys must rise" {
+    let b = Builder.new()
+    b.insert("b", 1)?
+    assert (try { b.insert("a", 2)? }) is .Err(.OutOfOrder { .. })
+    let s = Builder.new()
+    s.add("a")?
+    s.add("a")?
+    assert s.finish().len() == 1
+}
+
+test "ranges" {
+    let t = Fst.map(months())?
+    assert names(t.range(.including("feb"), .excluding("jun")).items(t)) == "feb jan jul"
+    assert names(t.range(.excluding("feb"), .including("jun")).items(t)) == "jan jul jun"
+    assert names(t.range(.including("k"), .Unbounded).items(t)) == "mar may"
+    assert names(t.range(.including("z"), .Unbounded).items(t)) == ""
+}
+
+test "searches by shape" {
+    let t = Fst.set(["foo", "foobar", "fob", "fox", "bar", "日本", "日本語", "日没"])
+    assert names(t.search(StartsWith { inner: Exact.new("foo") }).items(t)) == "foo foobar"
+    assert names(t.search(Subsequence.new("br")).items(t)) == "bar foobar"
+    assert names(t.search(Levenshtein.new("foo", 1)?).items(t)) == "fob foo fox"
+    assert names(t.search(Levenshtein.new("日木", 1)?).items(t)) == "日本 日没"
+    let both = Both { a: StartsWith { inner: Exact.new("fo") }, b: Not { inner: Exact.new("fox") } }
+    assert names(t.search(both).items(t)) == "fob foo foobar"
+    assert (try { Levenshtein.new("a long enough text", 3, 50)? }) is .Err(_)
+}
+
+test "sets side by side" {
+    let all: Vec<Fst> = [Fst.set(["a", "b", "c"]), Fst.set(["b", "c", "d"]), Fst.set(["c", "e"])]
+    let out = ""
+    union(all) { key, hits => out.push("${std.text.from_utf8_lossy(key)}${hits.len()} ") }
+    assert out == "a1 b2 c3 d1 e1 "
+    out = ""
+    intersection(all) { key, _ => out.push(std.text.from_utf8_lossy(key)) }
+    difference(all) { key, _ => out.push(std.text.from_utf8_lossy(key)) }
+    symmetric_difference(all) { key, _ => out.push(std.text.from_utf8_lossy(key)) }
+    assert out == "caacde"
+    assert Fst.set(["b"]).is_subset(all[0]) && !all[0].is_subset(all[1]) && Fst.set(["x"]).is_disjoint(all[0])
+}
+
+test "keys by number, and an empty key" {
+    let t = Fst.map([("", 0), ("a", 1), ("ab", 2), ("b", 3)])?
+    assert t.key_of(0) == .Some([]) && t.key_of(2) == .Some(['a', 'b']) && t.key_of(4) == .None
+    assert Fst.set([]).is_empty() && Fst.set([""]).len() == 1
+}
+
+test "broken bytes never trap" {
+    let whole = Fst.map(months())?.into_bytes()
+    let changed = whole.clone()
+    changed[20] = changed[20] ^ 1
+    assert (try { Fst.from_bytes(changed)?.verify()? }) is .Err(.BadChecksum)
+    for at in 0..whole.len() {
+        for x in [0u8, 1, 64, 128, 192, 255] {
+            let broken = whole.clone()
+            broken[at] = x
+            let .Ok(t) = try Fst.from_bytes(broken) else { continue }
+            let _ = t.get("jul")
+            let _ = t.key_of(31)
+            let (s, n) = (t.stream(), 0u64)
+            while n < 1000 && s.next(t) { n += 1 }
+        }
+    }
+    assert (try { Fst.from_bytes([1, 2, 3])? }) is .Err(.BadBytes)
+}

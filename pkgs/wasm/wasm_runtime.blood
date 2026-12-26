@@ -119,6 +119,28 @@ KEEPER(f32, FLOAT_REGISTER) KEEPER(f64, FLOAT_REGISTER) KEEPER(v128, FLOAT_REGIS
 #define HF(x) HIDE(f32, x)
 #define HD(x) HIDE(f64, x)
 
+// コピーの多い 6 本のプログラムでは、77〜99% が 32 バイト以下で、半分以上が 8 バイト未満。libc の関数を呼ばずに、その場で済ませる。
+// 全部を読んでから書くので、重なっていてもよい。
+INLINE void move_short(u8 *to, const u8 *from, u64 n) {
+  if (n < 8) {
+    if (n >= 4) {
+      u32 a = *(const u32a *)from, b = *(const u32a *)(from + n - 4);
+      *(u32a *)to = a; *(u32a *)(to + n - 4) = b;
+    } else if (n) {
+      u8 a = from[0], b = from[n >> 1], c = from[n - 1];
+      to[0] = a; to[n >> 1] = b; to[n - 1] = c;
+    }
+  } else if (n <= 16) {
+    u64 a = *(const u64a *)from, b = *(const u64a *)(from + n - 8);
+    *(u64a *)to = a; *(u64a *)(to + n - 8) = b;
+  } else {
+    v128 a = *(const v128a *)from, b = *(const v128a *)(from + n - 16);
+    *(v128a *)to = a; *(v128a *)(to + n - 16) = b;
+  }
+}
+
+// ここまでは、libc の代わり（wasm_libc.blood）を単独でコンパイルするときにも使う。
+#ifndef LIBC_ONLY
 enum {
   T_UNREACHABLE, T_MEMORY, T_TABLE, T_UNDEFINED, T_NULL, T_SIGNATURE, T_DIVIDE, T_OVERFLOW,
   T_CONVERSION, T_STACK, T_CANON, T_HANDLE, T_REENTER, T_EXPLICIT, T_IMPORT,
@@ -175,8 +197,13 @@ void trap(int kind) {
 }
 #endif
 
+COLD LIB void complain(const char *what, const char *name, const char *why) {
+  struct iovec v[6] = {{"wasm: ", 6}, {(void *)what, strlen(what)}, {(void *)name, strlen(name)}, {": ", *why ? 2 : 0}, {(void *)why, strlen(why)}, {"\n", 1}};
+  ssize_t n = writev(2, v, 6);
+  (void)n;
+}
 COLD _Noreturn LIB void fatal(const char *why) {
-  fprintf(stderr, "wasm: %s\n", why);
+  complain(why, "", "");
   leave(70);
 }
 
@@ -257,13 +284,55 @@ __asm__(".globl wasm_memory\n.hidden wasm_memory\n.set wasm_memory,0x50000000\n"
     return old; \
   })
 
+// 大きな範囲を 0 で埋める。広げてから一度も触っていないページは、もともと 0 なので飛ばす。
+// 確保したばかりの領域を 0 で埋めるプログラムは多く、そのままでは、使わないページまで全部カーネルに用意させてしまう。
+// 1 ページも飛ばせなかった範囲は覚えておき、そこを埋め直すときは調べない。
+COLD GLOBAL void zero_pages(u8 *to, u64 n);
+BODY(void zero_pages(u8 *to, u64 n) {
+  static struct { u8 *from, *end; } used[8];
+  static u32 oldest;
+  u8 *at = to, *end = to + n;
+  int map = -1;
+#ifdef __linux__
+  int known = 0;
+  for (int i = 0; i < 8; i++) known |= to >= used[i].from && end <= used[i].end;
+  if (!known) map = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+#endif
+  if (map >= 0) {
+    u64 page = (u64)sysconf(_SC_PAGESIZE), k = ((uintptr_t)to + page - 1) / page, last = (uintptr_t)end / page;
+    while (k < last) {
+      u64 state[512], count = last - k < 512 ? last - k : 512;
+      if (pread(map, state, count * 8, (off_t)(k * 8)) != (ssize_t)(count * 8)) break;
+      for (u64 i = 0; i < count; i++, k++) {
+        // メモリにあるか（63）、スワップに出ているか（62）。どちらでもなければ、一度も触っていない。
+        if (state[i] >> 62) continue;
+        u8 *hole = (u8 *)(uintptr_t)(k * page);
+        if (at < hole) memset(at, 0, (size_t)(hole - at));
+        at = hole + page;
+      }
+    }
+    close(map);
+    if (at == to && k >= last) {
+      u8 *low = to, *high = end;
+      int i = 0;
+      while (i < 8 && (to > used[i].end || end < used[i].from)) i++;
+      if (i == 8) i = oldest++ % 8;
+      else { if (used[i].from < low) low = used[i].from; if (used[i].end > high) high = used[i].end; }
+      used[i].from = low; used[i].end = high;
+    }
+  }
+  if (at < end) memset(at, 0, (size_t)(end - at));
+})
+
 INLINE void mem_copy(u64 to, u64 to_size, u64 from, u64 from_size, u32 d, u32 s, u32 n) {
   if (unlikely((u64)d + n > to_size || (u64)s + n > from_size)) trap(T_MEMORY);
-  __builtin_memmove((void *)(to + d), (void *)(from + s), n);
+  if (!__builtin_constant_p(n) && n <= 32) move_short((u8 *)(to + d), (const u8 *)(from + s), n);
+  else __builtin_memmove((void *)(to + d), (void *)(from + s), n);
 }
 INLINE void mem_fill(u64 m, u64 size, u32 d, u32 v, u32 n) {
   if (unlikely((u64)d + n > size)) trap(T_MEMORY);
-  __builtin_memset((void *)(m + d), (u8)v, n);
+  if (unlikely(n >= 1u << 20) && !(u8)v) zero_pages((u8 *)(m + d), n);
+  else __builtin_memset((void *)(m + d), (u8)v, n);
 }
 INLINE void mem_init(u64 m, u64 size, const u8 *data, u32 len, u32 d, u32 s, u32 n) {
   if (unlikely((u64)s + n > len || (u64)d + n > size)) trap(T_MEMORY);
@@ -385,4 +454,5 @@ TRUNCATE(trunc_u, 64, f64, x > -1.0 && x < 18446744073709551616.0)
 SHARED(u64, RV[1024], = {0})
 #define PUT1(i, a) RV[i] = (a)
 #define PUT2(i, a, b) (RV[i] = (a), RV[(i) + 1] = (b))
+#endif
 "#

@@ -54,7 +54,6 @@ int main(int argc, char **argv) {
   fast_start();
   ((void (*)(void))HEAD[0])();
   // 機械語のために固定したレジスタは、main の呼び出し元のものだった。戻らずに終える。
-  fflush(0);
   leave(0);
 }
 "#
@@ -87,20 +86,27 @@ pub fn count_runs(mut t: Target, input: u64) {
     t.input = input
 }
 
-/// どの C を作るにも使う Clang の引数。
-pub fn base_flags(at: Target, cpu: str) -> Vec<str> {
+/// どの C を作るにも使う Clang の引数。bare なら、libc の代わりに LIBC を使う。
+pub fn base_flags(at: Target, cpu: str, bare: bool) -> Vec<str> {
     let out: Vec<str> = ["-std=gnu11", "-w", "-ffp-contract=off", "-fwrapv", "-fno-math-errno", "-fno-stack-protector",
         "-fno-asynchronous-unwind-tables", "-fno-ident"]
     let rest: Vec<str> = if at.arm { ["-mcpu=$cpu", "-ffixed-x27", "-ffixed-x28"] } else { ["-march=$cpu", "-fno-pie"] }
     for a in rest { out.push(a.clone()) }
+    if bare { for a in BARE { out.push(a.clone()) } }
     out
 }
 
-/// 台をリンクするときの引数。
-pub fn base_link(at: Target) -> Vec<str> {
-    let out: Vec<str> = ["-O2", "-lm"]
-    let rest: Vec<str> = if !at.arm { ["-no-pie", "-static", SECTIONS.clone()] } else if std.os.target() is .MacOs { [] } else { ["-static"] }
-    for a in rest { out.push(a.clone()) }
+/// 台をリンクするときの引数。libc は、代わりに使う LIBC をコンパイルしたもの。x86-64 でだけ使う。
+pub fn base_link(at: Target, libc: str) -> Vec<str> {
+    let out: Vec<str> = ["-O2"]
+    if at.arm {
+        out.push("-lm")
+        if std.os.target() is .Linux { out.push("-static") }
+    } else {
+        out.push(libc.clone())
+        for a in BARE_LINK { out.push(a.clone()) }
+        out.push(SECTIONS.clone())
+    }
     out
 }
 

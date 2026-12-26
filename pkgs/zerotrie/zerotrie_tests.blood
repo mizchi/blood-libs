@@ -1,0 +1,47 @@
+namespace zerotrie
+
+test "every kind finds its keys and nothing else" {
+    let items: Vec<(str, u64)> = [("car", 1), ("card", 20), ("care", 300), ("cat", 4000), ("dog", 50_000)]
+    let all_kind: Vec<Kind> = [.Ascii, .IgnoreCase, .PerfectHash, .Extended]
+    for kind in all_kind {
+        let t = ZeroTrie.build(items, kind)?
+        for item in items { assert t.get(item.0) == .Some(item.1) }
+        for key in ["", "c", "ca", "cards", "cow", "do", "dogs"] { assert t.get(key) == .None }
+        assert t.items().len() == 5
+        assert get(t.view_of(), "care", kind) == .Some(300)
+    }
+}
+
+test "case can be ignored" {
+    let t = ZeroTrie.build([("Alpha", 1), ("beta", 2)], .IgnoreCase)?
+    assert t.get("ALPHA") == .Some(1) && t.get("Beta") == .Some(2) && t.get("gamma") == .None
+    assert (try { ZeroTrie.build([("Ab", 1), ("aC", 2)], .IgnoreCase)? }) is .Err(.MixedCase)
+    assert (try { ZeroTrie.build([("é", 1)], .Ascii)? }) is .Err(.NotAscii)
+    assert (try { ZeroTrie.build([("a", 1), ("a", 2)])? }) is .Err(.Duplicate)
+}
+
+test "a cursor walks down byte by byte" {
+    let t = ZeroTrie.build([("ab", 7), ("abc", 8)], .Ascii)?
+    let c = t.cursor()
+    assert c.step(t, 'a') == .Some('a') && c.take_value(t) == .None
+    assert c.step(t, 'b') == .Some('b') && c.take_value(t) == .Some(7)
+    assert c.step(t, 'c') == .Some('c') && c.take_value(t) == .Some(8) && c.is_empty()
+}
+
+test "many ways at one place and broken bytes" {
+    let items: Vec<(Vec<u8>, u64)> = [([b.to_u8(), b.to_u8() ^ 85], b * b) for b in 0..256u64]
+    let t = ZeroTrie.build_bytes(items)?
+    for item in items { assert t.get(item.0) == .Some(item.1) }
+    assert ZeroTrie.build([])?.is_empty()
+    // どのバイトが変わっても、答えが変わるだけで落ちない。
+    let small = ZeroTrie.build([("", 5), ("abc", 1), ("abd", 200), ("b", 70_000)])?
+    for at in 0..small.view_of().len() {
+        for x in 0..256u64 {
+            let broken = small.view_of().to_vec()
+            broken[at] = x.to_u8()
+            let t = ZeroTrie.from_bytes(broken, .PerfectHash)
+            let _ = t.get("abd")
+            let _ = t.items()
+        }
+    }
+}

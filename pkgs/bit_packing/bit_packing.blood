@@ -1,0 +1,373 @@
+/// Lists of small numbers in as few bits as the largest one needs, packed and unpacked in blocks with SIMD. Made for the sorted lists of numbers in a search index.
+namespace bit_packing
+
+/// How many streams of bits lie side by side in a block. The same choice is needed to unpack.
+@derive(Copy, Eq, Show)
+pub enum Lanes {
+    /// Blocks of 32 numbers.
+    One
+    /// Blocks of 128 numbers.
+    Four
+    /// Blocks of 256 numbers.
+    Eight
+}
+
+/// How many numbers a block has.
+pub fn Lanes.block_len(l: Lanes) -> u64 { match l { .One => 32, .Four => 128, .Eight => 256 } }
+
+/// How many bytes a block takes.
+pub fn Lanes.packed_len(l: Lanes, bits: u32) -> u64 { l.block_len() * bits.to_u64() / 8 }
+
+/// How many bits the largest of the numbers needs.
+@inline
+pub fn width(xs: [u32]) -> u32 {
+    let all = 0u32
+    for x in xs { all |= x }
+    32 - all.leading_zeros()
+}
+
+/// How many bits the largest step between neighbours needs. `before` is the number before the first one, or 0.
+@overflow(wrap)
+pub fn width_sorted(xs: [u32], before: u32) -> u32 {
+    if xs.is_empty() { return 0 }
+    let all = xs[0] - before
+    for i in 1..xs.len() { all |= xs[i] - xs[i - 1] }
+    32 - all.leading_zeros()
+}
+
+/// Like `width_sorted`, for numbers that all differ, so that a step of 1 is kept as 0. `before` is `.None` at the start of a list.
+@overflow(wrap)
+pub fn width_strictly_sorted(xs: [u32], before: Option<u32>) -> u32 {
+    if xs.is_empty() { return 0 }
+    let all = xs[0] - from_none(before) - 1
+    for i in 1..xs.len() { all |= xs[i] - xs[i - 1] - 1 }
+    32 - all.leading_zeros()
+}
+
+priv fn from_none(before: Option<u32>) -> u32 { before ?? 0xffff_ffff }
+
+/// Adds one block to `out`. Bits above `bits` are dropped.
+pub fn pack(lanes: Lanes, xs: [u32], bits: u32, mut out: Vec<u8>) requires xs.len() == lanes.block_len() requires bits <= 32 {
+    let at = out.len()
+    out.resize_u8(at + lanes.packed_len(bits), 0)
+    let all = out.view_of_mut()
+    pack_block(lanes, xs, bits, mut all[at..])
+}
+
+/// Adds one block of rising numbers as the steps between them.
+pub fn pack_sorted(lanes: Lanes, xs: [u32], before: u32, bits: u32, mut out: Vec<u8>) requires xs.len() == lanes.block_len() requires bits <= 32 {
+    pack_steps(lanes, xs, before, 0, bits, mut out)
+}
+
+/// Like `pack_sorted`, for numbers that all differ.
+pub fn pack_strictly_sorted(lanes: Lanes, xs: [u32], before: Option<u32>, bits: u32, mut out: Vec<u8>) requires xs.len() == lanes.block_len() requires bits <= 32 {
+    pack_steps(lanes, xs, from_none(before), 1, bits, mut out)
+}
+
+/// Fills `out` with one block from the start of `bytes`.
+pub fn unpack(lanes: Lanes, bytes: [u8], bits: u32, mut out: [u32]) requires out.len() == lanes.block_len() requires bits <= 32 requires bytes.len() >= lanes.packed_len(bits) {
+    if bits == 0 { out.fill(0); return }
+    match lanes {
+        .One => unpack_rows<u32>(bytes, bits, mut out)
+        .Four => unpack_rows<Four>(bytes, bits, mut out)
+        .Eight => unpack_rows<Eight>(bytes, bits, mut out)
+    }
+}
+
+/// Undoes `pack_sorted`.
+pub fn unpack_sorted(lanes: Lanes, bytes: [u8], before: u32, bits: u32, mut out: [u32]) requires out.len() == lanes.block_len() requires bits <= 32 requires bytes.len() >= lanes.packed_len(bits) {
+    unpack(lanes, bytes, bits, mut out)
+    add_up(mut out, before, 0)
+}
+
+/// Undoes `pack_strictly_sorted`.
+pub fn unpack_strictly_sorted(lanes: Lanes, bytes: [u8], before: Option<u32>, bits: u32, mut out: [u32]) requires out.len() == lanes.block_len() requires bits <= 32 requires bytes.len() >= lanes.packed_len(bits) {
+    unpack(lanes, bytes, bits, mut out)
+    add_up(mut out, from_none(before), 1)
+}
+
+priv fn pack_steps(lanes: Lanes, xs: [u32], before: u32, least: u32, bits: u32, mut out: Vec<u8>) {
+    let at = out.len()
+    out.resize_u8(at + lanes.packed_len(bits), 0)
+    let all = out.view_of_mut()
+    if bits == 0 { return }
+    match lanes {
+        .One => pack_rows<u32>(xs, bits, .Some((before, least)), mut all[at..])
+        .Four => pack_rows<Four>(xs, bits, .Some((before, least)), mut all[at..])
+        .Eight => pack_rows<Eight>(xs, bits, .Some((before, least)), mut all[at..])
+    }
+}
+
+// 前からの和。8 個の中だけで足してから、それまでの和を足す。前の結果を待つのは最後の足し算だけになる。
+// wrapping_add は呼び出しのまま残ることがあるので、演算子で書く。
+@overflow(wrap)
+priv fn add_up(mut xs: [u32], before: u32, least: u32) {
+    let (sum, more, at) = (std.simd.u32x8.splat(before), std.simd.u32x8.splat(least), 0u64)
+    while at + 8 <= xs.len() {
+        let v = std.simd.u32x8.load_slice(xs, at) + more
+        v = v + std.simd.u32x8.from_array([0, 0, v.lane(0), v.lane(1), 0, 0, v.lane(4), v.lane(5)])
+        v = v + std.simd.u32x8.from_array([0, v.lane(0), v.lane(1), v.lane(2), 0, v.lane(4), v.lane(5), v.lane(6)])
+        let low = v.lane(3)
+        v = v + std.simd.u32x8.from_array([0, 0, 0, 0, low, low, low, low])
+        (v + sum).store_slice(mut xs, at)
+        sum = sum + std.simd.u32x8.splat(v.lane(7))
+        at += 8
+    }
+}
+
+priv fn pack_block(lanes: Lanes, xs: [u32], bits: u32, mut out: [u8]) {
+    if bits == 0 { return }
+    match lanes {
+        .One => pack_rows<u32>(xs, bits, .None, mut out)
+        .Four => pack_rows<Four>(xs, bits, .None, mut out)
+        .Eight => pack_rows<Eight>(xs, bits, .None, mut out)
+    }
+}
+
+// 横に並ぶ 1、4、8 個の数。
+priv trait Row {
+    fn count() -> u64
+    fn splat(x: u32) -> Self
+    fn load(xs: [u32], at: u64) -> Self
+    fn store(r: Self, mut xs: [u32], at: u64)
+    fn read(b: [u8], at: u64) -> Self
+    fn write(r: Self, mut b: [u8], at: u64)
+    fn and(a: Self, b: Self) -> Self
+    fn or(a: Self, b: Self) -> Self
+    fn up(a: Self, n: u32) -> Self
+    fn down(a: Self, n: u32) -> Self
+    fn minus(a: Self, b: Self) -> Self
+    // before と、それに続く xs の先頭。
+    fn after(before: u32, xs: [u32]) -> Self
+}
+impl Row for u32 {
+    fn count() -> u64 { 1 }
+    fn splat(x: u32) -> u32 { x }
+    fn load(xs: [u32], at: u64) -> u32 { xs[at] }
+    fn store(r: u32, mut xs: [u32], at: u64) { xs[at] = r }
+    fn read(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) }
+    fn write(r: u32, mut b: [u8], at: u64) { for k in 0..4 { b[at + k] = (r >> 8 * k.to_u32()).to_u8() } }
+    fn and(a: u32, b: u32) -> u32 { a & b }
+    fn or(a: u32, b: u32) -> u32 { a | b }
+    fn up(a: u32, n: u32) -> u32 { a << (n & 31) }
+    fn down(a: u32, n: u32) -> u32 { a >> (n & 31) }
+    @overflow(wrap)
+    fn minus(a: u32, b: u32) -> u32 { a - b }
+    fn after(before: u32, _xs: [u32]) -> u32 { before }
+}
+// トレイトをベクトルの型に直接は付けられないので包む。
+@derive(Copy)
+priv struct Four { v: simd<u32, 4> }
+impl Row for Four {
+    fn count() -> u64 { 4 }
+    @inline(always)
+    fn splat(x: u32) -> Four { Four { v: std.simd.u32x4.splat(x) } }
+    @inline(always)
+    fn load(xs: [u32], at: u64) -> Four { Four { v: std.simd.u32x4.load_slice(xs, at) } }
+    @inline(always)
+    fn store(r: Four, mut xs: [u32], at: u64) { r.v.store_slice(mut xs, at) }
+    @inline(always)
+    fn read(b: [u8], at: u64) -> Four { Four { v: std.simd.u32x4.load(b, at) } }
+    @inline(always)
+    fn write(r: Four, mut b: [u8], at: u64) { r.v.store(mut b, at) }
+    @inline(always)
+    fn and(a: Four, b: Four) -> Four { Four { v: a.v & b.v } }
+    @inline(always)
+    fn or(a: Four, b: Four) -> Four { Four { v: a.v | b.v } }
+    @inline(always)
+    fn up(a: Four, n: u32) -> Four { Four { v: a.v << (n & 31) } }
+    @inline(always)
+    fn down(a: Four, n: u32) -> Four { Four { v: a.v >> (n & 31) } }
+    @inline(always)
+    @overflow(wrap)
+    fn minus(a: Four, b: Four) -> Four { Four { v: a.v - b.v } }
+    @inline(always)
+    fn after(before: u32, xs: [u32]) -> Four { Four { v: std.simd.u32x4.from_array([before, xs[0], xs[1], xs[2]]) } }
+}
+@derive(Copy)
+priv struct Eight { v: simd<u32, 8> }
+impl Row for Eight {
+    fn count() -> u64 { 8 }
+    @inline(always)
+    fn splat(x: u32) -> Eight { Eight { v: std.simd.u32x8.splat(x) } }
+    @inline(always)
+    fn load(xs: [u32], at: u64) -> Eight { Eight { v: std.simd.u32x8.load_slice(xs, at) } }
+    @inline(always)
+    fn store(r: Eight, mut xs: [u32], at: u64) { r.v.store_slice(mut xs, at) }
+    @inline(always)
+    fn read(b: [u8], at: u64) -> Eight { Eight { v: std.simd.u32x8.load(b, at) } }
+    @inline(always)
+    fn write(r: Eight, mut b: [u8], at: u64) { r.v.store(mut b, at) }
+    @inline(always)
+    fn and(a: Eight, b: Eight) -> Eight { Eight { v: a.v & b.v } }
+    @inline(always)
+    fn or(a: Eight, b: Eight) -> Eight { Eight { v: a.v | b.v } }
+    @inline(always)
+    fn up(a: Eight, n: u32) -> Eight { Eight { v: a.v << (n & 31) } }
+    @inline(always)
+    fn down(a: Eight, n: u32) -> Eight { Eight { v: a.v >> (n & 31) } }
+    @inline(always)
+    @overflow(wrap)
+    fn minus(a: Eight, b: Eight) -> Eight { Eight { v: a.v - b.v } }
+    @inline(always)
+    fn after(before: u32, xs: [u32]) -> Eight { Eight { v: std.simd.u32x8.from_array([before, xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6]]) } }
+}
+
+// 幅が決まれば、1 行ごとの読む場所とずらす量も決まる。幅ごとに分け、32 行を並べて書いておくと、
+// それらがすべて定数になる。輪のまま幅を変数で渡すより、3 倍ほど速い。
+@overflow(wrap)
+@inline(always)
+priv fn unpack_row<V: Row + Copy>(b: [u8], bits: u32, mask: V, i: u32, mut out: [u32]) {
+    let (at, used) = ((i * bits / 32).to_u64() * 4 * Row.count<V>(), i * bits % 32)
+    let x = Row.down(Row.read<V>(b, at), used)
+    if used + bits > 32 { x = Row.or(x, Row.up(Row.read<V>(b, at + 4 * Row.count<V>()), 32 - used)) }
+    if used + bits != 32 { x = Row.and(x, mask) }
+    Row.store(x, mut out, i.to_u64() * Row.count<V>())
+}
+
+@inline(always)
+priv fn unpack_width<V: Row + Copy>(b: [u8], bits: u32, mut out: [u32]) {
+    let mask = Row.splat<V>(0xffff_ffff >> 32 - bits)
+    unpack_row(b, bits, mask, 0, mut out); unpack_row(b, bits, mask, 1, mut out); unpack_row(b, bits, mask, 2, mut out); unpack_row(b, bits, mask, 3, mut out)
+    unpack_row(b, bits, mask, 4, mut out); unpack_row(b, bits, mask, 5, mut out); unpack_row(b, bits, mask, 6, mut out); unpack_row(b, bits, mask, 7, mut out)
+    unpack_row(b, bits, mask, 8, mut out); unpack_row(b, bits, mask, 9, mut out); unpack_row(b, bits, mask, 10, mut out); unpack_row(b, bits, mask, 11, mut out)
+    unpack_row(b, bits, mask, 12, mut out); unpack_row(b, bits, mask, 13, mut out); unpack_row(b, bits, mask, 14, mut out); unpack_row(b, bits, mask, 15, mut out)
+    unpack_row(b, bits, mask, 16, mut out); unpack_row(b, bits, mask, 17, mut out); unpack_row(b, bits, mask, 18, mut out); unpack_row(b, bits, mask, 19, mut out)
+    unpack_row(b, bits, mask, 20, mut out); unpack_row(b, bits, mask, 21, mut out); unpack_row(b, bits, mask, 22, mut out); unpack_row(b, bits, mask, 23, mut out)
+    unpack_row(b, bits, mask, 24, mut out); unpack_row(b, bits, mask, 25, mut out); unpack_row(b, bits, mask, 26, mut out); unpack_row(b, bits, mask, 27, mut out)
+    unpack_row(b, bits, mask, 28, mut out); unpack_row(b, bits, mask, 29, mut out); unpack_row(b, bits, mask, 30, mut out); unpack_row(b, bits, mask, 31, mut out)
+}
+
+priv fn unpack_rows<V: Row + Copy>(b: [u8], bits: u32, mut out: [u32]) {
+    match bits {
+        1 => unpack_width<V>(b, 1, mut out)
+        2 => unpack_width<V>(b, 2, mut out)
+        3 => unpack_width<V>(b, 3, mut out)
+        4 => unpack_width<V>(b, 4, mut out)
+        5 => unpack_width<V>(b, 5, mut out)
+        6 => unpack_width<V>(b, 6, mut out)
+        7 => unpack_width<V>(b, 7, mut out)
+        8 => unpack_width<V>(b, 8, mut out)
+        9 => unpack_width<V>(b, 9, mut out)
+        10 => unpack_width<V>(b, 10, mut out)
+        11 => unpack_width<V>(b, 11, mut out)
+        12 => unpack_width<V>(b, 12, mut out)
+        13 => unpack_width<V>(b, 13, mut out)
+        14 => unpack_width<V>(b, 14, mut out)
+        15 => unpack_width<V>(b, 15, mut out)
+        16 => unpack_width<V>(b, 16, mut out)
+        17 => unpack_width<V>(b, 17, mut out)
+        18 => unpack_width<V>(b, 18, mut out)
+        19 => unpack_width<V>(b, 19, mut out)
+        20 => unpack_width<V>(b, 20, mut out)
+        21 => unpack_width<V>(b, 21, mut out)
+        22 => unpack_width<V>(b, 22, mut out)
+        23 => unpack_width<V>(b, 23, mut out)
+        24 => unpack_width<V>(b, 24, mut out)
+        25 => unpack_width<V>(b, 25, mut out)
+        26 => unpack_width<V>(b, 26, mut out)
+        27 => unpack_width<V>(b, 27, mut out)
+        28 => unpack_width<V>(b, 28, mut out)
+        29 => unpack_width<V>(b, 29, mut out)
+        30 => unpack_width<V>(b, 30, mut out)
+        31 => unpack_width<V>(b, 31, mut out)
+        _ => unpack_width<V>(b, 32, mut out)
+    }
+}
+
+// word は書きかけの語。i 行目を足し、埋まったら書き出す。
+@overflow(wrap)
+@inline(always)
+priv fn pack_row<V: Row + Copy>(x: V, bits: u32, mask: V, i: u32, mut word: V, mut out: [u8]) {
+    let (at, filled) = ((i * bits / 32).to_u64() * 4 * Row.count<V>(), i * bits % 32)
+    let x = if bits < 32 { Row.and(x, mask) } else { x }
+    word = if filled == 0 { x } else { Row.or(word, Row.up(x, filled)) }
+    if filled + bits >= 32 { Row.write(word, mut out, at) }
+    if filled + bits > 32 { word = Row.down(x, 32 - filled) }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn step<V: Row + Copy>(xs: [u32], i: u32, least: V) -> V {
+    let at = i.to_u64() * Row.count<V>()
+    Row.minus(Row.minus(Row.load<V>(xs, at), Row.load<V>(xs, at - 1)), least)
+}
+
+@inline(always)
+priv fn pack_width<V: Row + Copy>(xs: [u32], bits: u32, sorted: Option<(u32, u32)>, mut out: [u8]) {
+    let (mask, word) = (Row.splat<V>(0xffff_ffff >> 32 - bits), Row.splat<V>(0))
+    if sorted is .Some((before, least)) {
+        let least = Row.splat<V>(least)
+        pack_row(Row.minus(Row.minus(Row.load<V>(xs, 0), Row.after<V>(before, xs)), least), bits, mask, 0, mut word, mut out)
+        pack_row(step(xs, 1, least), bits, mask, 1, mut word, mut out)
+        pack_row(step(xs, 2, least), bits, mask, 2, mut word, mut out); pack_row(step(xs, 3, least), bits, mask, 3, mut word, mut out)
+        pack_row(step(xs, 4, least), bits, mask, 4, mut word, mut out); pack_row(step(xs, 5, least), bits, mask, 5, mut word, mut out)
+        pack_row(step(xs, 6, least), bits, mask, 6, mut word, mut out); pack_row(step(xs, 7, least), bits, mask, 7, mut word, mut out)
+        pack_row(step(xs, 8, least), bits, mask, 8, mut word, mut out); pack_row(step(xs, 9, least), bits, mask, 9, mut word, mut out)
+        pack_row(step(xs, 10, least), bits, mask, 10, mut word, mut out); pack_row(step(xs, 11, least), bits, mask, 11, mut word, mut out)
+        pack_row(step(xs, 12, least), bits, mask, 12, mut word, mut out); pack_row(step(xs, 13, least), bits, mask, 13, mut word, mut out)
+        pack_row(step(xs, 14, least), bits, mask, 14, mut word, mut out); pack_row(step(xs, 15, least), bits, mask, 15, mut word, mut out)
+        pack_row(step(xs, 16, least), bits, mask, 16, mut word, mut out); pack_row(step(xs, 17, least), bits, mask, 17, mut word, mut out)
+        pack_row(step(xs, 18, least), bits, mask, 18, mut word, mut out); pack_row(step(xs, 19, least), bits, mask, 19, mut word, mut out)
+        pack_row(step(xs, 20, least), bits, mask, 20, mut word, mut out); pack_row(step(xs, 21, least), bits, mask, 21, mut word, mut out)
+        pack_row(step(xs, 22, least), bits, mask, 22, mut word, mut out); pack_row(step(xs, 23, least), bits, mask, 23, mut word, mut out)
+        pack_row(step(xs, 24, least), bits, mask, 24, mut word, mut out); pack_row(step(xs, 25, least), bits, mask, 25, mut word, mut out)
+        pack_row(step(xs, 26, least), bits, mask, 26, mut word, mut out); pack_row(step(xs, 27, least), bits, mask, 27, mut word, mut out)
+        pack_row(step(xs, 28, least), bits, mask, 28, mut word, mut out); pack_row(step(xs, 29, least), bits, mask, 29, mut word, mut out)
+        pack_row(step(xs, 30, least), bits, mask, 30, mut word, mut out); pack_row(step(xs, 31, least), bits, mask, 31, mut word, mut out)
+    } else {
+        pack_row(Row.load<V>(xs, 0 * Row.count<V>()), bits, mask, 0, mut word, mut out); pack_row(Row.load<V>(xs, 1 * Row.count<V>()), bits, mask, 1, mut word, mut out)
+        pack_row(Row.load<V>(xs, 2 * Row.count<V>()), bits, mask, 2, mut word, mut out); pack_row(Row.load<V>(xs, 3 * Row.count<V>()), bits, mask, 3, mut word, mut out)
+        pack_row(Row.load<V>(xs, 4 * Row.count<V>()), bits, mask, 4, mut word, mut out); pack_row(Row.load<V>(xs, 5 * Row.count<V>()), bits, mask, 5, mut word, mut out)
+        pack_row(Row.load<V>(xs, 6 * Row.count<V>()), bits, mask, 6, mut word, mut out); pack_row(Row.load<V>(xs, 7 * Row.count<V>()), bits, mask, 7, mut word, mut out)
+        pack_row(Row.load<V>(xs, 8 * Row.count<V>()), bits, mask, 8, mut word, mut out); pack_row(Row.load<V>(xs, 9 * Row.count<V>()), bits, mask, 9, mut word, mut out)
+        pack_row(Row.load<V>(xs, 10 * Row.count<V>()), bits, mask, 10, mut word, mut out); pack_row(Row.load<V>(xs, 11 * Row.count<V>()), bits, mask, 11, mut word, mut out)
+        pack_row(Row.load<V>(xs, 12 * Row.count<V>()), bits, mask, 12, mut word, mut out); pack_row(Row.load<V>(xs, 13 * Row.count<V>()), bits, mask, 13, mut word, mut out)
+        pack_row(Row.load<V>(xs, 14 * Row.count<V>()), bits, mask, 14, mut word, mut out); pack_row(Row.load<V>(xs, 15 * Row.count<V>()), bits, mask, 15, mut word, mut out)
+        pack_row(Row.load<V>(xs, 16 * Row.count<V>()), bits, mask, 16, mut word, mut out); pack_row(Row.load<V>(xs, 17 * Row.count<V>()), bits, mask, 17, mut word, mut out)
+        pack_row(Row.load<V>(xs, 18 * Row.count<V>()), bits, mask, 18, mut word, mut out); pack_row(Row.load<V>(xs, 19 * Row.count<V>()), bits, mask, 19, mut word, mut out)
+        pack_row(Row.load<V>(xs, 20 * Row.count<V>()), bits, mask, 20, mut word, mut out); pack_row(Row.load<V>(xs, 21 * Row.count<V>()), bits, mask, 21, mut word, mut out)
+        pack_row(Row.load<V>(xs, 22 * Row.count<V>()), bits, mask, 22, mut word, mut out); pack_row(Row.load<V>(xs, 23 * Row.count<V>()), bits, mask, 23, mut word, mut out)
+        pack_row(Row.load<V>(xs, 24 * Row.count<V>()), bits, mask, 24, mut word, mut out); pack_row(Row.load<V>(xs, 25 * Row.count<V>()), bits, mask, 25, mut word, mut out)
+        pack_row(Row.load<V>(xs, 26 * Row.count<V>()), bits, mask, 26, mut word, mut out); pack_row(Row.load<V>(xs, 27 * Row.count<V>()), bits, mask, 27, mut word, mut out)
+        pack_row(Row.load<V>(xs, 28 * Row.count<V>()), bits, mask, 28, mut word, mut out); pack_row(Row.load<V>(xs, 29 * Row.count<V>()), bits, mask, 29, mut word, mut out)
+        pack_row(Row.load<V>(xs, 30 * Row.count<V>()), bits, mask, 30, mut word, mut out); pack_row(Row.load<V>(xs, 31 * Row.count<V>()), bits, mask, 31, mut word, mut out)
+    }
+}
+
+priv fn pack_rows<V: Row + Copy>(xs: [u32], bits: u32, sorted: Option<(u32, u32)>, mut out: [u8]) {
+    match bits {
+        1 => pack_width<V>(xs, 1, sorted, mut out)
+        2 => pack_width<V>(xs, 2, sorted, mut out)
+        3 => pack_width<V>(xs, 3, sorted, mut out)
+        4 => pack_width<V>(xs, 4, sorted, mut out)
+        5 => pack_width<V>(xs, 5, sorted, mut out)
+        6 => pack_width<V>(xs, 6, sorted, mut out)
+        7 => pack_width<V>(xs, 7, sorted, mut out)
+        8 => pack_width<V>(xs, 8, sorted, mut out)
+        9 => pack_width<V>(xs, 9, sorted, mut out)
+        10 => pack_width<V>(xs, 10, sorted, mut out)
+        11 => pack_width<V>(xs, 11, sorted, mut out)
+        12 => pack_width<V>(xs, 12, sorted, mut out)
+        13 => pack_width<V>(xs, 13, sorted, mut out)
+        14 => pack_width<V>(xs, 14, sorted, mut out)
+        15 => pack_width<V>(xs, 15, sorted, mut out)
+        16 => pack_width<V>(xs, 16, sorted, mut out)
+        17 => pack_width<V>(xs, 17, sorted, mut out)
+        18 => pack_width<V>(xs, 18, sorted, mut out)
+        19 => pack_width<V>(xs, 19, sorted, mut out)
+        20 => pack_width<V>(xs, 20, sorted, mut out)
+        21 => pack_width<V>(xs, 21, sorted, mut out)
+        22 => pack_width<V>(xs, 22, sorted, mut out)
+        23 => pack_width<V>(xs, 23, sorted, mut out)
+        24 => pack_width<V>(xs, 24, sorted, mut out)
+        25 => pack_width<V>(xs, 25, sorted, mut out)
+        26 => pack_width<V>(xs, 26, sorted, mut out)
+        27 => pack_width<V>(xs, 27, sorted, mut out)
+        28 => pack_width<V>(xs, 28, sorted, mut out)
+        29 => pack_width<V>(xs, 29, sorted, mut out)
+        30 => pack_width<V>(xs, 30, sorted, mut out)
+        31 => pack_width<V>(xs, 31, sorted, mut out)
+        _ => pack_width<V>(xs, 32, sorted, mut out)
+    }
+}

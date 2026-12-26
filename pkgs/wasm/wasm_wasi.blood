@@ -31,14 +31,21 @@ typedef struct { int fd; char *name; } Preopen;
 SHARED(Preopen *, preopens,)
 SHARED(u32, preopen_count,)
 
-LIB u32 split(char *s, char separator, char ***out) {
-  u32 n = 0;
-  if (!s || !*s) return 0;
-  char by[2] = {separator, 0};
-  for (char *p = s; *p; p++) n += *p == separator;
-  char **v = malloc((n + 1) * sizeof *v);
-  u32 k = 0;
-  for (char *p = strtok(s, by); p; p = strtok(0, by)) v[k++] = p;
+// 区切りで分けた写しを作る。空の要素は飛ばす。
+LIB u32 split(const char *text, char separator, char ***out) {
+  size_t len = strlen(text) + 1;
+  char *p = malloc(len);
+  if (!p) fatal("out of memory");
+  memcpy(p, text, len);
+  u32 n = 1, k = 0;
+  for (char *q = p; *q; q++) n += *q == separator;
+  char **v = malloc(n * sizeof *v);
+  if (!v) fatal("out of memory");
+  while (*p) {
+    if (*p == separator) { *p++ = 0; continue; }
+    v[k++] = p;
+    while (*p && *p != separator) p++;
+  }
   *out = v;
   return k;
 }
@@ -49,23 +56,35 @@ LIB void wasi_start(int argc, char **argv) {
   char *env = getenv("WASM_ENV"), *dirs = getenv("WASM_DIRS"), *arg0 = getenv("WASM_ARG0");
   if (arg0 && argc) argv[0] = arg0;
   if (env) {
-    char **names = 0;
-    u32 n = split(strdup(env), ',', &names);
+    char **names;
+    u32 n = split(env, ',', &names);
     guest_env = calloc(n + 1, sizeof *guest_env);
     for (u32 i = 0; i < n; i++) {
       char *value = getenv(names[i]);
-      if (value && asprintf(&guest_env[guest_envc], "%s=%s", names[i], value) >= 0) guest_envc++;
+      if (!value) continue;
+      size_t a = strlen(names[i]), b = strlen(value) + 1;
+      char *both = malloc(a + 1 + b);
+      if (!guest_env || !both) fatal("out of memory");
+      memcpy(both, names[i], a);
+      both[a] = '=';
+      memcpy(both + a + 1, value, b);
+      guest_env[guest_envc++] = both;
     }
   }
   if (dirs) {
-    char **lines = 0;
-    u32 n = split(strdup(dirs), '\n', &lines);
+    char **lines;
+    u32 n = split(dirs, '\n', &lines);
     preopens = calloc(n + 1, sizeof *preopens);
+    if (!preopens) fatal("out of memory");
     for (u32 i = 0; i < n; i++) {
-      char *at = strstr(lines[i], "::");
-      if (at) *at = 0;
+      char *at = lines[i];
+      while (*at && (at[0] != ':' || at[1] != ':')) at++;
+      if (*at) *at = 0; else at = 0;
       int fd = open(lines[i], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-      if (fd < 0) { fprintf(stderr, "wasm: cannot open directory %s: %s\n", lines[i], strerror(errno)); exit(70); }
+      if (fd < 0) {
+        complain("cannot open directory ", lines[i], strerror(errno));
+        leave(70);
+      }
       preopens[preopen_count++] = (Preopen){fd, at ? at + 2 : lines[i]};
     }
   }
@@ -203,7 +222,13 @@ SHARED(u64, bench_at,)
 COLD LIB void bench_start(void) { bench_at = clock_now(CLOCK_MONOTONIC); }
 COLD LIB void bench_end(void) {
   u64 t = clock_now(CLOCK_MONOTONIC) - bench_at;
-  fprintf(stderr, "bench: %llu ns\n", (unsigned long long)t);
+  char text[40] = "bench: ", digits[20];
+  u32 at = 7, n = 0;
+  do digits[n++] = (char)('0' + t % 10); while (t /= 10);
+  while (n) text[at++] = digits[--n];
+  memcpy(text + at, " ns\n", 4);
+  ssize_t done = write(2, text, at + 4);
+  (void)done;
 }
 "#
 
@@ -274,7 +299,7 @@ P1(clock_time_get, u32 id, u64 precision, u32 out) {
 }
 P1(random_get, u32 buf, u32 len) { return errno_of(random_fill(AT(buf, len), len)); }
 P1(sched_yield) { sched_yield(); return 0; }
-_Noreturn static void p1_proc_exit(u32 code) { fflush(stderr); leave((int)code); }
+_Noreturn static void p1_proc_exit(u32 code) { leave((int)code); }
 
 static u8 filetype(mode_t mode) {
   return S_ISBLK(mode) ? 1 : S_ISCHR(mode) ? 2 : S_ISDIR(mode) ? 3 : S_ISREG(mode) ? 4 : S_ISSOCK(mode) ? 6 : S_ISLNK(mode) ? 7 : 0;

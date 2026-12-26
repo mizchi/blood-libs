@@ -1,0 +1,405 @@
+namespace oracle.bench
+
+// src/bin/bench/indexes.rs と対になる。
+
+// 0 で区切ったキーを並べ、同じキーを除いて、桁のばらばらな数を付ける。
+@overflow(wrap)
+priv fn entries(i: Input) -> Vec<(Vec<u8>, u64)> {
+    let all: Vec<(Vec<u8>, u64)> = []
+    let (k, from) = (1u64, 0u64)
+    for at in 0..=i.b.len() {
+        if at < i.b.len() && i.b[at] != 0 { continue }
+        all.push((i.b[from..at].to_vec(), k * 0x9e37_79b9_7f4a_7c15 >> k * 7 % 64))
+        k += 1
+        from = at + 1
+    }
+    all.sort_by() { a: (Vec<u8>, u64), b: (Vec<u8>, u64) => a.0.cmp(b.0) }
+    let out: Vec<(Vec<u8>, u64)> = []
+    for item in move all { if out.len() == 0 || out[out.len() - 1].0 != item.0 { out.push(item) } }
+    out
+}
+// それぞれのキーと、少しだけ違うキー。
+priv fn asked(all: [(Vec<u8>, u64)]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for item in all {
+        let key = item.0
+        out.push(key.clone())
+        let longer = key.clone()
+        longer.push('b')
+        out.push(longer)
+        if key.len() > 0 {
+            let last = key.len() - 1
+            out.push(key[..last].to_vec())
+            let other = key.clone()
+            other[last] = key[last] ^ 32
+            out.push(other)
+        }
+    }
+    out
+}
+
+priv fn found(mut o: Out, m: aho_corasick.Match) { o.num(m.start); o.num(m.end); o.num(m.value.to_u64()) }
+priv fn ac_check(i: Input, mut o: Out) {
+    let words: Vec<(Vec<u8>, u32)> = []
+    let (k, from) = (0u64, 0u64)
+    for at in 0..=i.b.len() {
+        if at < i.b.len() && i.b[at] != 0 { continue }
+        let n = at - from
+        if i.n & 4 == 0 || n > 1 { words.push((i.b[from..from + (if k % 3 == 0 && i.n & 4 == 0 { std.num.min(n, k % 7) } else { n })].to_vec(), k.to_u32() * 3)) }
+        k += 1
+        from = at + 1
+    }
+    let texts: Vec<(str, u32)> = [(std.text.from_utf8_lossy(w.0), w.1) for w in words]
+    let bytes = [b for b in i.b if b != 0]
+    let raw = i.b.clone()
+    if words.any({ w => w.0.is_empty() }) { bytes.push(0); raw.push(0) }
+    let hay = std.text.from_utf8_lossy(bytes)
+    let kinds: Vec<aho_corasick.Kind> = [.Standard, .LeftmostLongest, .LeftmostFirst]
+    for kind in kinds {
+        let f = aho_corasick.Finder.build_bytes(words, kind)
+        let g = aho_corasick.CharFinder.build(texts, kind)
+        o.bytes(f.to_bytes())
+        o.bytes(g.to_bytes())
+        o.num(f.states_len())
+        o.num(g.states_len())
+        for w in f.items() { o.bytes(w.0); o.num(w.1.to_u64()) }
+        for w in g.items() { o.text(w.0); o.num(w.1.to_u64()) }
+        f.find(hay) { m => found(mut o, m) }
+        o.text("/")
+        if kind is .Standard {
+            f.find_overlapping(hay) { m => found(mut o, m) }
+            o.text("/")
+            f.find_longest_ending(hay) { m => found(mut o, m) }
+            o.text("/")
+        }
+        if kind is .Standard || raw.len() == i.b.len() || hay.is_ascii() { g.find(hay) { m => found(mut o, m) } }
+        o.text("/")
+        if kind is .Standard {
+            g.find_overlapping(hay) { m => found(mut o, m) }
+            o.text("/")
+            g.find_longest_ending(hay) { m => found(mut o, m) }
+            o.text("/")
+            f.find_overlapping(raw) { m => found(mut o, m) }
+        } else { f.find(raw) { m => found(mut o, m) } }
+        o.text("/")
+    }
+}
+
+priv fn fst_of(names: [str]) -> fst.Fst fails { fst.Error } {
+    let b = fst.Builder.new()
+    for i in 0..names.len() { b.insert(names[i], i)? }
+    b.finish()
+}
+priv fn shown<A: fst.Automaton<S>, S: Copy>(t: fst.Fst, move s: fst.Search<A, S>, mut o: Out) {
+    while s.next(t) { o.bytes(s.key_view()); o.num(s.value()) }
+    o.text("/")
+}
+priv fn merged(mut o: Out, key: [u8], hits: [fst.Hit]) { o.bytes(key); for h in hits { o.num(h.index); o.num(h.value) } }
+priv fn fst_check(i: Input, mut o: Out) fails { fst.Error, fst.TooManyStates } {
+    let all = entries(i)
+    let (rising, map, set) = (fst.Builder.new(), fst.Builder.new(), fst.Builder.new())
+    for k in 0..all.len() {
+        rising.insert(all[k].0, k * (i.n % 5 + 1))?
+        map.insert(all[k].0, all[k].1 >> 8)?
+        if all[k].0.len() % 2 == 1 { set.add(all[k].0)? }
+    }
+    let maps: Vec<fst.Fst> = [map.finish(), rising.finish(), set.finish()]
+    for k in [1u64, 0, 2] { o.bytes(maps[k].view_of()); o.num(maps[k].len()) }
+    let asked = asked(all)
+    for key in asked { o.maybe(maps[0].get(key)); o.maybe(maps[1].get(key)); o.flag(maps[2].contains(key)) }
+    for x in 0..all.len() { match maps[1].key_of(x) { .Some(key) => o.bytes(key), .None => o.text("-") } }
+    let map = maps[0].clone()
+    for k in 0..std.num.min((asked.len() + 1) / 2, 8) {
+        let (a, b) = (asked[2 * k].clone(), asked[std.num.min(2 * k + 1, asked.len() - 1)].clone())
+        shown(map, map.range(fst.Bound.including(a), fst.Bound.including(b)), mut o)
+        shown(map, map.range(fst.Bound.excluding(a), .Unbounded), mut o)
+        shown(map, map.range(.Unbounded, fst.Bound.excluding(b)), mut o)
+        shown(map, map.range(fst.Bound.including(b), fst.Bound.excluding(a)), mut o)
+    }
+    let words: Vec<str> = []
+    for key in asked {
+        if key.len() >= 12 { continue }
+        let .Ok(s) = try std.bytes.to_str(key) else { continue }
+        words.push(s)
+    }
+    for k in 0..std.num.min((words.len() + 6) / 7, 6) {
+        let (a, b) = (words[7 * k].clone(), words[std.num.min(7 * k + 6, words.len() - 1)].clone())
+        let n = b.len() / 2
+        while n > 0 && b.byte(n) & 0xc0 == 0x80 { n -= 1 }
+        let half = b[..n].clone()
+        shown(map, map.search(fst.Exact.new(a)), mut o)
+        shown(map, map.search(fst.StartsWith { inner: fst.Exact.new(half) }), mut o)
+        shown(map, map.search(fst.Subsequence.new(half)), mut o)
+        shown(map, map.search(fst.Both { a: fst.Not { inner: fst.StartsWith { inner: fst.Exact.new(half) } }, b: fst.Subsequence.new(half) }), mut o)
+        shown(map, map.search_range(fst.Either { a: fst.Not { inner: fst.Subsequence.new(a) }, b: fst.Exact.new(a) }, fst.Bound.including(a), fst.Bound.excluding(b)), mut o)
+        if a.is_ascii() { shown(map, map.search(fst.Levenshtein.new(a, 1)?), mut o) }
+        if half.is_ascii() { shown(map, map.search(fst.Either { a: fst.Levenshtein.new(half, 2)?, b: fst.Exact.new(b) }), mut o) }
+    }
+    for n in 1..=3u64 {
+        let some = maps.view_of()[..n]
+        fst.union(some) { key, hits => merged(mut o, key, hits) }
+        o.text("/")
+        fst.intersection(some) { key, hits => merged(mut o, key, hits) }
+        o.text("/")
+        fst.difference(some) { key, value => o.bytes(key); o.num(0); o.num(value) }
+        o.text("/")
+        fst.symmetric_difference(some) { key, hits => merged(mut o, key, hits) }
+        o.text("/")
+    }
+    o.flag(maps[0].is_disjoint(maps[1]))
+    o.flag(maps[2].is_subset(maps[0]))
+}
+
+priv fn zerotrie_one(all: [(Vec<u8>, u64)], asked: [Vec<u8>], kind: zerotrie.Kind, mut o: Out) -> Option<zerotrie.ZeroTrie> {
+    let .Ok(t) = try zerotrie.ZeroTrie.build_bytes(all, kind) else {
+        let ascii = all.all() { item => item.0.all() { b => b < 128 } }
+        o.text(if ascii { "MixedCase" } else { "NotAscii" })
+        return .None
+    }
+    o.bytes(t.view_of())
+    for key in asked { o.maybe(t.get(key)) }
+    .Some(t)
+}
+priv fn zerotrie_walked(i: Input, all: [(Vec<u8>, u64)], asked: [Vec<u8>], kind: zerotrie.Kind, mut o: Out) {
+    let .Some(t) = zerotrie_one(all, asked, kind, mut o) else { return }
+    for key in asked {
+        let c = t.cursor()
+        for b in key {
+            o.maybe(c.take_value(t))
+            let _ = c.step(t, b)
+            o.flag(c.is_empty())
+        }
+    }
+    let c = t.cursor()
+    for k in 0..40u64 { o.maybe(match c.probe(t, (i.n >> k % 5 * 3) % 4) { .Some(p) => .Some(p.byte.to_u64() << 8 | p.total & 255), .None => .None }) }
+}
+priv fn zerotrie_check(i: Input, mut o: Out) {
+    let all = entries(i)
+    let asked = asked(all)
+    zerotrie_walked(i, all, asked, .Ascii, mut o)
+    zerotrie_walked(i, all, asked, .IgnoreCase, mut o)
+    if zerotrie_one(all, asked, .PerfectHash, mut o) is .Some(t) { for item in t.items() { o.bytes(item.0); o.num(item.1) } }
+    let _ = zerotrie_one(all, asked, .Extended, mut o)
+}
+
+priv fn double_array_check(i: Input, mut o: Out) fails { double_array.Error } {
+    let all = [(item.0.clone(), item.1) for item in entries(i) if item.0.len() > 0]
+    if all.is_empty() { o.text("-"); return }
+    let d = double_array.DoubleArray.build_bytes([(item.0.clone(), item.1.to_u32() >> 1) for item in all])?
+    o.bytes(d.to_bytes().view_of())
+    for key in asked(all) {
+        if key.contains(0) { continue }
+        o.maybe(match d.get(key) { .Some(x) => .Some(x.to_u64()), .None => .None })
+        d.for_each_prefix(key) { p => o.num(p.value.to_u64()); o.num(p.len) }
+    }
+}
+
+priv fn fuse_check<P: fuse_filter.Print + Default + Copy + Eq>(i: Input, mut o: Out) {
+    let .Ok(f) = try fuse_filter.FuseFilter.build<P>(i.xs) else { o.text("NotBuilt"); return }
+    o.bytes(f.to_bytes().view_of())
+    for x in i.xs { o.flag(f.contains(x)); o.flag(f.contains(x + 1)) }
+}
+
+priv fn bit_packing_one(lanes: bit_packing.Lanes, some: [u32], mut o: Out) {
+    let n = lanes.block_len()
+    let xs = Vec.from_fn(n) { k => some[k % some.len()] }
+    let back: Vec<u32> = Vec.filled(n, 0)
+    for more in [0u32, 3] {
+        let bits = std.num.min(bit_packing.width(xs) + more, 32)
+        let b: Vec<u8> = []
+        bit_packing.pack(lanes, xs, bits, mut b)
+        bit_packing.unpack(lanes, b, bits, mut back.view_of_mut())
+        o.bytes(b)
+        for x in back { o.num(x.to_u64()) }
+    }
+    let sorted = xs.clone()
+    sorted.sort_unstable()
+    for before in [0u32, sorted[0]] {
+        let bits = bit_packing.width_sorted(sorted, before)
+        let b: Vec<u8> = []
+        bit_packing.pack_sorted(lanes, sorted, before, bits, mut b)
+        bit_packing.unpack_sorted(lanes, b, before, bits, mut back.view_of_mut())
+        o.bytes(b)
+        for x in back { o.num(x.to_u64()) }
+    }
+    let sum = xs[0] >> 4
+    let rising: Vec<u32> = []
+    for x in xs { sum += (x >> 9) + 1; rising.push(sum) }
+    for k in 0..2 {
+        let before: Option<u32> = if k == 0 { .None } else { .Some(xs[0] >> 4) }
+        let bits = bit_packing.width_strictly_sorted(rising, before)
+        let b: Vec<u8> = []
+        bit_packing.pack_strictly_sorted(lanes, rising, before, bits, mut b)
+        bit_packing.unpack_strictly_sorted(lanes, b, before, bits, mut back.view_of_mut())
+        o.bytes(b)
+        for x in back { o.num(x.to_u64()) }
+    }
+}
+priv fn bit_packing_check(i: Input, mut o: Out) {
+    let xs = [x.to_u32() for x in i.xs]
+    bit_packing_one(.One, xs, mut o)
+    bit_packing_one(.Four, xs, mut o)
+    bit_packing_one(.Eight, xs, mut o)
+}
+
+// 256 個ずつの区画に分けた、昇順の番号。
+priv fn blocks(i: Input) -> Vec<Vec<u32>> { [[x.to_u32() for x in i.xs[256 * k..256 * k + 256]] for k in 0..i.xs.len() / 256] }
+priv struct Packed { before: Option<u32>, bits: u32, bytes: Vec<u8> }
+
+fn indexes(op: str, i: [Input], mut c: Clock, mut o: Out) -> bool {
+    match op {
+        "aho_corasick.check" => ac_check(i[0], mut o)
+        "aho_corasick.build" => o.bytes(time(mut c, i) { i => aho_corasick.Finder.of(i.ss) }.to_bytes())
+        "aho_corasick.find" => {
+            o.num(time(mut c, [(aho_corasick.Finder.of(i[0].ss), i[0].s.clone())]) { p =>
+                let sum = 0u64
+                p.0.find_overlapping(p.1) { m => sum = mix(sum, m.end * 8 ^ m.value.to_u64()) }
+                sum
+            })
+        }
+        "aho_corasick.rare" => {
+            o.num(time(mut c, [(aho_corasick.Finder.of(i[0].ss, .LeftmostLongest), i[0].s.clone())]) { p =>
+                let sum = 0u64
+                p.0.find(p.1) { m => sum = mix(sum, m.end * 8 ^ m.value.to_u64()) }
+                sum
+            })
+        }
+        "aho_corasick.chars" => {
+            o.num(time(mut c, [(aho_corasick.CharFinder.of(i[0].ss, .LeftmostLongest), i[0].s.clone())]) { p =>
+                let sum = 0u64
+                p.0.find(p.1) { m => sum = mix(sum, m.end * 8 ^ m.value.to_u64()) }
+                sum
+            })
+        }
+        "fst.check" => { let done: Option<()> = try fst_check(i[0], mut o); if done is .None { o.text("failed") } }
+        "fst.build" => {
+            let .Ok(t) = time(mut c, i) { i => try fst_of(i.ss) } else { return false }
+            o.bytes(t.view_of())
+        }
+        "fst.get" => {
+            let names = i[0].ss.clone()
+            names.sort()
+            let .Ok(t) = try fst_of(names) else { return false }
+            o.num(time(mut c, [(t, i[0].ss.clone())]) { p =>
+                let sum = 0u64
+                for s in p.1 { sum = mix(sum, p.0.get(s) ?? 7) }
+                sum
+            })
+        }
+        "fst.stream" => {
+            let .Ok(t) = try fst_of(i[0].ss) else { return false }
+            o.num(time(mut c, [t]) { t =>
+                let sum = 0u64
+                t.for_each() { key, value => sum = mix(sum, value ^ key.len() << 32) }
+                sum
+            })
+        }
+        "fst.fuzzy" => {
+            let .Ok(t) = try fst_of(i[0].ss) else { return false }
+            let words: Vec<fst.Levenshtein> = []
+            for k in 0..5u64 {
+                let .Ok(w) = try fst.Levenshtein.new(i[0].ss[k * (i[0].ss.len() / 5)], 2) else { return false }
+                words.push(w)
+            }
+            o.num(time(mut c, [(t, words)]) { p =>
+                let sum = 0u64
+                for w in p.1 {
+                    let s = p.0.search(w.clone())
+                    while s.next(p.0) { sum = mix(sum, s.value() ^ s.key_view().len() << 32) }
+                }
+                sum
+            })
+        }
+        "fst.union" => {
+            let maps: Vec<fst.Fst> = []
+            for k in 0..3u64 {
+                let .Ok(m) = try fst.Fst.map([(i[0].ss[n].clone(), n) for n in 0..i[0].ss.len() if (n + k) % 4 < 2]) else { return false }
+                maps.push(m)
+            }
+            o.num(time(mut c, [maps]) { maps =>
+                let sum = 0u64
+                fst.union(maps) { key, hits => sum = mix(sum, key.len() * 8 + hits.len()) }
+                sum
+            })
+        }
+        "zerotrie.check" => zerotrie_check(i[0], mut o)
+        "double_array.check" => if (try { double_array_check(i[0], mut o)? }) is .Err(_) { o.text("failed") }
+        "fuse_filter.check" => { fuse_check<u8>(i[0], mut o); fuse_check<u16>(i[0], mut o); fuse_check<u32>(i[0], mut o) }
+        "bit_packing.check" => bit_packing_check(i[0], mut o)
+        "zerotrie.build" => {
+            let .Ok(t) = time(mut c, [[(i[0].ss[k].clone(), k) for k in 0..i[0].ss.len()]]) { all => try zerotrie.ZeroTrie.build(all) } else { return false }
+            o.bytes(t.view_of())
+        }
+        "zerotrie.get" => {
+            let .Ok(t) = try zerotrie.ZeroTrie.build([(i[0].ss[k].clone(), k) for k in 0..i[0].ss.len()].view_of()) else { return false }
+            o.num(time(mut c, [(t, i[0].ss.clone())]) { p =>
+                let sum = 0u64
+                for s in p.1 { sum = mix(sum, p.0.get(s) ?? 7) }
+                sum
+            })
+        }
+        "double_array.build" => {
+            let .Ok(d) = time(mut c, [[(i[0].ss[k].clone(), k.to_u32()) for k in 0..i[0].ss.len()]]) { all => try double_array.DoubleArray.build(all) } else { return false }
+            o.bytes(d.to_bytes().view_of())
+        }
+        "double_array.get" => {
+            let .Ok(d) = try double_array.DoubleArray.build([(i[0].ss[k].clone(), k.to_u32()) for k in 0..i[0].ss.len()].view_of()) else { return false }
+            o.num(time(mut c, [(d, i[0].ss.clone())]) { p =>
+                let sum = 0u64
+                for s in p.1 { sum = mix(sum, (p.0.get(s) ?? 7).to_u64()) }
+                sum
+            })
+        }
+        "double_array.prefixes" => {
+            let .Ok(d) = try double_array.DoubleArray.build([(i[0].ss[k].clone(), k.to_u32()) for k in 0..i[0].ss.len()].view_of()) else { return false }
+            o.num(time(mut c, [(d, i[0].s.clone())]) { p =>
+                let sum = 0u64
+                let b: [u8] = p.1
+                for k in 0..b.len() { p.0.for_each_prefix(b[k..]) { x => sum = mix(sum, x.value.to_u64() << 8 | x.len) } }
+                sum
+            })
+        }
+        "fuse_filter.build" => {
+            let .Ok(f) = time(mut c, i) { i => try fuse_filter.FuseFilter.build<u8>(i.xs) } else { return false }
+            o.bytes(f.to_bytes().view_of()[20..])
+        }
+        "fuse_filter.contains" => {
+            let .Ok(f) = try fuse_filter.FuseFilter.build<u8>(i[0].xs) else { return false }
+            o.num(time(mut c, [(f, i[0].xs.clone())]) { p =>
+                let count = 0u64
+                for x in p.1 { count += if p.0.contains(x ^ 1) { 1 } else { 0 } }
+                count
+            })
+        }
+        "bit_packing.pack" => o.bytes(time(mut c, [blocks(i[0])]) { all =>
+            let out: Vec<u8> = []
+            let last: Option<u32> = .None
+            for xs in all {
+                bit_packing.pack_strictly_sorted(.Eight, xs, last, bit_packing.width_strictly_sorted(xs, last), mut out)
+                last = .Some(xs[255])
+            }
+            out
+        }.view_of())
+        "bit_packing.unpack" => {
+            let all: Vec<Packed> = []
+            let last: Option<u32> = .None
+            for xs in blocks(i[0]) {
+                let p = Packed { before: last, bits: bit_packing.width_strictly_sorted(xs, last), bytes: [] }
+                bit_packing.pack_strictly_sorted(.Eight, xs, last, p.bits, mut p.bytes)
+                all.push(p)
+                last = .Some(xs[255])
+            }
+            o.num(time(mut c, [all]) { all =>
+                let xs: [u32; 256] = [0; 256]
+                let sum = 0u64
+                for p in all {
+                    bit_packing.unpack_strictly_sorted(.Eight, p.bytes, p.before, p.bits, mut xs)
+                    sum = mix(sum, (xs[100] ^ xs[255]).to_u64())
+                }
+                sum
+            })
+        }
+        _ => return false
+    }
+    true
+}
