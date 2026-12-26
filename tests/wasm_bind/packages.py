@@ -55,7 +55,7 @@ shutil.copytree(ROOT / 'pkgs', WORK / 'pkgs', dirs_exist_ok=True)
 shutil.copy(ROOT / 'package.lock', WORK)
 (WORK / 'workspace.blood').write_text('Workspace { members: ["pkgs/*", "glue/*"], toolchain: "0.0.23" }\n')
 (WORK / 'package.json').write_text('{ "type": "module" }\n')
-packages = [p for p in sorted((ROOT / 'pkgs').iterdir()) if '--used' not in sys.argv or p.name in used]
+packages = [p for p in sorted((ROOT / 'pkgs').iterdir()) if p.is_dir() and ('--used' not in sys.argv or p.name in used)]
 with concurrent.futures.ThreadPoolExecutor() as pool:
     found = [x for x in pool.map(bind, packages) if x]
 print(f'{len(found)} パッケージから {sum(n for n, _ in found):,} 個を書き出した。飛ばしたもの:')
