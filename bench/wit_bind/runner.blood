@@ -1,0 +1,51 @@
+namespace runner
+
+/// How long one round takes, in picoseconds: the best of five.
+priv fn time(rounds: u64, work: u64 -> ()) -> u64 needs { runner_wit.clocks.MonotonicClock } {
+    let best: u64 = 0
+    for k in 0..5 {
+        let start = runner_wit.clocks.MonotonicClock.now()
+        for i in 0..rounds { work(i) }
+        let took = (runner_wit.clocks.MonotonicClock.now() - start) * 1000 / rounds
+        if k == 0 || took < best { best = took }
+    }
+    best
+}
+
+@overflow(wrap)
+pub fn run() -> Vec<(str, u64)> needs { runner_wit.Work, runner_wit.clocks.MonotonicClock, runner_wit.Async } {
+    let out: Vec<(str, u64)> = []
+    let sum: u32 = 0
+    out.push(("numbers", runner.time(100000, { i => sum = runner_wit.Work.add(sum, i.to_u32()) })))
+    let length: u64 = 0
+    out.push(("text", runner.time(20000, { i => length += runner_wit.Work.greet("Taro\u{3042}").len() })))
+    let long = std.text.repeat("abcdefghij", 1000)
+    out.push(("long text in", runner.time(5000, { i => sum += runner_wit.Work.count(long) })))
+    let xs = [i.to_f64() for i in 0..1000u64]
+    let total = 0.0
+    out.push(("1,000 floats in", runner.time(5000, { i => total += runner_wit.Work.sum(xs) })))
+    out.push(("1,000 integers out", runner.time(5000, { i => length += runner_wit.Work.range(1000).len() })))
+    let points = [runner_wit.work.Point { x: i.to_f64(), y: 1.0 } for i in 0..1000u64]
+    out.push(("1,000 records in", runner.time(2000, { i => total += runner_wit.Work.center(points).x })))
+    let people = [runner_wit.work.Person { name: "person $i", age: i.to_u32(), tags: ["a", "tag $i"] } for i in 0..100u64]
+    out.push(("100 records with text in", runner.time(500, { i => if runner_wit.Work.oldest(people) is .Some(p) { length += p.name.len() } })))
+    out.push(("a failure", runner.time(20000, { i => if runner_wit.Work.parse("x") is .Err(why) { length += why.len() } })))
+    let counter = runner_wit.work.Counter.new(1)
+    out.push(("a method", runner.time(50000, { i => sum = counter.add(1) })))
+    counter.drop()
+    out.push(("an object made and dropped", runner.time(20000, { i =>
+        let c = runner_wit.work.Counter.new(1)
+        c.drop()
+    })))
+    out.push(("an async call", runner.time(10000, { i => sum = runner_wit.Work.later(sum) })))
+    let chunk = Vec.filled(65536, 1u8)
+    out.push(("1 MB in a stream", runner.time(20, { i =>
+        let (tx, rx) = runner_wit.StreamU8.new()
+        let call = runner_wit.Work.start_total(move rx)
+        for _ in 0..16 { let _ = tx.write(chunk) }
+        tx.drop()
+        length += call.finish()
+    })))
+    if sum == 0 && length == 0 && total == 0.0 { out.push(("nothing happened", 0)) }
+    out
+}

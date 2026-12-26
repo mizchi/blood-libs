@@ -1,0 +1,202 @@
+namespace wit_bind
+
+priv fn files(text: str) -> Files { Files { main: [Source { path: "demo.wit", text: if text.starts_with("package") { text.clone() } else { "package my:demo;\n$text" } }], deps: [] } }
+
+priv fn made(text: str, options: Options = Options {}) -> Bindings fails { Error } { bind(files(text), options)? }
+
+/// なぜ読めないか、作れないかと、その場所。
+priv fn refusal(text: str) -> str {
+    try {
+        let _ = made(text)?
+        "作れた"
+    } catch { e => if e.line == 0 { e.reason.clone() } else { "${e.line}:${e.column} ${e.reason}" } }
+}
+
+/// 作ったものに、そのままの形では無い行。
+priv fn absent(text: str, lines: [str]) -> Vec<str> {
+    let here: Set<str> = []
+    for l in std.text.split_views(text, "\n") { let _ = here.insert(std.text.trim(l)) }
+    [l.clone() for l in lines if !here.contains(l)]
+}
+
+test "WIT を読むと、型の持ち主と、暗黙の引数まで分かる" {
+    let text = "package my:demo@1.2.0;
+
+/// 店。
+interface store {
+  use types.{item as thing};
+  resource shelf {
+    constructor(size: u32);
+    take: func(name: string) -> option<thing>;
+    merge: static func(a: borrow<shelf>, b: shelf) -> shelf;
+  }
+  watch: async func(names: stream<string>) -> future<result<u32, string>>;
+}
+
+interface types {
+  record item { name: string, tags: list<string>, at: tuple<f64, f64> }
+  flags access { read, write }
+  variant shape { dot, circle(f64), named(item) }
+}
+
+world shop {
+  import types;
+  export store;
+  export run: func(args: list<string>);
+}
+"
+    assert read(files(text))?.0.text() == "package my:demo@1.2.0
+interface my:demo/types@1.2.0
+  record item { name: string, tags: list<string>, at: tuple<f64, f64> }
+  flags access { read, write }
+  variant shape { dot, circle(f64), named(item) }
+interface my:demo/store@1.2.0
+  thing = my:demo/types@1.2.0.item
+  resource shelf
+  func [constructor]shelf(size: u32) -> own<shelf>
+  func [method]shelf.take(self: borrow<shelf>, name: string) -> option<thing>
+  func [static]shelf.merge(a: borrow<shelf>, b: own<shelf>) -> own<shelf>
+  func async watch(names: stream<string>) -> future<result<u32, string>>
+world my:demo/shop
+  import interface my:demo/types@1.2.0
+  export func run(args: list<string>)
+  export interface my:demo/store@1.2.0
+"
+}
+
+test "間違った WIT は、場所と理由を挙げて断る" {
+    assert refusal("world w { export f: func(x: u33); }") == "2:29 there is no type `u33`"
+    assert refusal("interface i { record r { a: u8, a: u8 } }\nworld w { export i; }").contains("`a`")
+    assert refusal("interface i { type a = b; type b = a; }\nworld w { export i; }").starts_with("2:")
+    assert refusal("world w { export f: func(x: borrow<u8>); }").starts_with("2:")
+    assert refusal("world w { import other; }").starts_with("2:")
+    assert refusal("world w { export f: func() -> }").starts_with("2:")
+    assert refusal("interface i { record r {} }\nworld w { export i; }") == "2:22 `r` has no fields"
+    // 2 つずつ入れ子にするだけで、すぐに数え切れない大きさになる。
+    let doubled = "interface i {\n  type t0 = tuple<u8, u8>;\n"
+    for i in 1..60 { doubled.push("  type t$i = tuple<t${i - 1}, t${i - 1}>;\n") }
+    assert refusal("$doubled}\nworld w { export i; }").ends_with("is too large: it has more than 1000000 parts")
+    // 同じパッケージの world なら、別の名前で取り込める。
+    assert refusal("use a:b/other;\nworld w {}\npackage a:b { world other {} }").starts_with("2:")
+    assert refusal("world one {}\nuse one as two;\nworld w { include two; }") == "the package has several worlds: one, w"
+    assert refusal("interface i {}") == "the package has no world"
+    assert refusal("world a {}\nworld b {}") == "the package has several worlds: a, b"
+}
+
+test "使うものだけを残す" {
+    let text = "package my:demo@1.0.0;
+world w {
+  @since(version = 1.0.0)
+  export old: func();
+  @unstable(feature = fresh)
+  export new: func();
+}"
+    assert !made(text)?.stubs.contains("fn new")
+    assert made(text, Options { features: Features { names: ["fresh"] } })?.stubs.contains("fn new")
+    assert made(text, Options { features: Features { all: true } })?.stubs.contains("fn new")
+}
+
+test "ほかのパッケージの型も使える" {
+    let main: Vec<Source> = [Source { path: "a.wit", text: "package my:app;\nworld app { import my:log/log@0.1.0; export run: func(); }" }]
+    let log: Vec<Source> = [Source { path: "log.wit", text: "package my:log@0.1.0;\ninterface log { enum level { low, high } write: func(at: level, text: string); }" }]
+    let b = bind(Files { main, deps: [log] }, Options {})?
+    assert b.types_package == "app_wit" && b.glue_package == "app_glue"
+    assert absent(b.types, ["pub enum Level {"]) == []
+    assert absent(b.types, ["fn write(at: app_wit.log.log.Level, text: str)"]) == []
+}
+
+test "Blood の型は、読みやすい書き方になる" {
+    let b = made("world w {
+  import i;
+  export plain: func(a: u8, b: s64, c: f32, d: char, e: bool, f: string) -> tuple<string, u8>;
+  export lists: func(a: list<u8>, b: list<list<string>>) -> list<u32>;
+  export maybe: func(a: option<string>) -> result<u32, string>;
+  export both: func() -> result;
+  export many: func(a: map<string, u32>);
+}
+interface i {
+  record failure { reason: string }
+  resource blob { constructor(b: list<u8>); read: func(n: u32) -> list<u8>; join: static func(a: blob, b: borrow<blob>) -> blob; }
+  save: func(b: blob, name: string) -> result<u32, failure>;
+}")?
+    assert absent(b.stubs, [
+        "pub fn plain(a: u8, b: i64, c: f32, d: std.text.Char, e: bool, f: str) -> (str, u8) { w.missing(()) }"
+        "pub fn lists(a: [u8], b: [Vec<str>]) -> Vec<u32> { w.missing(()) }"
+        "pub fn maybe(a: Option<str>) -> Result<u32, str> { w.missing(()) }"
+        "pub fn both() -> Result<(), ()> { w.missing(()) }"
+    ]) == []
+    assert absent(b.types, [
+        "pub service I {"
+        "fn blob_new(b: [u8]) -> w_wit.i.Blob"
+        "fn blob_read(this: w_wit.i.Blob, n: u32) -> Vec<u8>"
+        "fn blob_join(move a: w_wit.i.Blob, b: w_wit.i.Blob) -> w_wit.i.Blob"
+        "fn save(move b: w_wit.i.Blob, name: str) -> u32 fails { w_wit.i.Failure }"
+        "fn blob_drop(move this: w_wit.i.Blob)"
+        "pub linear struct Blob { priv handle: u32 }"
+    ]) == []
+}
+
+test "予約語や、Blood で別の意味を持つ名前は言い換える" {
+    let b = made("world w { export match: func(type-of: u8, fn: u8); export %list: func(); }")?
+    assert absent(b.stubs, ["pub fn r#match(type_of: u8, r#fn: u8) { w.missing(()) }"]) == []
+    assert absent(b.stubs, ["pub fn list() { w.missing(()) }"]) == []
+}
+
+test "部品が持つリソースは、ユーザーの構造体になる" {
+    let text = "interface store { resource shelf { constructor(n: u32); size: func() -> u32; } open: func() -> shelf; }\nworld w { export store; }"
+    let b = made(text, Options { package: "app" })?
+    assert absent(b.stubs, ["pub struct Shelf {}", "pub fn Shelf.drop(move this: app.store.Shelf) {}", "pub fn Shelf.new(n: u32) -> app.store.Shelf { app.missing(()) }", "pub fn Shelf.size(this: app.store.Shelf) -> u32 { app.missing(()) }", "pub fn open() -> app.store.Shelf { app.missing(()) }"]) == []
+    // 状態を持たせると、どの関数にも渡る。
+    let b = made(text, Options { package: "app", state: "State" })?
+    assert absent(b.stubs, ["pub fn open(mut state: app.State) -> app.store.Shelf { app.missing(()) }"]) == []
+}
+
+test "非同期の関数は、待つ形と始めるだけの形になる" {
+    let b = made("interface i { fetch: async func(url: string) -> string; ping: async func(); }\nworld w { import i; export run: async func(); }")?
+    assert absent(b.types, ["fn fetch(url: str) -> str", "fn start_fetch(url: str) -> w_wit.i.FetchCall", "fn finish_fetch(move call: w_wit.i.FetchCall) -> str", "fn cancel_fetch(move call: w_wit.i.FetchCall) -> Option<str>", "fn cancel_ping(move call: w_wit.i.PingCall) -> bool", "pub linear struct FetchCall { priv handle: u32 }", "fn wait_any(list: [w_wit.Waiting]) -> u64"]) == []
+    assert absent(b.stubs, ["pub fn run() { w.missing(()) }"]) == []
+}
+
+test "stream と future は、中身ごとの型になる" {
+    let b = made("interface i { resource blob; copy: async func(bytes: stream<u8>) -> stream<u8>; send: async func(b: stream<blob>, done: future); }\nworld w { import i; }")?
+    assert absent(b.types, ["pub linear struct StreamU8 { priv handle: u32 }", "pub linear struct StreamU8Writer { priv handle: u32 }", "fn stream_u8_read(this: w_wit.StreamU8, most: u64) -> Option<Vec<u8>>", "fn stream_u8_write(this: w_wit.StreamU8Writer, items: [u8]) -> u64", "fn stream_blob_write(this: w_wit.StreamBlobWriter, move items: Vec<w_wit.i.Blob>) -> u64", "fn stream_blob_finish_write(this: w_wit.StreamBlobWriter) -> Vec<w_wit.i.Blob>", "fn future_read(move this: w_wit.Future)"]) == []
+}
+
+test "stream の型の名前は、同じ名前の型があれば持ち主で区別する" {
+    let a: Vec<Source> = [Source { path: "a.wit", text: "package my:a; interface i { enum error { x } f: async func(s: stream<error>); }" }]
+    let b: Vec<Source> = [Source { path: "b.wit", text: "package my:b; interface i { enum error { y } f: async func(s: stream<error>); }" }]
+    let types = bind(Files { main: files("world w { import my:a/i; import my:b/i; }").main, deps: [a, b] }, Options {})?.types
+    assert absent(types, ["pub linear struct StreamAError { priv handle: u32 }", "pub linear struct StreamBError { priv handle: u32 }"]) == []
+}
+
+test "答えたあとも続く関数は、結果を reply に渡す" {
+    let text = "world w { export feed: async func() -> stream<u8>; export plain: async func(x: u8) -> u8; }"
+    let b = made(text)?
+    assert absent(b.stubs, ["pub fn feed(reply: (move w_wit.StreamU8) -> ()) { w.missing(()) }"]) == []
+    assert absent(b.stubs, ["pub fn plain(x: u8) -> u8 { w.missing(()) }"]) == []
+    let b = made(text, Options { replies: ["plain"] })?
+    assert absent(b.stubs, ["pub fn plain(x: u8, reply: (move u8) -> ()) { w.missing(()) }"]) == []
+}
+
+test "部品が自分で持つリソースは、まだ stream に流せない" { assert refusal("interface i { resource r; f: async func(s: stream<r>); }\nworld w { export i; }") == "not possible yet: `f`: a stream or a future of a resource that the component itself has" }
+
+test "モジュールを包んで部品にする" {
+    // (module (func (export "e_0") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+    let module = std.bytes.Bytes.new()
+    module.push_bytes(b"\0asm\x01\0\0\0")
+    module.push_bytes(b"\x01\x07\x01\x60\x02\x7f\x7f\x01\x7f\x03\x02\x01\0\x07\x07\x01\x03e_0\0\0\x0a\x09\x01\x07\0\x20\0\x20\x01\x6a\x0b")
+    let given = files("world w { export add: func(a: u32, b: u32) -> u32; }")
+    let out = component(given, Options {}, module.view_of())?
+    assert out.view_of()[..8] == b"\0asm\x0d\0\x01\0"
+    let named = false
+    for i in 0..out.len() - 3 { if out.view_of()[i..i + 3] == b"add" { named = true } }
+    assert named
+    let bad = try {
+        let _ = component(given, Options {}, b"MZ")?.is_empty()
+        "作れた"
+    } catch {
+        BadModule { reason } => reason,
+        Error { reason, .. } => reason,
+    }
+    assert bad == "it isn't a WebAssembly module"
+}

@@ -1,0 +1,530 @@
+namespace wit_bind
+
+/// Which items with `@unstable` are wanted.
+pub struct Features { names: Vec<str> = [], all: bool = false }
+
+/// The files of one package, and of those it depends on.
+pub struct Files {
+    /// The package that is asked for.
+    main: Vec<Source>
+    /// Each folder or file in `deps`.
+    deps: Vec<Vec<Source>> = []
+}
+
+@derive(Copy, Eq)
+enum State { New, Open, Done, Gone }
+
+/// Something of a package that is looked up when it is first asked for.
+@derive(Copy)
+struct Slot { state: State = .New, id: u64 = 0 }
+
+struct Reader {
+    wit: Wit = Wit {}
+    features: Features
+    written: Vec<WrittenPackage>
+    packages: Vec<Slot>
+    /// The interfaces and worlds of each written package.
+    interfaces: Vec<Vec<Slot>>
+    worlds: Vec<Vec<Slot>>
+    /// What was measured of the types in `wit`.
+    extents: Map<u64, Extent> = Map.new()
+}
+
+/// The names of an interface or a world while it is read.
+struct Scope {
+    owner: Owner
+    /// The written package it stands in.
+    package: u64
+    source: u64
+    /// Its types, of which those from `use` are done.
+    names: Vec<(str, Slot)> = []
+    types: Vec<WrittenType> = []
+}
+
+@derive(Copy)
+enum Place { Interface(u64), World(u64) }
+
+fn bad(source: u64, at: u64, reason: str) -> Bad { Bad { source, at, reason: reason.clone() } }
+
+fn Reader.version(r: Reader, package: u64) -> str {
+    match r.written[package].name { .Some(n) => n.version.clone(), .None => "" }
+}
+
+/// Whether an item is there, as its `@since` or `@unstable` says.
+fn Reader.wants(r: Reader, package: u64, h: Head) -> bool fails { Bad } {
+    if !h.gate.since.is_empty() {
+        let version = r.version(package)
+        if version.is_empty() { fail bad(h.source, h.at, "`@since` needs a version of the package") }
+        if version_order(h.gate.since, version) is .Greater { fail bad(h.source, h.at, "this is since ${h.gate.since}, and the package is only $version") }
+    }
+    h.gate.unstable.is_empty() || r.features.all || r.features.names.contains(h.gate.unstable)
+}
+
+/// The order of two versions as semver has it.
+fn version_order(a: str, b: str) -> std.Ordering {
+    let (a_main, a_rest) = split_version(a)
+    let (b_main, b_rest) = split_version(b)
+    let order = ordered(a_main, b_main)
+    if order is .Less || order is .Greater { return order }
+    if a_rest.is_empty() || b_rest.is_empty() { return if a_rest.is_empty() == b_rest.is_empty() { .Equal } else if a_rest.is_empty() { .Greater } else { .Less } }
+    ordered(a_rest, b_rest)
+}
+
+priv fn split_version(v: str) -> (view str, view str) {
+    let end = v.find("+") ?? v.len()
+    let at = v[..end].find("-") ?? end
+    (v[..at], if at < end { v[at + 1..end] } else { v[end..end] })
+}
+
+priv fn ordered(a: str, b: str) -> std.Ordering {
+    let x = std.text.split_views(a, ".")
+    let y = std.text.split_views(b, ".")
+    for i in 0..std.num.min(x.len(), y.len()) {
+        let m: Option<u64> = try x[i].parse_u64()
+        let n: Option<u64> = try y[i].parse_u64()
+        let order: std.Ordering = match (m, n) {
+            (.Some(m), .Some(n)) => m.cmp(n),
+            (.Some(_), .None) => .Less,
+            (.None, .Some(_)) => .Greater,
+            (.None, .None) => x[i].cmp(y[i]),
+        }
+        if order is .Less || order is .Greater { return order }
+    }
+    x.len().cmp(y.len())
+}
+
+/// What a name is compared by: names that differ only in case, in their `-` or in what stands in `[ ]` are too much alike.
+fn bare(name: str) -> str {
+    let s = std.text.ascii_lower_str(std.text.replace(name, "-", ""))
+    if s.starts_with("[constructor]") { return s }
+    let rest = after_marks(s)
+    let dot = rest.find(".") ?? rest.len()
+    if dot < rest.len() && rest[..dot] == rest[dot + 1..] { rest[..dot].clone() } else { rest.to_owned() }
+}
+
+/// The name without its `[method]`, `[get]` and so on.
+fn after_marks(name: str) -> view str {
+    let from: u64 = 0
+    while name[from..].starts_with("[") { from += (name[from..].find("]") ?? 0) + 1 }
+    name[from..]
+}
+
+fn Reader.package(mut r: Reader, n: u64) fails { Bad } {
+    match r.packages[n].state {
+        .Done | .Gone => return,
+        .Open => {
+            let p = r.written[n]
+            fail bad(p.source, p.at, "this package depends on itself")
+        }
+        .New => {}
+    }
+    r.packages[n].state = .Open
+    let p = r.written[n].clone()
+    let .Some(name) = p.name.clone() else { fail bad(p.source, p.at, "the package has no name: `package a:b;` is missing") }
+    for i in r.outside(n) { r.package(i)? }
+    let id = r.wit.packages.len()
+    r.wit.packages.push(Package { name, docs: p.docs.clone(), interfaces: [], worlds: [] })
+    r.packages[n].id = id
+    let seen: Set<str> = []
+    let files: Set<(u64, str)> = []
+    for b in p.interfaces { let _ = files.insert((b.head.source, b.name.text.clone())) }
+    for b in p.worlds { let _ = files.insert((b.head.source, b.name.text.clone())) }
+    for b in p.interfaces { if !seen.insert(b.name.text.clone()) { fail bad(b.head.source, b.name.at, "`${b.name.text}` is declared twice") } }
+    for b in p.worlds { if !seen.insert(b.name.text.clone()) { fail bad(b.head.source, b.name.at, "`${b.name.text}` is declared twice") } }
+    for i in 0..p.uses.len() {
+        let u = p.uses[i]
+        for j in 0..i { if p.uses[j].source == u.source && p.uses[j].name.text == u.name.text { fail bad(u.source, u.name.at, "`${u.name.text}` is declared twice") } }
+        if files.contains((u.source, u.name.text.clone())) && !(u.path.package is .None && u.path.name == u.name.text) { fail bad(u.source, u.name.at, "`${u.name.text}` is declared twice") }
+    }
+    for i in 0..p.interfaces.len() { r.interface(n, i)? }
+    for i in 0..p.worlds.len() { r.world(n, i)? }
+    for u in p.uses {
+        // この文の先が門で閉じているときは、使う側が閉じている限り問題にならない。
+        if r.find(n, u.source, u.path, false)? is .Some(.World(_)) && u.path.package is .Some(_) { fail bad(u.source, u.path.at, "`${u.path.name}` is a world of another package, and `use` is for interfaces") }
+    }
+    r.packages[n].state = .Done
+}
+
+/// The written packages that the files of package `n` name, as far as they are there.
+fn Reader.outside(r: Reader, n: u64) -> Vec<u64> {
+    let p = r.written[n]
+    let out: Vec<u64> = []
+    let paths: Vec<Path> = [u.path.clone() for u in p.uses]
+    for b in p.interfaces { paths_of(b.members, mut paths) }
+    for b in p.worlds { paths_of(b.members, mut paths) }
+    for path in paths {
+        let .Some(name) = path.package else { continue }
+        for i in 0..r.written.len() { if i != n && r.written[i].name is .Some(other) && other == name && !out.contains(i) { out.push(i) } }
+    }
+    out
+}
+
+priv fn paths_of(members: [Member], mut out: Vec<Path>) {
+    for m in members {
+        match m {
+            .Use(u) => out.push(u.path.clone()),
+            .Include { path, .. } => out.push(path.clone()),
+            .Import(p) | .Export(p) => match p.what { .Interface(path) => out.push(path.clone()), .Inline(ms) => paths_of(ms, mut out), .Function(_) => {} },
+            .Type(_) | .Function(_) => {},
+        }
+    }
+}
+
+/// The interface or world that `path` names in a file of package `n`; `None` when it is left out by its gate.
+fn Reader.find(mut r: Reader, n: u64, source: u64, path: Path, top: bool) -> Option<Place> fails { Bad } {
+    let home = n
+    let name = path.name.clone()
+    match path.package {
+        .Some(p) => {
+            let found: Option<u64> = .None
+            for i in 0..r.written.len() { if r.written[i].name is .Some(other) && other == p { found = .Some(i) } }
+            let .Some(i) = found else { fail bad(source, path.at, "there is no package `${p.text()}`") }
+            home = i
+        }
+        .None => if top {
+            for u in r.written[n].uses.clone() {
+                if u.source == source && u.name.text == name && !(u.path.package is .None && u.path.name == name) { return r.find(n, source, u.path, false)? }
+            }
+        },
+    }
+    for i in 0..r.written[home].interfaces.len() { if r.written[home].interfaces[i].name.text == name { return r.interface(home, i)?.map({ move id => Place.Interface(id) }) } }
+    for i in 0..r.written[home].worlds.len() { if r.written[home].worlds[i].name.text == name { return r.world(home, i)?.map({ move id => Place.World(id) }) } }
+    fail bad(source, path.at, "there is no interface or world `$name`${if path.package is .Some(p) { " in `${p.text()}`" } else { "" }}")
+}
+
+fn Reader.find_interface(mut r: Reader, n: u64, source: u64, path: Path) -> u64 fails { Bad } {
+    match r.find(n, source, path, true)? {
+        .Some(.Interface(id)) => id,
+        .Some(.World(_)) => fail bad(source, path.at, "`${path.name}` is a world, not an interface"),
+        .None => fail bad(source, path.at, "`${path.name}` is left out: its `@unstable` feature isn't asked for"),
+    }
+}
+
+/// The interface `i` of the written package `n`, which is read now if it wasn't yet.
+fn Reader.interface(mut r: Reader, n: u64, i: u64) -> Option<u64> fails { Bad } {
+    let slot = r.interfaces[n][i]
+    match slot.state { .Done => return .Some(slot.id), .Gone => return .None, _ => {} }
+    let b = r.written[n].interfaces[i].clone()
+    if slot.state == .Open { fail bad(b.head.source, b.name.at, "`${b.name.text}` depends on itself") }
+    if !r.wants(n, b.head)? {
+        for m in b.members { if m is .Type(t) && t.head.gate.unstable.is_empty() { fail bad(t.head.source, t.name.at, "`${t.name.text}` needs the `@unstable` of its interface") } }
+        r.interfaces[n][i].state = .Gone
+        return .None
+    }
+    r.interfaces[n][i].state = .Open
+    let id = r.read_interface(n, b.name.text, b.head, b.members)?
+    let home = r.packages[n].id
+    r.wit.packages[home].interfaces.push((b.name.text.clone(), id))
+    r.interfaces[n][i] = Slot { state: .Done, id }
+    .Some(id)
+}
+
+fn Reader.read_interface(mut r: Reader, n: u64, name: str, head: Head, members: [Member]) -> u64 fails { Bad } {
+    // 使う先を先に読むので、番号は読み終えてから決まらない。場所を先に取る。
+    let id = r.wit.interfaces.len()
+    r.wit.interfaces.push(Interface { name: name.clone(), package: r.packages[n].id, docs: head.docs.clone(), gate: head.gate.clone(), types: [], functions: [] })
+    let scope = Scope { owner: .Interface(id), package: n, source: head.source }
+    r.declare(mut scope, members)?
+    r.wit.interfaces[id].types = [(x.clone(), slot.id) for (x, slot) in scope.names]
+    let functions = r.functions(mut scope, members)?
+    let seen = [bare(x) for (x, _) in scope.names]
+    check_names(functions, seen, head.source)?
+    r.wit.interfaces[id].functions = [f.clone() for (f, _) in functions]
+    id
+}
+
+/// Reads the types of an interface or a world.
+fn Reader.declare(mut r: Reader, mut scope: Scope, members: [Member]) fails { Bad } {
+    let seen: Set<str> = []
+    for m in members {
+        match m {
+            .Use(u) => {
+                if !r.wants(scope.package, u.head)? { continue }
+                let from = r.find_interface(scope.package, scope.source, u.path)?
+                for (name, other) in u.names {
+                    let found: Option<u64> = .None
+                    for (known, id) in r.wit.interfaces[from].types { if known == name.text { found = .Some(id) } }
+                    let .Some(id) = found else { fail bad(scope.source, name.at, "`${u.path.name}` has no type `${name.text}`") }
+                    if !seen.insert(bare(other.text)) { fail bad(scope.source, other.at, "`${other.text}` is declared twice") }
+                    let made = r.wit.types.len()
+                    r.wit.types.push(TypeDef { name: other.text.clone(), docs: "", gate: u.head.gate.clone(), owner: scope.owner, body: .Alias(.Named(id)) })
+                    scope.names.push((other.text.clone(), Slot { state: .Done, id: made }))
+                }
+            }
+            .Type(t) => {
+                if !r.wants(scope.package, t.head)? { continue }
+                if !seen.insert(bare(t.name.text)) { fail bad(scope.source, t.name.at, "`${t.name.text}` is declared twice") }
+                scope.names.push((t.name.text.clone(), Slot {}))
+                scope.types.push(t.clone())
+            }
+            _ => {}
+        }
+    }
+    for t in scope.types.clone() { let _ = r.named(mut scope, t.name)? }
+}
+
+/// The type that `word` names here, which is read now if it wasn't yet.
+fn Reader.named(mut r: Reader, mut scope: Scope, word: Word) -> u64 fails { Bad } {
+    let at: Option<u64> = .None
+    for i in 0..scope.names.len() { if scope.names[i].0 == word.text { at = .Some(i) } }
+    let .Some(i) = at else { fail bad(scope.source, word.at, "there is no type `${word.text}`") }
+    let slot = scope.names[i].1
+    match slot.state { .Done => return slot.id, .Open => fail bad(scope.source, word.at, "`${word.text}` contains itself"), _ => {} }
+    scope.names[i].1.state = .Open
+    let t = first_named(scope.types, word.text)
+    let body: Body = match t.body {
+        .Alias(ty) => match ty { .Name(other) => .Alias(.Named(r.named(mut scope, other)?)), _ => .Alias(r.lookup(mut scope, ty)?) },
+        .Record(fields) => {
+            let out: Vec<Field> = []
+            distinct(fields, "field", scope.source)?
+            if fields.is_empty() { fail bad(scope.source, t.name.at, "`${word.text}` has no fields") }
+            for f in fields { out.push(Field { name: f.name.text.clone(), docs: f.docs.clone(), ty: match f.ty { .Some(ty) => r.lookup(mut scope, ty)?, .None => .Bool } }) }
+            .Record(out)
+        }
+        .Variant(cases) => {
+            let out: Vec<Case> = []
+            distinct(cases, "case", scope.source)?
+            if cases.is_empty() { fail bad(scope.source, t.name.at, "`${word.text}` has no cases") }
+            for c in cases { out.push(Case { name: c.name.text.clone(), docs: c.docs.clone(), ty: match c.ty { .Some(ty) => .Some(r.lookup(mut scope, ty)?), .None => .None } }) }
+            .Variant(out)
+        }
+        .Enum(cases) => {
+            distinct(cases, "case", scope.source)?
+            if cases.is_empty() { fail bad(scope.source, t.name.at, "`${word.text}` has no cases") }
+            .Enum([Label { name: c.name.text.clone(), docs: c.docs.clone() } for c in cases])
+        }
+        .Flags(flags) => {
+            distinct(flags, "flag", scope.source)?
+            if flags.is_empty() { fail bad(scope.source, t.name.at, "`${word.text}` has no flags") }
+            if flags.len() > 32 { fail bad(scope.source, t.name.at, "`${word.text}` has more than 32 flags") }
+            .Flags([Label { name: c.name.text.clone(), docs: c.docs.clone() } for c in flags])
+        }
+        .Resource(_) => .Resource,
+    }
+    let id = r.wit.types.len()
+    r.wit.types.push(TypeDef { name: word.text.clone(), docs: t.head.docs.clone(), gate: t.head.gate.clone(), owner: scope.owner, body })
+    let e = r.extent(.Named(id))
+    if e.depth >= DEEPEST { fail bad(scope.source, t.name.at, "`${word.text}` is too deep") }
+    if e.parts > MOST_PARTS { fail bad(scope.source, t.name.at, "`${word.text}` is too large: it has more than $MOST_PARTS parts") }
+    scope.names[i].1 = Slot { state: .Done, id }
+    id
+}
+
+priv fn first_named(types: [WrittenType], name: str) -> WrittenType {
+    for t in types { if t.name.text == name { return t.clone() } }
+    types[0].clone()
+}
+
+priv fn distinct(cases: [WrittenCase], what: str, source: u64) fails { Bad } {
+    let seen: Set<str> = []
+    for c in cases { if !seen.insert(bare(c.name.text)) { fail bad(source, c.name.at, "there are two of the $what `${c.name.text}`") } }
+}
+
+/// How large a type is, once everything it names is written out.
+@derive(Copy)
+struct Extent {
+    /// How many types stand inside each other.
+    depth: u32 = 0
+    parts: u64 = 1
+}
+
+/// As many parts as `wasm-tools` takes in a type.
+priv const MOST_PARTS: u64 = 1000000
+
+fn Extent.join(a: Extent, b: Extent) -> Extent { Extent { depth: std.num.max(a.depth, b.depth), parts: std.num.min(a.parts + b.parts, MOST_PARTS + 1) } }
+fn Extent.inside(e: Extent) -> Extent { Extent { depth: e.depth + 1, parts: e.parts } }
+
+/// Each named type is measured once: a few that name each other twice can stand for billions of parts.
+fn Reader.extent(mut r: Reader, ty: Type) -> Extent {
+    match ty {
+        .List(t) | .Option(t) => r.extent(t).inside(),
+        .Array { of, len } => {
+            let e = r.extent(of)
+            Extent { depth: e.depth + 1, parts: std.num.min(e.parts * len.to_u64(), MOST_PARTS + 1) }
+        }
+        .Result { ok, err } => r.opt_extent(ok).join(r.opt_extent(err)).inside(),
+        .Tuple(ts) => {
+            let e = Extent {}
+            for t in ts { e = e.join(r.extent(t)) }
+            e.inside()
+        }
+        .Map { key, value } => r.extent(key).join(r.extent(value)).inside(),
+        .Stream(t) | .Future(t) => r.opt_extent(t).inside(),
+        .Named(n) => {
+            if r.extents.get_cloned(n) is .Some(known) { return known }
+            let e = Extent {}
+            match r.wit.types[n].body.clone() {
+                .Alias(t) => e = r.extent(t),
+                .Record(fs) => for f in fs { e = e.join(r.extent(f.ty)) },
+                .Variant(cs) => for c in cs { e = e.join(r.opt_extent(c.ty)) },
+                _ => {}
+            }
+            let _ = r.extents.insert(n, e.inside())
+            e.inside()
+        }
+        _ => Extent {},
+    }
+}
+fn Reader.opt_extent(mut r: Reader, ty: Option<Type>) -> Extent { match ty { .Some(t) => r.extent(t), .None => Extent {} } }
+
+fn Reader.opt_lookup(mut r: Reader, mut scope: Scope, ty: Option<Written>) -> Option<Type> fails { Bad } {
+    match ty { .Some(t) => .Some(r.lookup(mut scope, t)?), .None => .None }
+}
+
+fn Reader.lookup(mut r: Reader, mut scope: Scope, ty: Written) -> Type fails { Bad } {
+    match ty {
+        .Plain(t) => t.clone(),
+        .List(t) => .List(r.lookup(mut scope, t)?),
+        .Array { of, len } => .Array { of: r.lookup(mut scope, of)?, len },
+        .Option(t) => .Option(r.lookup(mut scope, t)?),
+        .Result { ok, err } => .Result { ok: r.opt_lookup(mut scope, ok)?, err: r.opt_lookup(mut scope, err)? },
+        .Tuple(ts) => {
+            let out: Vec<Type> = []
+            for t in ts { out.push(r.lookup(mut scope, t)?) }
+            .Tuple(out)
+        }
+        .Map { key, value } => {
+            let k = r.lookup(mut scope, key)?
+            match r.wit.behind(k) {
+                .Bool | .U8 | .U16 | .U32 | .U64 | .S8 | .S16 | .S32 | .S64 | .Char | .Text => {},
+                _ => fail bad(scope.source, place_of(key, scope), "the keys of a map are integers, `bool`, `char` or `string`"),
+            }
+            .Map { key: k, value: r.lookup(mut scope, value)? }
+        }
+        .Stream(t) => .Stream(r.opt_lookup(mut scope, t)?),
+        .Future(t) => .Future(r.opt_lookup(mut scope, t)?),
+        .Own(w) => .Own(r.resource(mut scope, w)?),
+        .Borrow(w) => .Borrow(r.resource(mut scope, w)?),
+        .Name(w) => {
+            let id = r.named(mut scope, w)?
+            if r.wit.types[r.wit.origin(id)].body is .Resource { .Own(id) } else { .Named(id) }
+        }
+    }
+}
+
+priv fn place_of(ty: Written, scope: Scope) -> u64 { match ty { .Name(w) | .Own(w) | .Borrow(w) => w.at, _ => if scope.types.is_empty() { 0 } else { scope.types[0].name.at } } }
+
+fn Reader.resource(mut r: Reader, mut scope: Scope, w: Word) -> u64 fails { Bad } {
+    let id = r.named(mut scope, w)?
+    if !(r.wit.types[r.wit.origin(id)].body is .Resource) { fail bad(scope.source, w.at, "`${w.text}` isn't a resource") }
+    id
+}
+
+/// Whether a value of the type has something in it that is only lent.
+fn Reader.lends(r: Reader, ty: Type) -> bool { contains(r.wit, ty, { t => t is .Borrow(_) }) }
+
+/// Whether `f` is true of the type or of one that a value of it holds.
+fn contains(w: Wit, ty: Type, f: Type -> bool) -> bool {
+    if f(ty) { return true }
+    match ty {
+        .List(t) | .Option(t) => contains(w, t, f),
+        .Array { of, .. } => contains(w, of, f),
+        .Result { ok, err } => (ok is .Some(t) && contains(w, t, f)) || (err is .Some(e) && contains(w, e, f)),
+        .Tuple(ts) => {
+            for t in ts { if contains(w, t, f) { return true } }
+            false
+        }
+        .Map { key, value } => contains(w, key, f) || contains(w, value, f),
+        .Stream(t) | .Future(t) => t is .Some(x) && contains(w, x, f),
+        .Named(n) => match w.types[n].body {
+            .Alias(t) => contains(w, t, f),
+            .Record(fs) => {
+                for x in fs { if contains(w, x.ty, f) { return true } }
+                false
+            }
+            .Variant(cs) => {
+                for c in cs { if c.ty is .Some(t) && contains(w, t, f) { return true } }
+                false
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Reads one function, which belongs to the resource `of` unless that is `None`.
+fn Reader.function(mut r: Reader, mut scope: Scope, f: WrittenFunction, of: Option<u64>) -> Function fails { Bad } {
+    let owner = match of { .Some(n) => r.wit.types[n].name.clone(), .None => "" }
+    let mark = match f.kind { .Free => "", .Method => "[method]", .Static => "[static]", .Constructor => "[constructor]" }
+    let accessor = match f.accessor { .No => "", .Get => "[get]", .Set => "[set]" }
+    let name = if f.kind is .Constructor { "$mark$owner" } else if of is .Some(_) { "$mark$accessor$owner.${f.name.text}" } else { "$accessor${f.name.text}" }
+    let id = of ?? 0
+    let kind: Kind = match f.kind { .Free => .Free, .Method => .Method(id), .Static => .Static(id), .Constructor => .Constructor(id) }
+    let params: Vec<Param> = if f.kind is .Method { [Param { name: "self", ty: .Borrow(id) }] } else { [] }
+    let seen: Set<str> = [p.name.clone() for p in params]
+    for (word, ty) in f.params {
+        if !seen.insert(bare(word.text)) { fail bad(scope.source, word.at, "there are two of the parameter `${word.text}`") }
+        params.push(Param { name: word.text.clone(), ty: r.lookup(mut scope, ty)? })
+    }
+    let result = r.opt_lookup(mut scope, f.result)?
+    let all = r.opt_extent(result)
+    for p in params { all = all.join(r.extent(p.ty)) }
+    if all.parts > MOST_PARTS { fail bad(scope.source, f.name.at, "the types of `${f.name.text}` are too large: they have more than $MOST_PARTS parts") }
+    if f.kind is .Constructor {
+        let own = match result { .None => true, .Some(ty) => match r.wit.behind(ty) { .Own(n) | .Result { ok: .Some(.Own(n)), .. } => r.wit.origin(n) == id, _ => false } }
+        if !own { fail bad(scope.source, f.name.at, "a constructor gives its resource, or `result` with it") }
+        if result is .None { result = .Some(.Own(id)) }
+    }
+    if result is .Some(ty) && r.lends(ty) { fail bad(scope.source, f.name.at, "`${f.name.text}` can't return something that is only lent") }
+    let own = if f.kind is .Method { 1 } else { 0 }
+    match f.accessor {
+        .Get => if params.len() != own || result is .None { fail bad(scope.source, f.name.at, "`get` has no parameters, and a result") },
+        .Set => {
+            let fits = match result { .None => true, .Some(ty) => match r.wit.behind(ty) { .Result { ok: .None, .. } => true, _ => false } }
+            if params.len() != own + 1 || !fits { fail bad(scope.source, f.name.at, "`set` has one parameter, and no result but `result` without a value") }
+        }
+        .No => {}
+    }
+    Function { name, docs: f.head.docs.clone(), gate: f.head.gate.clone(), external: f.head.external.clone(), kind, accessor: f.accessor, is_async: f.is_async, params, result }
+}
+
+/// The functions of an interface, or of the resources that a world declares, with where they stand.
+fn Reader.functions(mut r: Reader, mut scope: Scope, members: [Member]) -> Vec<(Function, u64)> fails { Bad } {
+    let out: Vec<(Function, u64)> = []
+    for m in members {
+        match m {
+            .Function(f) => if r.wants(scope.package, f.head)? { out.push((r.function(mut scope, f, .None)?, f.name.at)) },
+            .Type(t) => {
+                let .Resource(fs) = t.body else { continue }
+                if !r.wants(scope.package, t.head)? {
+                    for f in fs { if f.head.gate.unstable.is_empty() { fail bad(scope.source, f.name.at, "`${f.name.text}` needs the `@unstable` of its resource") } }
+                    continue
+                }
+                let id = r.named(mut scope, t.name)?
+                for f in fs { if r.wants(scope.package, f.head)? { out.push((r.function(mut scope, f, .Some(id))?, f.name.at)) } }
+            }
+            _ => {}
+        }
+    }
+    setters_after_getters(out)
+}
+
+/// The functions in the order they are in, but a property's `set` right after its `get`.
+priv fn setters_after_getters(functions: [(Function, u64)]) -> Vec<(Function, u64)> {
+    let out: Vec<(Function, u64)> = []
+    for (f, at) in functions {
+        if f.accessor == .Set && functions.any({ g => g.0.accessor == .Get && pair_name(g.0.name) == pair_name(f.name) }) { continue }
+        out.push((f.clone(), at))
+        if f.accessor != .Get { continue }
+        for (g, there) in functions { if g.accessor == .Set && pair_name(g.name) == pair_name(f.name) { out.push((g.clone(), there)) } }
+    }
+    out
+}
+
+/// The name of a property without its `get` or `set`.
+fn pair_name(name: str) -> str { std.text.replace(std.text.replace(name, "[get]", ""), "[set]", "") }
+
+/// Fails when two of the functions have names too much alike, or one is like `taken`.
+priv fn check_names(functions: [(Function, u64)], taken: [str], source: u64) fails { Bad } {
+    let seen: Set<str> = [t.clone() for t in taken]
+    for i in 0..functions.len() {
+        let (f, at) = functions[i]
+        let name = bare(f.name)
+        let fresh = seen.insert(name.clone())
+        let pair = f.accessor == .Set && i > 0 && functions[i - 1].0.accessor == .Get && pair_name(functions[i - 1].0.name) == pair_name(f.name)
+        if f.accessor == .Set && !pair {
+            fail bad(source, at, "`${f.name}` needs a `get` of the same name and kind")
+        }
+        if !fresh && !pair { fail bad(source, at, "`${f.name}` is declared twice, or is too much like another name") }
+    }
+}

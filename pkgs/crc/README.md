@@ -5,7 +5,7 @@ CRCs from 3 to 64 bits wide. Pick one by its catalogue name or by its polynomial
 A port of the Rust crate [`crc`](https://crates.io/crates/crc) 3.4.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@crc-v0.1.0 --path pkgs/crc
+blood pkg add github:mizchi/blood_libs@crc-v0.1.1 --path pkgs/crc
 ```
 
 ```blood
@@ -19,8 +19,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `16` | CRC-16/XMODEM of 64 KiB | `crc` 3.4.0 | 1.08 |
-| `32` | CRC-32/ISO-HDLC of 64 KiB | `crc` 3.4.0 | 0.98 |
+| `16` | CRC-16/XMODEM of 64 KiB | `crc` 3.4.0 | 4.37 |
+| `32` | CRC-32/ISO-HDLC of 64 KiB | `crc` 3.4.0 | 4.07 |
 <!-- /speed -->
 
 ## Licence

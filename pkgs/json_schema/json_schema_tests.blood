@@ -59,3 +59,14 @@ test "schemas made to run for ever" {
     let s = read("{\"pattern\": \"^(?=a)(a+)+$\"}")?
     assert (try broken(s, "\"${"a".repeat(40)}b\"")) is .Err(.TooManySteps)
 }
+
+test "参照の先へじかに行っても、答えと場所は変わらない" {
+    let s = "{\"properties\": {\"a\": {\"$$ref\": \"#/$$defs/x\"}}, \"$$defs\": {\"x\": {\"$$ref\": \"#/$$defs/y\"}, \"y\": {\"type\": \"null\"}}}"
+    let schema = read(s)?
+    assert schema.accepts(std.json.Value.parse("{\"a\": null}")?)? && !schema.accepts(std.json.Value.parse("{\"a\": 1}")?)?
+    let found = schema.check(std.json.Value.parse("{\"a\": 1}")?)?
+    assert found.len() == 1 && found[0].value == "/a" && found[0].rule == "/$$defs/y/type"
+    // 輪になった参照は、値の中へ入った先にあっても見つける。
+    let ring = read(s.replace("\"type\": \"null\"", "\"$$ref\": \"#/$$defs/x\""))?
+    assert (try ring.accepts(std.json.Value.parse("{\"a\": 1}")?)) is .Err(.Loop { .. }) && ring.accepts(std.json.Value.parse("{}")?)?
+}

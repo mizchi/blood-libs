@@ -1,0 +1,201 @@
+/// How values cross between components: the Canonical ABI with 32-bit addresses.
+namespace wit_bind
+
+/// A type of WebAssembly itself.
+@derive(Copy, Eq, Show)
+enum Core { I32, I64, F32, F64 }
+
+/// Beyond these, parameters and results go through memory.
+const MAX_PARAMS: u64 = 16
+const MAX_ASYNC_PARAMS: u64 = 4
+
+fn align_to(n: u64, align: u64) -> u64 { (n + align - 1) / align * align }
+
+/// How many bytes say which of `cases` it is.
+fn case_size(cases: u64) -> u64 { if cases <= 256 { 1 } else if cases <= 65536 { 2 } else { 4 } }
+
+fn flags_size(flags: u64) -> u64 { if flags <= 8 { 1 } else if flags <= 16 { 2 } else { 4 } }
+
+/// The cases of a type that is one of several, as the ABI sees it.
+fn Wit.cases(w: Wit, ty: Type) -> Option<Vec<Option<Type>>> {
+    match ty {
+        .Option(t) => .Some([.None, .Some(t.clone())]),
+        .Result { ok, err } => .Some([ok.clone(), err.clone()]),
+        .Named(n) => match w.types[n].body { .Variant(cs) => .Some([c.ty.clone() for c in cs]), .Enum(cs) => .Some([Option<Type>.None for _ in cs]), _ => .None },
+        _ => .None,
+    }
+}
+
+/// The parts of a type that has several at once.
+fn Wit.parts(w: Wit, ty: Type) -> Option<Vec<Type>> {
+    match ty {
+        .Tuple(ts) => .Some(ts.clone()),
+        .Array { of, len } => .Some([of.clone() for _ in 0..len]),
+        .Named(n) => match w.types[n].body { .Record(fs) => .Some([f.ty.clone() for f in fs]), _ => .None },
+        _ => .None,
+    }
+}
+
+fn Wit.align(w: Wit, ty: Type) -> u64 {
+    let t = w.behind(ty)
+    if t is .Array { of, .. } { return w.align(of) }
+    if w.parts(t) is .Some(ts) {
+        let most: u64 = 1
+        for p in ts { most = std.num.max(most, w.align(p)) }
+        return most
+    }
+    if w.cases(t) is .Some(cs) {
+        let most = case_size(cs.len())
+        for c in cs { if c is .Some(p) { most = std.num.max(most, w.align(p)) } }
+        return most
+    }
+    match t {
+        .Bool | .U8 | .S8 => 1,
+        .U16 | .S16 => 2,
+        .U64 | .S64 | .F64 => 8,
+        .Named(n) => match w.types[n].body { .Flags(fs) => flags_size(fs.len()), _ => 4 },
+        _ => 4,
+    }
+}
+
+fn Wit.size(w: Wit, ty: Type) -> u64 {
+    let t = w.behind(ty)
+    if t is .Array { of, len } { return w.size(of) * len.to_u64() }
+    if w.parts(t) is .Some(ts) {
+        let at: u64 = 0
+        for p in ts { at = align_to(at, w.align(p)) + w.size(p) }
+        return align_to(at, w.align(t))
+    }
+    if w.cases(t) is .Some(cs) {
+        let most: u64 = 0
+        for c in cs { if c is .Some(p) { most = std.num.max(most, w.size(p)) } }
+        return align_to(w.payload_at(cs) + most, w.align(t))
+    }
+    match t {
+        .Bool | .U8 | .S8 => 1,
+        .U16 | .S16 => 2,
+        .U64 | .S64 | .F64 | .Text | .List(_) | .Map { .. } => 8,
+        .Named(n) => match w.types[n].body { .Flags(fs) => flags_size(fs.len()), _ => 4 },
+        _ => 4,
+    }
+}
+
+/// Where the value of a case stands, after what says which case it is.
+fn Wit.payload_at(w: Wit, cases: [Option<Type>]) -> u64 {
+    let most: u64 = 1
+    for c in cases { if c is .Some(p) { most = std.num.max(most, w.align(p)) } }
+    align_to(case_size(cases.len()), most)
+}
+
+/// Where each of the types stands when they follow each other.
+fn Wit.offsets(w: Wit, types: [Type]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    for t in types {
+        at = align_to(at, w.align(t))
+        out.push(at)
+        at += w.size(t)
+    }
+    out
+}
+
+fn join(a: Core, b: Core) -> Core { if a == b { a } else if (a == .I32 && b == .F32) || (a == .F32 && b == .I32) { .I32 } else { .I64 } }
+
+/// The values that a type is when it doesn't go through memory. It stops soon after `MAX_PARAMS` of them.
+fn Wit.flat(w: Wit, ty: Type) -> Vec<Core> {
+    let t = w.behind(ty)
+    let out: Vec<Core> = []
+    if w.parts(t) is .Some(ts) {
+        for p in ts {
+            out.append_copy(w.flat(p))
+            if out.len() > 2 * MAX_PARAMS { return out }
+        }
+        return out
+    }
+    if w.cases(t) is .Some(cs) {
+        out.push(.I32)
+        for c in cs {
+            let .Some(p) = c else { continue }
+            let flat = w.flat(p)
+            for i in 0..flat.len() {
+                if i + 1 < out.len() { out[i + 1] = join(out[i + 1], flat[i]) } else { out.push(flat[i]) }
+            }
+        }
+        return out
+    }
+    match t {
+        .U64 | .S64 => out.push(.I64),
+        .F32 => out.push(.F32),
+        .F64 => out.push(.F64),
+        .Text | .List(_) | .Map { .. } => {
+            out.push(.I32)
+            out.push(.I32)
+        }
+        _ => out.push(.I32),
+    }
+    out
+}
+
+fn Wit.flat_all(w: Wit, types: [Type]) -> Vec<Core> {
+    let out: Vec<Core> = []
+    for t in types { out.append_copy(w.flat(t)) }
+    out
+}
+
+/// The function of WebAssembly that stands for a function of WIT.
+struct Shape {
+    params: Vec<Core>
+    results: Vec<Core>
+    /// Whether the parameters go through memory.
+    params_in_memory: bool
+    /// Whether the result does. The caller of an import gives the place, and an export gives it back.
+    result_in_memory: bool
+}
+
+fn Wit.shape(w: Wit, f: Function, exported: bool) -> Shape {
+    let flat = w.flat_all([p.ty.clone() for p in f.params])
+    if f.is_async { return w.async_shape(f, exported, flat) }
+    let out = Shape { params: flat, results: [], params_in_memory: false, result_in_memory: false }
+    if out.params.len() > MAX_PARAMS {
+        out.params_in_memory = true
+        out.params = [.I32]
+    }
+    if f.result is .Some(t) { out.results = w.flat(t) }
+    if out.results.len() > 1 {
+        out.result_in_memory = true
+        out.results = if exported { [.I32] } else { [] }
+        if !exported { out.params.push(.I32) }
+    }
+    out
+}
+
+/// The same for an async function. The result of an import always goes through memory, and the module says how far the call
+/// has come. An export hands its result over with a call of its own, and says that it's done.
+priv fn Wit.async_shape(w: Wit, f: Function, exported: bool, flat: [Core]) -> Shape {
+    let most = if exported { MAX_PARAMS } else { MAX_ASYNC_PARAMS }
+    let out = Shape { params: flat.to_vec(), results: [.I32], params_in_memory: flat.len() > most, result_in_memory: false }
+    if out.params_in_memory { out.params = [.I32] }
+    if !exported && f.result is .Some(_) {
+        out.result_in_memory = true
+        out.params.push(.I32)
+    }
+    out
+}
+
+/// What an async export hands its result over with.
+fn Wit.answer_shape(w: Wit, f: Function) -> Shape {
+    let flat: Vec<Core> = if f.result is .Some(t) { w.flat(t) } else { [] }
+    let big = flat.len() > MAX_PARAMS
+    Shape { params: if big { [.I32] } else { flat }, results: [], params_in_memory: big, result_in_memory: false }
+}
+
+/// Whether a value of the type has something in it that has to be given up: a resource, a stream or a future.
+fn Wit.owns(w: Wit, ty: Type) -> bool { contains(w, ty, { t => t is .Own(_) || t is .Stream(_) || t is .Future(_) }) }
+
+fn Wit.lends(w: Wit, ty: Type) -> bool { contains(w, ty, { t => t is .Borrow(_) }) }
+
+/// Whether a value of the type refers to memory, so that something has to be copied when it crosses.
+fn Wit.points(w: Wit, ty: Type) -> bool { contains(w, ty, { t => t is .Text || t is .List(_) || t is .Map { .. } }) }
+
+/// Whether `map<key, value>` can be a `Map` of Blood, whose keys are compared and whose values are plain.
+fn Wit.is_map(w: Wit, key: Type, value: Type) -> bool { !(w.behind(key) is .Char) && !w.owns(value) && !w.lends(value) }

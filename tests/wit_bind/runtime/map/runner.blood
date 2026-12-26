@@ -1,0 +1,66 @@
+namespace guest
+
+priv fn names(entries: [(u32, str)]) -> Map<u32, str> {
+    let out: Map<u32, str> = Map.new()
+    for (id, name) in entries { let _ = out.insert(id, name.clone()) }
+    out
+}
+
+pub fn run() needs { guest_wit.ToTest } {
+    let two = names([(1, "one"), (2, "two")])
+    let ids = guest_wit.ToTest.named_roundtrip(names([(1, "one"), (1, "uno"), (2, "two")]))
+    assert (try ids.get("uno")) == .Ok(1) && (try ids.get("two")) == .Ok(2) && ids.len() == 2
+
+    let blobs: Map<str, Vec<u8>> = Map.new()
+    let _ = blobs.insert("hello", std.bytes.of_str("world"))
+    let _ = blobs.insert("bin", [0, 1, 2])
+    assert guest_wit.ToTest.bytes_roundtrip(blobs) == blobs
+    assert guest_wit.ToTest.empty_roundtrip(names([])).is_empty()
+
+    let options: Map<str, Option<u32>> = Map.new()
+    let _ = options.insert("some", .Some(42))
+    let _ = options.insert("none", .None)
+    assert guest_wit.ToTest.option_roundtrip(options) == options
+
+    let entry = guest_wit.to_test.LabeledEntry { label: "test-label", values: names([(10, "ten"), (20, "twenty")]) }
+    let back = guest_wit.ToTest.record_roundtrip(entry)
+    assert back.label == entry.label && back.values == entry.values
+
+    let turned = guest_wit.ToTest.inline_roundtrip(two)
+    assert turned.len() == 2 && (try turned.get("one")) == .Ok(1) && (try turned.get("two")) == .Ok(2)
+
+    let large = names([(i, "value-$i") for i in 0..100u32])
+    assert guest_wit.ToTest.large_roundtrip(large) == large
+
+    let key: Map<str, Vec<u8>> = Map.new()
+    let _ = key.insert("key", [42])
+    let (a, b) = guest_wit.ToTest.multi_param_roundtrip(two, key)
+    assert a == turned && b == key
+
+    let groups: Map<str, Map<u32, str>> = Map.new()
+    let _ = groups.insert("group-a", two.clone())
+    let _ = groups.insert("group-b", names([(10, "ten")]))
+    assert guest_wit.ToTest.nested_roundtrip(groups) == groups
+
+    let one = names([(1, "one")])
+    match guest_wit.ToTest.variant_roundtrip(.AsMap(one.clone())) {
+        .AsMap(m) => assert m == one,
+        .AsString(_) => assert false,
+    }
+    match guest_wit.ToTest.variant_roundtrip(.AsString("hello")) {
+        .AsMap(_) => assert false,
+        .AsString(s) => assert s == "hello",
+    }
+    match guest_wit.ToTest.result_roundtrip(.Ok(one.clone())) {
+        .Ok(m) => assert m == one,
+        .Err(_) => assert false,
+    }
+    match guest_wit.ToTest.result_roundtrip(.Err("bad input")) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == "bad input",
+    }
+    let seven = names([(7, "seven")])
+    let (c, n) = guest_wit.ToTest.tuple_roundtrip((seven.clone(), 42))
+    assert c == seven && n == 42
+    assert guest_wit.ToTest.single_entry_roundtrip(seven) == seven
+}

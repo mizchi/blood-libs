@@ -1,0 +1,299 @@
+/// What a program sees of async functions, streams and futures.
+namespace wit_bind
+
+/// A stream or a future that crosses.
+struct Pipe {
+    /// Its type, without other names for types in it.
+    ty: Type
+    /// What it's called in Blood. The end to write to has `Writer` after that.
+    name: str
+    of: Option<Type>
+    future: bool
+}
+
+/// The type without other names for types in it.
+priv fn Wit.plainly(w: Wit, ty: Type) -> Type {
+    match w.behind(ty) {
+        .List(t) => .List(w.plainly(t)),
+        .Array { of, len } => .Array { of: w.plainly(of), len },
+        .Option(t) => .Option(w.plainly(t)),
+        .Result { ok, err } => .Result { ok: w.plainly_opt(ok), err: w.plainly_opt(err) },
+        .Tuple(ts) => .Tuple([w.plainly(t) for t in ts]),
+        .Map { key, value } => .Map { key: w.plainly(key), value: w.plainly(value) },
+        .Stream(t) => .Stream(w.plainly_opt(t)),
+        .Future(t) => .Future(w.plainly_opt(t)),
+        .Own(n) => .Own(w.origin(n)),
+        t => t,
+    }
+}
+
+priv fn Wit.plainly_opt(w: Wit, ty: Option<Type>) -> Option<Type> { if ty is .Some(t) { .Some(w.plainly(t)) } else { .None } }
+
+/// Gives every stream and future of the world a name.
+fn Plan.find_pipes(mut p: Plan) {
+    let found: Vec<Type> = []
+    for u in p.units {
+        for f in u.functions {
+            let types = [q.ty.clone() for q in f.params]
+            if f.result is .Some(t) { types.push(t.clone()) }
+            for t in types {
+                let _ = contains(p.wit, t, { x =>
+                    if x is .Stream(_) || x is .Future(_) { found.push(p.wit.plainly(x)) }
+                    false
+                })
+            }
+        }
+    }
+    let taken: Set<str> = ["Async", "ErrorContext", "Waiting"]
+    for t in p.wit.types { if t.owner == .World(p.world) { let _ = taken.insert(pascal(t.name)) } }
+    let distinct: Vec<Type> = []
+    for ty in found { if !distinct.any({ x => x == ty }) { distinct.push(ty.clone()) } }
+    for ty in distinct {
+        // 名前の同じ型が別のパッケージにもあるときは、持ち主の名前を付けて区別する。
+        let detail: u64 = 0
+        while detail < 3 {
+            let mine = p.pipe_words(ty, detail)
+            let same: u64 = 0
+            for x in distinct { if p.pipe_words(x, detail) == mine { same += 1 } }
+            if same == 1 { break }
+            detail += 1
+        }
+        let words = p.pipe_words(ty, detail)
+        let name = words.clone()
+        let n: u64 = 2
+        while taken.contains(name) || taken.contains("${name}Writer") {
+            name = "$words$n"
+            n += 1
+        }
+        let _ = taken.insert(name.clone())
+        let _ = taken.insert("${name}Writer")
+        let of: Option<Type> = match ty { .Stream(t) | .Future(t) => t.clone(), _ => .None }
+        p.pipes.push(Pipe { ty: ty.clone(), name, of, future: ty is .Future(_) })
+    }
+}
+
+/// The place of a stream or a future among `p.pipes`.
+fn Plan.pipe_number(p: Plan, ty: Type) -> u64 {
+    let t = p.wit.plainly(ty)
+    for i in 0..p.pipes.len() { if p.pipes[i].ty == t { return i } }
+    0
+}
+
+fn Plan.uses_errors(p: Plan) -> bool {
+    for u in p.units {
+        for f in u.functions {
+            if f.result is .Some(t) && contains(p.wit, t, { x => x is .ErrorContext }) { return true }
+            for q in f.params { if contains(p.wit, q.ty, { x => x is .ErrorContext }) { return true } }
+        }
+    }
+    false
+}
+
+/// Whether anything in the world goes on beside a call.
+fn Plan.has_async(p: Plan) -> bool { !p.pipes.is_empty() || p.uses_errors() || p.units.any({ u => u.functions.any({ f => f.is_async }) }) }
+
+/// The service for what goes on beside a call.
+fn Plan.async_service(p: Plan) -> str {
+    let name = "${p.root}.Async"
+    for u in p.units { if u.side == .Import && !(u.functions.is_empty() && p.resources(u).is_empty()) && p.service(u) == name { return "${name}_" } }
+    for t in p.wit.types { if t.owner == .World(p.world) && pascal(t.name) == "Async" { return "${name}_" } }
+    name
+}
+
+/// The names for a call of an async function that goes on while the caller does something else.
+struct Started {
+    /// The operations of the service.
+    start: str
+    finish: str
+    cancel: str
+    /// The type of the call, with and without its package.
+    ty: str
+    name: str
+}
+
+/// Those of each function of an import, for the async ones.
+fn Plan.started(p: Plan, u: Unit) -> Vec<Option<Started>> {
+    let taken: Set<str> = []
+    let operations = p.operations(u)
+    for o in operations { let _ = taken.insert(o.clone()) }
+    let types: Set<str> = []
+    if u.interface is .Some(i) { for (_, n) in p.wit.interfaces[i].types { let _ = types.insert(pascal(p.wit.types[n].name)) } } else {
+        for q in p.pipes { let _ = types.insert(q.name.clone()) }
+        for t in p.wit.types { if t.owner == .World(p.world) { let _ = types.insert(pascal(t.name)) } }
+    }
+    let out: Vec<Option<Started>> = []
+    for i in 0..u.functions.len() {
+        let f = u.functions[i]
+        if !f.is_async {
+            out.push(.None)
+            continue
+        }
+        let owner = if f.resource() is .Some(r) { pascal(p.wit.types[r].name) } else { "" }
+        let name = unique(mut types, "$owner${pascal(f.plain_name())}Call")
+        let own = bare_words(operations[i])
+        out.push(.Some(Started {
+            start: unique(mut taken, "start_$own")
+            finish: unique(mut taken, "finish_$own")
+            cancel: unique(mut taken, "cancel_$own")
+            ty: "${dotted(p.root, u.path)}.$name"
+            name
+        }))
+    }
+    out
+}
+
+/// ` -> Option<T>` for a result that may not come, or ` -> bool`.
+fn Plan.maybe(p: Plan, result: Option<Type>) -> str { if result is .Some(t) { " -> Option<${p.blood_type(t, .Import, .Owned)}>" } else { " -> bool" } }
+
+/// Whether the function answers by calling `reply`, so that it can go on after that.
+fn Plan.replies_with(p: Plan, u: Unit, f: Function) -> bool {
+    if !f.is_async { return false }
+    if f.result is .Some(t) && contains(p.wit, t, { x => x is .Stream(_) || x is .Future(_) }) { return true }
+    let whole = "${p.wit.key_name(u.key)}#${f.name}"
+    p.replies.any({ x => x == f.name || x == whole })
+}
+
+/// The type of `reply`.
+fn Plan.reply_type(p: Plan, f: Function, side: Side) -> str { if f.result is .Some(t) { "(move ${p.blood_type(t, side, .Owned)}) -> ()" } else { "() -> ()" } }
+
+/// What `pub linear struct NAME` needs for the generated code.
+priv fn handle_type(whole: str, docs: str) -> str {
+    let name = after_dot(whole)
+    let out = "\n$docs\npub linear struct $name { priv handle: u32 }\n/// For the generated code, and for a layer that stands in for the outside in a test.\n"
+    out.push("pub fn $name.from_handle(handle: u32) -> $whole { $whole { handle } }\npub fn $name.handle(this: $whole) -> u32 { this.handle }\n")
+    out.push("pub fn $name.into_handle(move this: $whole) -> u32 {\n    let $whole { handle } = move this\n    handle\n}\n")
+    out
+}
+
+/// The types of calls that go on, for the async functions of an import.
+fn Plan.call_types(p: Plan, u: Unit) -> str {
+    let out = ""
+    let started = p.started(u)
+    let service = p.service(u)
+    for i in 0..u.functions.len() {
+        let .Some(s) = started[i] else { continue }
+        let f = u.functions[i]
+        out.push(handle_type(s.ty, "/// A call of `${f.name}` that goes on. What was lent to it has to stay until it's over."))
+        let fails = if p.outcome(f, .Import).error is .Some(_) { "?" } else { "" }
+        out.push("/// Waits for the result.\npub fn ${s.name}.finish(move this: ${s.ty})${p.returns(f, .Import, service)} { $service.${s.finish}(move this)$fails }\n")
+        out.push("/// Gives the call up, which waits until the other side has done so. It may have been over already.\npub fn ${s.name}.cancel(move this: ${s.ty})${p.maybe(f.result)} needs { $service } { $service.${s.cancel}(move this) }\n")
+        out.push("pub fn ${s.name}.waiting(this: ${s.ty}) -> ${p.root}.Waiting { .Call(this.handle) }\n")
+    }
+    out
+}
+
+/// What the operations of a stream or a future begin with.
+fn Pipe.word(q: Pipe) -> str { std.text.replace(kebab(q.name), "-", "_") }
+
+/// How the elements that weren't taken come back, and how elements are given: a number and a slice, or lists that go over.
+fn Plan.element(p: Plan, q: Pipe) -> str { if q.of is .Some(t) { p.blood_type(t, .Import, .Owned) } else { "()" } }
+
+fn Plan.pipe_owns(p: Plan, q: Pipe) -> bool { q.of is .Some(t) && p.wit.owns(t) }
+
+/// The operations of a stream or a future: what follows its word, the parameters and the result.
+fn Plan.pipe_operations(p: Plan, q: Pipe) -> Vec<(str, str, str)> {
+    let reader = "${p.root}.${q.name}"
+    let writer = "${reader}Writer"
+    let e = p.element(q)
+    let owns = p.pipe_owns(q)
+    let out: Vec<(str, str, str)> = [("new", "", "($writer, $reader)")]
+    if q.future {
+        let value = if q.of is .Some(t) { p.param("value", t, .Import) } else { "" }
+        let more = if value.is_empty() { "" } else { ", $value" }
+        let left = if owns { "Option<$e>" } else { "bool" }
+        out.push(("read", "move this: $reader", if q.of is .Some(_) { e } else { "" }))
+        out.push(("start_read", "this: $reader", ""))
+        out.push(("drop", "move this: $reader", ""))
+        out.push(("write", "move this: $writer$more", "bool"))
+        out.push(("start_write", "this: $writer$more", ""))
+        out.push(("finish_write", "move this: $writer", left.clone()))
+        out.push(("cancel_write", "this: $writer", left))
+    } else {
+        let got = if q.of is .Some(_) { "Option<Vec<$e>>" } else { "Option<u64>" }
+        let given = if q.of is .None { "items: u64" } else if owns { "move items: Vec<$e>" } else { "items: [$e]" }
+        let left = if owns { "Vec<$e>" } else { "u64" }
+        out.push(("read", "this: $reader, most: u64", got.clone()))
+        out.push(("start_read", "this: $reader, most: u64", ""))
+        out.push(("finish_read", "this: $reader", got.clone()))
+        out.push(("cancel_read", "this: $reader", got))
+        out.push(("drop", "move this: $reader", ""))
+        out.push(("write", "this: $writer, $given", "u64"))
+        out.push(("start_write", "this: $writer, $given", ""))
+        out.push(("finish_write", "this: $writer", left.clone()))
+        out.push(("cancel_write", "this: $writer", left))
+        out.push(("drop_writer", "move this: $writer", ""))
+    }
+    out
+}
+
+priv fn Pipe.docs(q: Pipe, operation: str, owns: bool) -> str {
+    if q.future {
+        return match operation {
+            "read" => "Waits for the value.",
+            "start_read" => "Starts to wait for the value. `read` gives it.",
+            "drop" => "Gives it up without the value.",
+            "write" => if owns { "Waits until the value is taken. It says whether somebody wanted it, and gives it up otherwise." } else { "Waits until the value is taken. It says whether somebody wanted it." },
+            "start_write" => "Offers the value without waiting. `finish_write` has to follow.",
+            "finish_write" => if owns { "Waits until the value from `start_write` is taken. It comes back when nobody wants it any more." } else { "Waits until the value from `start_write` is taken, and says the same as `write`." },
+            _ => if owns { "Takes the value from `start_write` back, so that another can be written. There is none when it was too late: `finish_write` has to follow then." } else { "Takes back what `start_write` offered, so that another value can be written. When it says no, it was too late: `finish_write` has to follow then." },
+        }
+    }
+    match operation {
+        "read" => "Waits for elements, and gives those that are there, up to `most`. There is nothing once the other end is gone.",
+        "start_read" => "Starts to wait for elements. `finish_read` gives them.",
+        "finish_read" => "Waits for the elements that `start_read` asked for.",
+        "cancel_read" => "Ends what `start_read` began. Some elements may have come already.",
+        "drop" => "Gives it up. Whoever writes notices that.",
+        "write" => if owns { "Waits until all elements are taken, and says how many were. It's fewer only when the other end is gone, and then the rest is given up." } else { "Waits until all elements are taken, and says how many were. It's fewer only when the other end is gone." },
+        "start_write" => "Offers elements without waiting. `finish_write` has to follow.",
+        "finish_write" => if owns { "Waits until the elements from `start_write` are taken. Those that aren't, because the other end is gone, come back." } else { "Waits until the elements from `start_write` are taken, and says the same as `write`." },
+        "cancel_write" => if owns { "Ends what `start_write` began. The elements that weren't taken come back." } else { "Ends what `start_write` began, and says the same as `write`." },
+        _ => "Ends the stream.",
+    }
+}
+
+/// The service for what goes on beside a call, and the types of streams and futures.
+fn Plan.async_types(p: Plan) -> str {
+    let service = p.async_service()
+    let root = p.root.clone()
+    let out = "\n/// What goes on beside a call: streams, futures, and waiting.\npub service ${after_dot(service)} {\n"
+    out.push("    /// Waits until one of them can be finished without waiting, and says which.\n    fn wait_any(list: [$root.Waiting]) -> u64\n")
+    out.push("    /// Lets others go on for a moment.\n    fn yield_now()\n")
+    out.push("    /// Has new calls of this component's async functions wait, until `backpressure_dec` was called as often.\n    fn backpressure_inc()\n    fn backpressure_dec()\n")
+    let errors = p.uses_errors()
+    if errors { out.push("    fn error_new(message: str) -> $root.ErrorContext\n    fn error_message(this: $root.ErrorContext) -> str\n    fn error_drop(this: $root.ErrorContext)\n") }
+    for q in p.pipes { for (name, params, result) in p.pipe_operations(q) { out.push("    fn ${q.word()}_$name($params)${if result.is_empty() { "" } else { " -> $result" }}\n") } }
+    out.push("}\n\n/// Something that goes on, for `wait_any`: a call, or an end of a stream or a future with something started.\n@derive(Copy, Eq, Show)\npub enum Waiting { Call(u32), End(u32) }\n")
+    if errors {
+        out.push("\n/// Something that went wrong, with a message for people. It can be handed on any number of times.\n@derive(Copy, Eq, Show)\npub struct ErrorContext { handle: u32 }\n")
+        out.push("pub fn ErrorContext.new(message: str) -> $root.ErrorContext needs { $service } { $service.error_new(message) }\npub fn ErrorContext.message(this: $root.ErrorContext) -> str needs { $service } { $service.error_message(this) }\n/// Gives it up.\npub fn ErrorContext.drop(this: $root.ErrorContext) needs { $service } { $service.error_drop(this) }\n")
+    }
+    for q in p.pipes {
+        let reader = "$root.${q.name}"
+        let text = p.wit.type_text(q.ty)
+        let owns = p.pipe_owns(q)
+        let read = handle_type(reader, "/// The end of a `$text` to read from.")
+        let write = handle_type("${reader}Writer", if q.future { "/// The end of a `$text` to write to, which has to happen once." } else { "/// The end of a `$text` to write to." })
+        for (name, params, result) in p.pipe_operations(q) {
+            let to_writer = params.contains("Writer")
+            let last = if name == "drop_writer" { "drop" } else { name.clone() }
+            let docs = if name == "new" { "Makes both ends." } else { q.docs(name, owns) }
+            let words: Vec<str> = []
+            for part in std.text.split_views(params, ", ") { if part.contains(":") { words.push(part[..part.find(":") ?? 0].clone()) } }
+            let line = "/// $docs\npub fn ${after_dot(reader)}${if to_writer { "Writer" } else { "" }}.$last($params)${if result.is_empty() { "" } else { " -> $result" }} needs { $service } { $service.${q.word()}_$name(${std.text.join(words, ", ")}) }\n"
+            if to_writer { write.push(line) } else { read.push(line) }
+            if name == "read" && !q.future && q.of is .Some(_) {
+                let e = p.element(q)
+                read.push("/// Everything until the other end is gone.\npub fn ${q.name}.read_all(this: $reader) -> Vec<$e> needs { $service } {\n    let out: Vec<$e> = ${if owns { "Vec.new_linear()" } else { "[]" }}\n")
+                read.push("    while this.read(65536) is .Some(part) { for x in move part { ${if owns { "out.push_linear(move x)" } else { "out.push(x)" }} } }\n    out\n}\n")
+            }
+        }
+        for w in [reader.clone(), "${reader}Writer"] {
+            let line = "/// For `wait_any`, while something is started.\npub fn ${after_dot(w)}.waiting(this: $w) -> $root.Waiting { .End(this.handle) }\n"
+            if w == reader { read.push(line) } else { write.push(line) }
+        }
+        out.push(read)
+        out.push(write)
+    }
+    out
+}

@@ -98,7 +98,7 @@ pub fn spaced_part(t: str) -> str {
 
 **Tests that use services run every time.** Results of pure and seeded tests are cached, but tests with a `provide` run again even if nothing changed. In this repository 191 of the 545 tests ran on every `blood test`, which takes 38 s, against 103 s for the first run (4 cores).
 
-**The build store grows.** Since 0.0.23 it is in `~/.cache/blood`, not in the `.blood` directory of the repository. The old directory is ignored and can be deleted. The cache was 148 MB after the first check of a fresh clone and 649 MB after the first tests. After an afternoon of builds it had reached 4.2 GB. `blood cache prune --max-gb N` limits it.
+**The build store grows.** Since 0.0.23 it is in `~/.cache/blood`, not in the `.blood` directory of the repository. The old directory is ignored and can be deleted. The cache was 148 MB after the first check of a fresh clone and 649 MB after the first tests. After an afternoon of builds it had reached 4.2 GB. `blood cache prune --max-gb N` limits part of it. What it doesn't see is `v1/ws`, where every folder that was ever built as a workspace keeps about 80 MB. Scripts that build in a new folder each time fill the disk: the tests of [`wit_bind`](../pkgs/wit_bind) left 27 GB there in an afternoon. They now set `BLOOD_CACHE_DIR` to a folder that is deleted afterwards. It must be outside the checkout.
 
 **A new version can refuse code that used to compile.** Moving from 0.0.22 to 0.0.23 took changes to 3 functions here. One of them is in `ndarray`, which was already released, so `ndarray-v0.1.0` does not compile on 0.0.23 and needs a new version. New official packages can also take a name that you use. The HTML parser here was released as `html`, could no longer be added next to the official `http`, and is now called [`html_parser`](../pkgs/html_parser).
 
@@ -210,12 +210,35 @@ priv fn fill(mut v: Vec<u64>, n: u64) {
 | A heap to merge sorted lists | A tournament, with one comparison a level | `itertools` | 0.4 → 0.9 times the speed of the crate |
 | Going through text one character at a time to count | `std.simd` masks, 32 bytes at a time | `rope` | 0.07 → 2 times the speed of the crate |
 | A new `Vec` for each part, then appended | Write into the output, and fill in the length afterwards | `rlp` | 0.8 → 2.5 times the speed of the crate |
+| Reading a Huffman code bit by bit | A table for the next 10 bits, and the slow way only for longer codes | `bzip2` | 2,388 → 1,867 µs |
+| One table lookup per byte | Eight tables, and 8 bytes at a time | `crc` | 139 → 32 µs |
+| Changing the case of each character while writing | One copy in lower and one in upper case, then whole slices of them. Only for ASCII | `heck` | 409 → 142 µs |
+| `sheet.rows[y][x] = c` for each character of a text | Take the row out, write the text, put the row back | `diagnostic` | 4.6 → 4.2 µs |
+| A list of children for each node, pushed on a stack | All nodes in one list in the order they are visited, each with the index of its end | `pretty` | 0.6 → 1.0 times the speed of the crate |
+| Making a lower-case copy of a name and then looking for it | Look first, and copy only if the text has capitals | `selectors` | 0.6 → 1.1 times the speed of the crate |
+| Reading a whole record to use one field | A function that takes the path to the field and skips the rest | `maxminddb` | 0.35 → 1.1 times the speed of the crate |
 
 **A closure is only free when it is inlined.** Passed to a generic function that is used in two places of the program, it becomes a call through a pointer: 1.5–2 ns per element, against less than 0.5 ns. The same happens when a closure is called from inside another closure.
 
 **A recursive function keeps the closures it is given as calls.** `smawk` handed a function that computes a cell down through its recursion, and each cell cost two calls. As a loop with its own stack of levels, the compiler could put everything in one place, and it went from 0.63 to 0.84 times the speed of the crate. `@inline(always)` is no way out, because it is refused for a function that calls a closure in several places.
 
 **A `mut` argument stays in memory.** As long as a function that isn't inlined takes `mut x`, every change to `x` is written back. Return the new value, or make the helper `@inline(always)`. For AES in modes where each block depends on the one before, that alone was 6 times as fast.
+
+This matters most for something like a writer, whose position changes with every call. Make its small methods `@inline(always)`, and let the rare step that grows the buffer take the buffer and return it, not the writer. `out.push_u32_le(x)` of the standard library stays a call, so for many small values it pays to make room once, store 8 bytes with `put_u64_le` and move the position by fewer. Together these made writing with `bincode` 1.6 times and with `borsh` 1.9 times as fast.
+
+```blood
+@inline(always)
+priv fn Writer.put(mut w: Writer, x: u64, size: u64) {
+    if w.out.len() - w.at < 8 { w.out = grown(std.mem.replace(mut w.out, [])) }
+    w.out.put_u64_le(w.at, x)
+    w.at += size
+}
+
+@cold
+priv fn grown(move out: Vec<u8>) -> Vec<u8> { … }
+```
+
+**Copy short texts with two loads that overlap.** From 4 to 7 bytes, load and store the first 4 and the last 4. From 8 to 16, do the same with 8. There is no loop and no call, and names in data are mostly this short.
 
 **A `match` on a number inside a loop is decided again in every round.** `ripemd` picked its function and its tables by the round, 80 times per block. Five calls of an `@inline(always)` function with a constant for the round are twice as fast.
 

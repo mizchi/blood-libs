@@ -1,0 +1,671 @@
+/// The code behind async functions, streams and futures. Blood has no functions that stop halfway, so an async function
+/// waits where it is, and the instance takes no other async call until it's done.
+namespace wit_bind
+
+/// What the generated code leans on. `{…}` stands for a core function or a number.
+priv const ASYNC_RUNTIME: str = r#"
+// What goes on beside a call. Eight words say where memory for results from outside starts, ends and is, how many still wait
+// for some, the last record, the set that is waited for, and the event that came.
+//
+// A record says: 0 the one before it, 4 the handle, 8 whether it's done, 12 how it ended, 16 where the elements or the
+// result are, 20 how many elements or where the arguments are, 24 how many were taken, 28 its kind, 32 the memory that is its
+// own, 36 which stream it is.
+
+priv const CALL: u32 = 0
+priv const READ: u32 = 1
+priv const WRITE: u32 = 2
+priv const FUTURE: u32 = 3
+/// The other end is gone, which has to be known until this one is given up.
+priv const GONE: u32 = 4
+
+/// What a call that has to be waited for gives.
+priv const BLOCKED: u32 = 4294967295
+
+priv fn later() -> u32 needs { Raw } { Raw.state() + {LATER} }
+
+/// Where the memory of the current call starts: behind that of the one which waits.
+priv fn base() -> u32 needs { Raw, std.Unsafe } { load_u32(Raw.state() + 12) }
+
+/// Lets others go on. What they need goes behind what is in use here.
+priv fn park() -> u32 needs { Raw, std.Unsafe } {
+    let before = base()
+    store_u32(Raw.state() + 12, mark())
+    before
+}
+priv fn resume(before: u32) needs { Raw, std.Unsafe } { store_u32(Raw.state() + 12, before) }
+
+/// Puts the memory for calls aside, so that what comes next is in a chunk of its own.
+priv fn aside() -> (u32, u32, u32) needs { Raw, std.Unsafe } {
+    let s = Raw.state()
+    let kept = (load_u32(s), load_u32(s + 4), load_u32(s + 8))
+    back((0, 0, 0))
+    kept
+}
+priv fn back(kept: (u32, u32, u32)) needs { Raw, std.Unsafe } {
+    let s = Raw.state()
+    store_u32(s, kept.0)
+    store_u32(s + 4, kept.1)
+    store_u32(s + 8, kept.2)
+}
+
+/// Memory for a result that comes at any time. It's given up once nothing waits for one.
+@export("e_later")
+@overflow(wrap)
+pub fn later_realloc(from: u32, before: u32, align: u32, n: u32) -> u32 {
+    provide { std.Unsafe } {
+        provide { Raw } {
+            if n <= before { return from }
+            let kept = turn()
+            let at = alloc(n, align)
+            Raw.copy(at, from, before)
+            turn_back(kept)
+            at
+        }
+    }
+}
+priv fn turn() -> (u32, u32, u32) needs { Raw, std.Unsafe } {
+    let a = later()
+    let kept = aside()
+    back((load_u32(a), load_u32(a + 4), load_u32(a + 8)))
+    kept
+}
+priv fn turn_back(kept: (u32, u32, u32)) needs { Raw, std.Unsafe } {
+    let a = later()
+    let (x, y, z) = aside()
+    store_u32(a, x)
+    store_u32(a + 4, y)
+    store_u32(a + 8, z)
+    back(kept)
+}
+priv fn expect() needs { Raw, std.Unsafe } { store_u32(later() + 12, load_u32(later() + 12) + 1) }
+priv fn received() needs { Raw, std.Unsafe } {
+    let n = load_u32(later() + 12) - 1
+    store_u32(later() + 12, n)
+    if n == 0 {
+        let kept = turn()
+        reset(0)
+        turn_back(kept)
+    }
+}
+
+/// Never called: an async function here is done when it comes back.
+@export("e_callback")
+pub fn callback(event: u32, a: u32, b: u32) -> u32 { 0 }
+
+/// Starts a record. What outlives the function that starts it is `apart`, in memory of its own until `begun`.
+@overflow(wrap)
+priv fn begin(kind: u32, handle: u32, apart: bool) -> (u32, (u32, u32, u32)) needs { Raw, std.Unsafe } {
+    let kept: (u32, u32, u32) = if apart { aside() } else { (0, 0, 0) }
+    let r = alloc(40, 8)
+    let a = later()
+    store_u32(r, load_u32(a + 16))
+    store_u32(a + 16, r)
+    store_u32(r + 4, handle)
+    for off in [8u32, 12, 16, 20, 24, 32, 36] { store_u32(r + off, 0) }
+    store_u32(r + 28, kind)
+    (r, kept)
+}
+priv fn begun(r: u32, kept: (u32, u32, u32), apart: bool) needs { Raw, std.Unsafe } {
+    if apart {
+        store_u32(r + 32, load_u32(Raw.state() + 8))
+        back(kept)
+    }
+}
+
+/// The record for a handle, or 0.
+priv fn find(handle: u32) -> u32 needs { Raw, std.Unsafe } {
+    let r = load_u32(later() + 16)
+    while r != 0 && (load_u32(r + 4) != handle || load_u32(r + 28) == CALL) { r = load_u32(r) }
+    r
+}
+priv fn started(handle: u32) -> u32 needs { Raw, std.Unsafe } {
+    let r = find(handle)
+    if r == 0 { nothing_started() }
+    r
+}
+priv fn nothing_started() requires false {}
+priv fn already_started() requires false {}
+
+/// Whether the other end is gone. Nothing may be started.
+priv fn is_gone(handle: u32) -> bool needs { Raw, std.Unsafe } {
+    let r = find(handle)
+    if r != 0 && load_u32(r + 28) != GONE { already_started() }
+    r != 0
+}
+priv fn gone(handle: u32) needs { Raw, std.Unsafe } {
+    if find(handle) != 0 { return }
+    let (r, kept) = begin(GONE, handle, true)
+    store_u32(r + 8, 1)
+    begun(r, kept, true)
+}
+
+/// Gives a record up, with its memory.
+priv fn close(r: u32) needs { Raw, std.Unsafe } {
+    let at = later() + 16
+    while load_u32(at) != r { at = load_u32(at) }
+    store_u32(at, load_u32(r))
+    let c = load_u32(r + 32)
+    while c != 0 {
+        let before = load_u32(c)
+        Raw.free(.Some(std.ffi.MutPtr.from_raw(c.to_u64())), std.ffi.CSize.from_u64(load_u32(c + 4).to_u64()))
+        c = before
+    }
+}
+
+priv fn done(r: u32, how: u32) needs { Raw, std.Unsafe } {
+    store_u32(r + 8, 1)
+    store_u32(r + 12, how)
+}
+
+/// What a call says, at its start or in an event.
+priv fn called(r: u32, code: u32) needs { Raw, std.Unsafe } {
+    if code / 16 != 0 { store_u32(r + 4, code / 16) }
+    if code % 16 >= 2 { done(r, code % 16) }
+}
+
+/// What a read or a write says, at its start or in an event. The low bits say why it ended, and the rest how many elements
+/// went over.
+@overflow(wrap)
+priv fn copied(r: u32, first: u32) needs { Raw, std.Unsafe } {
+    let code = first
+    while code != BLOCKED {
+        store_u32(r + 24, load_u32(r + 24) + code / 16)
+        if load_u32(r + 28) != WRITE || code % 16 != 0 || load_u32(r + 24) >= load_u32(r + 20) {
+            done(r, code % 16)
+            return
+        }
+        code = go_on(r)
+    }
+}
+
+/// The same after it was called off.
+priv fn stopped(r: u32, code: u32) needs { Raw, std.Unsafe } {
+    store_u32(r + 24, load_u32(r + 24) + code / 16)
+    done(r, code % 16)
+}
+
+/// Writes the elements that are left.
+@overflow(wrap)
+priv fn go_on(r: u32) -> u32 needs { Raw, std.Unsafe } {
+    let h = load_u32(r + 4)
+    let n = load_u32(r + 24)
+    let left = load_u32(r + 20) - n
+    match load_u32(r + 36) {
+{GO_ON}        _ => 1,
+    }
+}
+
+priv fn the_set() -> u32 needs { Raw, std.Unsafe } {
+    let set = load_u32(later() + 20)
+    if set == 0 {
+        set = {NEW_SET}()
+        store_u32(later() + 20, set)
+    }
+    set
+}
+
+/// Waits for one event, and notes it in the record that it's for.
+priv fn wait(set: u32) needs { Raw, std.Unsafe } {
+    let before = park()
+    let kind = {WAIT}(set, later() + 24)
+    resume(before)
+    let handle = load_u32(later() + 24)
+    let code = load_u32(later() + 28)
+    let r = load_u32(later() + 16)
+    while r != 0 && (load_u32(r + 4) != handle || load_u32(r + 8) != 0) { r = load_u32(r) }
+    if r == 0 { return }
+    if kind == 1 { called(r, code) } else { copied(r, code) }
+}
+
+/// Waits until the record is done.
+priv fn settle(r: u32) needs { Raw, std.Unsafe } {
+    if load_u32(r + 8) != 0 { return }
+    let set = the_set()
+    {JOIN}(load_u32(r + 4), set)
+    while load_u32(r + 8) == 0 { wait(set) }
+    {JOIN}(load_u32(r + 4), 0)
+}
+
+priv fn first_done(records: [u32]) -> Option<u64> needs { std.Unsafe } {
+    for i in 0..records.len() { if load_u32(records[i] + 8) != 0 { return .Some(i) } }
+    .None
+}
+
+/// Gives up a call that is done.
+priv fn call_over(r: u32) needs { Raw, std.Unsafe } {
+    if load_u32(r + 4) != 0 { {DROP_CALL}(load_u32(r + 4)) }
+    close(r)
+}
+
+/// Has a call end, if it isn't over yet.
+priv fn call_off(r: u32) needs { Raw, std.Unsafe } {
+    if load_u32(r + 8) != 0 { return }
+    let before = park()
+    let how = {CANCEL_CALL}(load_u32(r + 4))
+    resume(before)
+    done(r, how)
+}
+"#
+
+/// The number that stands for a kind of stream in `go_on`, and the size of one element.
+priv fn Glue.element_size(g: Glue, q: Pipe) -> u64 { if q.of is .Some(t) { g.plan.wit.size(t) } else { 0 } }
+
+priv fn Glue.element_align(g: Glue, q: Pipe) -> u64 { if q.of is .Some(t) { g.plan.wit.align(t) } else { 1 } }
+
+priv fn Glue.pipe_link(mut g: Glue, k: u64, what: PipeLink) -> str {
+    let link = Link.Pipe { what, pipe: k }
+    match what {
+        .New => g.link(link, [], [.I64]),
+        .Read | .Write => if g.plan.pipes[k].future { g.link(link, [.I32, .I32], [.I32]) } else { g.link(link, [.I32, .I32, .I32], [.I32]) },
+        .CancelRead | .CancelWrite => g.link(link, [.I32], [.I32]),
+        _ => g.link(link, [.I32], []),
+    }
+}
+
+priv fn Glue.task_link(mut g: Glue, what: TaskLink) -> str {
+    let link = Link.Task(what)
+    match what {
+        .NewSet | .Yield => g.link(link, [], [.I32]),
+        .Wait | .NewError => g.link(link, [.I32, .I32], [.I32]),
+        .Join | .ErrorText => g.link(link, [.I32, .I32], []),
+        .CancelCall => g.link(link, [.I32], [.I32]),
+        .DropCall | .DropError => g.link(link, [.I32], []),
+        .Hold | .Release => g.link(link, [], []),
+    }
+}
+
+/// The part of the generated code that doesn't depend on types. `later` is where its words are.
+fn Glue.async_runtime(mut g: Glue, later: u64) -> str {
+    let more = ""
+    for k in 0..g.plan.pipes.len() {
+        let q = g.plan.pipes[k].clone()
+        if q.future { continue }
+        more.push("        $k => ${g.pipe_link(k, .Write)}(h, load_u32(r + 16) + n * ${g.element_size(q)}, left),\n")
+    }
+    let out = std.text.replace(ASYNC_RUNTIME, "{LATER}", "$later")
+    out = std.text.replace(out, "{GO_ON}", more)
+    out = std.text.replace(out, "{NEW_SET}", g.task_link(.NewSet))
+    out = std.text.replace(out, "{WAIT}", g.task_link(.Wait))
+    out = std.text.replace(out, "{JOIN}", g.task_link(.Join))
+    out = std.text.replace(out, "{DROP_CALL}", g.task_link(.DropCall))
+    std.text.replace(out, "{CANCEL_CALL}", g.task_link(.CancelCall))
+}
+
+/// Adds lines that give up the handles in what stands at `at`, which nobody has taken.
+priv fn Glue.scrap(mut g: Glue, ty: Type, at: str) {
+    let w = g.plan.wit.clone()
+    let t = w.behind(ty)
+    if !w.owns(t) { return }
+    if t is .Own(n) {
+        let raw = g.link(.Drop { resource: w.origin(n), own: false }, [.I32], [])
+        g.line("$raw(load_u32($at))")
+        return
+    }
+    if t is .Stream(_) || t is .Future(_) {
+        let raw = g.pipe_link(g.plan.pipe_number(t), .DropReader)
+        g.line("$raw(load_u32($at))")
+        return
+    }
+    let list: Option<Type> = match t { .List(of) => .Some(of.clone()), .Map { key, value } => .Some(.Tuple([key.clone(), value.clone()])), _ => .None }
+    if list is .Some(of) { g.scrap_list(of, "load_u32($at)", "load_u32(${plus(at, 4)})") } else if w.parts(t) is .Some(ts) {
+        let offs = w.offsets(ts)
+        for i in 0..ts.len() { g.scrap(ts[i], plus(at, offs[i])) }
+    } else if w.cases(t) is .Some(cs) {
+        g.line("match load_${tag_name(cs.len())}($at) {")
+        g.depth += 1
+        for i in 0..cs.len() {
+            let .Some(p) = cs[i] else { continue }
+            if !w.owns(p) { continue }
+            g.line("$i => {")
+            g.depth += 1
+            g.scrap(p, plus(at, w.payload_at(cs)))
+            g.depth -= 1
+            g.line("}")
+        }
+        g.line("_ => {}")
+        g.depth -= 1
+        g.line("}")
+    }
+}
+
+priv fn Glue.scrap_list(mut g: Glue, of: Type, from: str, n: str) {
+    if !g.plan.wit.owns(of) { return }
+    let p = g.fresh()
+    g.line("let $p = $from")
+    g.line("for _ in 0..$n {")
+    g.depth += 1
+    g.scrap(of, p)
+    g.line("$p += ${g.plan.wit.size(of)}")
+    g.depth -= 1
+    g.line("}")
+}
+
+/// A function of the generated code, from the lines so far.
+priv fn Glue.finish_helper(mut g: Glue, head: str) {
+    let body = g.finish_body(false)
+    g.helpers.push("@overflow(wrap)\npriv fn $head needs { Raw, std.Unsafe } {\n$body\n}\n")
+    g.begin()
+}
+
+/// The operations of an async function of an import, which the layer has. The rest goes to helpers.
+fn Glue.async_call(mut g: Glue, unit: u64, function: u64, operation: str, s: Started) -> str {
+    let f = g.plan.units[unit].functions[function].clone()
+    let w = g.plan.wit.clone()
+    let id = "${unit}_$function"
+    let given = std.text.join([g.plan.param("a$j", f.params[j].ty, .Import) for j in 0..f.params.len()], ", ")
+    let passed = ["${if w.owns(f.params[j].ty) { "move " } else { "" }}a$j" for j in 0..f.params.len()]
+    let result = if f.result is .Some(t) { g.plan.blood_type(t, .Import, .Owned) } else { "" }
+    let points = f.result is .Some(t) && w.points(t)
+    let types = [p.ty.clone() for p in f.params]
+    let owns = types.any({ t => w.owns(t) })
+    let shape = w.shape(f, false)
+    // 始める。
+    g.begin()
+    let used: u64 = 0
+    let args: Vec<str> = []
+    g.line("let (r, kept) = begin(CALL, 0, apart)")
+    if f.result is .Some(t) { g.line("store_u32(r + 16, alloc(${w.size(t)}, ${w.align(t)}))") }
+    if shape.params_in_memory || owns {
+        // 始まる前に取り消された呼び出しの引数は、こちらで手放すことになるので、メモリーに残しておく。
+        let whole = Type.Tuple(types.clone())
+        g.line("let p = alloc(${w.size(whole)}, ${w.align(whole)})")
+        g.line("store_u32(r + 20, p)")
+        let offs = w.offsets(types)
+        for i in 0..types.len() { g.store(types[i], .Import, .Copy, plus("p", offs[i]), "a$i") }
+        args = if shape.params_in_memory { ["p"] } else { g.spread(whole, "p", w.flat(whole)) }
+    } else { for i in 0..types.len() { for e in g.lower(types[i], .Import, .Copy, "a$i", mut used) { args.push(e.clone()) } } }
+    if f.result is .Some(_) { args.push("load_u32(r + 16)") }
+    let raw = g.link(.Call { unit, function }, shape.params, shape.results)
+    // 引数を計算し終えてから、元のメモリーに戻す。
+    let names = [g.fresh() for _ in args]
+    for i in 0..args.len() { g.line("let ${names[i]} = ${args[i]}") }
+    g.line("begun(r, kept, apart)")
+    if points { g.line("expect()") }
+    g.line("called(r, $raw(${std.text.join(names, ", ")}))")
+    g.line("r")
+    g.finish_helper("start_$id($given${if given.is_empty() { "" } else { ", " }}apart: bool) -> u32")
+    // 終わるのを待つ。
+    let fails = g.plan.outcome(f, .Import).error is .Some(_)
+    g.line("settle(r)")
+    if f.result is .Some(t) { g.line("let out = ${g.load(t, .Import, "load_u32(r + 16)")}") }
+    if points { g.line("received()") }
+    g.line("call_over(r)")
+    if f.result is .Some(_) { g.line("out") }
+    g.finish_helper("finish_$id(r: u32)${if result.is_empty() { "" } else { " -> $result" }}")
+    // 取り消す。
+    g.line("call_off(r)")
+    g.line("let how = load_u32(r + 12)")
+    if owns {
+        g.line("if how == 3 {")
+        g.depth += 1
+        let offs = w.offsets(types)
+        g.line("let p = load_u32(r + 20)")
+        for i in 0..types.len() { g.scrap(types[i], plus("p", offs[i])) }
+        g.depth -= 1
+        g.line("}")
+    }
+    if f.result is .Some(t) { g.line("let out: Option<$result> = if how == 2 { .Some(${g.load(t, .Import, "load_u32(r + 16)")}) } else { .None }") }
+    if points { g.line("received()") }
+    g.line("call_over(r)")
+    g.line(if f.result is .Some(_) { "out" } else { "how == 2" })
+    g.finish_helper("cancel_$id(r: u32) -> ${if result.is_empty() { "bool" } else { "Option<$result>" }}")
+    let out = "    fn $operation($given)${g.plan.returns(f, .Import, "")} {\n        let top = mark()\n"
+    let before = std.text.join(["$x, " for x in passed], "")
+    out.push("        let r = start_$id(${before}false)\n")
+    let finish = "finish_$id(r)"
+    if f.result is .Some(_) { out.push("        let out = $finish\n        reset(top)\n        out${if fails { "?" } else { "" }}\n    }\n") } else { out.push("        $finish\n        reset(top)\n    }\n") }
+    out.push("    fn ${s.start}($given) -> ${s.ty} { ${s.ty}.from_handle(start_$id(${before}true)) }\n")
+    out.push("    fn ${s.finish}(move call: ${s.ty})${g.plan.returns(f, .Import, "")} { finish_$id(call.into_handle())${if fails { "?" } else { "" }} }\n")
+    out.push("    fn ${s.cancel}(move call: ${s.ty})${g.plan.maybe(f.result)} { cancel_$id(call.into_handle()) }\n")
+    out
+}
+
+/// The layer for the service `Async`.
+fn Glue.async_layer(mut g: Glue) -> str {
+    let root = g.plan.root.clone()
+    let out = "\nlayer Later: ${g.plan.async_service()} needs { Raw, std.Unsafe } {\n"
+    let join = g.task_link(.Join)
+    out.push("    fn wait_any(list: [$root.Waiting]) -> u64 {\n        if list.is_empty() { nothing_started() }\n        let records = [match x { .Call(r) => r, .End(h) => started(h) } for x in list]\n        let set = the_set()\n        let first = first_done(records)\n")
+    out.push("        if first is .Some(n) { return n }\n        for r in records { $join(load_u32(r + 4), set) }\n        while first is .None {\n            wait(set)\n            first = first_done(records)\n        }\n        for r in records { $join(load_u32(r + 4), 0) }\n        first ?? 0\n    }\n")
+    out.push("    fn yield_now() {\n        let before = park()\n        let _ = ${g.task_link(.Yield)}()\n        resume(before)\n    }\n    fn backpressure_inc() { ${g.task_link(.Hold)}() }\n    fn backpressure_dec() { ${g.task_link(.Release)}() }\n")
+    if g.plan.uses_errors() {
+        out.push("    fn error_new(message: str) -> $root.ErrorContext {\n        let top = mark()\n        let out = $root.ErrorContext { handle: ${g.task_link(.NewError)}(copy_text(message), message.len().to_u32()) }\n        reset(top)\n        out\n    }\n")
+        out.push("    fn error_message(this: $root.ErrorContext) -> str {\n        let top = mark()\n        let at = alloc(8, 4)\n        ${g.task_link(.ErrorText)}(this.handle, at)\n        let out = text_at(load_u32(at), load_u32(at + 4))\n        reset(top)\n        out\n    }\n")
+        out.push("    fn error_drop(this: $root.ErrorContext) { ${g.task_link(.DropError)}(this.handle) }\n")
+    }
+    for k in 0..g.plan.pipes.len() { out.push(if g.plan.pipes[k].future { g.future_layer(k) } else { g.stream_layer(k) }) }
+    out.push("}\n")
+    out
+}
+
+/// The body of an operation, by its name.
+priv fn Glue.operation(g: Glue, q: Pipe, name: str, body: [str]) -> str {
+    for (n, params, result) in g.plan.pipe_operations(q) {
+        if n != name { continue }
+        return "    fn ${q.word()}_$name($params)${if result.is_empty() { "" } else { " -> $result" }} {\n${std.text.join(["        $line" for line in body], "\n")}\n    }\n"
+    }
+    ""
+}
+
+/// Makes both ends, from what the outside gives as one number.
+priv fn Glue.new_pipe(mut g: Glue, k: u64, q: Pipe) -> str {
+    let reader = "${g.plan.root}.${q.name}"
+    g.operation(q, "new", ["let both = ${g.pipe_link(k, .New)}()", "(${reader}Writer.from_handle((both / 4294967296).to_u32()), $reader.from_handle((both % 4294967296).to_u32()))"])
+}
+
+/// The helper `stop_K(r)`, which ends a read or a write that isn't done.
+priv fn Glue.stopper(mut g: Glue, k: u64, what: PipeLink, name: str) {
+    let raw = g.pipe_link(k, what)
+    g.begin()
+    g.line("if load_u32(r + 8) != 0 { return }")
+    g.line("let before = park()")
+    g.line("let code = $raw(load_u32(r + 4))")
+    g.line("resume(before)")
+    g.line("stopped(r, code)")
+    g.finish_helper("$name(r: u32)")
+}
+
+priv fn Glue.stream_layer(mut g: Glue, k: u64) -> str {
+    let q = g.plan.pipes[k].clone()
+    let w = g.plan.wit.clone()
+    let size = g.element_size(q)
+    let align = g.element_align(q)
+    let owns = g.plan.pipe_owns(q)
+    let points = q.of is .Some(t) && w.points(t)
+    let e = g.plan.element(q)
+    let got = if q.of is .Some(_) { "Option<Vec<$e>>" } else { "Option<u64>" }
+    g.stopper(k, .CancelRead, "stop_read_$k")
+    g.stopper(k, .CancelWrite, "stop_write_$k")
+    // 読み始める。一度に受け取る量は、置き場所が大きくなりすぎないように抑える。
+    g.line("if is_gone(handle) { return }")
+    g.line("let (r, kept) = begin(READ, handle, apart)")
+    g.line("let n = std.num.min(most, ${std.num.max(1, 1048576 / std.num.max(size, 1))}).to_u32()")
+    if size > 0 { g.line("store_u32(r + 16, alloc(n * $size, $align))") }
+    g.line("store_u32(r + 20, n)")
+    g.line("begun(r, kept, apart)")
+    if points { g.line("expect()") }
+    g.line("copied(r, ${g.pipe_link(k, .Read)}(handle, load_u32(r + 16), n))")
+    g.finish_helper("ask_$k(handle: u32, most: u64, apart: bool)")
+    // 読んだものを受け取る。
+    g.line("let r = started(handle)")
+    g.line("if load_u32(r + 28) == GONE { return .None }")
+    g.line("settle(r)")
+    g.line("let n = load_u32(r + 24)")
+    g.line("let over = load_u32(r + 12) == 1")
+    g.line("if over && n == 0 {")
+    if points { g.line("    received()") }
+    g.line("    close(r)")
+    g.line("    gone(handle)")
+    g.line("    return .None")
+    g.line("}")
+    if q.of is .Some(t) { g.line("let out = ${g.load_list(t, .Import, "load_u32(r + 16)", "n")}") }
+    if points { g.line("received()") }
+    g.line("close(r)")
+    g.line("if over { gone(handle) }")
+    g.line(".Some(${if q.of is .Some(_) { "out" } else { "n.to_u64()" }})")
+    g.finish_helper("got_$k(handle: u32) -> $got")
+    // 書き始める。
+    let given = if q.of is .None { "items: u64" } else if owns { "move items: Vec<$e>" } else { "items: [$e]" }
+    g.line("let over = is_gone(handle)")
+    g.line("let (r, kept) = begin(WRITE, handle, apart)")
+    if q.of is .Some(t) {
+        let (p, n) = g.lay(.List(t.clone()), .Import, .Copy, "items")
+        g.line("store_u32(r + 16, $p)")
+        g.line("store_u32(r + 20, $n)")
+    } else { g.line("store_u32(r + 20, items.to_u32())") }
+    g.line("store_u32(r + 36, $k)")
+    g.line("begun(r, kept, apart)")
+    g.line("if over { done(r, 1) } else if load_u32(r + 20) == 0 { done(r, 0) } else { copied(r, go_on(r)) }")
+    g.finish_helper("give_out_$k(handle: u32, $given, apart: bool)")
+    // 書き終わるのを待つ。
+    g.line("let r = started(handle)")
+    g.line("settle(r)")
+    g.line("let n = load_u32(r + 24)")
+    if owns && q.of is .Some(t) { g.line("let out = ${g.load_list(t, .Import, "load_u32(r + 16) + n * $size", "load_u32(r + 20) - n")}") }
+    g.line("let over = load_u32(r + 12) == 1")
+    g.line("close(r)")
+    g.line("if over { gone(handle) }")
+    g.line(if owns { "out" } else { "n.to_u64()" })
+    g.finish_helper("given_out_$k(handle: u32) -> ${if owns { "Vec<$e>" } else { "u64" }}")
+    if q.of is .Some(t) && owns {
+        g.line("let r = started(handle)")
+        g.line("settle(r)")
+        g.line("let n = load_u32(r + 24)")
+        g.scrap_list(t, "load_u32(r + 16) + n * $size", "load_u32(r + 20) - n")
+        g.line("let over = load_u32(r + 12) == 1")
+        g.line("close(r)")
+        g.line("if over { gone(handle) }")
+        g.line("n.to_u64()")
+        g.finish_helper("written_$k(handle: u32) -> u64")
+    }
+    // 手放す。
+    g.line("let r = find(handle)")
+    g.line("if r != 0 {")
+    g.depth += 1
+    g.line("stop_read_$k(r)")
+    if q.of is .Some(t) && owns { g.scrap_list(t, "load_u32(r + 16)", "load_u32(r + 24)") }
+    if points { g.line("if load_u32(r + 28) != GONE { received() }") }
+    g.line("close(r)")
+    g.depth -= 1
+    g.line("}")
+    g.line("${g.pipe_link(k, .DropReader)}(handle)")
+    g.finish_helper("drop_reader_$k(handle: u32)")
+    g.line("let r = find(handle)")
+    g.line("if r != 0 {")
+    g.depth += 1
+    g.line("stop_write_$k(r)")
+    if q.of is .Some(t) && owns { g.scrap_list(t, "load_u32(r + 16) + load_u32(r + 24) * $size", "load_u32(r + 20) - load_u32(r + 24)") }
+    g.line("close(r)")
+    g.depth -= 1
+    g.line("}")
+    // 送ったあとで相手がいなくなったときは、その記録が下に残っている。
+    g.line("let below = find(handle)")
+    g.line("if below != 0 { close(below) }")
+    g.line("${g.pipe_link(k, .DropWriter)}(handle)")
+    g.finish_helper("drop_writer_$k(handle: u32)")
+    let items = if owns { "move items" } else { "items" }
+    let out = g.new_pipe(k, q)
+    out.push(g.operation(q, "read", ["let top = mark()", "ask_$k(this.handle(), most, false)", "let out = got_$k(this.handle())", "reset(top)", "out"]))
+    out.push(g.operation(q, "start_read", ["ask_$k(this.handle(), most, true)"]))
+    out.push(g.operation(q, "finish_read", ["got_$k(this.handle())"]))
+    out.push(g.operation(q, "cancel_read", ["stop_read_$k(started(this.handle()))", "got_$k(this.handle())"]))
+    out.push(g.operation(q, "drop", ["drop_reader_$k(this.into_handle())"]))
+    out.push(g.operation(q, "write", ["let top = mark()", "give_out_$k(this.handle(), $items, false)", "let out = ${if owns { "written" } else { "given_out" }}_$k(this.handle())", "reset(top)", "out"]))
+    out.push(g.operation(q, "start_write", ["give_out_$k(this.handle(), $items, true)"]))
+    out.push(g.operation(q, "finish_write", ["given_out_$k(this.handle())"]))
+    out.push(g.operation(q, "cancel_write", ["stop_write_$k(started(this.handle()))", "given_out_$k(this.handle())"]))
+    out.push(g.operation(q, "drop_writer", ["drop_writer_$k(this.into_handle())"]))
+    out
+}
+
+priv fn Glue.future_layer(mut g: Glue, k: u64) -> str {
+    let q = g.plan.pipes[k].clone()
+    let w = g.plan.wit.clone()
+    let size = g.element_size(q)
+    let align = g.element_align(q)
+    let owns = g.plan.pipe_owns(q)
+    let points = q.of is .Some(t) && w.points(t)
+    let e = g.plan.element(q)
+    let left = if owns { "Option<$e>" } else { "bool" }
+    g.stopper(k, .CancelRead, "stop_read_$k")
+    g.stopper(k, .CancelWrite, "stop_write_$k")
+    g.line("let _ = is_gone(handle)")
+    g.line("let (r, kept) = begin(FUTURE, handle, apart)")
+    if size > 0 { g.line("store_u32(r + 16, alloc($size, $align))") }
+    g.line("begun(r, kept, apart)")
+    if points { g.line("expect()") }
+    g.line("copied(r, ${g.pipe_link(k, .Read)}(handle, load_u32(r + 16)))")
+    g.finish_helper("ask_$k(handle: u32, apart: bool)")
+    let value = if q.of is .Some(t) { ", ${g.plan.param("value", t, .Import)}" } else { "" }
+    g.line("let _ = is_gone(handle)")
+    g.line("let (r, kept) = begin(FUTURE, handle, apart)")
+    if q.of is .Some(t) {
+        g.line("let p = alloc($size, $align)")
+        g.line("store_u32(r + 16, p)")
+        g.store(t, .Import, .Copy, "p", "value")
+    }
+    g.line("begun(r, kept, apart)")
+    g.line("copied(r, ${g.pipe_link(k, .Write)}(handle, load_u32(r + 16)))")
+    g.finish_helper("give_out_$k(handle: u32$value, apart: bool)")
+    g.line("let r = started(handle)")
+    g.line("settle(r)")
+    g.line("let taken = load_u32(r + 12) == 0")
+    if owns && q.of is .Some(t) { g.line("let out: $left = if taken { .None } else { .Some(${g.load(t, .Import, "load_u32(r + 16)")}) }") }
+    g.line("close(r)")
+    g.line("${g.pipe_link(k, .DropWriter)}(handle)")
+    g.line(if owns { "out" } else { "taken" })
+    g.finish_helper("given_out_$k(handle: u32) -> $left")
+    if q.of is .Some(t) && owns {
+        g.line("let r = started(handle)")
+        g.line("settle(r)")
+        g.line("let taken = load_u32(r + 12) == 0")
+        g.line("if !taken {")
+        g.depth += 1
+        g.line("let p = load_u32(r + 16)")
+        g.scrap(t, "p")
+        g.depth -= 1
+        g.line("}")
+        g.line("close(r)")
+        g.line("${g.pipe_link(k, .DropWriter)}(handle)")
+        g.line("taken")
+        g.finish_helper("written_$k(handle: u32) -> bool")
+    }
+    g.line("let r = find(handle)")
+    g.line("if r != 0 {")
+    g.depth += 1
+    g.line("stop_read_$k(r)")
+    if q.of is .Some(t) && owns {
+        g.line("if load_u32(r + 12) == 0 {")
+        g.depth += 1
+        g.line("let p = load_u32(r + 16)")
+        g.scrap(t, "p")
+        g.depth -= 1
+        g.line("}")
+    }
+    if points { g.line("received()") }
+    g.line("close(r)")
+    g.depth -= 1
+    g.line("}")
+    g.line("${g.pipe_link(k, .DropReader)}(handle)")
+    g.finish_helper("drop_reader_$k(handle: u32)")
+    let out = g.new_pipe(k, q)
+    let read: Vec<str> = ["let h = this.into_handle()", "let top = mark()", "if find(h) == 0 { ask_$k(h, false) }", "let r = started(h)", "settle(r)"]
+    if q.of is .Some(t) { read.push("let out = ${g.load(t, .Import, "load_u32(r + 16)")}") }
+    if points { read.push("received()") }
+    for line in ["close(r)", "${g.pipe_link(k, .DropReader)}(h)", "reset(top)"] { read.push(line.clone()) }
+    if q.of is .Some(_) { read.push("out") }
+    out.push(g.operation(q, "read", read))
+    out.push(g.operation(q, "start_read", ["ask_$k(this.handle(), true)"]))
+    out.push(g.operation(q, "drop", ["drop_reader_$k(this.into_handle())"]))
+    let given = if q.of is .None { "" } else if owns { ", move value" } else { ", value" }
+    out.push(g.operation(q, "write", ["let h = this.into_handle()", "let top = mark()", "give_out_$k(h$given, false)", "let out = ${if owns { "written" } else { "given_out" }}_$k(h)", "reset(top)", "out"]))
+    out.push(g.operation(q, "start_write", ["give_out_$k(this.handle()$given, true)"]))
+    out.push(g.operation(q, "finish_write", ["given_out_$k(this.into_handle())"]))
+    // 間に合わなかったときは、記録を残しておき、`finish_write` に任せる。
+    let cancel: Vec<str> = ["let r = started(this.handle())", "stop_write_$k(r)", "if load_u32(r + 12) != 2 { return ${if owns { ".None" } else { "false" }} }"]
+    if owns && q.of is .Some(t) { cancel.push("let out: $left = .Some(${g.load(t, .Import, "load_u32(r + 16)")})") }
+    cancel.push("close(r)")
+    cancel.push(if owns { "out" } else { "true" })
+    out.push(g.operation(q, "cancel_write", cancel))
+    out
+}

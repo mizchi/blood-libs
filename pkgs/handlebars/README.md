@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `render` | A table of 200 rows | `handlebars` 6.4.4 | 2.58 |
+| `render` | A table of 200 rows | `handlebars` 6.4.4 | 2.64 |
 <!-- /speed -->
 
 ## Differences from the crate

@@ -1,0 +1,108 @@
+/// Components of WebAssembly from Blood: reads interfaces in WIT, and writes their types, services and the code between
+/// them and the Component Model.
+namespace wit_bind
+
+/// The place `at` in a source, with `reason`.
+priv fn error_at(sources: [Source], b: Bad) -> Error {
+    let line: u64 = 1
+    let from: u64 = 0
+    let text = sources[b.source].text
+    for i in 0..std.num.min(b.at, text.len()) {
+        if text.byte(i) == '\n' {
+            line += 1
+            from = i + 1
+        }
+    }
+    Error { path: sources[b.source].path.clone(), line, column: b.at - from + 1, reason: b.reason.clone() }
+}
+
+/// Reads a package and all that it depends on. The second value is the package in `Wit.packages`.
+pub fn read(files: Files, features: Features = Features {}) -> (Wit, u64) fails { Error } {
+    let sources: Vec<Source> = [s.clone() for s in files.main]
+    for d in files.deps { for s in d { sources.push(s.clone()) } }
+    if files.main.is_empty() { fail Error { path: "", line: 0, column: 0, reason: "no WIT was given" } }
+    try { read_all(files, sources, features)? } catch { Bad { source, at, reason } => fail error_at(sources, Bad { source, at, reason }) }
+}
+
+priv fn read_all(files: Files, sources: [Source], features: Features) -> (Wit, u64) fails { Bad } {
+    let written: Vec<WrittenPackage> = []
+    let n: u64 = 0
+    for k in 0..files.deps.len() + 1 {
+        let g = if k == 0 { files.main.view_of() } else { files.deps[k - 1].view_of() }
+        if g.is_empty() { continue }
+        let p = WrittenPackage { source: n }
+        let nested: Vec<WrittenPackage> = []
+        for s in g {
+            read_file(s.text, n, mut p, mut nested)?
+            n += 1
+        }
+        written.push(move p)
+        for q in move nested { written.push(move q) }
+    }
+    for i in 0..written.len() {
+        for j in 0..i {
+            if written[i].name is .Some(a) && written[j].name is .Some(b) && a == b { fail Bad { source: written[i].source, at: written[i].at, reason: "there are two packages `${a.text()}`" } }
+        }
+    }
+    let r = Reader {
+        features: features.clone()
+        packages: [Slot {} for _ in written]
+        interfaces: [[Slot {} for _ in p.interfaces] for p in written]
+        worlds: [[Slot {} for _ in p.worlds] for p in written]
+        written
+    }
+    for i in 0..r.written.len() { r.package(i)? }
+    (move r.wit, r.packages[0].id)
+}
+
+/// The world that the options name, in the package `main`.
+fn find_world(w: Wit, main: u64, name: str) -> u64 fails { Error } {
+    let own = w.packages[main].worlds
+    if name.is_empty() {
+        if own.len() == 1 { return own[0].1 }
+        let names = std.text.join([x.0.clone() for x in own], ", ")
+        fail Error { path: "", line: 0, column: 0, reason: if own.is_empty() { "the package has no world" } else { "the package has several worlds: $names" } }
+    }
+    for (n, id) in own { if n == name { return id } }
+    for i in 0..w.worlds.len() {
+        let world = w.worlds[i]
+        let p = w.packages[world.package].name
+        if "${p.space}:${p.name}/${world.name}" == name || (!p.version.is_empty() && "${p.space}:${p.name}/${world.name}@${p.version}" == name) { return i }
+    }
+    fail Error { path: "", line: 0, column: 0, reason: "there is no world `$name`" }
+}
+
+fn make_plan(files: Files, options: Options) -> Plan fails { Error } {
+    let (w, main) = read(files, options.features)?
+    let world = find_world(w, main, options.world)?
+    let own = bare_words(snake(w.worlds[world].name))
+    let p = plan(w, world, if options.name.is_empty() { own.clone() } else { options.name.clone() }, if options.package.is_empty() { own } else { options.package.clone() })
+    p.replies = options.replies.clone()
+    if !options.state.is_empty() { p.state = "${p.user}.${options.state}" }
+    p
+}
+
+/// Writes the packages that join `options.package` to a world.
+pub fn bind(files: Files, options: Options) -> Bindings fails { Error } {
+    let p = make_plan(files, options)?
+    let made = make_glue(p)
+    if !made.refused.is_empty() { fail Error { path: "", line: 0, column: 0, reason: "not possible yet: ${std.text.join(made.refused, "; ")}" } }
+    let deps = "Dep { name: \"${p.root}\" }"
+    if made.exports.len() > 0 { deps.push(", Dep { name: \"${p.user}\" }") }
+    let caps = if options.caps.is_empty() { "" } else { ", caps: [${std.text.join([".$c" for c in options.caps], ", ")}]" }
+    Bindings {
+        types_package: p.root.clone()
+        types: p.types()
+        types_manifest: "Package { name: \"${p.root}\", version: \"0.1.0\" }\n"
+        glue_package: p.glue.clone()
+        glue: made.glue
+        glue_manifest: "Package { name: \"${p.glue}\", version: \"0.1.0\", deps: [$deps]$caps,\n    ffi: Ffi { symbols: [\"c_*\", \"d_*\", \"e_*\", \"x_*\", \"blood_alloc\", \"blood_free\"], common: Link { ld_flags: [\"--allow-undefined\"] } } }\n"
+        stubs: p.stubs()
+    }
+}
+
+/// Makes a component from a module that was built from `Bindings.glue`, with the same files and options.
+pub fn component(files: Files, options: Options, module: [u8]) -> std.bytes.Bytes fails { Error, BadModule } {
+    let p = make_plan(files, options)?
+    encode(p, make_glue(p), module)?
+}

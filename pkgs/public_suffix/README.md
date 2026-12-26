@@ -22,8 +22,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `domain` | 1,000 names | `publicsuffix` 2.3.0 | 0.75 |
-| `parse` | 1,700 rules | `publicsuffix` 2.3.0 | 1.70 |
+| `domain` | 1,000 names | `publicsuffix` 2.3.0 | 1.03 |
+| `parse` | 1,700 rules | `publicsuffix` 2.3.0 | 2.95 |
 <!-- /speed -->
 
 ## Differences from the crate

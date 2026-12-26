@@ -13,8 +13,9 @@ pub struct Algorithm {
     xorout: u64
 }
 
-/// An algorithm with its table. Make it a `const` and the table is built while compiling.
-pub struct Crc { priv algorithm: Algorithm, priv table: [u64; 256] }
+/// An algorithm with its tables, 16 KiB. Make it a `const` and they are built while compiling.
+// k 番目の 256 個は、1 バイトの後に 0 が k バイト続いたときのレジスタ。8 バイトを一度に進めるのに使う。
+pub struct Crc { priv algorithm: Algorithm, priv tables: [u64; 2048] }
 
 priv fn reversed(x: u64, width: u64) -> u64 { x.reverse_bits() >> (64 - width) }
 
@@ -30,9 +31,13 @@ priv fn step(a: Algorithm, from: u64) -> u64 {
 }
 
 pub fn Crc.new(a: Algorithm) -> Crc requires a.width > 0 && a.width <= 64 {
-    let table: [u64; 256] = [0; 256]
-    for i in 0..256 { table[i] = step(a, if a.refin { i } else { i << 56 }) }
-    Crc { algorithm: a, table }
+    let tables: [u64; 2048] = [0; 2048]
+    for i in 0..256 { tables[i] = step(a, if a.refin { i } else { i << 56 }) }
+    for i in 256..2048 {
+        let x = tables[i - 256]
+        tables[i] = if a.refin { x >> 8 ^ tables[x & 255] } else { x << 8 ^ tables[x >> 56] }
+    }
+    Crc { algorithm: a, tables }
 }
 
 /// The table for a catalogue name such as `CRC-16/ARC`.
@@ -48,12 +53,22 @@ pub fn Crc.start(c: Crc) -> u64 {
 
 pub fn Crc.update(c: Crc, state: u64, data: [u8]) -> u64 {
     let x = state
+    let whole = data.len() / 8 * 8
     if c.algorithm.refin {
-        for b in data { x = (x >> 8) ^ c.table[(x ^ b.to_u64()) & 255] }
+        for k in 0..whole / 8 { x = c.eight(x ^ std.bytes.load_u64_le(data, 8 * k)) }
+        for b in data[whole..] { x = (x >> 8) ^ c.tables[(x ^ b.to_u64()) & 255] }
     } else {
-        for b in data { x = (x << 8) ^ c.table[(x >> 56) ^ b.to_u64()] }
+        for k in 0..whole / 8 { x = c.eight((x ^ std.bytes.load_u64_be(data, 8 * k)).swap_bytes()) }
+        for b in data[whole..] { x = (x << 8) ^ c.tables[(x >> 56) ^ b.to_u64()] }
     }
     x
+}
+
+// 一番下のバイトが先に来た 8 バイト。
+@inline(always)
+priv fn Crc.eight(c: Crc, x: u64) -> u64 {
+    c.tables[1792 + (x & 255)] ^ c.tables[1536 + (x >> 8 & 255)] ^ c.tables[1280 + (x >> 16 & 255)] ^ c.tables[1024 + (x >> 24 & 255)]
+        ^ c.tables[768 + (x >> 32 & 255)] ^ c.tables[512 + (x >> 40 & 255)] ^ c.tables[256 + (x >> 48 & 255)] ^ c.tables[x >> 56]
 }
 
 pub fn Crc.finish(c: Crc, state: u64) -> u64 {

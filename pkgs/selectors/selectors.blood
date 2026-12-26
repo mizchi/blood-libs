@@ -23,7 +23,7 @@ pub enum Error {
 @derive(Copy, Eq)
 pub enum Combinator { Descendant, Child, Next, Later }
 
-@derive(Copy, Eq)
+@derive(Copy)
 pub enum Compare { Exists, Equal, Word, Dash, Prefix, Suffix, Contains }
 
 @derive(Copy, Eq)
@@ -400,21 +400,20 @@ priv fn chain<T: Tree>(s: Selector, at: u64, tree: T, node: u64, scope: Option<u
 priv fn holds<T: Tree>(simple: Simple, tree: T, node: u64, scope: Option<u64>, anchor: u64) -> bool {
     match simple {
         .Any => true
-        .Name(name) => if tree.html() { is_lower_of(tree.name(node), name) } else { tree.name(node) == name }
-        .Id(id) => if tree.attribute(node, "id") is .Some(s) { s == id } else { false }
-        .Class(name) => if tree.attribute(node, "class") is .Some(s) { compared(s, .Word, name) } else { false }
+        .Name(name) => named(tree.name(node), name, tree.html())
+        .Id(id) => if tree.attribute(node, "id") is .Some(found) { found == id } else { false }
+        .Class(name) => if tree.attribute(node, "class") is .Some(found) { has_word(found, name) } else { false }
         .Attribute { name, compare, value, case } => {
             let html = tree.html()
-            let found = if html && has_upper(name) { tree.attribute(node, std.text.ascii_lower_str(name)) } else { tree.attribute(node, name) }
-            let .Some(actual) = found else { return false }
-            if compare == .Exists { return true }
-            let exact = case == .Exact || case == .ByName && !(html && LOOSE.contains(" ${std.text.ascii_lower_str(name)} "))
-            if exact { compared(actual, compare, value) } else { compared(std.text.ascii_lower_str(actual), compare, std.text.ascii_lower_str(value)) }
+            let name = if html { lowered(name) } else { name.clone() }
+            let .Some(found) = tree.attribute(node, name) else { return false }
+            if case == .Exact || case == .ByName && !(html && LOOSE.contains(" $name ")) { compared(found, compare, value) }
+                else { compared(lowered(found), compare, lowered(value)) }
         }
         .Only { same_type } => place(tree, node, false, same_type, [], scope, anchor, 1) == 1 && place(tree, node, true, same_type, [], scope, anchor, 1) == 1
         .Nth { a, b, last, same_type, of } => {
             if !of.is_empty() && !any(of, tree, node, scope, anchor) { return false }
-            // k が増えるほど小さくなるなら、b より後ろは数えなくてよい。
+            // a が正でなければ、b より後ろのものは合わない。
             let n = place(tree, node, last, same_type, of, scope, anchor, if a > 0 { 9223372036854775807 } else { b })
             // n = a*k + b となる 0 以上の k があるか。
             if a == 0 { n == b } else { n.saturating_sub(b) % a == 0 && (n == b || (n > b) == (a > 0)) }
@@ -445,7 +444,7 @@ priv fn holds<T: Tree>(simple: Simple, tree: T, node: u64, scope: Option<u64>, a
     }
 }
 
-// 同じ親を持つものの中で何番目か。1 から数え、most を超えたらそこでやめる。
+// 同じ親を持つものの中で何番目か。1 から数え、most を超えたらやめる。
 priv fn place<T: Tree>(tree: T, node: u64, last: bool, same_type: bool, of: [Selector], scope: Option<u64>, anchor: u64, most: i64) -> i64 {
     let kind = if same_type { tree.name(node) } else { "" }
     let n: i64 = 1
@@ -457,41 +456,40 @@ priv fn place<T: Tree>(tree: T, node: u64, last: bool, same_type: bool, of: [Sel
     n
 }
 
-priv fn has_upper(s: str) -> bool {
-    let b: [u8] = s
-    for i in 0..b.len() { if std.text.is_ascii_upper(b[i]) { return true } }
-    false
+// HTML では、セレクタの側の大文字を小文字とみなす。木の側は初めから小文字。
+priv fn named(found: [u8], name: [u8], html: bool) -> bool {
+    if found.len() != name.len() { return false }
+    for i in 0..name.len() { if found[i] != (if html && std.text.is_ascii_upper(name[i]) { name[i] + 32 } else { name[i] }) { return false } }
+    true
 }
 
-// name が other を小文字にしたものと同じか。
-priv fn is_lower_of(name: str, other: str) -> bool {
-    let a: [u8] = name
-    let b: [u8] = other
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() { if a[i] != b[i] && (!std.text.is_ascii_upper(b[i]) || a[i] != b[i] | 0x20) { return false } }
-    true
+// 名前はたいてい初めから小文字。
+priv fn lowered(s: str) -> str {
+    let b: [u8] = s
+    for c in b { if std.text.is_ascii_upper(c) { return std.text.ascii_lower_str(s) } }
+    s.clone()
+}
+
+priv fn has_word(found: str, word: str) -> bool {
+    let from: u64 = 0
+    let b: [u8] = found
+    for i in 0..b.len() + 1 {
+        if i == b.len() || b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r' || b[i] == 12 {
+            if i > from && std.bytes.eq(b[from..i], word) { return true }
+            from = i + 1
+        }
+    }
+    false
 }
 
 priv fn compared(found: str, compare: Compare, value: str) -> bool {
     match compare {
         .Exists => true
         .Equal => found == value
-        .Dash => found.starts_with(value) && (found.len() == value.len() || found.byte(value.len()) == '-')
+        .Dash => found == value || found.starts_with("$value-")
         .Prefix => value != "" && found.starts_with(value)
         .Suffix => value != "" && found.ends_with(value)
         .Contains => value != "" && found.contains(value)
-        .Word => {
-            if value == "" { return false }
-            let from: u64 = 0
-            let b: [u8] = found
-            let word: [u8] = value
-            for i in 0..b.len() + 1 {
-                if i == b.len() || b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r' || b[i] == 12 {
-                    if i - from == word.len() && std.bytes.eq(b[from..i], word) { return true }
-                    from = i + 1
-                }
-            }
-            false
-        }
+        .Word => has_word(found, value)
     }
 }

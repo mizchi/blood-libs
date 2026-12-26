@@ -1,19 +1,19 @@
 namespace maxminddb
 
-priv const JP: [u8; 13] = b"\xe1\x48iso_code\x42JP"
+// 根の節だけの、IPv4 の木。左半分には値がなく、右半分は {"iso_code": "JP"} を指す。
+priv fn sample() -> Vec<u8> { holding(b"\xe1\x48iso_code\x42JP") }
 
-// 根の節だけの、IPv4 の木。左半分には値がなく、右半分は value を指す。
-priv fn sample(value: [u8]) -> Vec<u8> {
+priv fn holding(record: [u8]) -> Vec<u8> {
     let out: Vec<u8> = [0, 0, 1, 0, 0, 17]
     for _ in 0..16 { out.push(0) }
-    out.push_bytes(value)
+    out.push_bytes(record)
     out.push_bytes(MARKER)
     out.push_bytes(b"\xe4\x4anode_count\xa1\x01\x4brecord_size\xa1\x18\x4aip_version\xa1\x04\x5bbinary_format_major_version\xa1\x02")
     out
 }
 
 test "finds the network of an address" {
-    let db = read(sample(JP))?
+    let db = read(sample())?
     let found = db.lookup(std.sys.IpAddr.parse("200.1.2.3")?)?
     assert found.address.text() == "128.0.0.0" && found.prefix == 1
     let .Some(place) = found.value else { assert false; return }
@@ -26,27 +26,31 @@ test "finds the network of an address" {
     assert count == 1
 }
 
-test "reads one value by its names" {
-    let address = std.sys.IpAddr.parse("200.1.2.3")?
-    // {"list": [{"a": 1}, "two", true], "country": 位置 38 への指し示し, 位置 44 の "iso": "no", "n": 7}
-    let value = b"\xe4\x44list\x03\x04\xe1\x41a\xa1\x01\x43two\x01\x07\x47country\x20\x26\x20\x2c\x42no\x41n\xa1\x07\xe1\x20\x2c\x42JP\x43iso"
-    let db = read(sample(value))?
-    for path in [["n", "n"], ["list", "a"], ["none", "n"], ["country", "is"]] { assert db.lookup_path(address, path)? is .None }
-    let .Some(whole) = db.lookup(address)?.value else { assert false; return }
-    let .Some(country) = whole.get_view("country") else { assert false; return }
-    assert country.get_view("iso") is .Some(.Text("JP"))
-    assert db.lookup_path(address, ["country", "iso"])? is .Some(.Text("JP"))
-    assert db.lookup_path(address, ["iso"])? is .Some(.Text("no"))
-    assert db.lookup_path(address, ["n"])? is .Some(.Uint(7))
-    assert db.lookup_path(address, [])? is .Some(.Map(_))
-    assert db.lookup_path(std.sys.IpAddr.parse("1.2.3.4")?, ["n"])? is .None
-}
-
 test "maxminddb refuses what is not a database" {
     assert (try read([1, 2, 3])) is .Err(.NoMetadata)
-    let cut = sample(JP)
+    let cut = sample()
     cut.truncate(cut.len() - 1)
     assert (try read(cut)) is .Err(.Malformed { .. })
-    let db = read(sample(JP))?
+    let db = read(sample())?
     assert (try db.lookup(std.sys.IpAddr.parse("::1")?)) is .Err(.OnlyIpv4)
+}
+
+test "記録の一部だけを読む" {
+    // {"country": {"iso_code": "JP"}, "iso_code": ["a", {"b": 5}]} で、2 つ目の鍵は 1 つ目の iso_code を指す。
+    let db = read(holding(b"\xe2\x47country\xe1\x48iso_code\x42JP\x20\x0a\x02\x04\x41a\xe1\x41b\xa1\x05"))?
+    let at = std.sys.IpAddr.parse("200.1.2.3")?
+    assert db.lookup_path(at, ["country", "iso_code"])? is .Some(.Text("JP"))
+    assert db.lookup_path(at, ["iso_code", "0"])? is .Some(.Text("a"))
+    assert db.lookup_path(at, ["iso_code", "1", "b"])? is .Some(_)
+    for path in ["country/name", "iso_code/2", "iso_code/x", "country/iso_code/0", "JP/a"] {
+        let steps: Vec<str> = [step.clone() for step in path.split("/")]
+        assert db.lookup_path(at, steps)? is .None
+    }
+    // 全体を読んでから選んだものと同じ。
+    let whole = db.lookup(at)?.value ?? .Map([])
+    let .Some(.Map(entries)) = db.lookup_path(at, [])? else { assert false; return }
+    assert whole is .Map(all) && all.len() == 2 && entries.len() == 2 && entries[0].0 == "country" && entries[1].0 == "iso_code"
+    assert whole.get_view("country") is .Some(country) && country.get_view("iso_code") is .Some(.Text("JP"))
+    assert db.lookup_path(std.sys.IpAddr.parse("1.2.3.4")?, ["country"])? is .None
+    assert (try db.lookup_path(std.sys.IpAddr.parse("::1")?, [])) is .Err(.OnlyIpv4)
 }

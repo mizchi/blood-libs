@@ -1,0 +1,190 @@
+namespace guest
+
+priv fn thing(name: str) -> guest_wit.things.Thing needs { guest_wit.Things } { guest_wit.things.Thing.new(name) }
+
+priv fn things(names: [str]) -> Vec<guest_wit.things.Thing> needs { guest_wit.Things } {
+    let out: Vec<guest_wit.things.Thing> = Vec.new_linear()
+    for n in names { out.push_linear(guest.thing(n)) }
+    out
+}
+
+/// Their names, after which they're gone.
+priv fn names(move xs: Vec<guest_wit.things.Thing>) -> Vec<str> needs { guest_wit.Things } {
+    let out: Vec<str> = []
+    Vec.drain_with(move xs) { move x =>
+        out.push(x.name())
+        x.drop()
+    }
+    out
+}
+
+/// The name of the thing, if there is one, after which it's gone.
+priv fn name(move x: Option<guest_wit.things.Thing>) -> str needs { guest_wit.Things } {
+    match move x {
+        .None => "",
+        .Some(t) => {
+            let name = t.name()
+            t.drop()
+            name
+        }
+    }
+}
+
+pub fn run() needs { guest_wit.Things, guest_wit.I, guest_wit.Async } {
+    // 流したものが、同じ順に戻る。
+    let (tx, rx) = guest_wit.StreamThing.new()
+    let back = guest_wit.I.pass(move rx)
+    back.start_read(8)
+    assert tx.write(guest.things(["a", "b", "c"])) == 3
+    tx.drop()
+    let got: Vec<str> = []
+    while back.finish_read() is .Some(part) {
+        for n in guest.names(move part) { got.push(n.clone()) }
+        back.start_read(8)
+    }
+    assert got == ["a", "b", "c"]
+    back.drop()
+    assert guest_wit.Things.alive() == 0
+
+    // 受け取られなかったものは戻ってくる。
+    let (tx, rx) = guest_wit.StreamThing.new()
+    let call = guest_wit.I.start_take(move rx, 2)
+    tx.start_write(guest.things(["a", "b", "c", "d"]))
+    assert guest.names(tx.finish_write()) == ["c", "d"]
+    assert tx.write(guest.things(["e"])) == 0
+    tx.drop()
+    assert call.finish() == ["a", "b"]
+    assert guest_wit.Things.alive() == 0
+
+    // 書いている途中で手放すと、渡せなかったものも消える。
+    let (tx, rx) = guest_wit.StreamThing.new()
+    let call = guest_wit.I.start_take(move rx, 1)
+    tx.start_write(guest.things(["a", "b", "c"]))
+    assert call.finish() == ["a"]
+    tx.drop()
+    assert guest_wit.Things.alive() == 0
+    let (tx, rx) = guest_wit.StreamThing.new()
+    tx.start_write(guest.things(["a", "b"]))
+    assert guest.names(tx.cancel_write()) == ["a", "b"]
+    // 読んでいる途中で手放すと、もう届いていたものも消える。
+    let back = guest_wit.I.pass(move rx)
+    back.start_read(4)
+    assert tx.write(guest.things(["a", "b"])) == 2
+    for _ in 0..5 { guest_wit.Async.yield_now() }
+    back.drop()
+    tx.drop()
+    assert guest_wit.Things.alive() == 0
+
+    // 値を一つだけ渡す。
+    let (tx, rx) = guest_wit.FutureThing.new()
+    let call = guest_wit.I.start_later(move rx)
+    assert tx.write(guest.thing("late"))
+    assert call.finish() == "late"
+    let (tx, rx) = guest_wit.FutureThing.new()
+    guest_wit.I.drop_later(move rx)
+    assert !tx.write(guest.thing("lost"))
+    let (tx, rx) = guest_wit.FutureThing.new()
+    tx.start_write(guest.thing("first"))
+    assert guest.name(tx.cancel_write()) == "first"
+    guest_wit.I.drop_later(move rx)
+    tx.start_write(guest.thing("second"))
+    assert guest.name(tx.finish_write()) == "second"
+    let soon = guest_wit.I.soon("soon")
+    assert guest.name(.Some(soon.read())) == "soon"
+    let soon = guest_wit.I.soon("too late")
+    soon.start_read()
+    for _ in 0..5 { guest_wit.Async.yield_now() }
+    soon.drop()
+    assert guest_wit.Things.alive() == 0
+
+    // いろいろな形のものと、流れの中の流れ。
+    let (tx, rx) = guest_wit.StreamItem.new()
+    let call = guest_wit.I.start_items(move rx)
+    let (bytes, bytes_end) = guest_wit.StreamU8.new()
+    let all: Vec<guest_wit.i.Item> = Vec.new_linear()
+    all.push_linear(.Empty)
+    all.push_linear(.One(guest.thing("x")))
+    all.push_linear(.Many(guest.things(["y", "z"])))
+    all.push_linear(.Bytes(move bytes_end))
+    assert tx.write(move all) == 4
+    tx.drop()
+    assert bytes.write(Vec.filled(100000, 7u8)) == 100000
+    bytes.drop()
+    assert call.finish() == ["empty", "x", "y", "z", "100000 bytes"]
+    assert guest_wit.Things.alive() == 0
+
+    // 渡せなかったものは、中にあるものまで手放される。
+    let (tx, rx) = guest_wit.StreamItem.new()
+    rx.drop()
+    let (bytes, bytes_end) = guest_wit.StreamU8.new()
+    let all: Vec<guest_wit.i.Item> = Vec.new_linear()
+    all.push_linear(.One(guest.thing("x")))
+    all.push_linear(.Empty)
+    all.push_linear(.Many(guest.things(["y", "z"])))
+    all.push_linear(.Bytes(move bytes_end))
+    assert guest_wit.Things.alive() == 3
+    assert tx.write(move all) == 0
+    assert guest_wit.Things.alive() == 0
+    assert bytes.write([1]) == 0
+    bytes.drop()
+    tx.drop()
+
+    let notes = [guest_wit.i.Note { id: 1, text: "one", tags: ["a", "bc"] }, guest_wit.i.Note { id: 2, text: "", tags: [] }]
+    let rx = guest_wit.I.notes(notes)
+    assert rx.read_all() == notes
+    rx.drop()
+
+    let (tx, rx) = guest_wit.StreamStreamU8.new()
+    let sum = guest_wit.I.nested(move rx)
+    let writers: Vec<guest_wit.StreamU8Writer> = Vec.new_linear()
+    let parts: Vec<Vec<u8>> = [[1, 2], [], [3]]
+    for part in parts {
+        let (inner, inner_end) = guest_wit.StreamU8.new()
+        let one: Vec<guest_wit.StreamU8> = Vec.new_linear()
+        one.push_linear(move inner_end)
+        inner.start_write(part)
+        assert tx.write(move one) == 1
+        writers.push_linear(move inner)
+    }
+    tx.drop()
+    Vec.drain_with(move writers) { move w =>
+        let _ = w.finish_write()
+        w.drop()
+    }
+    assert sum.read() == [1, 2, 3]
+
+    // 取り消した呼び出しの引数は、始まる前なら、こちらで後始末される。
+    guest_wit.I.hold(true)
+    let (wait, wait_end) = guest_wit.Future.new()
+    let call = guest_wit.I.start_give(guest.thing("held"), move wait_end)
+    assert guest_wit.Things.alive() == 1
+    assert guest.name(call.cancel()) == ""
+    assert !wait.write()
+    guest_wit.I.hold(false)
+    assert guest_wit.Things.alive() == 0
+
+    // 借りている間も、ほかのことができる。
+    let lent = guest.thing("lent")
+    let (wait, wait_end) = guest_wit.Future.new()
+    let call = guest_wit.I.start_lend(lent, move wait_end)
+    let (other, other_end) = guest_wit.Future.new()
+    other_end.start_read()
+    assert lent.name() == "lent"
+    other.start_write()
+    assert guest_wit.Async.wait_any([call.waiting(), other_end.waiting()]) == 1
+    other_end.read()
+    assert other.finish_write()
+    assert wait.write()
+    assert guest_wit.Async.wait_any([call.waiting()]) == 0
+    assert call.finish() == "lent"
+    lent.drop()
+
+    // 非同期のメソッド。
+    let c = guest_wit.i.Counter.new(1)
+    assert c.add(2) == 3
+    let call = c.start_add(4)
+    assert call.finish() == 7
+    assert guest_wit.i.Counter.sum(c, guest_wit.i.Counter.new(10)) == 17
+    c.drop()
+    assert guest_wit.Things.alive() == 0
+}

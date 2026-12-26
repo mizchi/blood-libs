@@ -1,0 +1,252 @@
+namespace wit_bind
+
+const NOTE: str = "// Written by wit_bind. Changes to this file will be lost.\n"
+
+/// The text of a file, by namespace.
+struct Pages { names: Vec<str> = [], docs: Vec<str> = [], texts: Vec<str> = [] }
+
+fn Pages.write(mut p: Pages, name: str, text: str) {
+    for i in 0..p.names.len() {
+        if p.names[i] == name {
+            p.texts[i].push(text)
+            return
+        }
+    }
+    p.names.push(name.clone())
+    p.docs.push("")
+    p.texts.push(text.clone())
+}
+
+/// Says what the namespace is about, when nothing says it yet.
+fn Pages.describe(mut p: Pages, name: str, text: str) {
+    p.write(name, "")
+    for i in 0..p.names.len() { if p.names[i] == name && p.docs[i].is_empty() { p.docs[i] = text.clone() } }
+}
+
+fn Pages.text(p: Pages) -> str {
+    let out = NOTE.clone()
+    for i in 0..p.names.len() { if !p.texts[i].is_empty() { out.push("\n${p.docs[i]}namespace ${p.names[i]}\n${p.texts[i]}") } }
+    out
+}
+
+/// Comments, each line with `indent` before it.
+fn doc_lines(text: str, indent: str, gate: Gate = Gate {}) -> str {
+    let out = ""
+    if !text.is_empty() { for line in std.text.split_views(text, "\n") { out.push(if line.is_empty() { "$indent///\n" } else { "$indent/// $line\n" }) } }
+    if !gate.deprecated.is_empty() { out.push("$indent/// Deprecated since ${gate.deprecated}.\n") }
+    out
+}
+
+/// What can be derived for a type.
+@derive(Copy)
+priv struct Derived { copy: bool = true, eq: bool = true }
+
+priv fn Plan.derived(p: Plan, ty: Type, inside: bool, mut d: Derived) {
+    match ty {
+        .Text => d.copy = false,
+        // `Option<std.text.Char>` などは比べられない。
+        .Char => if inside { d.eq = false },
+        .List(t) => {
+            d.copy = false
+            p.derived(t, true, mut d)
+        }
+        .Option(t) => p.derived(t, true, mut d),
+        .Array { of, .. } => p.derived(of, true, mut d),
+        .Map { key, value } => {
+            d.copy = false
+            d.eq = false
+        }
+        .Tuple(ts) => {
+            if ts.len() == 1 || ts.len() > 6 { d.eq = false }
+            for t in ts { p.derived(t, true, mut d) }
+        }
+        .Result { ok, err } => {
+            if ok is .Some(t) { p.derived(t, true, mut d) }
+            if err is .Some(t) { p.derived(t, true, mut d) }
+        }
+        .Named(n) => match p.wit.types[n].body {
+            .Alias(t) => p.derived(t, inside, mut d),
+            .Record(fs) => for f in fs { p.derived(f.ty, false, mut d) },
+            .Variant(cs) => for c in cs { if c.ty is .Some(t) { p.derived(t, false, mut d) } },
+            _ => {}
+        },
+        .Own(_) | .Borrow(_) | .Stream(_) | .Future(_) => {
+            d.copy = false
+            d.eq = false
+        }
+        _ => {}
+    }
+}
+
+priv fn Plan.derives(p: Plan, n: u64) -> str {
+    let d = Derived {}
+    p.derived(.Named(n), false, mut d)
+    let names: Vec<str> = []
+    if d.copy { names.push("Copy") }
+    if d.eq { names.push("Eq, Show") }
+    if names.is_empty() { "" } else { "@derive(${std.text.join(names, ", ")})\n" }
+}
+
+/// A struct or an enum for a type.
+priv fn Plan.define(p: Plan, n: u64, side: Side) -> str {
+    let t = p.wit.types[n]
+    let own = p.own_resources(.Named(n), side)
+    let args = if own.is_empty() { "" } else { "<${std.text.join([pascal(p.wit.types[r].name) for r in own], ", ")}>" }
+    let head = "\n${doc_lines(t.docs, "", t.gate)}${p.derives(n)}pub "
+    let name = "${pascal(t.name)}$args"
+    match t.body {
+        .Record(fs) => {
+            let out = "${head}struct $name {\n"
+            for f in fs { out.push("${doc_lines(f.docs, "    ")}    ${snake(f.name)}: ${p.blood_type(f.ty, side, if p.wit.lends(f.ty) { .Lent } else { .Owned }, true)}\n") }
+            "$out}\n"
+        }
+        .Flags(fs) => {
+            let out = "${head}struct $name {\n"
+            for f in fs { out.push("${doc_lines(f.docs, "    ")}    ${snake(f.name)}: bool = false\n") }
+            "$out}\n"
+        }
+        .Enum(cs) => {
+            let out = "${head}enum $name {\n"
+            for c in cs { out.push("${doc_lines(c.docs, "    ")}    ${pascal(c.name)}\n") }
+            "$out}\n"
+        }
+        .Variant(cs) => {
+            let out = "${head}enum $name {\n"
+            for c in cs {
+                let value = if c.ty is .Some(ty) { "(${p.blood_type(ty, side, if p.wit.lends(ty) { .Lent } else { .Owned }, true)})" } else { "" }
+                out.push("${doc_lines(c.docs, "    ")}    ${pascal(c.name)}$value\n")
+            }
+            "$out}\n"
+        }
+        _ => "",
+    }
+}
+
+/// The parameters of a function with their types, as a declaration has them.
+fn Plan.given(p: Plan, f: Function, side: Side) -> str {
+    let names = param_names(f)
+    std.text.join([p.param(names[i], f.params[i].ty, side) for i in 0..names.len()], ", ")
+}
+
+/// The handle of a resource that comes from outside, and its functions.
+priv fn Plan.handle(p: Plan, n: u64, u: Unit) -> str {
+    let t = p.wit.types[n]
+    let name = pascal(t.name)
+    let whole = p.type_name(n, .Import)
+    let service = p.service(u)
+    let out = "\n${doc_lines(t.docs, "", t.gate)}pub linear struct $name { priv handle: u32 }\n"
+    out.push("/// For the generated code, and for a layer that stands in for the outside in a test.\n")
+    out.push("pub fn $name.from_handle(handle: u32) -> $whole { $whole { handle } }\npub fn $name.handle(this: $whole) -> u32 { this.handle }\n")
+    out.push("pub fn $name.into_handle(move this: $whole) -> u32 {\n    let $whole { handle } = move this\n    handle\n}\n")
+    let names = p.names(u)
+    let operations = p.operations(u)
+    let started = p.started(u)
+    let taken: Set<str> = []
+    for i in 0..names.len() { if u.functions[i].resource() == .Some(n) { let _ = taken.insert(names[i].clone()) } }
+    for i in 0..u.functions.len() {
+        let f = u.functions[i]
+        if f.resource() != .Some(n) { continue }
+        let params = param_names(f)
+        let given = p.given(f, .Import)
+        let passed = std.text.join([if p.wit.owns(f.params[k].ty) { "move ${params[k]}" } else { params[k].clone() } for k in 0..params.len()], ", ")
+        let fails = if p.outcome(f, .Import).error is .Some(_) { "?" } else { "" }
+        out.push("${doc_lines(f.docs, "", f.gate)}pub fn $name.${names[i]}($given)${p.returns(f, .Import, service)} { $service.${operations[i]}($passed)$fails }\n")
+        if started[i] is .Some(s) {
+            let start = unique(mut taken, bare_words("start_${names[i]}"))
+            out.push("/// Starts it without waiting for the result.\npub fn $name.$start($given) -> ${s.ty} needs { $service } { $service.${s.start}($passed) }\n")
+        }
+    }
+    let own = p.resources(u)
+    for k in 0..own.len() {
+        if own[k] == n { out.push("/// Gives it up.\npub fn $name.drop(move this: $whole) needs { $service } { $service.${operations[u.functions.len() + k]}(move this) }\n") }
+    }
+    out
+}
+
+/// The interface that the functions of an import make up.
+priv fn Plan.declare(p: Plan, u: Unit) -> str {
+    let service = p.service(u)
+    let docs = if u.interface is .Some(i) { p.wit.interfaces[i].docs.clone() } else { "What the world gives directly." }
+    let out = "\n${doc_lines(docs, "")}pub service ${after_dot(service)} {\n"
+    let operations = p.operations(u)
+    let started = p.started(u)
+    for i in 0..u.functions.len() {
+        let f = u.functions[i]
+        let given = p.given(f, .Import)
+        out.push("${doc_lines(f.docs, "    ", f.gate)}    fn ${operations[i]}($given)${p.returns(f, .Import, "")}\n")
+        if started[i] is .Some(s) {
+            out.push("    /// Starts it without waiting for the result.\n    fn ${s.start}($given) -> ${s.ty}\n")
+            out.push("    fn ${s.finish}(move call: ${s.ty})${p.returns(f, .Import, "")}\n    fn ${s.cancel}(move call: ${s.ty})${p.maybe(f.result)}\n")
+        }
+    }
+    let own = p.resources(u)
+    for k in 0..own.len() { out.push("    fn ${operations[u.functions.len() + k]}(move this: ${p.type_name(own[k], .Import)})\n") }
+    "$out}\n"
+}
+
+/// The package that a program and its tests use: types, and a service for each import.
+fn Plan.types(p: Plan) -> str {
+    let pages = Pages {}
+    let w = p.wit.worlds[p.world]
+    pages.describe(p.root, doc_lines(w.docs, ""))
+    for u in p.units {
+        if u.side == .Export || (u.functions.is_empty() && p.resources(u).is_empty()) { continue }
+        let service = p.service(u)
+        pages.write(before_dot(service), p.declare(u))
+    }
+    if p.has_async() { pages.write(p.root, p.async_types()) }
+    for u in p.units { if u.side == .Import { pages.write(dotted(p.root, u.path), p.call_types(u)) } }
+    for e in w.imports { if e.item is .Type(n) && !(p.wit.types[n].body is .Resource) { pages.write(p.root, p.define(n, .Import)) } }
+    for u in p.units {
+        if u.side == .Import { for r in p.resources(u) { pages.write(dotted(p.root, u.path), p.handle(r, u)) } }
+        let .Some(i) = u.interface else { continue }
+        let place = dotted(p.root, u.path)
+        let twice = u.side == .Export && p.imported.contains(i)
+        if twice { place = dotted(dotted(p.root, "exports"), u.path) }
+        pages.describe(place, doc_lines(p.wit.interfaces[i].docs, ""))
+        for (_, n) in p.wit.interfaces[i].types {
+            if twice && p.own_resources(.Named(n), .Export).is_empty() { continue }
+            pages.write(place, p.define(n, u.side))
+        }
+    }
+    pages.text()
+}
+
+/// The functions and types that the user's package has to have, without what they do.
+fn Plan.stubs(p: Plan) -> str {
+    let pages = Pages {}
+    let w = p.wit.worlds[p.world]
+    pages.describe(p.user, doc_lines(w.docs, ""))
+    for u in p.units {
+        if u.side == .Import { continue }
+        let place = dotted(p.user, u.path)
+        if u.interface is .Some(i) { pages.describe(place, doc_lines(p.wit.interfaces[i].docs, "")) }
+        for r in p.resources(u) {
+            let name = pascal(p.wit.types[r].name)
+            pages.write(place, "\n${doc_lines(p.wit.types[r].docs, "")}pub struct $name {}\n\npub fn $name.drop(move this: $place.$name${if p.state.is_empty() { "" } else { ", mut state: ${p.state}" }}) {}\n")
+        }
+        let names = p.names(u)
+        for i in 0..names.len() {
+            let f = u.functions[i]
+            let owner = if f.resource() is .Some(r) { "${pascal(p.wit.types[r].name)}." } else { "" }
+            let params = param_names(f)
+            let owned = ["move ${params[k]}" for k in 0..params.len() if p.wit.owns(f.params[k].ty)]
+            let used = if owned.len() == 1 { owned[0].clone() } else { "(${std.text.join(owned, ", ")})" }
+            let given = [p.param(params[k], f.params[k].ty, u.types_from()) for k in 0..params.len()]
+            if !p.state.is_empty() {
+                given.push("mut state: ${p.state}")
+                let from: u64 = if f.kind is .Method(_) { 1 } else { 0 }
+                for k in from..given.len() - 1 { given.swap(k, given.len() - 1) }
+            }
+            let returns = p.returns(f, u.types_from(), "")
+            if p.replies_with(u, f) {
+                given.push("reply: ${p.reply_type(f, u.types_from())}")
+                returns = ""
+            }
+            pages.write(place, "\n${doc_lines(f.docs, "", f.gate)}pub fn $owner${names[i]}(${std.text.join(given, ", ")})$returns { ${p.user}.missing($used) }\n")
+        }
+    }
+    if !p.state.is_empty() { pages.write(p.user, "\n/// What lasts from one call to the next.\npub struct ${after_dot(p.state)} {}\n\npub fn ${after_dot(p.state)}.new() -> ${p.state} { ${p.state} {} }\n") }
+    pages.write(p.user, "\n/// Stops the program. Nothing should call it once everything is written.\nfn missing<T: ?Discard, R: ?Discard>(move x: T) -> R requires false { missing<T, R>(move x) }\n")
+    pages.text()[NOTE.len() + 1..].clone()
+}

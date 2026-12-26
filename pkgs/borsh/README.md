@@ -9,10 +9,10 @@ blood pkg add github:mizchi/blood_libs@borsh-v0.1.1 --path pkgs/borsh
 ```
 
 ```blood
-let out: Vec<u8> = []
-out.push_u16_le(258)
-borsh.push_str(mut out, "né")
-let r = borsh.Reader.new(out)
+let w = borsh.Writer.new()
+w.u16(258)
+w.str("né")
+let r = borsh.Reader.new(w.finish())
 r.u16()? // => 258
 r.str()? // => "né"
 r.finish()?
@@ -25,13 +25,13 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `read` | 1,000 records | `borsh` 1.9.0 | 2.67 |
-| `write` | 1,000 records | `borsh` 1.9.0 | 0.36 |
+| `read` | 1,000 records | `borsh` 1.9.0 | 3.00 |
+| `write` | 1,000 records | `borsh` 1.9.0 | 0.60 |
 <!-- /speed -->
 
 ## Differences from the crate
 
-Instead of deriving, values are written and read one at a time.
+Instead of deriving, values are written and read one at a time. To append single values to a `Vec<u8>` you already have, there are `push_str`, `push_bool` and the like. `Writer` is about twice as fast.
 
 ## Licence
 
