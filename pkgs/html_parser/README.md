@@ -24,7 +24,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | A page of 40 KiB | `html5ever` 0.39.0 | 2.10 |
+| `parse` | A page of 40 KiB | `html5ever` 0.39.0 | 2.11 |
 <!-- /speed -->
 
 ## Differences from the crates

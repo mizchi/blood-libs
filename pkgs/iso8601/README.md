@@ -39,7 +39,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | 1,000 moments | `ixdtf` 0.6.7 | 0.92 |
+| `parse` | 1,000 moments | `ixdtf` 0.6.7 | 0.91 |
 <!-- /speed -->
 
 ## Licence

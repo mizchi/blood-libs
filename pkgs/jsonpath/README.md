@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `query` | Three queries on 300 records | `jsonpath-rust` 1.0.13 | 6.25 |
+| `query` | Three queries on 300 records | `jsonpath-rust` 1.0.13 | 6.21 |
 <!-- /speed -->
 
 ## Differences from the crate

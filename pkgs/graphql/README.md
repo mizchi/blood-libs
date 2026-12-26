@@ -21,8 +21,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | 150 queries, 30 KiB | `graphql-parser` 0.4.1 | 3.02 |
-| `print` | 150 queries, 30 KiB | `graphql-parser` 0.4.1 | 0.97 |
+| `parse` | 150 queries, 30 KiB | `graphql-parser` 0.4.1 | 2.98 |
+| `print` | 150 queries, 30 KiB | `graphql-parser` 0.4.1 | 1.00 |
 <!-- /speed -->
 
 ## Differences from the crate

@@ -20,8 +20,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `decode` | 64 KiB in many scripts | `cesu8` 1.1.0 | 4.56 |
-| `encode` | 64 KiB in many scripts | `cesu8` 1.1.0 | 1.76 |
+| `decode` | 64 KiB in many scripts | `cesu8` 1.1.0 | 4.55 |
+| `encode` | 64 KiB in many scripts | `cesu8` 1.1.0 | 1.77 |
 <!-- /speed -->
 
 ## Licence

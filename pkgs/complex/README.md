@@ -21,8 +21,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `arithmetic` | 10,000 steps of z * w + c, then a division | `num-complex` 0.4.6 | 0.98 |
-| `exp` | exp and ln of 1,000 numbers | `num-complex` 0.4.6 | 0.86 |
+| `arithmetic` | 10,000 steps of z * w + c, then a division | `num-complex` 0.4.6 | 0.97 |
+| `exp` | exp and ln of 1,000 numbers | `num-complex` 0.4.6 | 0.85 |
 <!-- /speed -->
 
 ## Differences from the crate

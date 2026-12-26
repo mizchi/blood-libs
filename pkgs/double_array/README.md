@@ -21,8 +21,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `build` | Build a double array of 4,000 paths | `yada` 0.7.0 | 8.70 |
-| `get` | Look up 4,000 paths | `yada` 0.7.0 | 0.98 |
+| `build` | Build a double array of 4,000 paths | `yada` 0.7.0 | 8.65 |
+| `get` | Look up 4,000 paths | `yada` 0.7.0 | 0.99 |
 | `prefixes` | Find the words at every place of 10 kB of text | `yada` 0.7.0 | 1.66 |
 <!-- /speed -->
 

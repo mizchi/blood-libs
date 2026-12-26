@@ -21,8 +21,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `parse` | 300 records | `ron` 0.12.3 | 3.38 |
-| `print` | 300 records | `ron` 0.12.3 | 1.95 |
+| `parse` | 300 records | `ron` 0.12.3 | 3.46 |
+| `print` | 300 records | `ron` 0.12.3 | 2.01 |
 <!-- /speed -->
 
 ## Differences from the crate

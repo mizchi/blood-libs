@@ -32,8 +32,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `camel` | 1,000 names to UpperCamelCase | `heck` 0.5.0 | 3.66 |
-| `snake` | 1,000 names to snake_case | `heck` 0.5.0 | 3.26 |
+| `camel` | 1,000 names to UpperCamelCase | `heck` 0.5.0 | 3.76 |
+| `snake` | 1,000 names to snake_case | `heck` 0.5.0 | 3.36 |
 <!-- /speed -->
 
 ## Differences from the crate

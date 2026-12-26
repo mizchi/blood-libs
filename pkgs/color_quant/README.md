@@ -23,7 +23,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `learn` | 256 colours for 128 x 128 pixels | `color_quant` 1.1.0 | 1.34 |
+| `learn` | 256 colours for 128 x 128 pixels | `color_quant` 1.1.0 | 1.35 |
 <!-- /speed -->
 
 ## Differences from the crate

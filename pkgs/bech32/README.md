@@ -21,8 +21,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `decode` | 200 keys of 32 bytes | `bech32` 0.12.0 | 2.05 |
-| `encode` | 200 keys of 32 bytes | `bech32` 0.12.0 | 2.28 |
+| `decode` | 200 keys of 32 bytes | `bech32` 0.12.0 | 2.06 |
+| `encode` | 200 keys of 32 bytes | `bech32` 0.12.0 | 2.20 |
 <!-- /speed -->
 
 ## Differences from the crate
