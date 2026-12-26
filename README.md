@@ -26,7 +26,7 @@ To add one to your project, name its tag and its folder. The packages it needs f
 blood pkg add github:mizchi/blood_libs@heck-v0.1.1 --path pkgs/heck
 ```
 
-**Packages that depend on each other, directly or through another package, are released together with one version.** Blood does not accept two packages that bring the same dependency from different commits, even if its contents are the same. So when you use `css` and `html`, for example, take the same version of both. All other packages have versions of their own, and any versions of them can be mixed.
+**Packages that depend on each other, directly or through another package, are released together with one version.** Blood does not accept two packages that bring the same dependency from different commits, even if its contents are the same. So when you use `css` and `html_parser`, for example, take the same version of both. All other packages have versions of their own, and any versions of them can be mixed.
 
 ## My picks
 
@@ -155,7 +155,7 @@ These were not picked by taste. They come from the 3000 most downloaded crates o
 |---|---|
 | Text | [`diagnostic`](pkgs/diagnostic), [`handlebars`](pkgs/handlebars), [`heck`](pkgs/heck), [`inflector`](pkgs/inflector), [`interner`](pkgs/interner), [`natord`](pkgs/natord), [`pretty`](pkgs/pretty), [`roff`](pkgs/roff), [`rope`](pkgs/rope), [`shellexpand`](pkgs/shellexpand), [`shlex`](pkgs/shlex), [`slug`](pkgs/slug), [`strsim`](pkgs/strsim), [`terminfo`](pkgs/terminfo), [`textwrap`](pkgs/textwrap), [`tinytemplate`](pkgs/tinytemplate), [`tree`](pkgs/tree), [`truncate`](pkgs/truncate), [`unescaper`](pkgs/unescaper), [`wildmatch`](pkgs/wildmatch), [`winnow`](pkgs/winnow) |
 | Unicode and languages | [`bidi`](pkgs/bidi), [`caseless`](pkgs/caseless), [`deunicode`](pkgs/deunicode), [`encoding`](pkgs/encoding), [`langid`](pkgs/langid), [`linebreak`](pkgs/linebreak), [`normalization`](pkgs/normalization), [`num_format`](pkgs/num_format), [`security`](pkgs/security), [`segmentation`](pkgs/segmentation), [`stemmer`](pkgs/stemmer), [`stringprep`](pkgs/stringprep), [`ucd`](pkgs/ucd) |
-| Web, HTTP and mail | [`css`](pkgs/css), [`data_url`](pkgs/data_url), [`email`](pkgs/email), [`graphql`](pkgs/graphql), [`html`](pkgs/html), [`http_auth`](pkgs/http_auth), [`http_range`](pkgs/http_range), [`iri`](pkgs/iri), [`linkify`](pkgs/linkify), [`mail`](pkgs/mail), [`mail_word`](pkgs/mail_word), [`multipart`](pkgs/multipart), [`nested_query`](pkgs/nested_query), [`public_suffix`](pkgs/public_suffix), [`selectors`](pkgs/selectors), [`sourcemap`](pkgs/sourcemap), [`structured_fields`](pkgs/structured_fields) |
+| Web, HTTP and mail | [`css`](pkgs/css), [`data_url`](pkgs/data_url), [`email`](pkgs/email), [`graphql`](pkgs/graphql), [`html_parser`](pkgs/html_parser), [`http_auth`](pkgs/http_auth), [`http_range`](pkgs/http_range), [`iri`](pkgs/iri), [`linkify`](pkgs/linkify), [`mail`](pkgs/mail), [`mail_word`](pkgs/mail_word), [`multipart`](pkgs/multipart), [`nested_query`](pkgs/nested_query), [`public_suffix`](pkgs/public_suffix), [`selectors`](pkgs/selectors), [`sourcemap`](pkgs/sourcemap), [`structured_fields`](pkgs/structured_fields) |
 | JSON | [`json5`](pkgs/json5), [`json_canonical`](pkgs/json_canonical), [`json_comments`](pkgs/json_comments), [`json_patch`](pkgs/json_patch), [`json_schema`](pkgs/json_schema), [`jsonpath`](pkgs/jsonpath) |
 | Other data formats | [`bincode`](pkgs/bincode), [`borsh`](pkgs/borsh), [`bson`](pkgs/bson), [`cfb`](pkgs/cfb), [`ini`](pkgs/ini), [`maxminddb`](pkgs/maxminddb), [`plist`](pkgs/plist), [`resolv_conf`](pkgs/resolv_conf), [`rlp`](pkgs/rlp), [`ron`](pkgs/ron), [`scale`](pkgs/scale) |
 | Encodings of bytes | [`bech32`](pkgs/bech32), [`bip39`](pkgs/bip39), [`bs58`](pkgs/bs58), [`cesu8`](pkgs/cesu8), [`cobs`](pkgs/cobs), [`multibase`](pkgs/multibase), [`pretty_hex`](pkgs/pretty_hex), [`quoted_printable`](pkgs/quoted_printable), [`z85`](pkgs/z85) |
@@ -171,7 +171,7 @@ These were not picked by taste. They come from the 3000 most downloaded crates o
 Seven more packages hold parts that these ports share: [`cff`](pkgs/cff), [`http_text`](pkgs/http_text), [`ifd`](pkgs/ifd), [`json_place`](pkgs/json_place), [`json_value`](pkgs/json_value), [`outline`](pkgs/outline) and [`packed`](pkgs/packed). They come along with the packages that need them.
 
 ```blood
-let page = html.parse("<ul><li>1<li class=x>2</ul>")
+let page = html_parser.parse("<ul><li>1<li class=x>2</ul>")
 let found = selectors.select(selectors.parse("li.x")?, page, page.root() ?? 0)
 page.text(found[0]) // "2"
 ```

@@ -62,8 +62,8 @@ The ports do not copy the original APIs. They follow Blood conventions, with def
 | 531 | [`tinytemplate`](pkgs/tinytemplate) | `tinytemplate` | 1.13 | Small templates with only branches and loops |
 | 544 | [`humantime`](pkgs/humantime) | `humantime` | 1.11 | Reads and writes durations such as `1h 30m` |
 | 548 | [`cbc`](pkgs/cipher) | `cipher` | 0.17 | Modes for block ciphers |
-| 564 | [`markup5ever`](pkgs/html) | `html` | 1.97 | Parses HTML into a tree by the same rules as browsers, and writes it back out |
-| 569 | [`html5ever`](pkgs/html) | `html` | 1.97 | Parses HTML into a tree by the same rules as browsers, and writes it back out |
+| 564 | [`markup5ever`](pkgs/html_parser) | `html_parser` | 1.97 | Parses HTML into a tree by the same rules as browsers, and writes it back out |
+| 569 | [`html5ever`](pkgs/html_parser) | `html_parser` | 1.97 | Parses HTML into a tree by the same rules as browsers, and writes it back out |
 | 588 | [`textwrap`](pkgs/textwrap) | `textwrap` | 1.21 | Wraps paragraphs |
 | 596 | [`zopfli`](pkgs/zopfli) | `zopfli` | 0.95 | Takes its time to make Deflate, zlib or gzip data as small as it can |
 | 615 | [`approx`](pkgs/approx) | `approx` | 1.40 | Whether two floating point numbers are about equal |

@@ -89,7 +89,7 @@ Intel Xeon 2.80 GHz (a virtual machine with 4 cores), Ubuntu 24.04, Blood 0.0.23
 | [`hdr`](../pkgs/hdr) `record` | Record 10,000 values, read 4 quantiles | `hdrhistogram` 7.6.0 | 47.4 µs | 32.4 µs | 1.46 |
 | [`heck`](../pkgs/heck) `camel` | 1,000 names to UpperCamelCase | `heck` 0.5.0 | 544 µs | 587 µs | 0.93 |
 | [`heck`](../pkgs/heck) `snake` | 1,000 names to snake_case | `heck` 0.5.0 | 529 µs | 592 µs | 0.89 |
-| [`html`](../pkgs/html) `parse` | A page of 40 KiB | `html5ever` 0.39.0 | 1.03 ms | 521 µs | 1.97 |
+| [`html_parser`](../pkgs/html_parser) `parse` | A page of 40 KiB | `html5ever` 0.39.0 | 1.03 ms | 521 µs | 1.97 |
 | [`http_auth`](../pkgs/http_auth) `parse` | 500 headers | `http-auth` 0.1.10 | 1.07 ms | 455 µs | 2.35 |
 | [`http_range`](../pkgs/http_range) `parse` | 1,000 headers | `http-range-header` 0.4.2 | 147 µs | 142 µs | 1.03 |
 | [`humantime`](../pkgs/humantime) `format` | 1,000 durations | `humantime` 2.4.0 | 351 µs | 263 µs | 1.34 |

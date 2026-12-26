@@ -434,10 +434,10 @@ fn html() {
     let mut names: Vec<(&str, u32, u32)> = html5ever::data::NAMED_ENTITIES.entries().filter(|(_, c)| c.0 != 0).map(|(name, &(a, b))| (*name, a, b)).collect();
     names.sort();
     let list: Vec<String> = names.iter().map(|(name, a, b)| if *b == 0 { format!("{name}={a:x}") } else { format!("{name}={a:x}+{b:x}") }).collect();
-    let mut f = File::new("html", "html5ever");
+    let mut f = File::new("html_parser", "html5ever");
     writeln!(f.0, "\npriv const ENTITIES: Map<str, str> = entities(\"{}\")", list.join(" ")).unwrap();
     println!("  {} names", names.len());
-    f.save("html");
+    f.save("html_parser");
 }
 
 fn deunicode() {
@@ -517,7 +517,7 @@ fn terminfo() {
 
 fn main() {
     let all: Vec<(&str, fn())> = vec![
-        ("html", html), ("ucd", ucd), ("stringprep", stringprep), ("encoding", encodings), ("crc", crc), ("bidi", bidi), ("linebreak", linebreak),
+        ("html_parser", html), ("ucd", ucd), ("stringprep", stringprep), ("encoding", encodings), ("crc", crc), ("bidi", bidi), ("linebreak", linebreak),
         ("segmentation", segmentation), ("normalization", normalization), ("caseless", caseless), ("security", security), ("deunicode", deunicode),
         ("num_format", num_format), ("terminfo", terminfo), ("spdx", spdx),
     ];
