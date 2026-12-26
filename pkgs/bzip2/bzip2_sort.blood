@@ -14,12 +14,16 @@ priv fn transform(data: [u8]) -> (Vec<u8>, u64) requires data.len() > 0 {
     let origin: u64 = 0
     let order = suffixes(turned, 255)
     for row in 0..n {
-        let at = (order[row].to_u64() + first) % n
+        let at = wrapped(order[row].to_u64() + first, n)
         if at == 0 { origin = row }
         last.push(data[if at == 0 { n - 1 } else { at - 1 }])
     }
     (last, origin)
 }
+
+// 2 * n より小さい位置を n で割った余り。
+@inline(always)
+priv fn wrapped(at: u64, n: u64) -> u64 { if at < n { at } else { at - n } }
 
 priv fn least_rotation(s: [u8]) -> u64 {
     let n = s.len()
@@ -27,8 +31,8 @@ priv fn least_rotation(s: [u8]) -> u64 {
     let j: u64 = 1
     let same: u64 = 0
     while i < n && j < n && same < n {
-        let a = s[(i + same) % n]
-        let b = s[(j + same) % n]
+        let a = s[wrapped(i + same, n)]
+        let b = s[wrapped(j + same, n)]
         if a == b {
             same += 1
         } else {
@@ -45,55 +49,63 @@ priv const NONE: u32 = 0xffffffff
 // 接尾辞の並びを、後ろの文字から誘導して作る作業領域(SA-IS)。
 priv struct Induced {
     order: Vec<u32>
-    // 次の接尾辞より小さいもの(S 型)。
-    small: Vec<bool>
+    // 文字の 2 倍に、次の接尾辞より小さいもの(S 型)なら 1 を足したもの。型と文字を一度に読む。
+    typed: Vec<u32>
     // 文字ごとの、大きい型と小さい型の区画の始まり。
     larges: Vec<u32>
     smalls: Vec<u32>
 }
 
-priv fn Induced.run(mut w: Induced, s: [u32], seeds: [u32]) {
-    let n = s.len()
+priv fn Induced.run(mut w: Induced, seeds: [u32]) {
+    let n = w.typed.len()
     for i in 0..n { w.order[i] = NONE }
     let next = w.smalls.clone()
     for d in seeds {
-        let c = s[d.to_u64()].to_u64()
+        let c = (w.typed[d.to_u64()] >> 1).to_u64()
         w.order[next[c].to_u64()] = d
         next[c] += 1
     }
     next = w.larges.clone()
-    let c = s[n - 1].to_u64()
+    let c = (w.typed[n - 1] >> 1).to_u64()
     w.order[next[c].to_u64()] = (n - 1).to_u32()
     next[c] += 1
     for i in 0..n {
         let v = w.order[i]
-        if v == NONE || v == 0 || w.small[(v - 1).to_u64()] { continue }
-        let c = s[(v - 1).to_u64()].to_u64()
+        if v == NONE || v == 0 { continue }
+        let t = w.typed[(v - 1).to_u64()]
+        if t & 1 != 0 { continue }
+        let c = (t >> 1).to_u64()
         w.order[next[c].to_u64()] = v - 1
         next[c] += 1
     }
     next = w.larges.clone()
     for k in 0..n {
         let v = w.order[n - 1 - k]
-        if v == NONE || v == 0 || !w.small[(v - 1).to_u64()] { continue }
+        if v == NONE || v == 0 { continue }
+        let t = w.typed[(v - 1).to_u64()]
+        if t & 1 == 0 { continue }
         // 小さい型の区画は、次の文字の区画の手前から埋める。
-        let c = s[(v - 1).to_u64()].to_u64() + 1
+        let c = (t >> 1).to_u64() + 1
         next[c] -= 1
         w.order[next[c].to_u64()] = v - 1
     }
 }
 
+@overflow(wrap)
 priv fn suffixes(s: [u32], top: u64) -> Vec<u32> requires s.len() > 0 {
     let n = s.len()
     if n == 1 { return [0] }
-    let w = Induced { order: [NONE for _ in 0..n], small: [false for _ in 0..n], larges: [0 for _ in 0..top + 2], smalls: [0 for _ in 0..top + 2] }
-    for k in 1..n {
-        let i = n - 1 - k
-        w.small[i] = if s[i] == s[i + 1] { w.small[i + 1] } else { s[i] < s[i + 1] }
-    }
-    for i in 0..n {
-        let c = s[i].to_u64()
-        if w.small[i] { w.larges[c + 1] += 1 } else { w.smalls[c] += 1 }
+    let w = Induced { order: [NONE for _ in 0..n], typed: [0 for _ in 0..n], larges: [0 for _ in 0..top + 2], smalls: [0 for _ in 0..top + 2] }
+    // 型は文字ごとに変わって読めないので、分岐にせずに数える。
+    let after: u32 = 0
+    for k in 0..n {
+        let c = s[n - 1 - k]
+        // 次の文字と同じなら、型も次と同じ。typed の大小は、そのまま (文字, 型) の大小。
+        let small: u32 = if 2 * c < after { 1 } else { 0 }
+        after = 2 * c + small
+        w.typed[n - 1 - k] = after
+        w.larges[c.to_u64() + 1] += small
+        w.smalls[c.to_u64()] += 1 - small
     }
     for c in 0..top + 1 {
         w.smalls[c] += w.larges[c]
@@ -102,15 +114,19 @@ priv fn suffixes(s: [u32], top: u64) -> Vec<u32> requires s.len() > 0 {
 
     // 小さい型の並びの左端(LMS)だけを先に並べれば、残りは誘導で決まる。
     let index: Vec<u32> = [NONE for _ in 0..n]
-    let lefts: Vec<u32> = []
-    for i in 1..n {
-        if !w.small[i - 1] && w.small[i] {
-            index[i] = lefts.len().to_u32()
-            lefts.push(i.to_u32())
-        }
+    let lefts: Vec<u32> = [0 for _ in 0..n / 2 + 1]
+    let m: u64 = 0
+    let before: u32 = 1
+    for i in 0..n {
+        let small = w.typed[i] & 1
+        let left = small & (before ^ 1)
+        lefts[m] = i.to_u32()
+        index[i] = m.to_u32() | (left - 1)
+        m += left.to_u64()
+        before = small
     }
-    w.run(s, lefts)
-    let m = lefts.len()
+    lefts.truncate(m)
+    w.run(lefts)
     if m == 0 { return w.order }
     let sorted: Vec<u32> = [v for v in w.order if v != NONE && index[v.to_u64()] != NONE]
     let names: Vec<u32> = [0 for _ in 0..m]
@@ -120,7 +136,7 @@ priv fn suffixes(s: [u32], top: u64) -> Vec<u32> requires s.len() > 0 {
         names[index[sorted[i].to_u64()].to_u64()] = name
     }
     let ranks = suffixes(names, name.to_u64())
-    w.run(s, [lefts[r.to_u64()] for r in ranks])
+    w.run([lefts[r.to_u64()] for r in ranks])
     w.order
 }
 

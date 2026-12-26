@@ -5,7 +5,7 @@ Reads the table of what a terminal can do (compiled terminfo), and fills in the 
 A port of the Rust crate [`terminfo`](https://crates.io/crates/terminfo) 0.9.0. Written for [Blood](https://blood-lang.org/) 0.0.23.
 
 ```sh
-blood pkg add github:mizchi/blood_libs@terminfo-v0.1.0 --path pkgs/terminfo
+blood pkg add github:mizchi/blood_libs@terminfo-v0.1.1 --path pkgs/terminfo
 ```
 
 ```blood
@@ -22,8 +22,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `expand` | Move the cursor 200 times, set 200 colours | `terminfo` 0.9.0 | 0.93 |
-| `parse` | One entry with 133 strings | `terminfo` 0.9.0 | 2.76 |
+| `expand` | Move the cursor 200 times, set 200 colours | `terminfo` 0.9.0 | 2.32 |
+| `parse` | One entry with 133 strings | `terminfo` 0.9.0 | 2.58 |
 <!-- /speed -->
 
 ## Differences from the crate

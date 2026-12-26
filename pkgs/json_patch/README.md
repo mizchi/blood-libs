@@ -34,7 +34,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `apply` | 600 changes to 200 records | `json-patch` 4.2.0 | 1.30 |
+| `apply` | 600 changes to 200 records | `json-patch` 4.2.0 | 1.25 |
 | `merge` | One object of 200 members onto another | `json-patch` 4.2.0 | 1.13 |
 <!-- /speed -->
 

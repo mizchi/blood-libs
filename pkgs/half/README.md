@@ -19,7 +19,7 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `from_f32` | 10,000 numbers to binary16 | `half` 2.7.1 | 0.98 |
+| `from_f32` | 10,000 numbers to binary16 | `half` 2.7.1 | 0.99 |
 | `to_f32` | 10,000 numbers from binary16 | `half` 2.7.1 | 0.99 |
 <!-- /speed -->
 

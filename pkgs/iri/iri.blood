@@ -194,13 +194,14 @@ priv fn last_slash(path: str) -> u64 {
 /// Works out the `.` and `..` parts. `hosted` tells whether there is an authority before the path.
 priv fn without_dots(path: str, hosted: bool) -> str {
     let b: [u8] = path
-    // 残す部分の範囲。先頭のもの以外は / から始まる。
-    let kept: Vec<(u64, u64)> = []
+    if !dotted(b) && (hosted || !path.starts_with("//")) { return path.clone() }
+    // 残す部分を並べたもの。先頭のもの以外は / から始まる。
+    let out = std.text.Builder.with_capacity(b.len() + 2)
     let at: u64 = 0
     // 先頭に / の無いパスでは、頭の ./ と ../ はただ取り除く。
     while at < b.len() && b[at] != '/' {
         let end = std.bytes.find_byte(b, at, b.len(), '/')
-        if dots(path[at..end]) == 0 { kept.push((at, end)); at = end; break }
+        if dots(path[at..end]) == 0 { out.push_str_range(path, at, end - at); at = end; break }
         at = std.num.min(end + 1, b.len())
         if at == b.len() || b[at] != '/' { continue }
         break
@@ -209,16 +210,25 @@ priv fn without_dots(path: str, hosted: bool) -> str {
     while at < b.len() {
         let end = std.bytes.find_byte(b, at + 1, b.len(), '/')
         let n = dots(path[at + 1..end])
-        if n == 0 { kept.push((at, end)) }
-        if n == 2 { let _ = kept.try_pop() }
+        if n == 0 { out.push_str_range(path, at, end - at) }
+        if n == 2 { let size = out.len(); while size > 0 { size -= 1; if out.byte(size) == '/' { break } }; out.truncate(size) }
         open = n > 0 && end == b.len()
         at = end
     }
-    let out: str = ""
-    for (from, to) in kept { out.push(path[from..to]) }
-    if open { out.push("/") }
+    if open { out.push_byte('/') }
+    let out = (move out).finish()
     // このままでは // の後がホストに見える。
     if !hosted && out.starts_with("//") { "/.$out" } else { out }
+}
+
+// / で区切った部分に、. か % で始まるものがあるか。
+priv fn dotted(b: [u8]) -> bool {
+    let before: u8 = '/'
+    for c in b {
+        if before == '/' && (c == '.' || c == '%') { return true }
+        before = c
+    }
+    false
 }
 
 /// 1 for `.` and 2 for `..`, also written with `%2e`; 0 for anything else.
@@ -254,7 +264,8 @@ pub fn normalize(i: Iri, unicode: bool = false) -> Iri {
 }
 
 priv fn unescaped(s: view str, unicode: bool) -> str {
-    let out: str = ""
+    if std.bytes.find_byte(s, 0, s.len(), '%') == s.len() { return s.to_owned() }
+    let out = std.text.with_capacity(s.len())
     unescape(s, unicode, false, mut out)
     out
 }
@@ -264,7 +275,7 @@ priv fn unescape(s: view str, unicode: bool, lower: bool, mut out: str) {
     let at: u64 = 0
     loop {
         let from = std.bytes.find_byte(b, at, b.len(), '%')
-        if lower { out.push(http_text.lower(s[at..from])) } else if from > at { out.push(s[at..from]) }
+        if lower { out.push(http_text.lower(s[at..from])) } else if from > at { let plain: view str = s[at..from]; out.push(plain) }
         if from == b.len() { return }
         at = from + 3
         let first = escaped_byte(b, from)
@@ -274,14 +285,17 @@ priv fn unescape(s: view str, unicode: bool, lower: bool, mut out: str) {
         }
         if unicode && first >= 128 {
             let size: u64 = if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
-            let data: Vec<u8> = [first]
-            while data.len() < size && at < b.len() && b[at] == '%' { data.push(escaped_byte(b, at)); at += 3 }
-            let read = std.text.from_utf8_lossy(data)
+            let (data, count) = ([first, 0, 0, 0], 1u64)
+            while count < size && at < b.len() && b[at] == '%' { data[count] = escaped_byte(b, at); count += 1; at += 3 }
+            let read = std.text.from_utf8_lossy(data[..count])
             let c = read.decode_char(0)
-            if read != "\u{fffd}" && c.len == data.len() && is_letter(c.c) { out.push(read); continue }
+            if read != "\u{fffd}" && c.len == count && is_letter(c.c) { out.push(read); continue }
             at = from + 3
         }
-        out.push(std.text.ascii_upper_str(s[from..at].clone()))
+        // 続く 2 文字は、読んだときに 16 進数字と確かめてある。
+        out.push_byte('%')
+        out.push_byte(std.text.ascii_upper(b[from + 1] & 127))
+        out.push_byte(std.text.ascii_upper(b[from + 2] & 127))
     }
 }
 

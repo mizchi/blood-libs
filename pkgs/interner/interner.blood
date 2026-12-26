@@ -20,8 +20,8 @@ pub fn Interner.is_empty(i: Interner) -> bool { i.ends.is_empty() }
 /// The number of the string: the same as before when it is known, otherwise the next one, counting from zero.
 pub fn Interner.intern(mut i: Interner, s: str) -> u32 {
     let hash = hashed(s)
-    let slot = i.seek(s, hash)
-    if i.tags[slot] > 0 { return i.ids[slot] }
+    let (slot, known) = i.seek(s, hash)
+    if known { return slot.to_u32() }
     let id = i.ends.len().to_u32()
     i.text.push(s)
     i.ends.push(i.text.len())
@@ -32,8 +32,8 @@ pub fn Interner.intern(mut i: Interner, s: str) -> u32 {
 
 /// The number of a string that was interned before.
 pub fn Interner.get(i: Interner, s: str) -> Option<u32> {
-    let slot = i.seek(s, hashed(s))
-    if i.tags[slot] > 0 { .Some(i.ids[slot]) } else { .None }
+    let (id, known) = i.seek(s, hashed(s))
+    if known { .Some(id.to_u32()) } else { .None }
 }
 
 pub fn Interner.resolve(i: Interner, id: u32) -> Option<view str> from { i } {
@@ -61,21 +61,21 @@ priv fn mixed(a: u64, b: u64) -> u64 { let p = a.mul_wide(b ^ 0xe7037ed1a0b428db
 @inline
 priv fn tag(hash: u32) -> u8 { (hash >> 25 | 0x80).to_u8() }
 
-// s の入っている枠か、入れるべき空きの枠。
+// すでにある s の番号と true か、入れるべき空きの枠と false。
 @inline @overflow(wrap)
-priv fn Interner.seek(i: Interner, s: str, hash: u32) -> u64 {
+priv fn Interner.seek(i: Interner, s: str, hash: u32) -> (u64, bool) {
     let last = i.tags.len() / 16 - 1
     let group = hash.to_u64() & last
     loop {
         let tags = std.simd.u8x16.load_slice(i.tags, group * 16)
         let same = (tags == tag(hash)).bitmask()
         while same != 0 {
-            let at = group * 16 + same.trailing_zeros().to_u64()
-            if i.holds(i.ids[at].to_u64(), s) { return at }
+            let id = i.ids[group * 16 + same.trailing_zeros().to_u64()].to_u64()
+            if i.holds(id, s) { return (id, true) }
             same &= same - 1
         }
         let free = (tags == 0).bitmask()
-        if free != 0 { return group * 16 + free.trailing_zeros().to_u64() }
+        if free != 0 { return (group * 16 + free.trailing_zeros().to_u64(), false) }
         group = group + 1 & last
     }
 }
@@ -88,7 +88,7 @@ priv fn Interner.holds(i: Interner, id: u64, s: str) -> bool {
     if held.len() != s.len() { return false }
     if s.len() < 8 || s.len() > 32 { return std.bytes.eq(held, s) }
     let (x, y) = (words(held), words(s))
-    (x.0 ^ y.0) | (x.1 ^ y.1) | (x.2 ^ y.2) | (x.3 ^ y.3) == 0
+    ((x.0 ^ y.0) | (x.1 ^ y.1) | (x.2 ^ y.2) | (x.3 ^ y.3)).black_box() == 0
 }
 
 priv fn Interner.grow(mut i: Interner) {

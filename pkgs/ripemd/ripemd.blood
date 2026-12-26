@@ -35,40 +35,31 @@ priv fn mixed(round: u64, x: u32, y: u32, z: u32) -> u32 {
     }
 }
 
-priv fn left(start: [u32; 5], words: [u32; 16]) -> [u32; 5] {
-    let s = start
-    sixteen(mut s, words, LEFT, LEFT_TURNS, LEFT_KEYS[0], 0, 0)
-    sixteen(mut s, words, LEFT, LEFT_TURNS, LEFT_KEYS[1], 16, 1)
-    sixteen(mut s, words, LEFT, LEFT_TURNS, LEFT_KEYS[2], 32, 2)
-    sixteen(mut s, words, LEFT, LEFT_TURNS, LEFT_KEYS[3], 48, 3)
-    sixteen(mut s, words, LEFT, LEFT_TURNS, LEFT_KEYS[4], 64, 4)
-    s
-}
-
-priv fn right(start: [u32; 5], words: [u32; 16]) -> [u32; 5] {
-    let s = start
-    sixteen(mut s, words, RIGHT, RIGHT_TURNS, RIGHT_KEYS[0], 0, 4)
-    sixteen(mut s, words, RIGHT, RIGHT_TURNS, RIGHT_KEYS[1], 16, 3)
-    sixteen(mut s, words, RIGHT, RIGHT_TURNS, RIGHT_KEYS[2], 32, 2)
-    sixteen(mut s, words, RIGHT, RIGHT_TURNS, RIGHT_KEYS[3], 48, 1)
-    sixteen(mut s, words, RIGHT, RIGHT_TURNS, RIGHT_KEYS[4], 64, 0)
-    s
-}
-
+// 左右の列は互いを待たないので、1 段ずつ交互に進める。別々に進めるより、同時に動く計算が増える。
 // 5 語を入れ替える代わりに、名前の方をずらす。15 段で元に戻る。
 @inline(always)
-priv fn sixteen(mut s: [u32; 5], words: [u32; 16], order: [u8; 80], turns: [u8; 80], key: u32, from: u64, f: u64) {
+priv fn sixteen(mut s: [u32; 5], mut t: [u32; 5], words: [u32; 16], round: u64) {
+    let from = 16 * round
+    let (key, other, f, g) = (LEFT_KEYS[round], RIGHT_KEYS[round], round, 4 - round)
     let (a, b, c, d, e) = (s[0], s[1], s[2], s[3], s[4])
+    let (v, w, x, y, z) = (t[0], t[1], t[2], t[3], t[4])
     for k in 0..3 {
         let i = from + 5 * k
-        a = turned(a, mixed(f, b, c, d), words, order[i], key, turns[i], e); c = c.rotate_left(10)
-        e = turned(e, mixed(f, a, b, c), words, order[i + 1], key, turns[i + 1], d); b = b.rotate_left(10)
-        d = turned(d, mixed(f, e, a, b), words, order[i + 2], key, turns[i + 2], c); a = a.rotate_left(10)
-        c = turned(c, mixed(f, d, e, a), words, order[i + 3], key, turns[i + 3], b); e = e.rotate_left(10)
-        b = turned(b, mixed(f, c, d, e), words, order[i + 4], key, turns[i + 4], a); d = d.rotate_left(10)
+        a = turned(a, mixed(f, b, c, d), words, LEFT[i], key, LEFT_TURNS[i], e); c = c.rotate_left(10)
+        v = turned(v, mixed(g, w, x, y), words, RIGHT[i], other, RIGHT_TURNS[i], z); x = x.rotate_left(10)
+        e = turned(e, mixed(f, a, b, c), words, LEFT[i + 1], key, LEFT_TURNS[i + 1], d); b = b.rotate_left(10)
+        z = turned(z, mixed(g, v, w, x), words, RIGHT[i + 1], other, RIGHT_TURNS[i + 1], y); w = w.rotate_left(10)
+        d = turned(d, mixed(f, e, a, b), words, LEFT[i + 2], key, LEFT_TURNS[i + 2], c); a = a.rotate_left(10)
+        y = turned(y, mixed(g, z, v, w), words, RIGHT[i + 2], other, RIGHT_TURNS[i + 2], x); v = v.rotate_left(10)
+        c = turned(c, mixed(f, d, e, a), words, LEFT[i + 3], key, LEFT_TURNS[i + 3], b); e = e.rotate_left(10)
+        x = turned(x, mixed(g, y, z, v), words, RIGHT[i + 3], other, RIGHT_TURNS[i + 3], w); z = z.rotate_left(10)
+        b = turned(b, mixed(f, c, d, e), words, LEFT[i + 4], key, LEFT_TURNS[i + 4], a); d = d.rotate_left(10)
+        w = turned(w, mixed(g, x, y, z), words, RIGHT[i + 4], other, RIGHT_TURNS[i + 4], v); y = y.rotate_left(10)
     }
-    a = turned(a, mixed(f, b, c, d), words, order[from + 15], key, turns[from + 15], e); c = c.rotate_left(10)
+    a = turned(a, mixed(f, b, c, d), words, LEFT[from + 15], key, LEFT_TURNS[from + 15], e); c = c.rotate_left(10)
+    v = turned(v, mixed(g, w, x, y), words, RIGHT[from + 15], other, RIGHT_TURNS[from + 15], z); x = x.rotate_left(10)
     s = [e, a, b, c, d]
+    t = [z, v, w, x, y]
 }
 
 @inline(always)
@@ -95,7 +86,11 @@ pub fn ripemd160(data: [u8]) -> [u8; 20] {
 priv fn folded(h: [u32; 5], data: [u8], at: u64) -> [u32; 5] {
     let words: [u32; 16] = [0; 16]
     for i in 0..16 { words[i] = std.bytes.load_u32_le(data, at + 4 * i) }
-    let a = left(h, words)
-    let b = right(h, words)
+    let (a, b) = (h, h)
+    sixteen(mut a, mut b, words, 0)
+    sixteen(mut a, mut b, words, 1)
+    sixteen(mut a, mut b, words, 2)
+    sixteen(mut a, mut b, words, 3)
+    sixteen(mut a, mut b, words, 4)
     [h[1] + a[2] + b[3], h[2] + a[3] + b[4], h[3] + a[4] + b[0], h[4] + a[0] + b[1], h[0] + a[1] + b[2]]
 }

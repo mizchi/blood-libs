@@ -19,8 +19,8 @@ How fast the port is when the crate is 1: above 1 it is faster, below 1 slower. 
 
 | | What is measured | Crate | Speed |
 | --- | --- | --- | ---: |
-| `encode` | 200 phrases of 24 words | `bip39` 3.0.0 | 4.55 |
-| `seed` | One seed, 2,048 rounds of HMAC-SHA-512 | `bip39` 3.0.0 | 1.08 |
+| `encode` | 200 phrases of 24 words | `bip39` 3.0.0 | 2.08 |
+| `seed` | One seed, 2,048 rounds of HMAC-SHA-512 | `bip39` 3.0.0 | 1.20 |
 <!-- /speed -->
 
 ## Differences from the crate

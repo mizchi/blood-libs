@@ -217,6 +217,13 @@ priv fn fill(mut v: Vec<u64>, n: u64) {
 | A list of children for each node, pushed on a stack | All nodes in one list in the order they are visited, each with the index of its end | `pretty` | 0.6 → 1.0 times the speed of the crate |
 | Making a lower-case copy of a name and then looking for it | Look first, and copy only if the text has capitals | `selectors` | 0.6 → 1.1 times the speed of the crate |
 | Reading a whole record to use one field | A function that takes the path to the field and skips the rest | `maxminddb` | 0.35 → 1.1 times the speed of the crate |
+| `if c >= 'a' && c <= 'z' { … } else if …` to get the value of a digit | A `const` table with 256 entries, and one value in it that means "not a digit" | `sourcemap` | 238 → 119 µs |
+| An enum that can own a `Vec`, cloned onto a stack | A `Copy` enum that holds the index of the parameter | `terminfo` | 223 → 80 µs |
+| One pass over all the results for each level | Four levels in one pass, so that each result is loaded and stored a quarter as often | `ndarray` | 12.3 → 8.3 µs |
+| `let work: [T; 64] = […]` in a function called for every step | An array the caller makes once and passes as `mut` | `smawk` | 154 → 137 µs |
+| `map.remove(key)` and then `map.insert(key, …)` | Only the `insert`, which overwrites | `rangemap` | 975 → 866 µs |
+| `if lo < a.lo { 1 } else { 0 }` to carry into the upper half | `a.lo.carrying_add(b.lo, false)` | `rng` | 21.4 → 19.4 µs |
+| A sum for each of several tables | All sums in one `u64`, 10 bits each, when they are known to fit | `bzip2` | 11.0 → 10.0 ms |
 
 **A closure is only free when it is inlined.** Passed to a generic function that is used in two places of the program, it becomes a call through a pointer: 1.5–2 ns per element, against less than 0.5 ns. The same happens when a closure is called from inside another closure.
 
