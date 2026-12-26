@@ -70,8 +70,8 @@ pub fn RankBits.rank1(b: RankBits, i: u64) -> u64 requires i <= b.len {
     if i == b.len { return b.ones }
     let word = i / 64
     let at = i / 512 * 2
-    // 区画の先頭の語では、9 ビットの桁の外を読んで 0 になる。
-    b.counts[at] + (b.counts[at + 1] >> ((word & 7) + 7 & 7) * 9 & 511 & if word & 7 == 0 { 0 } else { 511 }) + (b.words[word] & (1u64 << i % 64) - 1).popcount()
+    // 区画の先頭の語では、7 つの桁の外にある最上位の 1 ビットを読んで 0 になる。
+    b.counts[at] + (b.counts[at + 1] >> ((word & 7) + 7 & 7) * 9 & 511) + (b.words[word] & (1u64 << i % 64) - 1).popcount()
 }
 /// The number of zeros before place `i`. `i` may be the length.
 @inline
@@ -81,6 +81,10 @@ pub fn RankBits.rank0(b: RankBits, i: u64) -> u64 requires i <= b.len { i - b.ra
 pub fn RankBits.select1(b: RankBits, k: u64) -> Option<u64> { if k < b.ones { .Some(place_of(b, k, true)) } else { .None } }
 /// The place of the zero that has `k` zeros before it.
 pub fn RankBits.select0(b: RankBits, k: u64) -> Option<u64> { if k < b.len - b.ones { .Some(place_of(b, k, false)) } else { .None } }
+
+// 9 ビットの桁を 7 つ並べた、どの桁も 1 の数と、i 番目の桁が 64 * (i + 1) の数。
+const STEP: u64 = 0x0040_2010_0804_0201
+const ALL: u64 = 64 << 0 | 128 << 9 | 192 << 18 | 256 << 27 | 320 << 36 | 384 << 45 | 448 << 54
 
 @inline(always) @overflow(wrap)
 priv fn place_of(b: RankBits, k: u64, one: bool) -> u64 {
@@ -93,13 +97,11 @@ priv fn place_of(b: RankBits, k: u64, one: bool) -> u64 {
     }
     let left = k - if one { b.counts[2 * low] } else { 512 * low - b.counts[2 * low] }
     let inside = b.counts[2 * low + 1]
-    // 区画の中の語を選ぶ。i 番目の桁には、i + 1 番目の語の手前までの数がある。
-    let (word, before) = (0u64, 0u64)
-    for i in 0u64..7 {
-        let n = inside >> 9 * i & 511
-        if !one { n = 64 * (i + 1) - n }
-        if n <= left { word = i + 1; before = n }
-    }
+    // 区画の中の語を選ぶ。i 番目の桁には、i + 1 番目の語の手前までの数がある。left 以下の桁の数が、語の番号になる。
+    if !one { inside = ALL - inside }
+    let all = left * STEP
+    let word = (((all & ~inside) | ~(all ^ inside) & (all | 256 * STEP) - (inside & 255 * STEP)) & 256 * STEP).popcount()
+    let before = inside >> (word + 7 & 7) * 9 & 511
     let at = 8 * low + word
     64 * at + nth(if one { b.words[at] } else { ~b.words[at] }, left - before)
 }
@@ -114,8 +116,9 @@ priv fn nth(x: u64, k: u64) -> u64 {
     // 足し上げた数が k 以下のバイトの数が、答えのあるバイトの番号になる。
     let at = ((k * 0x0101_0101_0101_0101 | 0x8080_8080_8080_8080) - s & 0x8080_8080_8080_8080).popcount() * 8
     let (left, byte) = (k - (s << 8 >> at & 255), x >> at & 255)
-    for _ in 0..left { byte &= byte - 1 }
-    at + byte.trailing_zeros()
+    // バイトの中の 1 ビットずつを 8 つのバイトに広げ、同じように足し上げて数える。
+    let bits = ((byte * 0x0101_0101_0101_0101 & 0x8040_2010_0804_0201) + 0x7f7f_7f7f_7f7f_7f7f >> 7 & 0x0101_0101_0101_0101) * 0x0101_0101_0101_0101
+    at + ((left * 0x0101_0101_0101_0101 | 0x8080_8080_8080_8080) - bits & 0x8080_8080_8080_8080).popcount()
 }
 
 /// The first one at or after place `i`.

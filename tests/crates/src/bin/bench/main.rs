@@ -7,6 +7,7 @@ mod formats;
 mod input;
 mod media;
 mod strings;
+mod structures;
 mod web;
 
 pub use input::*;
@@ -173,7 +174,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let samples = args.next().and_then(|n| n.parse().ok()).expect("samples");
     let only: Vec<String> = args.collect();
-    for bench in [basic::all(), crypto::all(), data::all(), formats::all(), strings::all(), media::all(), web::all()].into_iter().flatten() {
+    for bench in [basic::all(), crypto::all(), data::all(), formats::all(), strings::all(), structures::all(), media::all(), web::all()].into_iter().flatten() {
         let package = bench.name.split('.').next().unwrap();
         if only.is_empty() || only.iter().any(|o| o == package || o == bench.name) {
             println!("{}", measure(&bench, samples));

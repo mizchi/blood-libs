@@ -80,15 +80,17 @@ pub fn Grid.insert_row<T>(mut g: Grid<T>, at: u64, move row: Vec<T>) requires !r
 pub fn Grid.insert_col<T: Storable>(mut g: Grid<T>, at: u64, move col: Vec<T>) requires !col.is_empty() && (g.rows == 0 || col.len() == g.rows) && at <= g.cols {
     let (rows, cols) = (col.len(), g.cols)
     let old = std.mem.replace(mut g.cells, Vec.with_capacity(rows * (cols + 1)))
-    // 後ろから取り出せるように、どちらも逆順にする。
-    old.reverse()
+    // 1 行に 1 つずつ、後ろから取り出す。
     col.reverse()
-    for _ in 0..rows {
-        for c in 0..cols + 1 {
-            if c == at { if (try col.pop()) is .Ok(x) { g.cells.push(move x) } }
-            if c < cols && (try old.pop()) is .Ok(x) { g.cells.push(move x) }
-        }
+    let left = at
+    for x in move old {
+        if left == 0 { if (try col.pop()) is .Ok(new) { g.cells.push(move new) }; left = cols }
+        left -= 1
+        g.cells.push(move x)
     }
+    // 右の端に足すときは最後の 1 つが、空の表では列の全体が残っている。
+    col.reverse()
+    g.cells.append_move(move col)
     g.rows = rows
     g.cols = cols + 1
 }
@@ -122,27 +124,41 @@ pub fn Grid.remove_col<T: Storable>(mut g: Grid<T>, at: u64) -> Option<Vec<T>> {
     .Some(out)
 }
 
-/// Turns rows into columns.
-pub fn Grid.transpose<T: Clone + Storable>(mut g: Grid<T>) {
+// 行と列を入れ替える。up なら上下を、back なら左右を、さらに逆にする。
+@overflow(wrap)
+priv fn Grid.turn<T: Clone + Storable>(mut g: Grid<T>, up: bool, back: bool) {
     let (rows, cols) = (g.rows, g.cols)
-    let old = std.mem.replace(mut g.cells, Vec.with_capacity(rows * cols))
+    let turned: Vec<T> = g.cells.clone()
+    let (from, to) = (g.cells.view_of(), turned.view_of_mut())
     // 大きな表では、続けて触る行を 32 までにし、同じ行が何度もメモリへ追い出されないようにする。
-    let turned: Vec<T> = old.clone()
     for top in 0..(rows + 31) / 32 {
-        for c in 0..cols { for r in 32 * top..std.num.min(32 * top + 32, rows) { turned[c * rows + r] = old[r * cols + c].clone() } }
+        for c in 0..cols {
+            let line = rows * if up { cols - 1 - c } else { c }
+            for r in 32 * top..std.num.min(32 * top + 32, rows) { to[line + if back { rows - 1 - r } else { r }] = from[r * cols + c].clone() }
+        }
     }
     g.cells = move turned
     g.rows = cols
     g.cols = rows
 }
+/// Turns rows into columns.
+pub fn Grid.transpose<T: Clone + Storable>(mut g: Grid<T>) { g.turn(false, false) }
 /// Mirrors left and right.
-pub fn Grid.flip_cols<T>(mut g: Grid<T>) { for r in 0..g.rows { for c in 0..g.cols / 2 { g.cells.swap(r * g.cols + c, (r + 1) * g.cols - 1 - c) } } }
+@overflow(wrap)
+pub fn Grid.flip_cols<T>(mut g: Grid<T>) {
+    let (n, cells) = (g.cols, g.cells.view_of_mut())
+    for r in 0..g.rows { for c in 0..n / 2 { cells.swap(r * n + c, (r + 1) * n - 1 - c) } }
+}
 /// Mirrors top and bottom.
-pub fn Grid.flip_rows<T>(mut g: Grid<T>) { for r in 0..g.rows / 2 { for c in 0..g.cols { g.cells.swap(r * g.cols + c, (g.rows - 1 - r) * g.cols + c) } } }
+@overflow(wrap)
+pub fn Grid.flip_rows<T>(mut g: Grid<T>) {
+    let (n, cells) = (g.cols, g.cells.view_of_mut())
+    for r in 0..g.rows / 2 { for c in 0..n { cells.swap(r * n + c, (g.rows - 1 - r) * n + c) } }
+}
 /// Turns the table a quarter to the left.
-pub fn Grid.rotate_left<T: Clone + Storable>(mut g: Grid<T>) { g.transpose(); g.flip_rows() }
+pub fn Grid.rotate_left<T: Clone + Storable>(mut g: Grid<T>) { g.turn(true, false) }
 /// Turns the table a quarter to the right.
-pub fn Grid.rotate_right<T: Clone + Storable>(mut g: Grid<T>) { g.transpose(); g.flip_cols() }
+pub fn Grid.rotate_right<T: Clone + Storable>(mut g: Grid<T>) { g.turn(false, true) }
 /// Turns the table upside down.
 pub fn Grid.rotate_half<T>(mut g: Grid<T>) { g.cells.reverse() }
 pub fn Grid.fill<T: Clone>(mut g: Grid<T>, value: T) { std.slice.fill(mut g.cells.view_of_mut(), value) }

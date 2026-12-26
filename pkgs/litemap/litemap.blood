@@ -24,18 +24,22 @@ pub fn LiteMap.keys_view<K, V>(m: LiteMap<K, V>) -> [K] from { m } { m.keys.view
 pub fn LiteMap.values_view<K, V>(m: LiteMap<K, V>) -> [V] from { m } { m.values.view_of() }
 
 // 鍵のある場所と true か、入れるべき場所と false。後ろへ足していく使い方が多いので、最後の鍵を先に見る。
+@overflow(wrap)
 priv fn LiteMap.seek<K: Ord, V>(m: LiteMap<K, V>, key: K) -> (u64, bool) {
-    let (from, to) = (0u64, m.keys.len())
-    if to > 0 && key > m.keys[to - 1] { return (to, false) }
-    while from < to {
-        let middle = (from + to) / 2
-        match m.keys[middle].cmp(key) {
-            .Less => from = middle + 1
-            .Equal => return (middle, true)
-            .Greater => to = middle
-        }
+    let (keys, at, n) = (m.keys.view_of(), 0u64, m.keys.len())
+    if n == 0 || key > keys[n - 1] { return (n, false) }
+    // どちらへ進むかは予測できないので、分岐ではなく足す数で選ぶ。black_box がないと、最適化で分岐に戻る。
+    while n > 1 {
+        let half = n / 2
+        let go = (if keys[at + half] > key { 0u64 } else { 1u64 }).black_box()
+        at += half & 0 - go
+        n -= half
     }
-    (from, false)
+    match keys[at].cmp(key) {
+        .Less => (at + 1, false)
+        .Equal => (at, true)
+        .Greater => (at, false)
+    }
 }
 
 /// Where the key is in `keys_view()`.
@@ -76,10 +80,15 @@ pub fn LiteMap.insert_new<K: Ord + Storable, V: Storable>(mut m: LiteMap<K, V>, 
 }
 
 priv fn LiteMap.put<K: Storable, V: Storable>(mut m: LiteMap<K, V>, at: u64, move key: K, move value: V) {
-    let n = m.keys.len()
-    m.keys.push(move key)
-    m.values.push(move value)
-    for i in 0..n - at { m.keys.swap(n - i - 1, n - i); m.values.swap(n - i - 1, n - i) }
+    shift(mut m.keys, at, move key)
+    shift(mut m.values, at, move value)
+}
+
+// at に入れ、その後ろを 1 つずつずらす。Vec.insert の入れ替えより、手元の 1 つを順に置いていく方が速い。
+priv fn shift<T: Storable>(mut all: Vec<T>, at: u64, move x: T) {
+    let (held, xs) = (move x, all.view_of_mut())
+    for i in at..xs.len() { held = std.mem.replace(mut xs[i], move held) }
+    all.push(move held)
 }
 
 pub fn LiteMap.remove<K: Ord, V>(mut m: LiteMap<K, V>, key: K) -> Option<V> {

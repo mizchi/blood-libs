@@ -124,23 +124,29 @@ priv fn SegmentTree.pull<T: Monoid>(mut t: SegmentTree<T>, i: u64) {
     t.nodes[i] = move joined
 }
 
+@overflow(wrap)
 pub fn SegmentTree.set<T: Monoid>(mut t: SegmentTree<T>, i: u64, move x: T) requires i < t.len {
     let at = t.size + i
-    t.nodes[at] = move x
-    while at > 1 { at /= 2; t.pull(at) }
+    let nodes = t.nodes.view_of_mut()
+    nodes[at] = move x
+    while at > 1 {
+        at /= 2
+        let joined = Monoid.join(nodes[2 * at], nodes[2 * at + 1])
+        nodes[at] = move joined
+    }
 }
 
 /// All values from `from` up to but not including `to`, joined from left to right.
+@overflow(wrap)
 pub fn SegmentTree.join<T: Monoid>(t: SegmentTree<T>, from: u64, to: u64) -> T requires from <= to && to <= t.len {
-    let (left, right) = (Monoid.identity<T>(), Monoid.identity<T>())
-    let (a, b) = (t.size + from, t.size + to)
+    let (out, a, b, nodes) = (Monoid.identity<T>(), t.size + from, t.size + to, t.nodes.view_of())
     while a < b {
-        if a % 2 == 1 { left = Monoid.join(left, t.nodes[a]); a += 1 }
-        if b % 2 == 1 { b -= 1; right = Monoid.join(t.nodes[b], right) }
-        a /= 2
-        b /= 2
+        // a から始まって b を越えない、いちばん大きな節。
+        let k = std.num.min(a.trailing_zeros(), 63 - (b - a).leading_zeros())
+        out = Monoid.join(out, nodes[a >> k])
+        a += 1u64 << k
     }
-    Monoid.join(left, right)
+    out
 }
 
 /// All values joined.
@@ -270,10 +276,10 @@ pub fn LazySegmentTree.join<T: Monoid, F: Monoid + Action<T> + Storable>(mut t: 
     let (left, right) = (Monoid.identity<T>(), Monoid.identity<T>())
     if from == to { return left }
     t.open_ends(from, to)
-    let (a, b) = (t.size + from, t.size + to)
+    let (a, b, nodes) = (t.size + from, t.size + to, t.nodes.view_of())
     while a < b {
-        if a % 2 == 1 { left = Monoid.join(left, t.nodes[a]); a += 1 }
-        if b % 2 == 1 { b -= 1; right = Monoid.join(t.nodes[b], right) }
+        if a % 2 == 1 { left = Monoid.join(left, nodes[a]); a += 1 }
+        if b % 2 == 1 { b -= 1; right = Monoid.join(nodes[b], right) }
         a /= 2
         b /= 2
     }
@@ -344,9 +350,10 @@ pub fn Fenwick.is_empty<T>(t: Fenwick<T>) -> bool { t.nodes.is_empty() }
 @overflow(wrap)
 pub fn Fenwick.add<T: Group>(mut t: Fenwick<T>, i: u64, x: T) requires i < t.nodes.len() {
     let at = i + 1
-    while at <= t.nodes.len() {
-        let sum = Group.plus(t.nodes[at - 1], x)
-        t.nodes[at - 1] = move sum
+    let nodes = t.nodes.view_of_mut()
+    while at <= nodes.len() {
+        let sum = Group.plus(nodes[at - 1], x)
+        nodes[at - 1] = move sum
         at += at & at.wrapping_neg()
     }
 }
@@ -354,8 +361,8 @@ pub fn Fenwick.add<T: Group>(mut t: Fenwick<T>, i: u64, x: T) requires i < t.nod
 /// The sum of the first `n` values.
 @overflow(wrap)
 pub fn Fenwick.prefix<T: Group>(t: Fenwick<T>, n: u64) -> T requires n <= t.nodes.len() {
-    let (at, sum) = (n, Group.zero<T>())
-    while at > 0 { sum = Group.plus(sum, t.nodes[at - 1]); at &= at - 1 }
+    let (at, sum, nodes) = (n, Group.zero<T>(), t.nodes.view_of())
+    while at > 0 { sum = Group.plus(sum, nodes[at - 1]); at &= at - 1 }
     sum
 }
 
