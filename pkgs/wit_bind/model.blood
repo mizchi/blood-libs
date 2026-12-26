@@ -1,0 +1,238 @@
+namespace wit_bind
+
+/// One file of WIT, or of Blood.
+pub struct Source {
+    /// Where it was read from, for errors.
+    path: str
+    text: str
+}
+
+/// Something is wrong at a place in a source.
+@derive(Eq, Show)
+pub struct Error {
+    path: str
+    line: u64
+    /// Counted in bytes, from 1.
+    column: u64
+    reason: str
+}
+
+/// Something is wrong at the byte `at` of the source `source`.
+struct Bad { source: u64, at: u64, reason: str }
+
+/// `space:name@version`.
+@derive(Eq, Hash, Show)
+pub struct PackageName {
+    space: str
+    name: str
+    /// Empty when the package has none.
+    version: str = ""
+}
+
+pub fn PackageName.text(p: PackageName) -> str {
+    if p.version.is_empty() { "${p.space}:${p.name}" } else { "${p.space}:${p.name}@${p.version}" }
+}
+
+/// Which versions have something, as `@since`, `@unstable` and `@deprecated` say; empty where nothing is said.
+@derive(Eq, Show)
+pub struct Gate {
+    since: str = ""
+    unstable: str = ""
+    deprecated: str = ""
+}
+
+/// What stands before an item.
+@derive(Eq, Show)
+struct Head {
+    source: u64
+    at: u64 = 0
+    docs: str = ""
+    gate: Gate = Gate {}
+    external: str = ""
+}
+
+/// A type as `Wit` holds it.
+@derive(Eq, Show)
+pub enum Type {
+    Bool, U8, U16, U32, U64, S8, S16, S32, S64, F32, F64, Char, Text, ErrorContext
+    List(Type)
+    /// A list that always has this many elements.
+    Array { of: Type, len: u32 }
+    Option(Type)
+    Result { ok: Option<Type>, err: Option<Type> }
+    Tuple(Vec<Type>)
+    Map { key: Type, value: Type }
+    Stream(Option<Type>)
+    Future(Option<Type>)
+    /// A resource, which goes over to the other side.
+    Own(u64)
+    /// A resource for the length of a call.
+    Borrow(u64)
+    /// `Wit.types[n]`.
+    Named(u64)
+}
+
+pub struct Field { name: str, docs: str, ty: Type }
+pub struct Label { name: str, docs: str }
+pub struct Case { name: str, docs: str, ty: Option<Type> }
+
+pub enum Body {
+    /// Another name for a type, from `type` or `use`.
+    Alias(Type)
+    Record(Vec<Field>)
+    Flags(Vec<Label>)
+    Variant(Vec<Case>)
+    Enum(Vec<Label>)
+    Resource
+}
+
+/// Where a type is declared.
+@derive(Copy, Eq, Show)
+pub enum Owner { Interface(u64), World(u64) }
+
+pub struct TypeDef {
+    name: str
+    docs: str
+    gate: Gate
+    owner: Owner
+    body: Body
+}
+
+/// What a function belongs to, and how it is called.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Free
+    Method(u64)
+    Static(u64)
+    Constructor(u64)
+}
+
+/// A property that looks like a field, and is a function.
+@derive(Copy, Eq, Show)
+pub enum Accessor { No, Get, Set }
+
+pub struct Param { name: str, ty: Type }
+
+pub struct Function {
+    /// The name in a component: `open`, `[method]file.read`.
+    name: str
+    docs: str
+    gate: Gate
+    external: str
+    kind: Kind
+    accessor: Accessor
+    is_async: bool
+    params: Vec<Param>
+    result: Option<Type>
+}
+
+pub struct Interface {
+    /// Empty when it stands inside a world.
+    name: str
+    package: u64
+    docs: str
+    gate: Gate
+    types: Vec<(str, u64)>
+    functions: Vec<Function>
+}
+
+/// The name of an import or export of a world.
+@derive(Eq, Show)
+pub enum Key {
+    Name(str)
+    /// The interface `Wit.interfaces[n]`, by its own name.
+    Interface(u64)
+}
+
+pub enum Item {
+    Interface(u64)
+    Function(Function)
+    Type(u64)
+}
+
+pub struct Entry { key: Key, item: Item, docs: str, gate: Gate, external: str }
+
+pub struct World {
+    name: str
+    package: u64
+    docs: str
+    gate: Gate
+    imports: Vec<Entry>
+    exports: Vec<Entry>
+}
+
+pub struct Package {
+    name: PackageName
+    docs: str
+    /// By name, as indices into `Wit.interfaces`.
+    interfaces: Vec<(str, u64)>
+    /// By name, as indices into `Wit.worlds`.
+    worlds: Vec<(str, u64)>
+}
+
+/// Packages of WIT, with every name looked up.
+pub struct Wit {
+    packages: Vec<Package> = []
+    interfaces: Vec<Interface> = []
+    worlds: Vec<World> = []
+    types: Vec<TypeDef> = []
+}
+
+/// The type behind any number of `type a = b` and `use`.
+pub fn Wit.behind(w: Wit, ty: Type) -> Type {
+    match ty {
+        .Named(n) => match w.types[n].body { .Alias(t) => w.behind(t), _ => ty.clone() },
+        _ => ty.clone(),
+    }
+}
+
+/// The definition behind any number of `type a = b` and `use`, as an index into `types`.
+pub fn Wit.origin(w: Wit, n: u64) -> u64 {
+    match w.types[n].body { .Alias(.Named(m)) => w.origin(m), _ => n }
+}
+
+/// `space:package/interface@version`; empty for an interface inside a world.
+pub fn Wit.interface_name(w: Wit, n: u64) -> str {
+    let i = w.interfaces[n]
+    if i.name.is_empty() { return "" }
+    let p = w.packages[i.package].name
+    let version = if p.version.is_empty() { "" } else { "@${p.version}" }
+    "${p.space}:${p.name}/${i.name}$version"
+}
+
+pub fn Wit.key_name(w: Wit, key: Key) -> str { match key { .Name(s) => s.clone(), .Interface(n) => w.interface_name(n) } }
+
+/// What to make from a world.
+pub struct Options {
+    /// The world, as `name` or `space:package/name`. It may be left out when the package has one.
+    world: str = ""
+    /// The package that implements the exports. Without it, the name of the world.
+    package: str = ""
+    /// What the two packages that are written begin with. Without it, the name of the world.
+    name: str = ""
+    features: Features = Features {}
+    /// A struct of the package that lasts from one call to the next, such as `State`. The first call makes it with
+    /// `State.new()`, and every function that the package exports gets it as `mut state: State`, after `this` when it's a
+    /// method.
+    state: str = ""
+    /// Async functions of the package that answer by calling a last parameter, `reply`, so that they can go on after that. A
+    /// function is named as in WIT, such as `handle` or `wasi:http/handler@0.3.0#handle`. One whose result has a stream or a
+    /// future in it always does so.
+    replies: Vec<str> = []
+    /// What the packages may do, as in `Package.caps`.
+    caps: Vec<str> = []
+}
+
+/// The packages for a world.
+pub struct Bindings {
+    /// `app_wit`, with the types and a service for each import.
+    types_package: str
+    types: str
+    types_manifest: str
+    /// `app_glue`, which the module is built from.
+    glue_package: str
+    glue: str
+    glue_manifest: str
+    /// What the package that implements the exports begins as.
+    stubs: str
+}

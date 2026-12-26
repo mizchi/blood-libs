@@ -1,0 +1,410 @@
+namespace wit_bind
+
+/// The module isn't one that a component can be made from.
+@derive(Eq, Show)
+pub struct BadModule { reason: str }
+
+/// A module that is ready to go into a component.
+struct Module {
+    bytes: std.bytes.Bytes
+    /// The functions `c_N` that it still asks for.
+    wants: Vec<u64>
+    exports: Vec<str>
+}
+
+/// A number of up to 32 bits in LEB128 at `at`, which moves past it.
+priv fn read_number(d: [u8], mut at: u64) -> u64 fails { BadModule } {
+    let out: u64 = 0
+    for i in 0..5 {
+        if at >= d.len() { break }
+        let b = d[at].to_u64()
+        at += 1
+        out = out | ((b & 127) << (7 * i))
+        if b < 128 { return out }
+    }
+    fail BadModule { reason: "it ends in the middle of a number" }
+}
+
+priv fn read_name(d: [u8], mut at: u64) -> str fails { BadModule } {
+    let n = read_number(d, mut at)?
+    if n > d.len() - at { fail BadModule { reason: "a name is longer than the file" } }
+    at += n
+    std.text.from_utf8_lossy(d[at - n..at])
+}
+
+fn push_number(mut w: std.bytes.Bytes, n: u64) {
+    let rest = n
+    while rest >= 128 {
+        w.push_byte((rest & 127 | 128).to_u8())
+        rest = rest >> 7
+    }
+    w.push_byte(rest.to_u8())
+}
+
+/// The same for the constant of an instruction, whose last byte also says the sign.
+fn push_constant(mut w: std.bytes.Bytes, n: u64) {
+    let rest = n
+    while rest >= 64 {
+        w.push_byte((rest & 127 | 128).to_u8())
+        rest = rest >> 7
+    }
+    w.push_byte(rest.to_u8())
+}
+
+fn push_name(mut w: std.bytes.Bytes, name: str) {
+    push_number(mut w, name.len())
+    w.push_str(name)
+}
+
+fn push_section(mut w: std.bytes.Bytes, id: u8, body: [u8]) {
+    w.push_byte(id)
+    push_number(mut w, body.len())
+    w.push_bytes(body)
+}
+
+/// Moves `at` past the instruction that begins there.
+priv fn skip(d: [u8], mut at: u64) fails { BadModule } {
+    if at >= d.len() { fail BadModule { reason: "a function ends in the middle" } }
+    let op = d[at]
+    at += 1
+    // 後ろに続く数の個数と、そのままのバイト数。
+    let (numbers, plain): (u64, u64) = match op {
+        x if (x >= 0x02 && x <= 0x04) || (x >= 0x20 && x <= 0x26) || (x >= 0x3f && x <= 0x42) => (1, 0),
+        0x06 | 0x0c | 0x0d | 0x10 | 0x12 | 0xd0 | 0xd2 => (1, 0),
+        x if x == 0x11 || x == 0x13 || (x >= 0x28 && x <= 0x3e) => (2, 0),
+        0x43 => (0, 4),
+        0x44 => (0, 8),
+        0x0e => (read_number(d, mut at)? + 1, 0),
+        0x1c => (0, read_number(d, mut at)?),
+        0xfc => match read_number(d, mut at)? {
+            x if x <= 7 => (0, 0),
+            8 | 10 | 12 | 14 => (2, 0),
+            _ => (1, 0),
+        },
+        0xfd => match read_number(d, mut at)? {
+            x if x <= 11 || x == 92 || x == 93 => (2, 0),
+            12 | 13 => (0, 16),
+            x if x >= 21 && x <= 34 => (0, 1),
+            x if x >= 84 && x <= 91 => (2, 1),
+            _ => (0, 0),
+        },
+        0x00 | 0x01 | 0x05 | 0x0b | 0x0f | 0x1a | 0x1b | 0xd1 => (0, 0),
+        x if x >= 0x45 && x <= 0xc4 => (0, 0),
+        _ => fail BadModule { reason: "it has the instruction $op, which `blood build` doesn't write" },
+    }
+    for _ in 0..numbers {
+        while at < d.len() && d[at] >= 128 { at += 1 }
+        at += 1
+    }
+    at += plain
+    if at > d.len() { fail BadModule { reason: "a function ends in the middle" } }
+}
+
+/// How the functions of a module are numbered anew.
+priv struct Numbers {
+    /// What stands for a call of each function that the module asks for, when no function does.
+    inline: Vec<Vec<u8>> = []
+    /// Their new numbers.
+    imports: Vec<u64> = []
+    /// How much smaller those of the module's own functions become.
+    less: u64 = 0
+}
+
+priv fn Numbers.of(m: Numbers, n: u64) -> u64 { if n < m.imports.len() { m.imports[n] } else { n - m.less } }
+
+/// Copies the instructions up to `to`.
+priv fn Numbers.copy_code(m: Numbers, d: [u8], mut at: u64, to: u64, mut w: std.bytes.Bytes) fails { BadModule } {
+    let from = at
+    while at < to {
+        let start = at
+        let op = d[at]
+        skip(d, mut at)?
+        if op == 0x10 || op == 0x12 || op == 0xd2 {
+            w.push_bytes(d[from..start])
+            from = at
+            let i = start + 1
+            let n = read_number(d, mut i)?
+            if op == 0x10 && n < m.inline.len() && !m.inline[n].is_empty() {
+                w.push_bytes(m.inline[n])
+                continue
+            }
+            w.push_byte(op)
+            push_number(mut w, m.of(n))
+        }
+    }
+    w.push_bytes(d[from..at])
+}
+
+/// The function `x_NAME`, as the instructions that stand for a call. The state is at `state`.
+priv fn inner_call(name: str, state: u64) -> std.bytes.Bytes {
+    let c = std.bytes.Bytes.new()
+    if name.starts_with("x_state_") {
+        c.push_byte(0x41)
+        push_constant(mut c, state)
+    } else if name == "x_copy" { c.push_bytes(b"\xfc\x0a\x00\x00") } else if name.starts_with("x_at_") { c.push_byte(0x1a) }
+    c
+}
+
+/// The same as a function of its own.
+priv fn inner_code(name: str, state: u64) -> std.bytes.Bytes {
+    let c = bytes([0])
+    if name == "x_copy" { c.push_bytes(b"\x20\x00\x20\x01\x20\x02") } else if name.starts_with("x_at_") { c.push_bytes(b"\x20\x00\x20\x01") }
+    if name.starts_with("x_fill_") {
+        c.push_bytes(b"\x20\x00\x20\x02\x20\x01")
+        let shift: u8 = if name.ends_with("64") { 3 } else if name.ends_with("32") { 2 } else if name.ends_with("16") { 1 } else { 0 }
+        // i32.const と i32.shl で、個数をバイト数にする。
+        if shift > 0 { c.push_bytes([0x41, shift, 0x74]) }
+        c.push_bytes(b"\xfc\x0a\x00\x00")
+    } else { c.push_bytes(inner_call(name, state).view_of()) }
+    c.push_byte(0x0b)
+    c
+}
+
+/// A module, section by section.
+priv struct Parts { found: Vec<(u8, u64, u64)> }
+
+priv fn Parts.of(wasm: [u8]) -> Parts fails { BadModule } {
+    if !wasm.starts_with(b"\0asm\x01\0\0\0") { fail BadModule { reason: "it isn't a WebAssembly module" } }
+    let out = Parts { found: [] }
+    let at: u64 = 8
+    while at < wasm.len() {
+        let id = wasm[at]
+        at += 1
+        let len = read_number(wasm, mut at)?
+        if len > wasm.len() - at { fail BadModule { reason: "a section is longer than the file" } }
+        out.found.push((id, at, at + len))
+        at += len
+    }
+    out
+}
+
+priv fn Parts.section(p: Parts, id: u8) -> (u64, u64) {
+    for (k, from, to) in p.found { if k == id { return (from, to) } }
+    (0, 0)
+}
+
+/// The names of the functions that the module asks for, with their types and where they stand.
+priv fn read_imports(d: [u8], from: u64, to: u64) -> Vec<(str, u64, u64, u64)> fails { BadModule } {
+    let out: Vec<(str, u64, u64, u64)> = []
+    if from == to { return out }
+    let i = from
+    for _ in 0..read_number(d, mut i)? {
+        let start = i
+        let _ = read_name(d, mut i)?
+        let name = read_name(d, mut i)?
+        if i >= to || d[i] != 0 { fail BadModule { reason: "it asks for `$name`, which isn't a function" } }
+        i += 1
+        let ty = read_number(d, mut i)?
+        out.push((name, ty, start, i))
+    }
+    out
+}
+
+/// The table's functions, with their new numbers.
+priv fn copy_elements(m: Numbers, d: [u8], from: u64, to: u64) -> std.bytes.Bytes fails { BadModule } {
+    let out = std.bytes.Bytes.new()
+    let i = from
+    let count = read_number(d, mut i)?
+    push_number(mut out, count)
+    for _ in 0..count {
+        if i >= to || d[i] != 0 { fail BadModule { reason: "its table isn't filled as `blood build` does" } }
+        i += 1
+        out.push_byte(0)
+        while d[i] != 0x0b {
+            let start = i
+            skip(d, mut i)?
+            out.push_bytes(d[start..i])
+        }
+        i += 1
+        out.push_byte(0x0b)
+        let n = read_number(d, mut i)?
+        push_number(mut out, n)
+        for _ in 0..n { push_number(mut out, m.of(read_number(d, mut i)?)) }
+    }
+    out
+}
+
+/// The functions that something other than a call refers to.
+priv fn pinned(d: [u8], p: Parts, imports: u64) -> Set<u64> fails { BadModule } {
+    let out: Set<u64> = []
+    let (from, to) = p.section(9)
+    if from < to {
+        let i = from
+        for _ in 0..read_number(d, mut i)? {
+            if i >= to || d[i] != 0 { fail BadModule { reason: "its table isn't filled as `blood build` does" } }
+            i += 1
+            while d[i] != 0x0b { skip(d, mut i)? }
+            i += 1
+            for _ in 0..read_number(d, mut i)? {
+                let n = read_number(d, mut i)?
+                if n < imports { let _ = out.insert(n) }
+            }
+        }
+    }
+    let (first, last) = p.section(10)
+    if first == last { return out }
+    let i = first
+    for _ in 0..read_number(d, mut i)? {
+        let end = read_number(d, mut i)?
+        end += i
+        for _ in 0..read_number(d, mut i)? {
+            let _ = read_number(d, mut i)?
+            i += 1
+        }
+        while i < end {
+            let start = i
+            skip(d, mut i)?
+            if d[start] == 0x12 || d[start] == 0xd2 {
+                let k = start + 1
+                let n = read_number(d, mut k)?
+                if n < imports { let _ = out.insert(n) }
+            }
+        }
+    }
+    out
+}
+
+/// Puts what the functions `x_…` do into the module that asks for them, and leaves out what a component has no use for.
+fn prepare(wasm: [u8]) -> Module fails { BadModule } {
+    let p = Parts.of(wasm)?
+    let (first, last) = p.section(2)
+    let imports = read_imports(wasm, first, last)?
+    let fixed = pinned(wasm, p, imports.len())?
+    let out = std.bytes.Bytes.with_capacity(wasm.len())
+    out.push_bytes(wasm[..8])
+    let done = Module { bytes: std.bytes.Bytes.new(), wants: [], exports: [] }
+
+    // 状態の置き場は、最初の大域変数 (スタックの位置) の始まりを下げて空けたところ。
+    let size: u64 = 0
+    for (name, _, _, _) in imports { if name.starts_with("x_state_") { size = std.text.parse_u64(name[8..].clone()) ?? 0 } }
+    let state: u64 = 0
+    let (globals, globals_end) = p.section(6)
+    if size > 0 {
+        let i = globals
+        let count = if globals == globals_end { 0 } else { read_number(wasm, mut i)? }
+        if count == 0 || i + 4 > globals_end || wasm[i] != 0x7f || wasm[i + 1] != 1 || wasm[i + 2] != 0x41 { fail BadModule { reason: "its first global isn't the stack pointer" } }
+        i += 3
+        let top = read_number(wasm, mut i)?
+        if top < size + 1024 { fail BadModule { reason: "its stack is too small" } }
+        state = top - size
+    }
+
+    let m = Numbers {}
+    let asked = std.bytes.Bytes.new()
+    // 呼び出しのほかから使われる補助の関数は、モジュール自身の関数として残す。
+    let own: Vec<(str, u64)> = []
+    let kept: Vec<u64> = []
+    for k in 0..imports.len() {
+        let (name, ty, from, to) = imports[k].clone()
+        let number: u64 = 0
+        let inline = std.bytes.Bytes.new()
+        if name.starts_with("c_") {
+            let found: Option<u64> = try std.text.parse_u64(name[2..].clone())
+            let .Some(n) = found else { fail BadModule { reason: "it asks for the function `$name`, which there isn't" } }
+            number = done.wants.len()
+            done.wants.push(n)
+            asked.push_bytes(wasm[from..to])
+        } else if name.starts_with("x_") {
+            inline = inner_call(name, state)
+            if inline.is_empty() || fixed.contains(k) {
+                kept.push(k)
+                own.push((name, ty))
+            }
+        } else { fail BadModule { reason: "it asks for the function `$name`, which the world doesn't have" } }
+        m.imports.push(number)
+        m.inline.push(inline.into_vec())
+    }
+    for k in 0..kept.len() { m.imports[kept[k]] = done.wants.len() + k }
+    m.less = imports.len() - done.wants.len() - own.len()
+
+    let start: Option<u64> = .None
+    for (id, from, to) in p.found {
+        let i = from
+        let list = std.bytes.Bytes.new()
+        match id {
+            0 => {}
+            2 => {
+                if done.wants.is_empty() { continue }
+                push_number(mut list, done.wants.len())
+                list.push_bytes(asked.view_of())
+                push_section(mut out, 2, list.view_of())
+            }
+            3 => {
+                push_number(mut list, read_number(wasm, mut i)? + own.len())
+                for f in own { push_number(mut list, f.1) }
+                list.push_bytes(wasm[i..to])
+                push_section(mut out, 3, list.view_of())
+            }
+            6 => {
+                let count = read_number(wasm, mut i)?
+                push_number(mut list, count)
+                for k in 0..count {
+                    list.push_bytes(wasm[i..i + 2])
+                    i += 2
+                    if k == 0 && size > 0 {
+                        list.push_byte(0x41)
+                        push_constant(mut list, state)
+                        skip(wasm, mut i)?
+                    }
+                    while wasm[i] != 0x0b {
+                        let at = i
+                        skip(wasm, mut i)?
+                        m.copy_code(wasm, mut at, i, mut list)?
+                    }
+                    i += 1
+                    list.push_byte(0x0b)
+                }
+                push_section(mut out, 6, list.view_of())
+            }
+            7 => {
+                for _ in 0..read_number(wasm, mut i)? {
+                    let name = read_name(wasm, mut i)?
+                    let sort = wasm[i]
+                    i += 1
+                    let index = read_number(wasm, mut i)?
+                    if sort == 0 { index = m.of(index) }
+                    if name == "__wasm_call_ctors" { start = .Some(index) }
+                    if name != "memory" && !name.starts_with("e_") && !name.starts_with("d_") { continue }
+                    push_name(mut list, name)
+                    list.push_byte(sort)
+                    push_number(mut list, index)
+                    done.exports.push(name)
+                }
+                let whole = std.bytes.Bytes.new()
+                push_number(mut whole, done.exports.len())
+                whole.push_bytes(list.view_of())
+                push_section(mut out, 7, whole.view_of())
+                if start is .Some(index) { push_section(mut out, 8, with_number([], index).view_of()) }
+            }
+            9 => push_section(mut out, 9, copy_elements(m, wasm, from, to)?.view_of()),
+            10 => {
+                let count = read_number(wasm, mut i)?
+                push_number(mut list, count + own.len())
+                for (name, _) in own {
+                    let code = inner_code(name, state)
+                    push_number(mut list, code.len())
+                    list.push_bytes(code.view_of())
+                }
+                let body = std.bytes.Bytes.new()
+                for _ in 0..count {
+                    let end = read_number(wasm, mut i)?
+                    end += i
+                    let head = i
+                    for _ in 0..read_number(wasm, mut i)? {
+                        let _ = read_number(wasm, mut i)?
+                        i += 1
+                    }
+                    body.clear()
+                    body.push_bytes(wasm[head..i])
+                    m.copy_code(wasm, mut i, end, mut body)?
+                    push_number(mut list, body.len())
+                    list.push_bytes(body.view_of())
+                }
+                push_section(mut out, 10, list.view_of())
+            }
+            _ => push_section(mut out, id, wasm[from..to]),
+        }
+    }
+    done.bytes = move out
+    done
+}

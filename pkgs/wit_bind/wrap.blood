@@ -1,0 +1,708 @@
+namespace wit_bind
+
+/// What the generated code leans on, after the declarations that depend on the interfaces.
+priv const RUNTIME: str = r#"
+// Memory that lasts for one call. The state says where the next piece starts, where the current chunk ends and where that
+// chunk is. A chunk begins with the one before it and its own size.
+
+@overflow(wrap)
+priv fn alloc(n: u32, align: u32) -> u32 needs { Raw, std.Unsafe } {
+    if n == 0 { return align }
+    let s = Raw.state()
+    let at = (load_u32(s) + align - 1) / align * align
+    if at + n > load_u32(s + 4) || at + n < at { at = chunk(n) }
+    store_u32(s, at + n)
+    at
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn chunk(n: u32) -> u32 needs { Raw, std.Unsafe } {
+    let s = Raw.state()
+    let last = load_u32(s + 8)
+    let size: u32 = if last == 0 { 1024 } else { 2 * std.num.min(load_u32(last + 4), 32768) }
+    if size < n + 16 { size = n + 16 }
+    if size < n { return out_of_memory() }
+    let at = match Raw.alloc(std.ffi.CSize.from_u64(size.to_u64()), std.ffi.CSize.from_u64(16)) { .Some(p) => p.raw().to_u32(), .None => out_of_memory() }
+    store_u32(at, last)
+    store_u32(at + 4, size)
+    store_u32(s + 4, at + size)
+    store_u32(s + 8, at)
+    at + 16
+}
+
+priv fn out_of_memory() -> u32 requires false { 0 }
+
+/// Gives up everything since `mark()` gave `at`. The last chunk stays for the next call unless it's large.
+@overflow(wrap)
+priv fn reset(at: u32) needs { Raw, std.Unsafe } {
+    let s = Raw.state()
+    let last = load_u32(s + 8)
+    if at > last && at <= load_u32(s + 4) {
+        store_u32(s, at)
+        return
+    }
+    let keep = at == 0 && last != 0 && load_u32(last + 4) <= 65536
+    let c = if keep { load_u32(last) } else { last }
+    while c != 0 && (at <= c || at > c + load_u32(c + 4)) {
+        let before = load_u32(c)
+        Raw.free(.Some(std.ffi.MutPtr.from_raw(c.to_u64())), std.ffi.CSize.from_u64(load_u32(c + 4).to_u64()))
+        c = before
+    }
+    if keep {
+        store_u32(last, 0)
+        store_u32(s, last + 16)
+        return
+    }
+    store_u32(s, at)
+    store_u32(s + 4, if c == 0 { 0 } else { c + load_u32(c + 4) })
+    store_u32(s + 8, c)
+}
+
+@inline priv fn mark() -> u32 needs { Raw, std.Unsafe } { load_u32(Raw.state()) }
+
+@export("e_realloc")
+@overflow(wrap)
+pub fn realloc(from: u32, before: u32, align: u32, n: u32) -> u32 {
+    provide { std.Unsafe } {
+        provide { Raw } {
+            if n <= before { return from }
+            let at = alloc(n, align)
+            Raw.copy(at, from, before)
+            at
+        }
+    }
+}
+
+@export("e_post")
+pub fn post(p: u32) { provide { std.Unsafe } { provide { Raw } { reset(0) } } }
+
+/// The text of `n` bytes, which are always UTF-8: whoever gave them has made sure of it.
+priv fn text_at(p: u32, n: u32) -> str needs { Raw } {
+    let b: Vec<u8> = Vec.filled(n.to_u64(), 0)
+    Raw.fill_u8(mut b, p)
+    text(b)
+}
+priv fn text(b: [u8]) -> str { std.text.from_utf8_slice(b) ?? "" }
+priv fn copy_text(s: str) -> u32 needs { Raw, std.Unsafe } { copy_u8(std.bytes.of_str(s)) }
+"#
+
+priv const TABLES: str = r#"
+/// The objects of a resource, close together. `at` says where the object with a number is, and `ids` which one is where.
+struct Table<T> { items: Vec<T>, ids: Vec<u32>, at: Vec<u32>, free: u32 }
+
+priv const NOWHERE: u32 = 4294967295
+
+priv fn table<T: ?Discard>() -> Table<T> { Table<T> { items: Vec.new_linear(), ids: [], at: [], free: NOWHERE } }
+priv fn lose<T: ?Discard>(move t: T) requires false { lose(move t) }
+priv fn nowhere<T: ?Discard>() -> T requires false { nowhere<T>() }
+
+/// What is handed over from inside a closure, and that it was.
+priv fn handed<T: std.Storable + ?Discard>(mut x: Option<T>) -> T { x.take() ?? nowhere<T>() }
+priv fn handed_over<T: ?Discard>(move x: Option<T>) { if move x is .Some(t) { lose(move t) } }
+
+/// A box, which lasts.
+priv fn boxed<T: std.Portable + std.Storable + ?Discard>(move x: T) -> u64 {
+    match std.hot.try_box_new_shared(move x) {
+        .Ok(w) => w,
+        .Err(t) => {
+            lose(move t)
+            0
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn put<T: std.Portable + std.Storable + ?Discard>(mut word: u64, move x: T) -> u32 {
+    if word == 0 { word = boxed(table<T>()) }
+    std.hot.with_box_mut<Table<T>, u32>(word, { mut t =>
+        let id = t.free
+        if id == NOWHERE {
+            id = t.at.len().to_u32()
+            t.at.push(0)
+        } else { t.free = t.at[id.to_u64()] }
+        t.at[id.to_u64()] = t.ids.len().to_u32()
+        t.ids.push(id)
+        t.items.push_linear(move x)
+        id
+    })
+}
+
+/// Takes an object out. Its number stays taken until `forget`.
+@overflow(wrap)
+priv fn take<T: std.Portable + std.Storable + ?Discard>(word: u64, id: u32) -> T {
+    std.hot.with_box_mut<Table<T>, T>(word, { mut t =>
+        let at = t.at[id.to_u64()].to_u64()
+        t.at[id.to_u64()] = NOWHERE
+        let last = t.ids.pop() ?? 0
+        let x = t.items.pop_linear() ?? nowhere<T>()
+        if at == t.ids.len() { return move x }
+        t.ids[at] = last
+        t.at[last.to_u64()] = at.to_u32()
+        std.mem.replace(mut t.items[at], move x)
+    })
+}
+
+/// Puts an object back that `take` gave.
+priv fn put_back<T: std.Portable + std.Storable + ?Discard>(word: u64, id: u32, move x: T) {
+    std.hot.with_box_mut<Table<T>, ()>(word, { mut t =>
+        t.at[id.to_u64()] = t.ids.len().to_u32()
+        t.ids.push(id)
+        t.items.push_linear(move x)
+    })
+}
+
+priv fn holds<T: std.Portable + std.Storable + ?Discard>(word: u64, id: u32) -> bool {
+    std.hot.with_box_mut<Table<T>, bool>(word, { mut t => t.at[id.to_u64()] != NOWHERE })
+}
+
+priv fn forget<T: std.Portable + std.Storable + ?Discard>(word: u64, id: u32) {
+    std.hot.with_box_mut<Table<T>, ()>(word, { mut t =>
+        t.at[id.to_u64()] = t.free
+        t.free = id
+    })
+}
+"#
+
+/// The component's side of a world: its files, and what the module's functions are.
+struct Made {
+    glue: str
+    links: Vec<Link>
+    /// The exported functions `e_N`, as a unit and a function of it.
+    exports: Vec<(u64, u64)>
+    /// The resources whose objects are given up by `d_N`.
+    tables: Vec<u64>
+    /// Whether `e_N` leaves something behind for `e_post` to give up.
+    posts: Vec<bool>
+    /// What isn't possible yet, with the name of the function.
+    refused: Vec<str>
+}
+
+/// Blood's own type for a core value of `ty`, from the core value `v`.
+priv fn Glue.lift_number(g: Glue, ty: Type, v: str) -> Option<str> {
+    match ty {
+        .Bool => .Some("$v != 0"),
+        .U32 | .U64 | .F32 | .F64 => .Some(v.clone()),
+        .S64 => .Some("$v.to_i64()"),
+        .U8 | .S8 | .U16 | .S16 | .S32 => .Some("$v.to_${number_name(ty)}()"),
+        .Char => .Some("std.text.Char($v)"),
+        .Stream(_) | .Future(_) => .Some("${g.plan.blood_type(ty, .Import, .Owned)}.from_handle($v)"),
+        .ErrorContext => .Some("${g.plan.root}.ErrorContext { handle: $v }"),
+        _ => .None,
+    }
+}
+
+/// The core value for a number of Blood.
+priv fn lower_number(ty: Type, v: str) -> Option<str> {
+    match ty {
+        .Bool => .Some("if $v { 1 } else { 0 }"),
+        .U32 | .U64 | .F32 | .F64 | .Char => .Some(v.clone()),
+        .S64 => .Some("$v.to_u64()"),
+        .U8 | .U16 | .S32 => .Some("$v.to_u32()"),
+        .S8 | .S16 => .Some("$v.to_i32().to_u32()"),
+        .Stream(_) | .Future(_) => .Some("$v.into_handle()"),
+        .ErrorContext => .Some("$v.handle"),
+        _ => .None,
+    }
+}
+
+/// Keeps `n` bytes of the area that arguments and results share, and gives the place as an expression.
+fn Glue.place(mut g: Glue, mut used: u64, ty: Type) -> str {
+    let at = align_to(used, g.plan.wit.align(ty))
+    used = at + g.plan.wit.size(ty)
+    g.area = std.num.max(g.area, used)
+    plus("at", at)
+}
+
+/// The core values for the argument `v`, after the lines that prepare them.
+fn Glue.lower(mut g: Glue, ty: Type, side: Side, way: Way, v: str, mut used: u64) -> Vec<str> {
+    let t = g.plan.wit.behind(ty)
+    if lower_number(t, v) is .Some(e) { return [e] }
+    match t {
+        .Text | .List(_) | .Map { .. } => {
+            let (p, n) = g.lay(t, side, way, v)
+            [p, n]
+        }
+        .Own(n) => [g.give(n, side, v)],
+        .Borrow(_) => ["$v.handle()"],
+        _ => {
+            let at = g.place(mut used, t)
+            g.store(t, side, way, at, v)
+            let want = g.plan.wit.flat(t)
+            g.spread(t, at, want)
+        }
+    }
+}
+
+/// Starts the function that a call from or to outside goes through.
+fn Glue.begin(mut g: Glue) {
+    g.lines = []
+    g.depth = 1
+    g.count = 0
+    g.borrows = false
+}
+
+/// The body of an operation of a service: a call to the outside.
+priv fn Glue.call(mut g: Glue, unit: u64, function: u64) -> str {
+    let f = g.plan.units[unit].functions[function].clone()
+    let w = g.plan.wit.clone()
+    g.begin()
+    let shape = w.shape(f, false)
+    let args: Vec<str> = []
+    let words: Vec<str> = []
+    let used: u64 = 0
+    if shape.params_in_memory {
+        words = [core_name(c).clone() for c in shape.params]
+        let offs = w.offsets([p.ty.clone() for p in f.params])
+        for i in 0..f.params.len() {
+            g.store(f.params[i].ty, .Import, .Lend, plus("at", offs[i]), "a$i")
+            used = offs[i] + w.size(f.params[i].ty)
+        }
+        used = align_to(used, 8)
+        args.push("at")
+    } else {
+        for i in 0..f.params.len() {
+            // 呼び出しの間だけ生きる写しやリストは、スライスのまま渡せる。
+            let slice: Option<(str, str)> = match w.behind(f.params[i].ty) {
+                .Text => .Some(("u8", "std.bytes.of_str(a$i)")),
+                .List(of) => if g.plain_type(of) is .Some(name) { .Some((name, "a$i")) } else { .None },
+                _ => .None,
+            }
+            if slice is .Some((name, e)) {
+                words.push("[$name]")
+                args.push(e.clone())
+                continue
+            }
+            for c in w.flat(f.params[i].ty) { words.push(core_name(c).clone()) }
+            for e in g.lower(f.params[i].ty, .Import, .Lend, "a$i", mut used) { args.push(e.clone()) }
+        }
+        if shape.result_in_memory { words.push("u32") }
+    }
+    // 結果の置き場所は、引数の置き場所を読み終えてから書かれるので、レジスタで渡すときは重ねてよい。
+    let to = if shape.params_in_memory { used } else { 0 }
+    g.area = std.num.max(g.area, to)
+    let raw = g.link_with(.Call { unit, function }, words, shape.results)
+    let out = "()"
+    let fails = g.plan.outcome(f, .Import).error is .Some(_)
+    if shape.result_in_memory && f.result is .Some(t) {
+        g.area = std.num.max(g.area, to + w.size(t))
+        args.push(plus("at", to))
+        g.line("$raw(${std.text.join(args, ", ")})")
+        out = g.load(t, .Import, plus("at", to))
+    } else {
+        let call = "$raw(${std.text.join(args, ", ")})"
+        if f.result is .Some(t) { out = g.lift(t, .Import, call, shape.results[0]) } else {
+            g.line(call)
+            out = ""
+        }
+    }
+    let marks = g.borrows || (f.result is .Some(t) && w.points(t))
+    if marks && !out.is_empty() {
+        g.line("let out = $out")
+        out = "out"
+    }
+    if marks { g.line("reset(top)") }
+    if !out.is_empty() { g.line(if fails { "$out?" } else { out }) }
+    g.finish_body(marks)
+}
+
+/// The value of a result that is one core value, `call`.
+priv fn Glue.lift(mut g: Glue, ty: Type, side: Side, call: str, core: Core) -> str {
+    let t = g.plan.wit.behind(ty)
+    if g.lift_number(t, call) is .Some(e) { return e }
+    if t is .Own(n) { return g.take(n, side, call) }
+    let used: u64 = 0
+    let at = g.place(mut used, t)
+    g.line("let r = $call")
+    g.gather(t, at, ["r"], [core])
+    g.load(t, side, at)
+}
+
+/// The lines so far, after what they need at their start.
+fn Glue.finish_body(mut g: Glue, marks: bool) -> str {
+    let body = std.text.join(g.lines, "\n")
+    let out = ""
+    if marks { out.push("    let top = mark()\n") }
+    if uses_at(body) { out.push("    let at = area()\n") }
+    out.push(body)
+    out
+}
+
+/// Whether the lines have the name `at` in them.
+priv fn uses_at(body: str) -> bool { body.contains("(at") || body.contains(" at)") || body.contains(" at,") || body.contains(" at +") || body.ends_with(" at") }
+
+/// The layers that hand the services to the outside.
+priv fn Glue.layers(mut g: Glue) -> (str, Vec<str>) {
+    let out = ""
+    let names: Vec<str> = []
+    for k in 0..g.plan.units.len() {
+        let u = g.plan.units[k].clone()
+        let own = g.plan.resources(u)
+        if u.side == .Export || (u.functions.is_empty() && own.is_empty()) { continue }
+        let service = g.plan.service(u)
+        let name = "Host$k"
+        names.push(name.clone())
+        out.push("\nlayer $name: $service needs { Raw, std.Unsafe } {\n")
+        let operations = g.plan.operations(u)
+        let started = g.plan.started(u)
+        for i in 0..u.functions.len() {
+            let f = u.functions[i]
+            let given = std.text.join([g.plan.param("a$j", f.params[j].ty, .Import) for j in 0..f.params.len()], ", ")
+            if started[i] is .Some(s) {
+                out.push(g.async_call(k, i, operations[i], s))
+                continue
+            }
+            let body = g.call(k, i)
+            out.push("    fn ${operations[i]}($given)${g.plan.returns(f, .Import, "")} {\n${indent(body)}\n    }\n")
+        }
+        for i in 0..own.len() {
+            let raw = g.link(.Drop { resource: own[i], own: false }, [.I32], [])
+            out.push("    fn ${operations[u.functions.len() + i]}(move a0: ${g.plan.type_name(own[i], .Import)}) { $raw(a0.into_handle()) }\n")
+        }
+        out.push("}\n")
+    }
+    (out, names)
+}
+
+priv fn indent(text: str) -> str { "    ${std.text.replace(text, "\n", "\n    ")}" }
+
+/// The function of the module behind an export, and whether it leaves something for `e_post`.
+priv fn Glue.answer(mut g: Glue, n: u64, unit: u64, function: u64, hosts: str, needs: str) -> (str, bool) {
+    let u = g.plan.units[unit].clone()
+    let f = u.functions[function].clone()
+    let w = g.plan.wit.clone()
+    g.begin()
+    let shape = w.shape(f, true)
+    g.side = u.types_from()
+    let types = [p.ty.clone() for p in f.params]
+    let given: Vec<str> = []
+    let args: Vec<str> = []
+    let used: u64 = 0
+    let gives_memory = shape.params_in_memory
+    let after: Vec<str> = []
+    // この部品のオブジェクトを借りる引数の、番号とリソース。
+    let lent: Vec<(u64, u64, str)> = []
+    // 型の中で借りる引数のために開く表と、先に集めておくもの。
+    let open: Vec<u64> = []
+    let lists: Vec<(u64, Lender)> = []
+    let offs = w.offsets(types)
+    let from: u64 = 0
+    if shape.params_in_memory { given.push("p0: u32") }
+    for i in 0..types.len() {
+        let t = w.behind(types[i])
+        if w.points(t) { gives_memory = true }
+        let cores = w.flat(t)
+        let vars = ["p${from + k}" for k in 0..cores.len()]
+        let plain = if t is .List(of) { g.plain_type(of) } else { Option<str>.None }
+        let value = ""
+        if w.lends(t) && !(t is .Borrow(_)) {
+            let at = plus("p0", offs[i])
+            if !shape.params_in_memory {
+                for k in 0..cores.len() { given.push("${vars[k]}: ${core_name(cores[k])}") }
+                at = g.place(mut used, t)
+                g.gather(t, at, vars, cores)
+            }
+            for (r, l) in g.lenders(t) { if l == .Table { if !open.contains(r) { open.push(r) } } else if !lists.contains((r, l)) {
+                lists.push((r, l))
+                g.line("let ${l.letter()}$r = Vec.new_linear<${g.listed(r, l)}>()")
+            } }
+            if g.lenders(t).any({ x => x.1 != .Table }) { g.line("${g.noter(t)}($at${g.lender_args(t, true)})") }
+            args.push(g.view(t, at))
+            from += cores.len()
+            continue
+        }
+        if shape.params_in_memory { if !(t is .Borrow(_)) { value = g.load(t, g.side, plus("p0", offs[i])) } } else if t is .Text {
+            given.push("${vars[0]}: [u8]")
+            value = "text(${vars[0]})"
+        } else if plain is .Some(name) {
+            given.push("${vars[0]}: [$name]")
+            value = vars[0].clone()
+        } else {
+            for k in 0..cores.len() { given.push("${vars[k]}: ${core_name(cores[k])}") }
+            value = match t {
+                .List(of) => g.load_list(of, g.side, vars[0], vars[1]),
+                .Map { .. } => "${g.map_loader(t, g.side)}(${vars[0]}, ${vars[1]})",
+                .Own(r) => g.take(r, g.side, vars[0]),
+                .Borrow(_) => "",
+                _ => match g.lift_number(t, vars[0]) {
+                    .Some(e) => e,
+                    .None => {
+                        let at = g.place(mut used, t)
+                        g.gather(t, at, vars, cores)
+                        g.load(t, g.side, at)
+                    }
+                },
+            }
+        }
+        if t is .Borrow(r) {
+            let origin = w.origin(r)
+            let handle = if shape.params_in_memory { "load_u32(${plus("p0", offs[i])})" } else { vars[0].clone() }
+            if g.plan.is_exported(w.types[origin].owner, g.side) {
+                lent.push((i, origin, handle))
+                value = "?$i"
+            } else {
+                let name = g.fresh()
+                g.line("let $name = ${g.plan.type_name(origin, g.side)}.from_handle($handle)")
+                let raw = g.link(.Drop { resource: origin, own: false }, [.I32], [])
+                after.push("$raw($name.into_handle())")
+                value = name
+            }
+        } else if w.owns(t) {
+            // 表を開いている間は、表から取り出せない。
+            let name = g.fresh()
+            g.line("let $name = $value")
+            value = "move $name"
+        }
+        args.push(value)
+        from += cores.len()
+    }
+    let error = g.plan.outcome(f, g.side).error
+    let replies = g.plan.replies_with(u, f)
+    if replies {
+        error = .None
+        args.push(g.reply(n, f, after, lists))
+        // 借りたものは、答えるときに返してある。
+        after = ["let _ = ${line[(line.find("(") ?? 0) + 1..line.len() - 1]}" for line in after]
+    }
+    let name = g.plan.names(u)[function].clone()
+    let place = dotted(g.plan.user, u.path)
+    let target = if f.resource() is .Some(r) { "$place.${pascal(w.types[r].name)}.$name" } else { "$place.$name" }
+    let returns = if f.result is .Some(t) && !replies { g.plan.blood_type(t, g.side, .Owned) } else { "()" }
+    let call = g.call_user(f, target, name, args, lent, open, if error is .Some(_) { "try " } else { "" }, returns)
+    let posts = f.result is .Some(t) && w.points(t) && !f.is_async
+    if f.result is .None || replies { g.line(call) } else { g.line("let out = $call") }
+    for line in after { g.line(line) }
+    for (r, l) in lists {
+        if l == .Given {
+            g.line("Vec.drain_with(move o$r) { move x => handed_over(move x) }")
+            continue
+        }
+        let raw = if replies { "let _ = " } else { g.link(.Drop { resource: g.guests[r], own: false }, [.I32], []) }
+        g.line("Vec.drain_with(move h$r) { move x => $raw(x.into_handle()) }")
+    }
+    let last = ""
+    if f.is_async {
+        if !replies { g.line("answer_$n(${if f.result is .Some(_) { "move out" } else { "" }})") }
+        if gives_memory { g.line("reset(base())") }
+        gives_memory = false
+        last = "0"
+    } else if f.result is .Some(t) {
+        let b = w.behind(t)
+        if shape.result_in_memory {
+            g.area = std.num.max(g.area, w.size(t))
+            g.store(t, g.side, .Copy, "at", "out")
+            last = "at"
+        } else if lower_number(b, "out") is .Some(e) { last = e } else if b is .Own(r) { last = g.give(r, g.side, "out") } else {
+            let at = g.place(mut used, b)
+            g.store(b, g.side, .Copy, at, "out")
+            last = std.text.join(g.spread(b, at, shape.results), "")
+        }
+    }
+    if gives_memory && !posts {
+        if !last.is_empty() && last != "at" {
+            g.line("let done = $last")
+            last = "done"
+        }
+        g.line(if g.plan.has_async() { "reset(base())" } else { "reset(0)" })
+    }
+    if !last.is_empty() { g.line(last) }
+    let gives = if shape.results.is_empty() { "" } else { " -> ${core_name(shape.results[0])}" }
+    let list = std.text.join(given, ", ")
+    let names = std.text.join([before_colon(s) for s in given], ", ")
+    let doc = if u.interface is .Some(_) { "${w.key_name(u.key)}#${f.name}" } else { f.name.clone() }
+    let out = "\n// $doc\n@export(\"e_$n\")\npub fn e$n($list)$gives { provide { std.Unsafe } { provide { $hosts } { f$n($names) } } }\n"
+    out.push("priv fn f$n($list)$gives needs { $needs } {\n${g.finish_body(false)}\n}\n")
+    if f.is_async { out.push(g.answering(n, unit, function)) }
+    (out, posts)
+}
+
+/// Writes `answer_N`, which hands over the result of an async function.
+priv fn Glue.answering(mut g: Glue, n: u64, unit: u64, function: u64) -> str {
+    let f = g.plan.units[unit].functions[function].clone()
+    let w = g.plan.wit.clone()
+    let shape = w.answer_shape(f)
+    let raw = g.link(.Answer { unit, function }, shape.params, [])
+    g.begin()
+    let given = ""
+    let args: Vec<str> = []
+    if f.result is .Some(t) {
+        given = "move out: ${g.plan.blood_type(t, g.side, .Owned)}"
+        let used: u64 = 0
+        if shape.params_in_memory {
+            let at = g.place(mut used, t)
+            g.store(t, g.side, .Copy, at, "out")
+            args.push(at)
+        } else { args = g.lower(t, g.side, .Copy, "out", mut used) }
+    }
+    g.line("$raw(${std.text.join(args, ", ")})")
+    g.line("reset(top)")
+    "@overflow(wrap)\npriv fn answer_$n($given) needs { Raw, std.Unsafe } {\n${g.finish_body(true)}\n}\n"
+}
+
+/// The closure that an async function calls with its result. What was lent has to go back before that.
+priv fn Glue.reply(mut g: Glue, n: u64, f: Function, after: [str], lists: [(u64, Lender)]) -> str {
+    let out = if f.result is .Some(_) { "{ move out =>\n" } else { "{ =>\n" }
+    for line in after { out.push("        ${std.text.replace(line, "into_handle", "handle")}\n") }
+    for (k, l) in lists {
+        if l == .Guest { out.push("        for x in h$k { ${g.link(.Drop { resource: g.guests[k], own: false }, [.I32], [])}(x.handle()) }\n") }
+    }
+    out.push("        answer_$n(${if f.result is .Some(_) { "move out" } else { "" }})\n    }")
+    out
+}
+
+priv fn before_colon(s: str) -> str { s[..s.find(":") ?? 0].clone() }
+
+priv fn Glue.refuse(mut g: Glue, f: Function, why: str) { g.refused.push("`${f.name}`: $why") }
+
+/// The call to the user's function, around which the objects that it borrows are looked up.
+priv fn Glue.call_user(mut g: Glue, f: Function, target: str, name: str, args: [str], lent: [(u64, u64, str)], tables: [u64], raise: str, returns: str) -> str {
+    let method = f.kind is .Method(_)
+    let words: Vec<str> = [a.clone() for a in args]
+    let state = !g.plan.state.is_empty()
+    if lent.is_empty() && tables.is_empty() && !state { return "$raise$target(${std.text.join(words, ", ")})" }
+    // 閉じた中からは動かせないので、渡してしまうものは `Option` に入れておき、そこから取り出す。
+    let held: Vec<str> = []
+    for i in 0..words.len() {
+        if !words[i].starts_with("move ") { continue }
+        let hold = g.fresh()
+        g.line("let $hold = Option.Some(${words[i]})")
+        words[i] = "handed(mut $hold)"
+        held.push(hold)
+    }
+    let alone = method && lent.len() == 1 && tables.is_empty() && !state && !f.is_async
+    // 自分のほかにも借りるときは、自分を表から出しておく。同じものを渡されたら、そこで止まる。待つかもしれない関数は、その間に
+    // ほかの関数が表を使えるように、借りるものをすべて出しておく。
+    let first = if f.is_async { lent.len() } else if method && !alone { 1 } else { 0 }
+    let taken: Vec<str> = []
+    for k in 0..first {
+        let (i, r, handle) = lent[k].clone()
+        let x = g.fresh()
+        g.line("let $x = take<${g.plan.resource_name(r, .Export)}>(load_u64(box_at(${g.table(r)})), $handle)")
+        words[i] = x.clone()
+        taken.push(x)
+    }
+    let open: Vec<u64> = []
+    let head = ""
+    let tail = ""
+    let wanted: Vec<u64> = tables.to_vec()
+    for k in first..lent.len() { wanted.push(g.table(lent[k].1)) }
+    for n in wanted {
+        if open.contains(n) { continue }
+        open.push(n)
+        head.push("std.hot.with_box${if alone { "_mut" } else { "" }}<Table<${g.plan.resource_name(g.tables[n], .Export)}>, $returns>(load_u64(box_at($n)), { ${if alone { "mut " } else { "" }}t$n => ")
+        tail.push(" })")
+    }
+    for k in first..lent.len() {
+        let (i, r, handle) = lent[k].clone()
+        let n = g.table(r)
+        words[i] = "t$n.items[t$n.at[$handle.to_u64()].to_u64()]"
+    }
+    if state {
+        // 内側の処理は外側の `mut` を使えないので、状態はいちばん内側で開く。
+        head.push("std.hot.with_box_mut<${g.plan.state}, $returns>(state(), { mut s => ")
+        tail.push(" })")
+        let all: Vec<str> = []
+        for k in 0..words.len() + 1 {
+            if k == (if method { 1u64 } else { 0 }) { all.push("mut s") }
+            if k < words.len() { all.push(words[k].clone()) }
+        }
+        words = all
+    }
+    let rest = std.text.join([words[k].clone() for k in (if method { 1u64 } else { 0 })..words.len()], ", ")
+    let call = "$head$raise${if method { "${words[0]}.$name($rest)" } else { "$target($rest)" }}$tail"
+    if first == 0 && held.is_empty() { return call }
+    let back = g.fresh()
+    g.line("let $back = $call")
+    for hold in held { g.line("handed_over(move $hold)") }
+    for k in 0..first {
+        let (_, r, handle) = lent[k].clone()
+        g.line("put_back(load_u64(box_at(${g.table(r)})), $handle, move ${taken[k]})")
+    }
+    back
+}
+
+/// The package between the user's and the Component Model.
+fn make_glue(plan: Plan) -> Made {
+    let g = Glue { plan: plan.clone() }
+    for u in plan.units {
+        for f in u.functions {
+            let types = [q.ty.clone() for q in f.params]
+            if f.result is .Some(t) { types.push(t.clone()) }
+            // 中身の型はユーザーのパッケージにあり、流れの型を置くパッケージからは見えない。
+            let own = types.any({ t => contains(plan.wit, t, { x => (x is .Stream(_) || x is .Future(_)) && !plan.own_resources(x, u.types_from()).is_empty() }) })
+            if own { g.refuse(f, "a stream or a future of a resource that the component itself has") }
+        }
+    }
+    let (layers, names) = g.layers()
+    let hosts = "Raw"
+    for n in names { hosts.push(", $n") }
+    let services: Vec<str> = ["std.Unsafe", "Raw"]
+    for u in plan.units { if u.side == .Import && !(u.functions.is_empty() && plan.resources(u).is_empty()) { services.push(plan.service(u)) } }
+    let parallel = plan.has_async()
+    if parallel {
+        hosts.push(", Later")
+        services.push(plan.async_service())
+        layers.push(g.async_layer())
+    }
+    let needs = std.text.join(services, ", ")
+    let made = Made { glue: "", links: [], exports: [], tables: [], posts: [], refused: [] }
+    let answers = ""
+    for k in 0..plan.units.len() {
+        if plan.units[k].side == .Import { continue }
+        for r in plan.resources(plan.units[k]) { let _ = g.table(r) }
+        for i in 0..plan.units[k].functions.len() {
+            let (text, posts) = g.answer(made.exports.len(), k, i, hosts, needs)
+            answers.push(text)
+            made.exports.push((k, i))
+            made.posts.push(posts)
+        }
+    }
+    let _ = g.plain_type(.U8)
+    for i in 0..g.tables.len() {
+        let ty = plan.resource_name(g.tables[i], .Export)
+        answers.push("\n@export(\"d_$i\")\npub fn d$i(id: u32) { provide { std.Unsafe } { provide { $hosts } { drop$i(id) } } }\n")
+        let drop = if plan.state.is_empty() { "take<$ty>(word, id).drop()" } else { "std.hot.with_box_mut<${plan.state}, ()>(state(), { mut s => take<$ty>(word, id).drop(mut s) })" }
+        answers.push("priv fn drop$i(id: u32) needs { $needs } {\n    let word = load_u64(box_at($i))\n    if holds<$ty>(word, id) { $drop }\n    forget<$ty>(word, id)\n}\n")
+    }
+    let boxes = g.tables.len()
+    if !plan.state.is_empty() {
+        answers.push("\n/// Where `${plan.state}` is, which the first call makes.\npriv fn state() -> u64 needs { $needs } {\n    let word = load_u64(box_at($boxes))\n    if word == 0 {\n        word = boxed(${plan.state}.new())\n        store_u64(box_at($boxes), word)\n    }\n    word\n}\n")
+        boxes += 1
+    }
+    let later = 16 + 8 * boxes
+    let area = if parallel { later + 32 } else { later }
+    let state = align_to(area + g.area, 16)
+    // 中から呼ぶ外の関数もここで決まるので、`Raw` を書き出す前に作る。
+    let waiting = if parallel { g.async_runtime(later) } else { "" }
+    let out = NOTE.clone()
+    out.push("\nnamespace ${plan.glue}\n\n/// What the component gives to this module. `wit_bind` puts the functions that begin with `x_` into the module itself.\nextern service Raw {\n")
+    out.push("    fn state() -> u32 = \"x_state_$state\"\n    fn copy(to: u32, from: u32, n: u32) = \"x_copy\"\n")
+    for t in g.plain { out.push("    fn at_$t(v: [$t]) -> u32 = \"x_at_$t\"\n    fn fill_$t(mut v: [$t], from: u32) = \"x_fill_$t\"\n") }
+    out.push("    fn alloc(n: std.ffi.CSize, align: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> = \"blood_alloc\"\n    fn free(p: Option<std.ffi.MutPtr<u8>>, n: std.ffi.CSize) = \"blood_free\"\n")
+    for r in g.raw { out.push("    $r\n") }
+    out.push("}\n$layers$answers\n")
+    for h in g.helpers { out.push("\n$h") }
+    // 待っている間に呼ばれた関数が、待っている側のメモリーまで片付けないようにする。
+    let runtime = if parallel { std.text.replace(RUNTIME, "reset(0)", "reset(base())") } else { RUNTIME.clone() }
+    out.push(runtime)
+    out.push(waiting)
+    out.push("\npriv fn area() -> u32 needs { Raw } { Raw.state() + $area }\n")
+    for t in ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "f32", "f64", "i64"] {
+        out.push("@inline priv fn load_$t(p: u32) -> $t needs { std.Unsafe } { std.ffi.Ptr.from_raw<$t>(p.to_u64()).read() }\n@inline priv fn store_$t(p: u32, v: $t) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<$t>(p.to_u64()).write(v) }\n")
+    }
+    for t in g.plain {
+        let zero = if t.starts_with("f") { "0.0" } else { "0" }
+        let size = g.plan.wit.size(match t { "u8" | "i8" => .U8, "u16" | "i16" => .U16, "u64" | "i64" | "f64" => .U64, _ => .U32 })
+        out.push("priv fn list_$t(p: u32, n: u32) -> Vec<$t> needs { Raw } {\n    let v: Vec<$t> = Vec.filled(n.to_u64(), $zero)\n    Raw.fill_$t(mut v, p)\n    v\n}\n")
+        out.push("priv fn copy_$t(v: [$t]) -> u32 needs { Raw, std.Unsafe } {\n    let n = v.len().to_u32() * $size\n    let p = alloc(n, $size)\n    Raw.copy(p, Raw.at_$t(v), n)\n    p\n}\n")
+    }
+    if boxes > 0 {
+        out.push("\n/// Where the box with the objects of a resource is kept, or the one with the state.\npriv fn box_at(n: u32) -> u32 needs { Raw } { Raw.state() + 16 + n * 8 }\n")
+        out.push(TABLES)
+    }
+    made.glue = out
+    made.links = g.links.clone()
+    made.tables = g.tables.clone()
+    made.refused = g.refused.clone()
+    made
+}
