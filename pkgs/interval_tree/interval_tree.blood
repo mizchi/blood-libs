@@ -1,0 +1,249 @@
+/// Finds the ranges that overlap a range or contain a point, however many ranges there are and however much they overlap each other.
+namespace interval_tree
+
+/// Names an entry of the tree. After the entry is removed, its id finds nothing.
+@derive(Copy, Eq, Hash)
+pub struct Id { priv at: u32, priv turn: u32 }
+
+/// A range from `start` up to but not including `end`, and what belongs to it.
+pub struct Entry<K, V> { pub start: K, pub end: K, pub value: V }
+
+const NONE: u32 = 0xffff_ffff
+
+// 始まりの順に並ぶ AVL 木。節は、その下で最も遅い終わりを max に持つ。
+pub struct IntervalTree<K, V> { priv nodes: Vec<Node<K>>, priv values: Vec<Option<V>>, priv root: u32, priv free: u32, priv len: u64 }
+priv struct Node<K> { start: K, end: K, max: K, left: u32, right: u32, height: u32, turn: u32 }
+
+pub fn IntervalTree.new<K, V>() -> IntervalTree<K, V> { IntervalTree { nodes: [], values: [], root: NONE, free: NONE, len: 0 } }
+
+/// Takes entries in any order. This is quicker than adding them one by one.
+pub fn IntervalTree.from_vec<K: Ord + Clone + Storable, V>(move entries: Vec<Entry<K, V>>) -> IntervalTree<K, V> {
+    let sorted = move entries
+    sorted.sort_by { (a: Entry<K, V>, b: Entry<K, V>) -> Ordering => match a.start.cmp(b.start) { .Equal => a.end.cmp(b.end), other => other } }
+    let t: IntervalTree<K, V> = IntervalTree { nodes: Vec.with_capacity(sorted.len()), values: Vec.with_capacity(sorted.len()), root: NONE, free: NONE, len: sorted.len() }
+    for entry in move sorted {
+        let Entry { start, end, value } = move entry
+        t.nodes.push(Node { start: move start, end: end.clone(), max: move end, left: NONE, right: NONE, height: 1, turn: 0 })
+        t.values.push(.Some(move value))
+    }
+    t.root = t.balance(0, t.nodes.len())
+    t
+}
+
+// from から to までの節で、釣り合った木を作る。
+priv fn IntervalTree.balance<K: Ord + Clone + Storable, V>(mut t: IntervalTree<K, V>, from: u64, to: u64) -> u32 {
+    if from >= to { return NONE }
+    let middle = (from + to) / 2
+    let left = t.balance(from, middle)
+    let right = t.balance(middle + 1, to)
+    t.nodes[middle].left = left
+    t.nodes[middle].right = right
+    t.refresh(middle)
+    middle.to_u32()
+}
+
+pub fn IntervalTree.len<K, V>(t: IntervalTree<K, V>) -> u64 { t.len }
+pub fn IntervalTree.is_empty<K, V>(t: IntervalTree<K, V>) -> bool { t.len == 0 }
+pub fn IntervalTree.contains<K, V>(t: IntervalTree<K, V>, id: Id) -> bool {
+    let at = id.at.to_u64()
+    at < t.nodes.len() && t.nodes[at].turn == id.turn && t.values[at].is_some()
+}
+/// What belongs to the range.
+pub fn IntervalTree.get<K, V>(t: IntervalTree<K, V>, id: Id) -> Option<view V> from { t } {
+    if !t.contains(id) { return .None }
+    match t.values[id.at.to_u64()] { .Some(v) => .Some(v), .None => .None }
+}
+/// Where the range starts and ends.
+pub fn IntervalTree.range_of<K: Clone, V>(t: IntervalTree<K, V>, id: Id) -> Option<(K, K)> {
+    if !t.contains(id) { return .None }
+    let at = id.at.to_u64()
+    .Some((t.nodes[at].start.clone(), t.nodes[at].end.clone()))
+}
+
+@inline
+priv fn IntervalTree.height<K, V>(t: IntervalTree<K, V>, at: u32) -> u32 { if at == NONE { 0 } else { t.nodes[at.to_u64()].height } }
+
+// 子から、高さと最も遅い終わりを求め直す。
+priv fn IntervalTree.refresh<K: Ord + Clone + Storable, V>(mut t: IntervalTree<K, V>, i: u64) {
+    let (left, right) = (t.nodes[i].left, t.nodes[i].right)
+    t.nodes[i].height = std.num.max(t.height(left), t.height(right)) + 1
+    let last = i
+    if left != NONE && t.nodes[left.to_u64()].max > t.nodes[i].end { last = left.to_u64() }
+    if right != NONE && t.nodes[right.to_u64()].max > (if last == i { t.nodes[i].end } else { t.nodes[last].max }) { last = right.to_u64() }
+    let max = if last == i { t.nodes[i].end.clone() } else { t.nodes[last].max.clone() }
+    t.nodes[i].max = move max
+}
+
+// 左の子を上げるか、右の子を上げる。
+priv fn IntervalTree.rotate<K: Ord + Clone + Storable, V>(mut t: IntervalTree<K, V>, at: u32, left: bool) -> u32 {
+    let i = at.to_u64()
+    let up = if left { t.nodes[i].left } else { t.nodes[i].right }
+    let u = up.to_u64()
+    if left { t.nodes[i].left = t.nodes[u].right; t.nodes[u].right = at } else { t.nodes[i].right = t.nodes[u].left; t.nodes[u].left = at }
+    t.refresh(i)
+    t.refresh(u)
+    up
+}
+
+// 左右の高さの差が 2 になった節を直し、そこの新しい根を返す。
+priv fn IntervalTree.mend<K: Ord + Clone + Storable, V>(mut t: IntervalTree<K, V>, at: u32) -> u32 {
+    let i = at.to_u64()
+    let (left, right) = (t.nodes[i].left, t.nodes[i].right)
+    let (a, b) = (t.height(left), t.height(right))
+    if a > b + 1 {
+        if t.height(t.nodes[left.to_u64()].left) < t.height(t.nodes[left.to_u64()].right) { let l = t.rotate(left, false); t.nodes[i].left = l }
+        return t.rotate(at, true)
+    }
+    if b > a + 1 {
+        if t.height(t.nodes[right.to_u64()].right) < t.height(t.nodes[right.to_u64()].left) { let r = t.rotate(right, true); t.nodes[i].right = r }
+        return t.rotate(at, false)
+    }
+    t.refresh(i)
+    at
+}
+
+// 節の順。始まりと終わりが同じなら番号の順にして、どの節も 1 か所に決まるようにする。
+priv fn IntervalTree.is_before<K: Ord, V>(t: IntervalTree<K, V>, a: u32, b: u32) -> bool {
+    let (i, j) = (a.to_u64(), b.to_u64())
+    match t.nodes[i].start.cmp(t.nodes[j].start) {
+        .Less => true
+        .Greater => false
+        .Equal => match t.nodes[i].end.cmp(t.nodes[j].end) { .Less => true, .Greater => false, .Equal => a < b }
+    }
+}
+
+/// Adds a range.
+pub fn IntervalTree.insert<K: Ord + Clone + Storable, V: Storable>(mut t: IntervalTree<K, V>, move start: K, move end: K, move value: V) -> Id {
+    let at = t.free
+    let turn = 0u32
+    if at == NONE {
+        at = t.nodes.len().to_u32()
+        t.nodes.push(Node { start: move start, end: end.clone(), max: move end, left: NONE, right: NONE, height: 1, turn: 0 })
+        t.values.push(.Some(move value))
+    } else {
+        let i = at.to_u64()
+        turn = t.nodes[i].turn
+        t.free = t.nodes[i].left
+        t.nodes[i] = Node { start: move start, end: end.clone(), max: move end, left: NONE, right: NONE, height: 1, turn }
+        t.values[i] = .Some(move value)
+    }
+    t.root = t.put(t.root, at)
+    t.len += 1
+    Id { at, turn }
+}
+
+priv fn IntervalTree.put<K: Ord + Clone + Storable, V>(mut t: IntervalTree<K, V>, at: u32, new: u32) -> u32 {
+    if at == NONE { return new }
+    let i = at.to_u64()
+    if t.is_before(new, at) { let l = t.put(t.nodes[i].left, new); t.nodes[i].left = l } else { let r = t.put(t.nodes[i].right, new); t.nodes[i].right = r }
+    t.mend(at)
+}
+
+/// Takes a range out and returns what belonged to it.
+pub fn IntervalTree.remove<K: Ord + Clone + Storable, V: Storable>(mut t: IntervalTree<K, V>, id: Id) -> Option<V> {
+    if !t.contains(id) { return .None }
+    t.root = t.cut(t.root, id.at)
+    let i = id.at.to_u64()
+    t.nodes[i].turn = id.turn.wrapping_add(1)
+    t.nodes[i].left = t.free
+    t.free = id.at
+    t.len -= 1
+    std.mem.take(mut t.values[i])
+}
+
+priv fn IntervalTree.cut<K: Ord + Clone + Storable, V>(mut t: IntervalTree<K, V>, at: u32, gone: u32) -> u32 {
+    let i = at.to_u64()
+    let (left, right) = (t.nodes[i].left, t.nodes[i].right)
+    if at == gone {
+        if left == NONE { return right }
+        if right == NONE { return left }
+        // 右の側で最初の節を、ここに置く。
+        let next = right
+        while t.nodes[next.to_u64()].left != NONE { next = t.nodes[next.to_u64()].left }
+        let rest = t.cut(right, next)
+        t.nodes[next.to_u64()].left = left
+        t.nodes[next.to_u64()].right = rest
+        return t.mend(next)
+    }
+    if t.is_before(gone, at) { let l = t.cut(left, gone); t.nodes[i].left = l } else { let r = t.cut(right, gone); t.nodes[i].right = r }
+    t.mend(at)
+}
+
+// 木を始まりの順にたどる途中の位置。AVL 木の高さは、2^32 個でも 46 に満たない。
+priv struct Walk { stack: [u32; 48], depth: u64, at: u32 }
+
+// 終わりが from より後で、始まりが to より前(closed なら to まで)の、次の節。
+@inline
+priv fn IntervalTree.step<K: Ord, V>(t: IntervalTree<K, V>, mut w: Walk, from: K, to: K, closed: bool) -> u32 {
+    loop {
+        while w.at != NONE {
+            let i = w.at.to_u64()
+            if t.nodes[i].max <= from { break }
+            w.stack[w.depth] = w.at
+            w.depth += 1
+            w.at = t.nodes[i].left
+        }
+        if w.depth == 0 { return NONE }
+        w.depth -= 1
+        let at = w.stack[w.depth]
+        let i = at.to_u64()
+        if (if closed { t.nodes[i].start > to } else { t.nodes[i].start >= to }) { w.depth = 0; w.at = NONE; return NONE }
+        w.at = t.nodes[i].right
+        if t.nodes[i].end > from { return at }
+    }
+}
+
+/// Calls `f` with the start, the end and the value of each range that shares something with the one from `from` up to but not including `to`. They come in the order of their starts.
+@inline
+pub fn IntervalTree.for_overlapping<K: Ord, V>(t: IntervalTree<K, V>, from: K, to: K, f: |K, K, V| -> () fails E) fails E {
+    let w = Walk { stack: [0; 48], depth: 0, at: t.root }
+    loop {
+        let at = t.step(mut w, from, to, false)
+        if at == NONE { return }
+        let i = at.to_u64()
+        if t.values[i] is .Some(v) { f(t.nodes[i].start, t.nodes[i].end, v)? }
+    }
+}
+
+/// Like `for_overlapping`, for the ranges that contain a point.
+@inline
+pub fn IntervalTree.for_containing<K: Ord, V>(t: IntervalTree<K, V>, point: K, f: |K, K, V| -> () fails E) fails E {
+    let w = Walk { stack: [0; 48], depth: 0, at: t.root }
+    loop {
+        let at = t.step(mut w, point, point, true)
+        if at == NONE { return }
+        let i = at.to_u64()
+        if t.values[i] is .Some(v) { f(t.nodes[i].start, t.nodes[i].end, v)? }
+    }
+}
+
+/// The ids of the ranges that share something with this one, in the order of their starts.
+pub fn IntervalTree.overlapping<K: Ord, V>(t: IntervalTree<K, V>, from: K, to: K) -> Vec<Id> {
+    let w = Walk { stack: [0; 48], depth: 0, at: t.root }
+    let out: Vec<Id> = []
+    loop {
+        let at = t.step(mut w, from, to, false)
+        if at == NONE { return out }
+        out.push(Id { at, turn: t.nodes[at.to_u64()].turn })
+    }
+}
+
+/// Tells whether any range shares something with this one.
+pub fn IntervalTree.overlaps<K: Ord, V>(t: IntervalTree<K, V>, from: K, to: K) -> bool {
+    let w = Walk { stack: [0; 48], depth: 0, at: t.root }
+    t.step(mut w, from, to, false) != NONE
+}
+
+/// Calls `f` for all ranges, in the order of their starts.
+@inline
+pub fn IntervalTree.for_each<K, V>(t: IntervalTree<K, V>, f: |K, K, V| -> () fails E) fails E {
+    let (stack, depth, at): ([u32; 48], u64, u32) = ([0; 48], 0, t.root)
+    loop {
+        while at != NONE { stack[depth] = at; depth += 1; at = t.nodes[at.to_u64()].left }
+        if depth == 0 { return }
+        depth -= 1
+        let i = stack[depth].to_u64()
+        if t.values[i] is .Some(v) { f(t.nodes[i].start, t.nodes[i].end, v)? }
+        at = t.nodes[i].right
+    }
+}

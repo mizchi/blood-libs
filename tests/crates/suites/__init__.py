@@ -2,7 +2,7 @@
 from importlib import import_module
 from inspect import isgeneratorfunction
 
-GROUPS = ["crypto", "formats", "strings", "data", "media", "web"]
+GROUPS = ["crypto", "formats", "strings", "data", "media", "web", "structures"]
 ALL = [
     f for g in GROUPS for m in [import_module(f"suites.{g}")] for name, f in vars(m).items()
     if isgeneratorfunction(f) and f.__module__ == m.__name__ and not name.startswith("_")

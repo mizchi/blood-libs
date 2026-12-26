@@ -1,0 +1,137 @@
+/// A map kept as a sorted list. It is small, its entries come in the order of the keys, and up to a few dozen entries it is as quick as a hash table.
+namespace litemap
+
+pub struct LiteMap<K, V> { priv keys: Vec<K>, priv values: Vec<V> }
+
+pub fn LiteMap.new<K, V>() -> LiteMap<K, V> { LiteMap { keys: [], values: [] } }
+pub fn LiteMap.with_capacity<K, V>(n: u64) -> LiteMap<K, V> { LiteMap { keys: Vec.with_capacity(n), values: Vec.with_capacity(n) } }
+
+/// Takes entries in any order. Of equal keys, the last one counts.
+pub fn LiteMap.from_vec<K: Ord + Storable, V: Storable>(move entries: Vec<(K, V)>) -> LiteMap<K, V> {
+    let sorted = move entries
+    sorted.sort_by { (a: (K, V), b: (K, V)) -> Ordering => a.0.cmp(b.0) }
+    let m: LiteMap<K, V> = LiteMap.with_capacity(sorted.len())
+    for entry in move sorted { let (key, value) = move entry; let _ = m.insert(move key, move value) }
+    m
+}
+
+pub fn LiteMap.len<K, V>(m: LiteMap<K, V>) -> u64 { m.keys.len() }
+pub fn LiteMap.is_empty<K, V>(m: LiteMap<K, V>) -> bool { m.keys.is_empty() }
+pub fn LiteMap.clear<K, V>(mut m: LiteMap<K, V>) { m.keys.clear(); m.values.clear() }
+
+/// All keys in order. The value of `keys_view()[i]` is `values_view()[i]`.
+pub fn LiteMap.keys_view<K, V>(m: LiteMap<K, V>) -> [K] from { m } { m.keys.view_of() }
+pub fn LiteMap.values_view<K, V>(m: LiteMap<K, V>) -> [V] from { m } { m.values.view_of() }
+
+// 鍵のある場所と true か、入れるべき場所と false。後ろへ足していく使い方が多いので、最後の鍵を先に見る。
+priv fn LiteMap.seek<K: Ord, V>(m: LiteMap<K, V>, key: K) -> (u64, bool) {
+    let (from, to) = (0u64, m.keys.len())
+    if to > 0 && key > m.keys[to - 1] { return (to, false) }
+    while from < to {
+        let middle = (from + to) / 2
+        match m.keys[middle].cmp(key) {
+            .Less => from = middle + 1
+            .Equal => return (middle, true)
+            .Greater => to = middle
+        }
+    }
+    (from, false)
+}
+
+/// Where the key is in `keys_view()`.
+pub fn LiteMap.index_of<K: Ord, V>(m: LiteMap<K, V>, key: K) -> Option<u64> {
+    let (at, found) = m.seek(key)
+    if found { .Some(at) } else { .None }
+}
+
+/// The number of keys below `key`: where it is, or where it would go.
+pub fn LiteMap.rank<K: Ord, V>(m: LiteMap<K, V>, key: K) -> u64 { m.seek(key).0 }
+
+pub fn LiteMap.contains<K: Ord, V>(m: LiteMap<K, V>, key: K) -> bool { m.seek(key).1 }
+pub fn LiteMap.get<K: Ord, V>(m: LiteMap<K, V>, key: K) -> Option<view V> from { m } {
+    let (at, found) = m.seek(key)
+    if found { .Some(m.values[at]) } else { .None }
+}
+
+/// Changes the value of a key in place. Tells whether the key was there.
+pub fn LiteMap.update<K: Ord, V>(mut m: LiteMap<K, V>, key: K, f: |mut V| -> ()) -> bool {
+    let (at, found) = m.seek(key)
+    if found { f(mut m.values[at]) }
+    found
+}
+
+/// Sets the value of the key and returns the old one.
+pub fn LiteMap.insert<K: Ord + Storable, V: Storable>(mut m: LiteMap<K, V>, move key: K, move value: V) -> Option<V> {
+    let (at, found) = m.seek(key)
+    if found { return .Some(std.mem.replace(mut m.values[at], move value)) }
+    m.put(at, move key, move value)
+    .None
+}
+
+/// Like `insert`, but keeps the value of a key that is already there. Tells whether the entry was added.
+pub fn LiteMap.insert_new<K: Ord + Storable, V: Storable>(mut m: LiteMap<K, V>, move key: K, move value: V) -> bool {
+    let (at, found) = m.seek(key)
+    if !found { m.put(at, move key, move value) }
+    !found
+}
+
+priv fn LiteMap.put<K: Storable, V: Storable>(mut m: LiteMap<K, V>, at: u64, move key: K, move value: V) {
+    let n = m.keys.len()
+    m.keys.push(move key)
+    m.values.push(move value)
+    for i in 0..n - at { m.keys.swap(n - i - 1, n - i); m.values.swap(n - i - 1, n - i) }
+}
+
+pub fn LiteMap.remove<K: Ord, V>(mut m: LiteMap<K, V>, key: K) -> Option<V> {
+    let (at, found) = m.seek(key)
+    if !found { return .None }
+    let _ = try m.keys.remove(at)
+    (try m.values.remove(at)).ok()
+}
+
+/// Keeps the entries for which `keep` returns true.
+pub fn LiteMap.retain<K, V>(mut m: LiteMap<K, V>, keep: |K, V| -> bool) {
+    let kept = 0u64
+    for i in 0..m.keys.len() {
+        if keep(m.keys[i], m.values[i]) {
+            if kept < i { m.keys.swap(kept, i); m.values.swap(kept, i) }
+            kept += 1
+        }
+    }
+    m.keys.truncate(kept)
+    m.values.truncate(kept)
+}
+
+/// Moves all entries of `other` into this map. Where both have a key, the value of `other` counts. Takes one pass over both.
+pub fn LiteMap.extend<K: Ord + Storable, V: Storable>(mut m: LiteMap<K, V>, move other: LiteMap<K, V>) {
+    let LiteMap { keys, values } = move other
+    if m.keys.is_empty() || keys.is_empty() || keys[0] > m.keys[m.keys.len() - 1] {
+        m.keys.append_move(move keys)
+        m.values.append_move(move values)
+        return
+    }
+    let mine = std.mem.replace(mut m, LiteMap.with_capacity(m.keys.len() + keys.len()))
+    // 両方を後ろ向きにして、小さい鍵から順に取り出す。
+    let LiteMap { keys: own_keys, values: own_values } = move mine
+    own_keys.reverse()
+    own_values.reverse()
+    keys.reverse()
+    values.reverse()
+    while !own_keys.is_empty() || !keys.is_empty() {
+        let order: Ordering = if own_keys.is_empty() { .Greater } else if keys.is_empty() { .Less } else { own_keys[own_keys.len() - 1].cmp(keys[keys.len() - 1]) }
+        if order != .Greater {
+            if (try own_keys.pop()) is .Ok(key) && (try own_values.pop()) is .Ok(value) && order == .Less { m.keys.push(move key); m.values.push(move value) }
+        }
+        if order != .Less {
+            if (try keys.pop()) is .Ok(key) && (try values.pop()) is .Ok(value) { m.keys.push(move key); m.values.push(move value) }
+        }
+    }
+}
+
+/// Calls `f` for each entry, in the order of the keys.
+@inline
+pub fn LiteMap.for_each<K, V>(m: LiteMap<K, V>, f: |K, V| -> () fails E) fails E { for i in 0..m.keys.len() { f(m.keys[i], m.values[i])? } }
+
+impl<K: Eq, V: Eq> Eq for LiteMap<K, V> {
+    fn eq(a: Self, b: Self) -> bool { a.keys == b.keys && a.values == b.values }
+}

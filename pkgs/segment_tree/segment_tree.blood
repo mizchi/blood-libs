@@ -1,0 +1,376 @@
+/// Answers questions about any part of a list, such as its sum or its largest value, while the list keeps changing. Both take a number of steps that grows with the logarithm of the length.
+namespace segment_tree
+
+/// What a `SegmentTree` keeps: values that can be joined. `join` must not depend on where a list is split, and joining with `identity` must change nothing.
+pub trait Monoid {
+    fn identity() -> Self
+    fn join(left: Self, right: Self) -> Self
+}
+
+/// A change that a `LazySegmentTree` can make to a whole range at once. Changes are joined too: `join(first, second)` does what `first` and then `second` do, and `identity` changes nothing.
+pub trait Action<T> {
+    /// Changes the joined value of `count` neighbours.
+    fn apply(change: Self, to: T, count: u64) -> T
+}
+
+/// What a `Fenwick` tree keeps: values that can be added and taken away again.
+pub trait Group {
+    fn zero() -> Self
+    fn plus(a: Self, b: Self) -> Self
+    fn minus(a: Self, b: Self) -> Self
+}
+
+@derive(Copy, Eq, Show)
+pub struct Sum { pub value: i64 }
+@derive(Copy, Eq, Show)
+pub struct Min { pub value: i64 }
+@derive(Copy, Eq, Show)
+pub struct Max { pub value: i64 }
+
+impl Monoid for Sum {
+    fn identity() -> Sum { Sum { value: 0 } }
+    fn join(left: Sum, right: Sum) -> Sum { Sum { value: left.value + right.value } }
+}
+impl Monoid for Min {
+    fn identity() -> Min { Min { value: i64.MAX } }
+    fn join(left: Min, right: Min) -> Min { Min { value: std.num.min(left.value, right.value) } }
+}
+impl Monoid for Max {
+    fn identity() -> Max { Max { value: i64.MIN } }
+    fn join(left: Max, right: Max) -> Max { Max { value: std.num.max(left.value, right.value) } }
+}
+
+/// The sum, the smallest and the largest value at once, for a `LazySegmentTree` with `Add` or `Assign`.
+@derive(Copy, Eq, Show)
+pub struct Stats { pub sum: i64, pub min: i64, pub max: i64 }
+
+pub fn Stats.of(x: i64) -> Stats { Stats { sum: x, min: x, max: x } }
+
+impl Monoid for Stats {
+    fn identity() -> Stats { Stats { sum: 0, min: i64.MAX, max: i64.MIN } }
+    fn join(left: Stats, right: Stats) -> Stats { Stats { sum: left.sum + right.sum, min: std.num.min(left.min, right.min), max: std.num.max(left.max, right.max) } }
+}
+
+/// Adds a number to each value of a range.
+@derive(Copy, Eq, Show)
+pub struct Add { pub value: i64 }
+/// Gives each value of a range the same value.
+@derive(Copy, Eq, Show)
+pub struct Assign { pub value: Option<i64> }
+
+impl Monoid for Add {
+    fn identity() -> Add { Add { value: 0 } }
+    fn join(left: Add, right: Add) -> Add { Add { value: left.value + right.value } }
+}
+impl Monoid for Assign {
+    fn identity() -> Assign { Assign { value: .None } }
+    fn join(left: Assign, right: Assign) -> Assign { if right.value.is_some() { right } else { left } }
+}
+impl Action<Stats> for Add {
+    fn apply(change: Add, to: Stats, count: u64) -> Stats {
+        if count == 0 { return to }
+        Stats { sum: to.sum + change.value * count.to_i64(), min: to.min + change.value, max: to.max + change.value }
+    }
+}
+impl Action<Stats> for Assign {
+    fn apply(change: Assign, to: Stats, count: u64) -> Stats {
+        let .Some(x) = change.value else { return to }
+        if count == 0 { to } else { Stats { sum: x * count.to_i64(), min: x, max: x } }
+    }
+}
+
+impl Group for u64 {
+    fn zero() -> u64 { 0 }
+    fn plus(a: u64, b: u64) -> u64 { a + b }
+    fn minus(a: u64, b: u64) -> u64 { a - b }
+}
+impl Group for i64 {
+    fn zero() -> i64 { 0 }
+    fn plus(a: i64, b: i64) -> i64 { a + b }
+    fn minus(a: i64, b: i64) -> i64 { a - b }
+}
+impl Group for f64 {
+    fn zero() -> f64 { 0.0 }
+    fn plus(a: f64, b: f64) -> f64 { a + b }
+    fn minus(a: f64, b: f64) -> f64 { a - b }
+}
+
+pub struct SegmentTree<T> { priv nodes: Vec<T>, priv len: u64, priv size: u64 }
+
+/// A list of `n` identities.
+pub fn SegmentTree.new<T: Monoid + Clone>(n: u64) -> SegmentTree<T> { let size = leaves(n); SegmentTree { nodes: Vec.filled(2 * size, Monoid.identity<T>()), len: n, size } }
+
+priv fn leaves(n: u64) -> u64 { let size = 1u64; while size < n { size *= 2 }; size }
+
+pub fn SegmentTree.from_vec<T: Monoid>(move items: Vec<T>) -> SegmentTree<T> {
+    let (n, size) = (items.len(), leaves(items.len()))
+    let t: SegmentTree<T> = SegmentTree { nodes: Vec.with_capacity(2 * size), len: n, size }
+    for _ in 0..size { t.nodes.push(Monoid.identity<T>()) }
+    t.nodes.append_move(move items)
+    for _ in n..size { t.nodes.push(Monoid.identity<T>()) }
+    for i in 1..size { t.pull(size - i) }
+    t
+}
+
+pub fn SegmentTree.len<T>(t: SegmentTree<T>) -> u64 { t.len }
+pub fn SegmentTree.is_empty<T>(t: SegmentTree<T>) -> bool { t.len == 0 }
+pub fn SegmentTree.get<T>(t: SegmentTree<T>, i: u64) -> view T from { t } requires i < t.len { t.nodes[t.size + i] }
+/// The list as it is now.
+pub fn SegmentTree.view_of<T>(t: SegmentTree<T>) -> [T] from { t } { t.nodes.view_of()[t.size..t.size + t.len] }
+
+@inline(always)
+priv fn SegmentTree.pull<T: Monoid>(mut t: SegmentTree<T>, i: u64) {
+    let joined = Monoid.join(t.nodes[2 * i], t.nodes[2 * i + 1])
+    t.nodes[i] = move joined
+}
+
+pub fn SegmentTree.set<T: Monoid>(mut t: SegmentTree<T>, i: u64, move x: T) requires i < t.len {
+    let at = t.size + i
+    t.nodes[at] = move x
+    while at > 1 { at /= 2; t.pull(at) }
+}
+
+/// All values from `from` up to but not including `to`, joined from left to right.
+pub fn SegmentTree.join<T: Monoid>(t: SegmentTree<T>, from: u64, to: u64) -> T requires from <= to && to <= t.len {
+    let (left, right) = (Monoid.identity<T>(), Monoid.identity<T>())
+    let (a, b) = (t.size + from, t.size + to)
+    while a < b {
+        if a % 2 == 1 { left = Monoid.join(left, t.nodes[a]); a += 1 }
+        if b % 2 == 1 { b -= 1; right = Monoid.join(t.nodes[b], right) }
+        a /= 2
+        b /= 2
+    }
+    Monoid.join(left, right)
+}
+
+/// All values joined.
+pub fn SegmentTree.all<T>(t: SegmentTree<T>) -> view T from { t } { t.nodes[1] }
+
+/// The furthest `to` for which `holds(join(from, to))` is true. `holds` must be true for the identity, and once false it must stay false as the range grows.
+@inline
+pub fn SegmentTree.max_right<T: Monoid>(t: SegmentTree<T>, from: u64, holds: |T| -> bool) -> u64 requires from <= t.len {
+    if from == t.len { return from }
+    let (at, sum, down) = (t.size + from, Monoid.identity<T>(), false)
+    loop {
+        if down { if at >= t.size { return at - t.size }; at *= 2 } else { while at % 2 == 0 { at /= 2 } }
+        let next = Monoid.join(sum, t.nodes[at])
+        if holds(next) {
+            sum = move next
+            at += 1
+            // 右端まで来たら、そこから先はない。
+            if !down && at & at.wrapping_neg() == at { return t.len }
+        } else {
+            down = true
+        }
+    }
+}
+
+/// The furthest `from` for which `holds(join(from, to))` is true, with the same demands on `holds` as `max_right`.
+@inline
+pub fn SegmentTree.min_left<T: Monoid>(t: SegmentTree<T>, to: u64, holds: |T| -> bool) -> u64 requires to <= t.len {
+    if to == 0 { return 0 }
+    let (at, sum, down) = (t.size + to, Monoid.identity<T>(), false)
+    loop {
+        if down { if at >= t.size { return at + 1 - t.size }; at = 2 * at + 1 } else { at -= 1; while at > 1 && at % 2 == 1 { at /= 2 } }
+        let next = Monoid.join(t.nodes[at], sum)
+        if holds(next) {
+            sum = move next
+            if down { at -= 1 } else if at & at.wrapping_neg() == at { return 0 }
+        } else {
+            down = true
+        }
+    }
+}
+
+/// A `SegmentTree` that can also change a whole range at once.
+pub struct LazySegmentTree<T, F> { priv nodes: Vec<T>, priv changes: Vec<F>, priv len: u64, priv size: u64, priv levels: u64 }
+
+pub fn LazySegmentTree.from_vec<T: Monoid, F: Monoid + Action<T>>(move items: Vec<T>) -> LazySegmentTree<T, F> {
+    let SegmentTree { nodes, len, size } = SegmentTree.from_vec(move items)
+    let changes: Vec<F> = Vec.with_capacity(size)
+    for _ in 0..size { changes.push(Monoid.identity<F>()) }
+    LazySegmentTree { nodes: move nodes, changes: move changes, len, size, levels: size.trailing_zeros() }
+}
+
+/// A list of `n` identities.
+pub fn LazySegmentTree.new<T: Monoid, F: Monoid + Action<T>>(n: u64) -> LazySegmentTree<T, F> {
+    let items: Vec<T> = Vec.with_capacity(n)
+    for _ in 0..n { items.push(Monoid.identity<T>()) }
+    LazySegmentTree.from_vec(move items)
+}
+
+pub fn LazySegmentTree.len<T, F>(t: LazySegmentTree<T, F>) -> u64 { t.len }
+pub fn LazySegmentTree.is_empty<T, F>(t: LazySegmentTree<T, F>) -> bool { t.len == 0 }
+
+@inline(always)
+priv fn LazySegmentTree.pull<T: Monoid, F>(mut t: LazySegmentTree<T, F>, i: u64) {
+    let joined = Monoid.join(t.nodes[2 * i], t.nodes[2 * i + 1])
+    t.nodes[i] = move joined
+}
+
+// 節の全体に変更をかける。下の節の分は changes に覚えておき、下へ行くときに渡す。
+priv fn LazySegmentTree.hit<T: Monoid, F: Monoid + Action<T>>(mut t: LazySegmentTree<T, F>, i: u64, change: F) {
+    // この節の下にある値の数。列の後ろに足した分は数えない。
+    let below = t.levels + i.leading_zeros() - 63
+    let start = (i << below) - t.size
+    let count = std.num.min(start + (1u64 << below), t.len) - std.num.min(start, t.len)
+    let x = Action.apply<F>(change, t.nodes[i], count)
+    t.nodes[i] = move x
+    if i < t.size { let both = Monoid.join<F>(t.changes[i], change); t.changes[i] = move both }
+}
+
+priv fn LazySegmentTree.push_down<T: Monoid, F: Monoid + Action<T> + Storable>(mut t: LazySegmentTree<T, F>, i: u64) {
+    let change = std.mem.replace(mut t.changes[i], Monoid.identity<F>())
+    t.hit(2 * i, change)
+    t.hit(2 * i + 1, change)
+}
+
+// 葉までの途中の変更を、すべて下へ渡す。
+priv fn LazySegmentTree.open<T: Monoid, F: Monoid + Action<T> + Storable>(mut t: LazySegmentTree<T, F>, leaf: u64) { for k in 0..t.levels { t.push_down(leaf >> (t.levels - k)) } }
+
+pub fn LazySegmentTree.get<T: Monoid, F: Monoid + Action<T> + Storable>(mut t: LazySegmentTree<T, F>, i: u64) -> view T from { t } requires i < t.len { t.open(t.size + i); t.nodes[t.size + i] }
+pub fn LazySegmentTree.set<T: Monoid, F: Monoid + Action<T> + Storable>(mut t: LazySegmentTree<T, F>, i: u64, move x: T) requires i < t.len {
+    let at = t.size + i
+    t.open(at)
+    t.nodes[at] = move x
+    while at > 1 { at /= 2; t.pull(at) }
+}
+
+/// Changes one value.
+pub fn LazySegmentTree.apply<T: Monoid, F: Monoid + Action<T> + Storable>(mut t: LazySegmentTree<T, F>, i: u64, change: F) requires i < t.len { t.apply_range(i, i + 1, change) }
+
+/// Changes all values from `from` up to but not including `to`.
+pub fn LazySegmentTree.apply_range<T: Monoid, F: Monoid + Action<T> + Storable>(mut t: LazySegmentTree<T, F>, from: u64, to: u64, change: F) requires from <= to && to <= t.len {
+    if from == to { return }
+    t.open_ends(from, to)
+    let (a, b) = (t.size + from, t.size + to)
+    while a < b {
+        if a % 2 == 1 { t.hit(a, change); a += 1 }
+        if b % 2 == 1 { b -= 1; t.hit(b, change) }
+        a /= 2
+        b /= 2
+    }
+    for k in 1..t.levels + 1 {
+        if (t.size + from) >> k << k != t.size + from { t.pull((t.size + from) >> k) }
+        if (t.size + to) >> k << k != t.size + to { t.pull((t.size + to - 1) >> k) }
+    }
+}
+
+// 範囲の両端が節の途中にあるときだけ、その節の変更を下へ渡す。
+priv fn LazySegmentTree.open_ends<T: Monoid, F: Monoid + Action<T> + Storable>(mut t: LazySegmentTree<T, F>, from: u64, to: u64) {
+    for i in 0..t.levels {
+        let k = t.levels - i
+        if (t.size + from) >> k << k != t.size + from { t.push_down((t.size + from) >> k) }
+        if (t.size + to) >> k << k != t.size + to { t.push_down((t.size + to - 1) >> k) }
+    }
+}
+
+/// All values from `from` up to but not including `to`, joined from left to right.
+pub fn LazySegmentTree.join<T: Monoid, F: Monoid + Action<T> + Storable>(mut t: LazySegmentTree<T, F>, from: u64, to: u64) -> T requires from <= to && to <= t.len {
+    let (left, right) = (Monoid.identity<T>(), Monoid.identity<T>())
+    if from == to { return left }
+    t.open_ends(from, to)
+    let (a, b) = (t.size + from, t.size + to)
+    while a < b {
+        if a % 2 == 1 { left = Monoid.join(left, t.nodes[a]); a += 1 }
+        if b % 2 == 1 { b -= 1; right = Monoid.join(t.nodes[b], right) }
+        a /= 2
+        b /= 2
+    }
+    Monoid.join(left, right)
+}
+
+/// All values joined.
+pub fn LazySegmentTree.all<T, F>(t: LazySegmentTree<T, F>) -> view T from { t } { t.nodes[1] }
+
+/// The furthest `to` for which `holds(join(from, to))` is true. See `SegmentTree.max_right`.
+@inline
+pub fn LazySegmentTree.max_right<T: Monoid, F: Monoid + Action<T> + Storable>(mut t: LazySegmentTree<T, F>, from: u64, holds: |T| -> bool) -> u64 requires from <= t.len {
+    if from == t.len { return from }
+    t.open(t.size + from)
+    let (at, sum, down) = (t.size + from, Monoid.identity<T>(), false)
+    loop {
+        if down { if at >= t.size { return at - t.size }; t.push_down(at); at *= 2 } else { while at % 2 == 0 { at /= 2 } }
+        let next = Monoid.join(sum, t.nodes[at])
+        if holds(next) {
+            sum = move next
+            at += 1
+            if !down && at & at.wrapping_neg() == at { return t.len }
+        } else {
+            down = true
+        }
+    }
+}
+
+/// The furthest `from` for which `holds(join(from, to))` is true. See `SegmentTree.max_right`.
+@inline
+pub fn LazySegmentTree.min_left<T: Monoid, F: Monoid + Action<T> + Storable>(mut t: LazySegmentTree<T, F>, to: u64, holds: |T| -> bool) -> u64 requires to <= t.len {
+    if to == 0 { return 0 }
+    t.open(t.size + to - 1)
+    let (at, sum, down) = (t.size + to, Monoid.identity<T>(), false)
+    loop {
+        if down { if at >= t.size { return at + 1 - t.size }; t.push_down(at); at = 2 * at + 1 } else { at -= 1; while at > 1 && at % 2 == 1 { at /= 2 } }
+        let next = Monoid.join(t.nodes[at], sum)
+        if holds(next) {
+            sum = move next
+            if down { at -= 1 } else if at & at.wrapping_neg() == at { return 0 }
+        } else {
+            down = true
+        }
+    }
+}
+
+/// Sums of any part of a list. It takes half the memory of a `SegmentTree` and is quicker, but needs values that can be taken away again.
+pub struct Fenwick<T> { priv nodes: Vec<T> }
+
+pub fn Fenwick.new<T: Group>(n: u64) -> Fenwick<T> {
+    let t: Fenwick<T> = Fenwick { nodes: Vec.with_capacity(n) }
+    for _ in 0..n { t.nodes.push(Group.zero<T>()) }
+    t
+}
+pub fn Fenwick.from_vec<T: Group>(move items: Vec<T>) -> Fenwick<T> {
+    let nodes = move items
+    let n = nodes.len()
+    for i in 1..n + 1 {
+        let up = i + (i & i.wrapping_neg())
+        if up <= n { let sum = Group.plus(nodes[up - 1], nodes[i - 1]); nodes[up - 1] = move sum }
+    }
+    Fenwick { nodes: move nodes }
+}
+pub fn Fenwick.len<T>(t: Fenwick<T>) -> u64 { t.nodes.len() }
+pub fn Fenwick.is_empty<T>(t: Fenwick<T>) -> bool { t.nodes.is_empty() }
+
+/// Adds `x` to the value at `i`.
+@overflow(wrap)
+pub fn Fenwick.add<T: Group>(mut t: Fenwick<T>, i: u64, x: T) requires i < t.nodes.len() {
+    let at = i + 1
+    while at <= t.nodes.len() {
+        let sum = Group.plus(t.nodes[at - 1], x)
+        t.nodes[at - 1] = move sum
+        at += at & at.wrapping_neg()
+    }
+}
+
+/// The sum of the first `n` values.
+@overflow(wrap)
+pub fn Fenwick.prefix<T: Group>(t: Fenwick<T>, n: u64) -> T requires n <= t.nodes.len() {
+    let (at, sum) = (n, Group.zero<T>())
+    while at > 0 { sum = Group.plus(sum, t.nodes[at - 1]); at &= at - 1 }
+    sum
+}
+
+/// The sum of the values from `from` up to but not including `to`.
+pub fn Fenwick.sum<T: Group>(t: Fenwick<T>, from: u64, to: u64) -> T requires from <= to && to <= t.nodes.len() { Group.minus(t.prefix(to), t.prefix(from)) }
+
+/// The first position at which the sum of all values up to and including it is more than `target`, or the length if there is none. No value may be negative. With weights in the tree and a random number below their sum, this picks a position as often as its weight says.
+pub fn Fenwick.search<T: Group + Ord>(t: Fenwick<T>, target: T) -> u64 {
+    let (at, sum, step) = (0u64, Group.zero<T>(), leaves(t.nodes.len() + 1) / 2)
+    while step > 0 {
+        if at + step <= t.nodes.len() {
+            let next = Group.plus(sum, t.nodes[at + step - 1])
+            if next <= target { at += step; sum = move next }
+        }
+        step /= 2
+    }
+    at
+}

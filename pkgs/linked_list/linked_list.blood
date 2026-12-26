@@ -1,0 +1,172 @@
+/// A doubly linked list in one `Vec`. A handle to an item stays valid while others come and go, so an item can be moved or removed in one step from wherever it is.
+namespace linked_list
+
+/// The item of this handle was removed.
+@derive(Copy)
+pub struct Gone {}
+
+/// Points at an item of a list. After the item is removed, its handle finds nothing, even if another item takes its place.
+@derive(Copy, Eq, Hash)
+pub struct Handle { priv at: u32, priv turn: u32 }
+
+const NONE: u32 = 0xffff_ffff
+
+// 空いた節は free から next でつなぎ、使い回すたびに turn を進める。
+pub struct LinkedList<T> { priv nodes: Vec<Node<T>>, priv head: u32, priv tail: u32, priv free: u32, priv len: u64 }
+priv struct Node<T> { value: Option<T>, prev: u32, next: u32, turn: u32 }
+
+pub fn LinkedList.new<T>() -> LinkedList<T> { LinkedList { nodes: [], head: NONE, tail: NONE, free: NONE, len: 0 } }
+pub fn LinkedList.len<T>(l: LinkedList<T>) -> u64 { l.len }
+pub fn LinkedList.is_empty<T>(l: LinkedList<T>) -> bool { l.len == 0 }
+
+/// Forgets all items. Handles from before find nothing.
+pub fn LinkedList.clear<T: Storable>(mut l: LinkedList<T>) { while l.pop_front().is_some() {} }
+
+pub fn LinkedList.get<T>(l: LinkedList<T>, h: Handle) -> Option<view T> from { l } {
+    if !l.contains(h) { return .None }
+    match l.nodes[h.at.to_u64()].value { .Some(x) => .Some(x), .None => .None }
+}
+/// Tells whether the item of this handle is still in the list.
+pub fn LinkedList.contains<T>(l: LinkedList<T>, h: Handle) -> bool {
+    let at = h.at.to_u64()
+    at < l.nodes.len() && l.nodes[at].turn == h.turn && l.nodes[at].value.is_some()
+}
+
+/// Puts another item in the place of this one and returns the old one.
+pub fn LinkedList.set<T: Storable>(mut l: LinkedList<T>, h: Handle, move x: T) -> Option<T> {
+    if !l.contains(h) { return .None }
+    std.mem.replace(mut l.nodes[h.at.to_u64()].value, .Some(move x))
+}
+
+/// Changes an item in place. Tells whether it was there.
+pub fn LinkedList.update<T: Storable>(mut l: LinkedList<T>, h: Handle, f: |mut T| -> ()) -> bool {
+    if !l.contains(h) { return false }
+    let .Some(x) = std.mem.take(mut l.nodes[h.at.to_u64()].value) else { return false }
+    f(mut x)
+    l.nodes[h.at.to_u64()].value = .Some(move x)
+    true
+}
+
+priv fn LinkedList.handle<T>(l: LinkedList<T>, at: u32) -> Option<Handle> { if at == NONE { .None } else { .Some(Handle { at, turn: l.nodes[at.to_u64()].turn }) } }
+
+pub fn LinkedList.first<T>(l: LinkedList<T>) -> Option<Handle> { l.handle(l.head) }
+pub fn LinkedList.last<T>(l: LinkedList<T>) -> Option<Handle> { l.handle(l.tail) }
+pub fn LinkedList.next<T>(l: LinkedList<T>, h: Handle) -> Option<Handle> { if l.contains(h) { l.handle(l.nodes[h.at.to_u64()].next) } else { .None } }
+pub fn LinkedList.prev<T>(l: LinkedList<T>, h: Handle) -> Option<Handle> { if l.contains(h) { l.handle(l.nodes[h.at.to_u64()].prev) } else { .None } }
+pub fn LinkedList.front<T>(l: LinkedList<T>) -> Option<view T> from { l } { if l.first() is .Some(h) { l.get(h) } else { .None } }
+pub fn LinkedList.back<T>(l: LinkedList<T>) -> Option<view T> from { l } { if l.last() is .Some(h) { l.get(h) } else { .None } }
+
+pub fn LinkedList.push_back<T: Storable>(mut l: LinkedList<T>, move x: T) -> Handle { l.add(move x, l.tail, NONE) }
+pub fn LinkedList.push_front<T: Storable>(mut l: LinkedList<T>, move x: T) -> Handle { l.add(move x, NONE, l.head) }
+pub fn LinkedList.insert_after<T: Storable>(mut l: LinkedList<T>, h: Handle, move x: T) -> Handle fails { Gone } {
+    if !l.contains(h) { fail Gone {} }
+    l.add(move x, h.at, l.nodes[h.at.to_u64()].next)
+}
+pub fn LinkedList.insert_before<T: Storable>(mut l: LinkedList<T>, h: Handle, move x: T) -> Handle fails { Gone } {
+    if !l.contains(h) { fail Gone {} }
+    l.add(move x, l.nodes[h.at.to_u64()].prev, h.at)
+}
+
+priv fn LinkedList.add<T: Storable>(mut l: LinkedList<T>, move x: T, prev: u32, next: u32) -> Handle {
+    let at = l.free
+    if at == NONE {
+        at = l.nodes.len().to_u32()
+        l.nodes.push(Node { value: .Some(move x), prev: NONE, next: NONE, turn: 0 })
+    } else {
+        l.free = l.nodes[at.to_u64()].next
+        l.nodes[at.to_u64()].value = .Some(move x)
+    }
+    l.link(at, prev, next)
+    l.len += 1
+    Handle { at, turn: l.nodes[at.to_u64()].turn }
+}
+
+@inline
+priv fn LinkedList.link<T>(mut l: LinkedList<T>, at: u32, prev: u32, next: u32) {
+    l.nodes[at.to_u64()].prev = prev
+    l.nodes[at.to_u64()].next = next
+    if prev == NONE { l.head = at } else { l.nodes[prev.to_u64()].next = at }
+    if next == NONE { l.tail = at } else { l.nodes[next.to_u64()].prev = at }
+}
+
+@inline
+priv fn LinkedList.unlink<T>(mut l: LinkedList<T>, at: u32) {
+    let (prev, next) = (l.nodes[at.to_u64()].prev, l.nodes[at.to_u64()].next)
+    if prev == NONE { l.head = next } else { l.nodes[prev.to_u64()].next = next }
+    if next == NONE { l.tail = prev } else { l.nodes[next.to_u64()].prev = prev }
+}
+
+/// Takes the item out of the list, wherever it is.
+pub fn LinkedList.remove<T: Storable>(mut l: LinkedList<T>, h: Handle) -> Option<T> {
+    if !l.contains(h) { return .None }
+    l.unlink(h.at)
+    let at = h.at.to_u64()
+    l.nodes[at].next = l.free
+    l.nodes[at].turn = h.turn.wrapping_add(1)
+    l.free = h.at
+    l.len -= 1
+    std.mem.take(mut l.nodes[at].value)
+}
+
+pub fn LinkedList.pop_front<T: Storable>(mut l: LinkedList<T>) -> Option<T> { if l.first() is .Some(h) { l.remove(h) } else { .None } }
+pub fn LinkedList.pop_back<T: Storable>(mut l: LinkedList<T>) -> Option<T> { if l.last() is .Some(h) { l.remove(h) } else { .None } }
+
+/// Moves an item to right after `target`. Its handle stays valid.
+pub fn LinkedList.move_after<T>(mut l: LinkedList<T>, h: Handle, target: Handle) fails { Gone } {
+    if !l.contains(h) || !l.contains(target) { fail Gone {} }
+    if h.at == target.at { return }
+    l.unlink(h.at)
+    l.link(h.at, target.at, l.nodes[target.at.to_u64()].next)
+}
+
+/// Moves an item to right before `target`. Its handle stays valid.
+pub fn LinkedList.move_before<T>(mut l: LinkedList<T>, h: Handle, target: Handle) fails { Gone } {
+    if !l.contains(h) || !l.contains(target) { fail Gone {} }
+    if h.at == target.at { return }
+    l.unlink(h.at)
+    l.link(h.at, l.nodes[target.at.to_u64()].prev, target.at)
+}
+
+/// Moves an item to the front, as a cache does with what was just used.
+pub fn LinkedList.move_to_front<T>(mut l: LinkedList<T>, h: Handle) fails { Gone } { if l.first() is .Some(target) { l.move_before(h, target)? } else { fail Gone {} } }
+pub fn LinkedList.move_to_back<T>(mut l: LinkedList<T>, h: Handle) fails { Gone } { if l.last() is .Some(target) { l.move_after(h, target)? } else { fail Gone {} } }
+
+/// Keeps the items for which `keep` returns true.
+pub fn LinkedList.retain<T: Storable>(mut l: LinkedList<T>, keep: |T| -> bool) {
+    let at = l.first()
+    while at is .Some(h) {
+        at = l.next(h)
+        let gone = false
+        if l.nodes[h.at.to_u64()].value is .Some(x) { gone = !keep(x) }
+        if gone { let _ = l.remove(h) }
+    }
+}
+
+/// The handles of all items, from the front to the back.
+pub fn LinkedList.handles<T>(l: LinkedList<T>) -> Vec<Handle> {
+    let out: Vec<Handle> = Vec.with_capacity(l.len)
+    let at = l.head
+    while at != NONE {
+        let i = at.to_u64()
+        out.push(Handle { at, turn: l.nodes[i].turn })
+        at = l.nodes[i].next
+    }
+    out
+}
+
+/// Calls `f` for each item, from the front to the back.
+@inline
+pub fn LinkedList.for_each<T>(l: LinkedList<T>, f: |T| -> () fails E) fails E {
+    let at = l.head
+    while at != NONE {
+        let i = at.to_u64()
+        if l.nodes[i].value is .Some(x) { f(x)? }
+        at = l.nodes[i].next
+    }
+}
+
+pub fn LinkedList.to_vec<T: Clone>(l: LinkedList<T>) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(l.len)
+    l.for_each { x => out.push(x.clone()) }
+    out
+}
